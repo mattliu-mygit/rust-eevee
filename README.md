@@ -10,8 +10,9 @@ layers:
   the agent does as events (`events-v1`), and turns them into ATIF transcripts.
 - `eevee-sandbox` (`crates/eevee-sandbox`, lib `eevee_sandbox`): the sandbox layer. It holds the
   provider contract's message types, the client that starts a provider and calls it, the config
-  loader that says which provider runs a job, and, behind feature `fake`, a fake provider whose
-  environments are folders on the local machine, for tests.
+  loader that says which provider runs a job and the writer a settings screen changes it with, the
+  list of installed providers, and, behind feature `fake`, a fake provider whose environments are
+  folders on the local machine, for tests.
 
 A provider is a program started as `<provider> serve` that speaks JSON-RPC 2.0 over its stdin and
 stdout to create environments (containers or sandboxes), run commands in them, and move files in
@@ -458,6 +459,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+### Settings screens and installed providers
+
+A product's settings screen changes the config with `config::Document`: `Document::load(path)`
+(a missing file is empty), then `set_default`, `set_job`, `set_setting`, and
+`set_provider_command` (`None` removes a key), then `save(path)`, which writes a temporary file in
+the same folder and renames it over the old one. Comments, blank lines, the order of keys, and
+keys the screen doesn't know are written back as they were, and a value that changes keeps the
+comment beside it.
+
+Providers are installed each in a folder of its own, named after the provider, in
+`~/.local/share/eevee` or the folder `$EEVEE_PROVIDERS_HOME` names
+(`installed::providers_dir()`). `installed::list(dir)` reads each folder's `provider.json` and
+leaves out folders whose names start with `.` (a staging folder) and any whose manifest doesn't fit
+`schema/provider-manifest-v1.json`, names another folder, or is named `local`; each
+`InstalledProvider` carries its command with the program as an absolute path. `installed::read`
+reads one folder and says what is wrong with it. Downloading, checking, and unpacking an archive
+are the product's.
 
 ### The placement
 

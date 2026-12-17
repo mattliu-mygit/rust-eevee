@@ -15,6 +15,9 @@
 //! A job's own setting wins, then its product's `default`, then the top-level `default`. `local`,
 //! or no setting at all, means the product's own code path rather than a provider. Settings are
 //! checked when a product reads them, so one product's mistake doesn't stop another.
+//!
+//! [`Config`] reads the file for a product's jobs; [`Document`] changes it for a settings screen,
+//! keeping its comments, its layout, and every key the screen doesn't know.
 
 use std::path::{Path, PathBuf};
 
@@ -281,6 +284,169 @@ fn json(value: &Value) -> Json {
                 .map(|(key, value)| (key.clone(), json(value)))
                 .collect(),
         ),
+    }
+}
+
+/// The config file as text to change: a settings screen loads it, sets the values it shows, and
+/// saves it. Everything else in the file (comments, blank lines, the order of keys, and keys the
+/// screen doesn't know) is written back as it was, and a value that changes keeps the comment
+/// beside it. Getters return only string values; anything else reads as unset.
+#[derive(Clone, Debug, Default)]
+pub struct Document {
+    document: toml_edit::DocumentMut,
+}
+
+impl Document {
+    /// Reads the config file at `path`; a missing file is an empty document, which saving
+    /// creates, with its folder.
+    pub fn load(path: &Path) -> Result<Document, Error> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !exists(path) => {
+                return Ok(Document::default());
+            }
+            Err(error) => return Err(invalid(format!("can't read {}: {error}", path.display()))),
+        };
+        let document = text.parse().map_err(|error: toml_edit::TomlError| {
+            invalid(format!(
+                "can't parse {}: {}",
+                path.display(),
+                error.to_string().trim_end()
+            ))
+        })?;
+        Ok(Document { document })
+    }
+
+    /// The top-level `default`: the provider a job runs on when nothing else names one.
+    pub fn default_provider(&self) -> Option<String> {
+        string(self.document.get("default"))
+    }
+
+    /// The provider `product`'s own table names for `job`, not counting either `default`.
+    pub fn job(&self, product: &str, job: &str) -> Option<String> {
+        self.setting(product, job)
+    }
+
+    /// The string `key` in `product`'s table, such as an image a product reads.
+    pub fn setting(&self, product: &str, key: &str) -> Option<String> {
+        let section = self.document.get(product)?.as_table_like()?;
+        string(section.get(key))
+    }
+
+    /// Sets the top-level `default`, or removes it for `None`.
+    pub fn set_default(&mut self, provider: Option<&str>) {
+        set(self.document.as_table_mut(), "default", provider);
+    }
+
+    /// Sets the provider `product`'s `job` runs on, or removes the job's key for `None`, so the
+    /// job falls back to the defaults.
+    pub fn set_job(&mut self, product: &str, job: &str, provider: Option<&str>) {
+        self.set_setting(product, job, provider);
+    }
+
+    /// Sets the string `key` in `product`'s table, or removes it for `None`. A missing table is
+    /// added at the end of the file; a `product` key that isn't a table, which no reader accepts,
+    /// is replaced by one.
+    pub fn set_setting(&mut self, product: &str, key: &str, value: Option<&str>) {
+        let root = self.document.as_table_mut();
+        if value.is_none() {
+            if let Some(section) = root.get_mut(product).and_then(|i| i.as_table_like_mut()) {
+                section.remove(key);
+            }
+            return;
+        }
+        set(table(root, product, false), key, value);
+    }
+
+    /// Sets `[providers.<name>] command`, keeping the rest of the provider's table.
+    pub fn set_provider_command(&mut self, name: &str, command: &str) {
+        let providers = table(self.document.as_table_mut(), "providers", true);
+        set(table(providers, name, false), "command", Some(command));
+    }
+
+    /// Writes the document to `path`: to a temporary file in the same folder, then renamed over
+    /// it, so a reader sees the old file or the new one, never part of one. A link at `path` is
+    /// followed, so the file it points to changes and the link stays. The file keeps its
+    /// permissions; a new one gets the process's defaults.
+    pub fn save(&self, path: &Path) -> Result<(), Error> {
+        use std::io::Write;
+
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let failed = |what: &str, error: std::io::Error| {
+            invalid(format!("can't {what} {}: {error}", path.display()))
+        };
+        let folder = match path.parent() {
+            Some(folder) if !folder.as_os_str().is_empty() => folder.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        std::fs::create_dir_all(&folder).map_err(|error| failed("create the folder of", error))?;
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let temporary = folder.join(format!(".{name}.{}.{nanos}.tmp", std::process::id()));
+        let written = (|| {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)?;
+            if let Ok(metadata) = std::fs::metadata(&path) {
+                file.set_permissions(metadata.permissions())?;
+            }
+            file.write_all(self.document.to_string().as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&temporary, &path)
+        })();
+        written.map_err(|error| {
+            let _ = std::fs::remove_file(&temporary);
+            failed("write", error)
+        })
+    }
+}
+
+/// The string in `item`, if it holds one.
+fn string(item: Option<&toml_edit::Item>) -> Option<String> {
+    item?.as_str().map(str::to_string)
+}
+
+/// The table `key` in `parent`, added when missing or not a table; `implicit` leaves out the
+/// header of a table that holds only tables, such as `[providers]`.
+fn table<'a>(
+    parent: &'a mut dyn toml_edit::TableLike,
+    key: &str,
+    implicit: bool,
+) -> &'a mut dyn toml_edit::TableLike {
+    let fresh = || {
+        let mut table = toml_edit::Table::new();
+        table.set_implicit(implicit);
+        toml_edit::Item::Table(table)
+    };
+    let item = parent.entry(key).or_insert_with(fresh);
+    if !item.is_table_like() {
+        *item = fresh();
+    }
+    item.as_table_like_mut().expect("a table was just put here")
+}
+
+/// Sets the string `key` in `table`, keeping the comment and spacing around a value it replaces,
+/// or removes the key for `None`.
+fn set(table: &mut dyn toml_edit::TableLike, key: &str, value: Option<&str>) {
+    let Some(value) = value else {
+        table.remove(key);
+        return;
+    };
+    match table.get_mut(key).and_then(toml_edit::Item::as_value_mut) {
+        Some(old) => {
+            let decor = old.decor().clone();
+            *old = toml_edit::Value::from(value);
+            *old.decor_mut() = decor;
+        }
+        None => {
+            table.insert(key, toml_edit::value(value));
+        }
     }
 }
 
