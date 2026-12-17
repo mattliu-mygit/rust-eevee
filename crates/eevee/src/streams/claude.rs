@@ -27,7 +27,7 @@ use crate::once::Usage;
 
 const SOURCE: &str = "claude";
 /// Claude Code's name in transcripts.
-const AGENT: &str = "claude-code";
+pub(crate) const AGENT: &str = "claude-code";
 
 #[derive(Default)]
 pub(crate) struct ClaudeStream {
@@ -304,7 +304,8 @@ impl Stream for ClaudeStream {
     }
 }
 
-fn raw(value: Value) -> Event {
+/// `value` kept as Claude Code wrote it.
+pub(crate) fn raw(value: Value) -> Event {
     Event::Raw {
         source: SOURCE.into(),
         value,
@@ -330,6 +331,11 @@ fn step_event(id: &str, call: &Call, status: StepStatus) -> Event {
             call: Some(call.call.clone()),
         }
     }
+}
+
+/// The title a call to the tool `name` with `input` has as a step, such as `Write notes.txt`.
+pub(crate) fn tool_title(name: &str, input: &Value) -> String {
+    call(name, input, "").title
 }
 
 /// A tool call's kind, title, and call, from Claude Code's tool name and input and the message

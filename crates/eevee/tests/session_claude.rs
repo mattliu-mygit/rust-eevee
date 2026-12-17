@@ -1,0 +1,1044 @@
+//! Sessions on Claude Code's interactive print mode (`claude --print --input-format stream-json
+//! --output-format stream-json`): each level starts Claude with the command line its source runs,
+//! a turn's stream becomes the events `run_once` reads from it, permission prompts
+//! (`can_use_tool`) wait for the user's answer, a turn can be steered and interrupted, a session
+//! resumes, compaction is reported, and stopping the session stops Claude with everything it
+//! started. The `claude` here is a stand-in (`tests/fixtures/claude-session`) on a temporary
+//! `PATH`, which logs what it read to `agent-log.jsonl` in its working folder.
+
+mod support;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use eevee::error::Kind;
+use eevee::events::{
+    AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, Question, StepStatus, ToolCall,
+    ToolKind,
+};
+use eevee::session::{Answer, Session, Turn};
+use eevee::spec::{
+    Additions, Agent, ClaudeOptions, Effort, Level, Login, McpServer, Placement, Profile, RunSpec,
+    Settings,
+};
+use serde_json::{Value, json};
+use support::{Folder, stand_in};
+
+/// How long a test waits for an event before it fails.
+const WAIT: Duration = Duration::from_secs(15);
+
+/// What answers a denied permission prompt.
+const DENIED: &str = "User denied; do not retry";
+
+fn fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude-session")
+}
+
+/// The `python3` on this process's `PATH`, which runs the stand-in.
+fn python() -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|folder| folder.join("python3"))
+        .find(|candidate| candidate.is_file())
+        .expect("python3 on PATH")
+}
+
+/// A temporary folder with the stand-in on its `bin/` as `claude`, an empty workdir, and a
+/// transcripts folder beside it.
+struct Setup {
+    folder: Folder,
+}
+
+impl Setup {
+    fn new(name: &str) -> Setup {
+        let folder = Folder::new(name);
+        let setup = Setup { folder };
+        std::fs::create_dir_all(setup.workdir()).unwrap();
+        stand_in(
+            &setup.folder.bin(),
+            "claude",
+            &format!(
+                "exec '{}' '{}' \"$@\"",
+                python().display(),
+                fixture().display()
+            ),
+        );
+        setup
+    }
+
+    fn workdir(&self) -> PathBuf {
+        self.folder.path().join("work")
+    }
+
+    /// Claude as the session it is ported from runs it: level ask, no settings, partial messages.
+    fn spec(&self) -> RunSpec {
+        RunSpec {
+            agent: Agent::Claude {
+                model: None,
+                options: ClaudeOptions {
+                    partial_messages: true,
+                    ..ClaudeOptions::default()
+                },
+            },
+            profile: Profile {
+                level: Level::Ask,
+                settings: Settings::None,
+                folders: Vec::new(),
+                network: true,
+                web: true,
+                effort: None,
+                keep_session: true,
+            },
+            workdir: self.workdir(),
+            placement: Placement::Local,
+            login: Login::Stored,
+            additions: Additions {
+                env: BTreeMap::from([(
+                    "PATH".to_string(),
+                    format!("{}:/usr/bin:/bin", self.folder.bin().display()),
+                )]),
+                ..Additions::default()
+            },
+            system_prompt: None,
+            answer_schema: None,
+            resume: None,
+            timeout: Duration::from_secs(60),
+            transcript_dir: self.folder.path().join("transcripts"),
+            allow_full_locally: false,
+        }
+    }
+
+    /// What the stand-in logged, in order.
+    fn log(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.workdir().join("agent-log.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// The messages the stand-in read, in order.
+    fn read(&self) -> Vec<Value> {
+        self.log()
+            .into_iter()
+            .filter(|entry| entry["event"] == "read")
+            .map(|entry| entry["message"].clone())
+            .collect()
+    }
+
+    /// The command lines the stand-in started with, in order.
+    fn argvs(&self) -> Vec<Vec<String>> {
+        self.log()
+            .into_iter()
+            .filter(|entry| entry["event"] == "started")
+            .map(|entry| serde_json::from_value(entry["argv"].clone()).unwrap())
+            .collect()
+    }
+
+    /// Waits until the stand-in has read a message for which `matches` holds.
+    fn wait_read(&self, matches: impl Fn(&Value) -> bool) -> Value {
+        let since = Instant::now();
+        loop {
+            if let Some(message) = self.read().into_iter().find(|m| matches(m)) {
+                return message;
+            }
+            assert!(since.elapsed() < WAIT, "not read: {:?}", self.log());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// The turn's next event.
+#[track_caller]
+fn next(turn: &Turn) -> Event {
+    turn.events().recv_timeout(WAIT).expect("an event")
+}
+
+/// The turn's events up to and including the first for which `stop` holds.
+#[track_caller]
+fn until(turn: &Turn, stop: impl Fn(&Event) -> bool) -> Vec<Event> {
+    let mut events = Vec::new();
+    loop {
+        let event = next(turn);
+        let done = stop(&event);
+        events.push(event);
+        if done {
+            return events;
+        }
+    }
+}
+
+fn ended(event: &Event) -> bool {
+    matches!(event, Event::TurnEnded { .. })
+}
+
+fn started(turn_id: &str, session_id: &str, version: Option<&str>) -> Event {
+    Event::TurnStarted {
+        turn_id: turn_id.into(),
+        session_id: Some(session_id.into()),
+        agent: Some(AgentInfo {
+            name: "claude-code".into(),
+            version: version.map(str::to_string),
+        }),
+    }
+}
+
+fn end(reason: EndReason, error: Option<&str>) -> Event {
+    Event::TurnEnded {
+        reason,
+        error: error.map(str::to_string),
+    }
+}
+
+/// The stand-in's message `id` naming its model, which it sends before each message.
+fn info(id: &str) -> Event {
+    Event::MessageInfo {
+        message_id: id.into(),
+        model: Some("claude-stand-in".into()),
+        usage: None,
+    }
+}
+
+fn message(id: &str, text: &str) -> Event {
+    Event::Message {
+        message_id: id.into(),
+        text: text.into(),
+    }
+}
+
+fn raw(value: Value) -> Event {
+    Event::Raw {
+        source: "claude".into(),
+        value,
+    }
+}
+
+/// The permission prompt's answer, as Claude takes it.
+fn answered(request_id: &str, response: Value) -> Value {
+    json!({"type": "control_response",
+           "response": {"subtype": "success", "request_id": request_id, "response": response}})
+}
+
+/// The answers the stand-in read to its permission prompt `request_id`.
+fn answers_to(setup: &Setup, request_id: &str) -> Vec<Value> {
+    setup
+        .read()
+        .into_iter()
+        .filter(|m| m["type"] == "control_response" && m["response"]["request_id"] == request_id)
+        .collect()
+}
+
+fn read_events(path: &Path) -> Vec<Event> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// The source's command line for a session `id`, new or resumed.
+fn source_argv(session: &str) -> Vec<String> {
+    [
+        "--print",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--no-chrome",
+        "--permission-mode",
+        "default",
+        "--permission-prompt-tool",
+        "stdio",
+        "--setting-sources=",
+        "--strict-mcp-config",
+        "--mcp-config",
+        r#"{"mcpServers":{}}"#,
+        session,
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+#[test]
+fn a_turn_streams_messages_and_tool_steps() {
+    let setup = Setup::new("claude-session-stream");
+    let session = Session::start(&setup.spec()).unwrap();
+    let id = session.id().to_string();
+    // A new session's id is a UUID of eevee's, which Claude takes.
+    let parts: Vec<usize> = id.split('-').map(str::len).collect();
+    assert_eq!(parts, [8, 4, 4, 4, 12], "{id}");
+    assert!(
+        id.chars().all(|c| c == '-' || c.is_ascii_hexdigit()),
+        "{id}"
+    );
+    assert_eq!(&id[14..15], "4", "{id}");
+
+    // The source's command line, in the workdir, with the run's environment.
+    let log = setup.log();
+    assert_eq!(setup.argvs(), [source_argv(&format!("--session-id={id}"))]);
+    assert_eq!(
+        Path::new(log[0]["cwd"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        setup.workdir().canonicalize().unwrap()
+    );
+    let env = log[0]["env"].as_object().unwrap();
+    assert!(!env.contains_key("CARGO_MANIFEST_DIR"), "{env:?}");
+    // Starting it initializes the session, as the source does, and sends nothing else.
+    let read = setup.read();
+    assert_eq!(read.len(), 1, "{read:?}");
+    assert_eq!(read[0]["type"], "control_request");
+    assert_eq!(
+        read[0]["request"],
+        json!({"subtype": "initialize", "hooks": null, "forwardSubagentText": true})
+    );
+
+    // A recorded stream becomes the events run_once reads from it, between the turn's start and
+    // its end.
+    let turn = session.turn("replay partial-messages").unwrap();
+    let events = until(&turn, ended);
+    assert_eq!(turn.wait(), Ok(EndReason::Completed));
+    let read_call = |status, output: Option<&str>| Event::ToolStep {
+        step_id: "toolu_1".into(),
+        kind: ToolKind::Read,
+        title: "Read /work/diff.patch".into(),
+        status,
+        detail: None,
+        files_changed: Vec::new(),
+        call: Some(ToolCall {
+            message_id: Some("msg_1".into()),
+            name: "Read".into(),
+            input: json!({"file_path": "/work/diff.patch"}),
+            output: output.map(str::to_string),
+            outcome: None,
+        }),
+    };
+    let delta = |id: &str, text: &str| Event::MessageDelta {
+        message_id: id.into(),
+        text: text.into(),
+    };
+    assert_eq!(
+        events,
+        [
+            started("turn-1", &id, None),
+            delta("msg_1", "Let me read "),
+            delta("msg_1", "the diff."),
+            raw(
+                json!({"type": "stream_event", "parent_tool_use_id": null, "session_id": id,
+                       "event": {"type": "content_block_stop", "index": 0}})
+            ),
+            message("msg_1", "Let me read the diff."),
+            read_call(StepStatus::Running, None),
+            read_call(StepStatus::Failed, Some("no such file")),
+            delta("message-1", "Nothing "),
+            delta("message-1", "broke."),
+            message("message-1", "Nothing broke."),
+            Event::Compacted { summary: None },
+            raw(Value::String("not json".into())),
+            end(EndReason::Completed, None),
+        ]
+    );
+    // The prompt went as a user message naming the session.
+    assert_eq!(
+        setup.read()[1],
+        json!({"type": "user", "message": {"role": "user", "content": "replay partial-messages"},
+               "parent_tool_use_id": null, "session_id": id})
+    );
+
+    // The transcript: every line both ways, and the events as the channel had them.
+    let transcript = session.transcript().clone();
+    let raw_lines = std::fs::read_to_string(&transcript.raw).unwrap();
+    assert!(
+        raw_lines.contains(r#""subtype":"initialize""#),
+        "{raw_lines}"
+    );
+    assert!(
+        raw_lines.contains(r#""content_block_delta""#),
+        "{raw_lines}"
+    );
+    assert_eq!(read_events(&transcript.events), events);
+
+    // The next turn, on the same Claude, knows Claude's version from the stream's init, and
+    // reports the result's usage and cost.
+    let turn = session.turn("Hello?").unwrap();
+    assert_eq!(
+        until(&turn, ended),
+        [
+            started("turn-2", &id, Some("2.1.314")),
+            info("msg-hello"),
+            message("msg-hello", "Hello."),
+            Event::Usage {
+                input_tokens: 100,
+                output_tokens: 5,
+                cache_read_tokens: 20,
+                cache_write_tokens: 10,
+                cost_usd: Some(0.02),
+            },
+            end(EndReason::Completed, None),
+        ]
+    );
+    assert_eq!(setup.argvs().len(), 1, "one Claude for every turn");
+
+    // A failed result fails the turn, saying why.
+    let turn = session.turn("fail").unwrap();
+    assert_eq!(
+        until(&turn, ended).last(),
+        Some(&end(EndReason::Failed, Some("error_max_turns")))
+    );
+    assert_eq!(turn.wait(), Ok(EndReason::Failed));
+}
+
+#[test]
+fn an_approval_waits_for_respond() {
+    let setup = Setup::new("claude-session-approval");
+    let session = Session::start(&setup.spec()).unwrap();
+    let id = session.id().to_string();
+    let input = json!({"file_path": "notes.txt", "content": "hello"});
+    let write = |status, output: Option<&str>| Event::ToolStep {
+        step_id: "toolu-write".into(),
+        kind: ToolKind::Edit,
+        title: "Write notes.txt".into(),
+        status,
+        detail: None,
+        files_changed: Vec::new(),
+        call: Some(ToolCall {
+            message_id: Some("msg-approve".into()),
+            name: "Write".into(),
+            input: input.clone(),
+            output: output.map(str::to_string),
+            outcome: None,
+        }),
+    };
+    let asked = Event::ApprovalRequested {
+        request_id: "request-1".into(),
+        title: "Write notes.txt".into(),
+        detail: Some(serde_json::to_string_pretty(&input).unwrap()),
+        options: vec![
+            ApprovalOption {
+                option_id: "allow".into(),
+                label: "Allow".into(),
+                kind: ApprovalKind::AllowOnce,
+            },
+            ApprovalOption {
+                option_id: "deny".into(),
+                label: "Deny".into(),
+                kind: ApprovalKind::RejectOnce,
+            },
+        ],
+    };
+
+    let turn = session.turn("Please approve the write").unwrap();
+    assert_eq!(
+        until(&turn, |e| matches!(e, Event::ApprovalRequested { .. })),
+        [
+            started("turn-1", &id, None),
+            info("msg-approve"),
+            write(StepStatus::Running, None),
+            asked.clone(),
+        ]
+    );
+    // The turn waits for the answer.
+    assert_eq!(
+        turn.events().recv_timeout(Duration::from_millis(300)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    assert!(answers_to(&setup, "request-1").is_empty());
+    // An option the request doesn't offer, a text answer, and a request nobody made are refused.
+    for (request, answer) in [
+        ("request-1", Answer::Option("always".into())),
+        ("request-1", Answer::Text(vec!["yes".into()])),
+        ("request-9", Answer::Option("allow".into())),
+    ] {
+        let error = turn.respond(request, answer).unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+    }
+    turn.respond("request-1", Answer::Option("allow".into()))
+        .unwrap();
+    assert_eq!(
+        until(&turn, ended),
+        [
+            write(StepStatus::Completed, Some("File created")),
+            info("msg-approved"),
+            message("msg-approved", "Wrote it."),
+            end(EndReason::Completed, None),
+        ]
+    );
+    // Allowing sends the call's input back unchanged, as the source does.
+    assert_eq!(
+        answers_to(&setup, "request-1"),
+        [answered(
+            "request-1",
+            json!({"behavior": "allow", "updatedInput": input})
+        )]
+    );
+    // Answered once, it can't be answered again.
+    let error = turn
+        .respond("request-1", Answer::Option("allow".into()))
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+
+    // Denying.
+    let turn = session.turn("Please approve the write").unwrap();
+    until(&turn, |e| matches!(e, Event::ApprovalRequested { .. }));
+    turn.respond("request-1", Answer::Option("deny".into()))
+        .unwrap();
+    assert_eq!(
+        until(&turn, ended).last(),
+        Some(&end(EndReason::Completed, None))
+    );
+    assert_eq!(
+        answers_to(&setup, "request-1")[1],
+        answered("request-1", json!({"behavior": "deny", "message": DENIED}))
+    );
+
+    // An explicit cancel denies too.
+    let turn = session.turn("Please approve the write").unwrap();
+    until(&turn, |e| matches!(e, Event::ApprovalRequested { .. }));
+    turn.respond("request-1", Answer::Cancel).unwrap();
+    until(&turn, ended);
+    assert_eq!(
+        answers_to(&setup, "request-1")[2]["response"]["response"]["behavior"],
+        "deny"
+    );
+}
+
+#[test]
+fn a_question_waits_for_respond_text() {
+    let setup = Setup::new("claude-session-question");
+    let session = Session::start(&setup.spec()).unwrap();
+    let id = session.id().to_string();
+    let questions = json!([{"question": "Which color?", "header": "Color", "multiSelect": false,
+                            "options": [{"label": "BLUE", "description": "Blue"},
+                                        {"label": "GREEN", "description": "Green"}]}]);
+    let turn = session.turn("Ask a question").unwrap();
+    assert_eq!(
+        until(&turn, |e| matches!(e, Event::QuestionAsked { .. })),
+        [
+            started("turn-1", &id, None),
+            Event::QuestionAsked {
+                request_id: "request-2".into(),
+                questions: vec![Question {
+                    question: "Which color?".into(),
+                    options: vec!["BLUE".into(), "GREEN".into()],
+                    multiple: false,
+                }],
+            },
+        ]
+    );
+    assert_eq!(
+        turn.events().recv_timeout(Duration::from_millis(300)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    // An option id, the wrong number of answers, and an empty answer are refused.
+    for answer in [
+        Answer::Option("allow".into()),
+        Answer::Text(vec!["BLUE".into(), "GREEN".into()]),
+        Answer::Text(vec!["  ".into()]),
+    ] {
+        let error = turn.respond("request-2", answer).unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+    }
+    turn.respond("request-2", Answer::Text(vec!["GREEN".into()]))
+        .unwrap();
+    assert_eq!(
+        until(&turn, ended),
+        [
+            info("msg-answered"),
+            message("msg-answered", "Chose GREEN."),
+            end(EndReason::Completed, None),
+        ]
+    );
+    // The answers go in the tool's input, by question, as the source sends them.
+    assert_eq!(
+        answers_to(&setup, "request-2"),
+        [answered(
+            "request-2",
+            json!({"behavior": "allow", "updatedInput": {
+                "questions": questions, "answers": {"Which color?": "GREEN"}}})
+        )]
+    );
+
+    // A multi-select question, which an answer of one option per question can't answer, is
+    // denied at once, as the source does, and kept as it came.
+    let turn = session.turn("Ask a multiple question").unwrap();
+    let events = until(&turn, ended);
+    assert!(
+        matches!(&events[1], Event::Raw { value, .. }
+                 if value["request"]["tool_name"] == "AskUserQuestion"),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::QuestionAsked { .. })),
+        "{events:?}"
+    );
+    assert_eq!(
+        &events[2..],
+        [
+            info("msg-asked-nothing"),
+            message("msg-asked-nothing", "Asked nothing."),
+            end(EndReason::Completed, None),
+        ]
+    );
+    let denied = &answers_to(&setup, "request-2")[1];
+    assert_eq!(denied["response"]["response"]["behavior"], "deny");
+    assert!(
+        denied["response"]["response"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("single-select"),
+        "{denied}"
+    );
+}
+
+#[test]
+fn steer_cancels_and_sends_next() {
+    let setup = Setup::new("claude-session-steer");
+    let session = Session::start(&setup.spec()).unwrap();
+    let id = session.id().to_string();
+    let turn = session.turn("Take it slow").unwrap();
+    assert_eq!(next(&turn), started("turn-1", &id, None));
+    setup.wait_read(|m| m["type"] == "user");
+    turn.steer("Hello again").unwrap();
+    assert_eq!(
+        until(&turn, ended),
+        [end(EndReason::Interrupted, None)],
+        "the steered turn ends interrupted"
+    );
+    let events = until(&turn, ended);
+    assert_eq!(events[0], started("turn-2", &id, None));
+    assert_eq!(events.last(), Some(&end(EndReason::Completed, None)));
+    assert_eq!(turn.wait(), Ok(EndReason::Completed));
+    // The interrupt went first, then the next message.
+    let order: Vec<Value> = setup
+        .read()
+        .into_iter()
+        .skip(1)
+        .map(|m| match m["type"].as_str().unwrap() {
+            "user" => m["message"]["content"].clone(),
+            _ => m["request"].clone(),
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            json!("Take it slow"),
+            json!({"subtype": "interrupt"}),
+            json!("Hello again"),
+        ]
+    );
+    let error = turn.steer("Too late").unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+}
+
+#[test]
+fn interrupt_ends_the_turn_interrupted() {
+    let setup = Setup::new("claude-session-interrupt");
+    let session = Session::start(&setup.spec()).unwrap();
+    let turn = session.turn("Please approve the write").unwrap();
+    until(&turn, |e| matches!(e, Event::ApprovalRequested { .. }));
+    let error = session.turn("Me too").map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    turn.interrupt().unwrap();
+    assert_eq!(until(&turn, ended), [end(EndReason::Interrupted, None)]);
+    assert_eq!(turn.wait(), Ok(EndReason::Interrupted));
+    // The waiting prompt was denied, never allowed, after the interrupt.
+    setup.wait_read(|m| m["response"]["request_id"] == "request-1");
+    assert_eq!(
+        answers_to(&setup, "request-1"),
+        [answered(
+            "request-1",
+            json!({"behavior": "deny", "message": DENIED})
+        )]
+    );
+    let read = setup.read();
+    let interrupt = read
+        .iter()
+        .position(|m| m["request"]["subtype"] == "interrupt")
+        .unwrap();
+    let denial = read
+        .iter()
+        .position(|m| m["response"]["request_id"] == "request-1")
+        .unwrap();
+    assert!(interrupt < denial, "{read:?}");
+    let error = turn
+        .respond("request-1", Answer::Option("allow".into()))
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    // Interrupting an ended turn changes nothing, and the session runs the next turn.
+    turn.interrupt().unwrap();
+    let turn = session.turn("Hello?").unwrap();
+    assert_eq!(
+        until(&turn, ended).last(),
+        Some(&end(EndReason::Completed, None))
+    );
+}
+
+#[test]
+fn resume_loads_the_session() {
+    let setup = Setup::new("claude-session-resume");
+    let mut spec = setup.spec();
+    spec.agent = Agent::Claude {
+        model: Some("sonnet".into()),
+        options: ClaudeOptions {
+            partial_messages: true,
+            ..ClaudeOptions::default()
+        },
+    };
+    let session = Session::resume(&spec, "old-session").unwrap();
+    assert_eq!(session.id(), "old-session");
+    let mut argv = source_argv("--resume=old-session");
+    argv.extend(["--model".into(), "sonnet".into()]);
+    assert_eq!(setup.argvs(), [argv]);
+    let turn = session.turn("Hello?").unwrap();
+    let events = until(&turn, ended);
+    assert_eq!(events[0], started("turn-1", "old-session", None));
+    assert_eq!(setup.read()[1]["session_id"], "old-session");
+
+    // The spec's own resume does the same.
+    spec.resume = Some("older-session".into());
+    let session = Session::start(&spec).unwrap();
+    assert_eq!(session.id(), "older-session");
+    assert!(
+        setup.argvs()[1].contains(&"--resume=older-session".to_string()),
+        "{:?}",
+        setup.argvs()
+    );
+
+    // A session Claude doesn't have fails, saying so.
+    let error = Session::resume(&setup.spec(), "missing-session")
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+    assert!(error.message.contains("No conversation found"), "{error}");
+}
+
+#[test]
+fn claude_compaction_becomes_compacted() {
+    let setup = Setup::new("claude-session-compact");
+    let session = Session::start(&setup.spec()).unwrap();
+    let id = session.id().to_string();
+    let turn = session.turn("Please compact").unwrap();
+    let system = |fields: Value| {
+        let mut line = json!({"type": "system", "session_id": id});
+        line.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        raw(line)
+    };
+    assert_eq!(
+        until(&turn, ended),
+        [
+            started("turn-1", &id, None),
+            system(json!({"subtype": "status", "status": "compacting", "uuid": "status-1"})),
+            Event::Compacted { summary: None },
+            system(
+                json!({"subtype": "status", "status": null, "compact_result": "success",
+                          "uuid": "status-2"})
+            ),
+            info("msg-compacted"),
+            message("msg-compacted", "Compacted."),
+            end(EndReason::Completed, None),
+        ]
+    );
+}
+
+/// Whether process `pid` is gone.
+fn gone(pid: i32) -> bool {
+    unsafe { libc::kill(pid, 0) == -1 }
+}
+
+/// Starts a turn whose Claude ignores `SIGTERM` and starts a child, and returns their ids.
+fn agent_and_child(setup: &Setup, session: &Session) -> (Turn, i32, i32) {
+    let turn = session.turn("Start children").unwrap();
+    let pids = setup.workdir().join("pids.json");
+    let since = Instant::now();
+    let pids: Value = loop {
+        if let Some(pids) = std::fs::read_to_string(&pids)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+        {
+            break pids;
+        }
+        assert!(since.elapsed() < WAIT, "no pids.json");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let pid = |key: &str| pids[key].as_i64().unwrap() as i32;
+    std::fs::remove_file(setup.workdir().join("pids.json")).unwrap();
+    (turn, pid("agent"), pid("child"))
+}
+
+#[track_caller]
+fn assert_gone(pids: [i32; 2]) {
+    let since = Instant::now();
+    while !pids.iter().all(|pid| gone(*pid)) {
+        assert!(since.elapsed() < WAIT, "{pids:?} still run");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn stop_kills_the_agent_and_its_children() {
+    let setup = Setup::new("claude-session-stop");
+    let session = Session::start(&setup.spec()).unwrap();
+    let (turn, agent, child) = agent_and_child(&setup, &session);
+    assert!(!gone(agent) && !gone(child));
+    let since = Instant::now();
+    session.stop().unwrap();
+    assert!(
+        since.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        since.elapsed()
+    );
+    assert_gone([agent, child]);
+    assert_eq!(
+        until(&turn, ended).last(),
+        Some(&end(EndReason::Interrupted, Some("the session stopped")))
+    );
+    assert_eq!(turn.wait(), Ok(EndReason::Interrupted));
+
+    // Dropping a session stops it too.
+    let session = Session::start(&setup.spec()).unwrap();
+    let (_turn, agent, child) = agent_and_child(&setup, &session);
+    drop(session);
+    assert_gone([agent, child]);
+}
+
+#[test]
+fn an_agent_exiting_mid_turn_fails_the_turn() {
+    let setup = Setup::new("claude-session-crash");
+    let session = Session::start(&setup.spec()).unwrap();
+    let turn = session.turn("crash").unwrap();
+    let events = until(&turn, ended);
+    match events.last() {
+        Some(Event::TurnEnded {
+            reason: EndReason::Failed,
+            error: Some(error),
+        }) => assert!(error.contains("crashed on purpose"), "{error}"),
+        other => panic!("{other:?}"),
+    }
+    let error = turn.wait().unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+    let error = session.turn("Hello?").map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+    assert!(error.message.contains("claude exited"), "{error}");
+}
+
+#[test]
+fn a_turn_past_its_timeout_ends_interrupted() {
+    let setup = Setup::new("claude-session-timeout");
+    let mut spec = setup.spec();
+    spec.timeout = Duration::from_secs(1);
+    let session = Session::start(&spec).unwrap();
+    let id = session.id().to_string();
+    let turn = session.turn("Take it slow, stop slowly").unwrap();
+    assert_eq!(next(&turn), started("turn-1", &id, None));
+    setup.wait_read(|m| m["request"]["subtype"] == "interrupt");
+    let error = turn.steer("Hello again").unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("timed out"), "{error}");
+    assert_eq!(
+        until(&turn, ended),
+        [end(EndReason::Interrupted, Some("timed out after 1s"))]
+    );
+    let error = turn.wait().unwrap_err();
+    assert_eq!(error.kind, Kind::Timeout, "{error}");
+    let turn = session.turn("Hello?").unwrap();
+    assert_eq!(
+        until(&turn, ended).last(),
+        Some(&end(EndReason::Completed, None))
+    );
+}
+
+#[test]
+fn each_level_and_setting_maps_to_claudes_command_line() {
+    let setup = Setup::new("claude-session-levels");
+    let base = setup.spec();
+    let with = |change: &dyn Fn(&mut RunSpec)| {
+        let mut spec = base.clone();
+        change(&mut spec);
+        spec
+    };
+    // The command line and environment a spec starts Claude with, its session id dropped.
+    let started_with = |spec: &RunSpec| -> (Vec<String>, serde_json::Map<String, Value>) {
+        let session = Session::start(spec).unwrap();
+        let entry = setup
+            .log()
+            .into_iter()
+            .rfind(|e| e["event"] == "started")
+            .unwrap();
+        session.stop().unwrap();
+        let argv: Vec<String> = serde_json::from_value(entry["argv"].clone()).unwrap();
+        let argv = argv
+            .into_iter()
+            .filter(|a| !a.starts_with("--session-id="))
+            .collect();
+        (argv, entry["env"].as_object().unwrap().clone())
+    };
+    let strs = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    let head = strs(&[
+        "--print",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--no-chrome",
+    ]);
+    let line = |rest: &[&str]| {
+        let mut argv = head.clone();
+        argv.extend(strs(rest));
+        argv
+    };
+
+    // auto: Claude's auto mode, a person answering what it asks about; the user's settings.
+    let auto = with(&|s| {
+        s.profile.level = Level::Auto;
+        s.profile.settings = Settings::User;
+        s.agent = Agent::Claude {
+            model: None,
+            options: ClaudeOptions::default(),
+        };
+    });
+    assert_eq!(
+        started_with(&auto).0,
+        line(&[
+            "--permission-mode",
+            "auto",
+            "--permission-prompt-tool",
+            "stdio"
+        ])
+    );
+    // With web off, the web tools are denied.
+    assert_eq!(
+        started_with(&with(&|s| {
+            *s = auto.clone();
+            s.profile.web = false;
+        }))
+        .0,
+        line(&[
+            "--permission-mode",
+            "auto",
+            "--permission-prompt-tool",
+            "stdio",
+            "--disallowedTools",
+            "WebFetch",
+            "WebSearch",
+        ])
+    );
+    // full: bypassPermissions, only with allow_full_locally.
+    let full = with(&|s| {
+        *s = auto.clone();
+        s.profile.level = Level::Full;
+    });
+    let error = Session::start(&full).map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    let full = RunSpec {
+        allow_full_locally: true,
+        ..full
+    };
+    assert_eq!(
+        started_with(&full).0,
+        line(&[
+            "--permission-mode",
+            "bypassPermissions",
+            "--allow-dangerously-skip-permissions",
+            "--permission-prompt-tool",
+            "stdio",
+        ])
+    );
+
+    // Shared settings and Claude's options.
+    let everything = with(&|s| {
+        s.agent = Agent::Claude {
+            model: Some("opus".into()),
+            options: ClaudeOptions {
+                tools: Some(vec!["Read".into(), "Write".into(), "Bash".into()]),
+                allowed_tools: vec!["Bash(make *)".into()],
+                disallowed_tools: vec!["mcp__chat__*".into()],
+                budget_usd: Some(2.5),
+                disable_auto_memory: true,
+                disable_project_instructions: true,
+                partial_messages: false,
+                extra_args_unchecked: vec!["--extra".into()],
+            },
+        };
+        s.profile.folders = vec!["/elsewhere".into()];
+        s.profile.effort = Some(Effort::High);
+        s.profile.keep_session = false;
+        s.system_prompt = Some("Be brief.".into());
+        s.additions.mcp_servers = vec![McpServer {
+            name: "notes".into(),
+            command: vec!["notes-server".into(), "--stdio".into()],
+            env: BTreeMap::from([("NOTES".to_string(), "1".to_string())]),
+        }];
+    });
+    let (argv, env) = started_with(&everything);
+    assert_eq!(
+        argv,
+        line(&[
+            "--permission-mode",
+            "default",
+            "--permission-prompt-tool",
+            "stdio",
+            "--setting-sources=",
+            "--strict-mcp-config",
+            "--mcp-config",
+            r#"{"mcpServers":{"notes":{"command":"notes-server","args":["--stdio"],"env":{"NOTES":"1"}}}}"#,
+            "--model",
+            "opus",
+            "--tools",
+            "Read,Write,Bash",
+            "--add-dir",
+            "/elsewhere",
+            "--allowedTools",
+            "Bash(make *)",
+            "--disallowedTools",
+            "mcp__chat__*",
+            "--max-budget-usd",
+            "2.5",
+            "--no-session-persistence",
+            "--system-prompt",
+            "Be brief.",
+            "--extra",
+        ])
+    );
+    // Effort goes in the environment, as the source sets it: `--effort` can persist.
+    assert_eq!(env["CLAUDE_CODE_EFFORT_LEVEL"], "high");
+    assert_eq!(env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"], "1");
+    assert_eq!(env["CLAUDE_CODE_DISABLE_CLAUDE_MDS"], "1");
+    // With the user's settings, the spec's MCP servers add to the user's.
+    let (argv, _) = started_with(&with(&|s| {
+        *s = everything.clone();
+        s.profile.settings = Settings::User;
+    }));
+    assert!(
+        !argv.contains(&"--setting-sources=".to_string()),
+        "{argv:?}"
+    );
+    assert!(
+        !argv.contains(&"--strict-mcp-config".to_string()),
+        "{argv:?}"
+    );
+    assert!(argv.contains(&"--mcp-config".to_string()), "{argv:?}");
+
+    // What a session can't run is refused before Claude starts.
+    let before = setup.argvs().len();
+    for spec in [
+        with(&|s| s.profile.level = Level::None),
+        with(&|s| s.profile.level = Level::ReadOnly),
+        with(&|s| s.answer_schema = Some(json!({"type": "object"}))),
+        with(&|s| s.profile.network = false),
+        // Claude refuses auto without the user's settings (E14).
+        with(&|s| s.profile.level = Level::Auto),
+    ] {
+        let error = Session::start(&spec).map(|_| ()).unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+    }
+    assert_eq!(setup.argvs().len(), before);
+}

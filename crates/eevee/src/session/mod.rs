@@ -1,6 +1,10 @@
 //! Sessions: an agent that stays up between turns, over ACP (the Agent Client Protocol), for
 //! Devin (`devin [--model M] acp`), Cursor (`agent [--model M] acp`), and any ACP command
-//! ([`Agent::Acp`]).
+//! ([`Agent::Acp`]), and over Claude Code's interactive print mode (`claude --print
+//! --input-format stream-json ...`) for Claude, which `session/claude.rs` describes, with its
+//! command line per level. Both protocols share everything below but the messages on the wire
+//! and how the agent's lines become events; on Claude a `can_use_tool` permission prompt is the
+//! request the user answers, `interrupt` is the cancel, and a request left unanswered is denied.
 //!
 //! [`Session::start`] checks the spec ([`RunSpec::check`]), starts the agent in its workdir, in
 //! a process group of its own, with the run's minimal environment ([`crate::env`]), and opens a
@@ -46,6 +50,7 @@
 //! one that does asks Devin to keep it before its first prompt.
 
 mod acp;
+mod claude;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -164,8 +169,11 @@ impl Session {
     fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Error> {
         spec.check()?;
         let preset = refuse(spec)?;
+        if preset == Some(Cli::Claude) {
+            return claude::open(spec, resume);
+        }
         let workdir = spec.workdir.display().to_string();
-        let (conn, transcript) = Conn::spawn(spec, preset)?;
+        let (conn, transcript) = Conn::spawn(spec, preset, None)?;
         // From here on, dropping the session stops the agent.
         let mut session = Session {
             conn,
@@ -309,10 +317,9 @@ impl Turn {
             .pending
             .get(request_id)
             .ok_or_else(|| refused(format!("no request {request_id} is waiting")))?;
-        let result = pending.answer(&answer).map_err(refused)?;
-        let pending = active.pending.remove(request_id).expect("found above");
-        self.conn
-            .send(json!({"jsonrpc": "2.0", "id": pending.rpc_id, "result": result}));
+        let reply = pending.reply(&answer).map_err(refused)?;
+        active.pending.remove(request_id);
+        self.conn.send(reply);
         Ok(())
     }
 
@@ -377,6 +384,8 @@ struct Conn {
     stderr_done: Mutex<mpsc::Receiver<()>>,
     /// The agent's name in messages.
     name: String,
+    /// The protocol the agent speaks.
+    wire: Wire,
     timeout: Duration,
     /// What runs once the agent has stopped, such as deleting a Devin session nobody keeps.
     cleanup: Mutex<Option<Cleanup>>,
@@ -392,13 +401,77 @@ struct Cleanup {
     folder: PathBuf,
 }
 
+/// The protocol a session's agent speaks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wire {
+    /// ACP: Devin, Cursor, and custom ACP commands.
+    Acp,
+    /// Claude Code's interactive print mode.
+    Claude,
+}
+
+/// What reads the agent's lines into events, for its protocol.
+enum Reader {
+    Acp(acp::Updates),
+    Claude(Box<claude::Reader>),
+}
+
+impl Reader {
+    /// ACP's reader; the session's protocol is ACP wherever this is called.
+    fn acp(&mut self) -> &mut acp::Updates {
+        match self {
+            Reader::Acp(updates) => updates,
+            Reader::Claude(_) => unreachable!("an ACP message on a Claude session"),
+        }
+    }
+
+    /// The events the turn's end closes.
+    fn finish(&mut self) -> Vec<Event> {
+        match self {
+            Reader::Acp(updates) => updates.finish(),
+            Reader::Claude(_) => Vec::new(),
+        }
+    }
+}
+
+/// A request of the agent's waiting for the user's answer.
+#[derive(Debug)]
+enum Pending {
+    Acp(acp::Pending),
+    Claude(claude::Pending),
+}
+
+impl Pending {
+    /// The message that answers the request with `answer`, or why `answer` doesn't fit it.
+    fn reply(&self, answer: &Answer) -> Result<Value, String> {
+        match self {
+            Pending::Acp(pending) => {
+                let result = pending.answer(answer)?;
+                Ok(json!({"jsonrpc": "2.0", "id": pending.rpc_id, "result": result}))
+            }
+            Pending::Claude(pending) => pending.reply(answer),
+        }
+    }
+
+    /// The message that answers the request when nobody did: cancelled (ACP) or denied
+    /// (Claude), never approved.
+    fn cancelled(&self) -> Value {
+        match self {
+            Pending::Acp(pending) => {
+                json!({"jsonrpc": "2.0", "id": pending.rpc_id, "result": acp::cancelled()})
+            }
+            Pending::Claude(pending) => pending.denied(),
+        }
+    }
+}
+
 struct State {
     next_id: i64,
-    /// The client's requests waiting for their responses, by id.
-    calls: HashMap<i64, mpsc::Sender<Result<Value, Value>>>,
+    /// The client's requests waiting for their responses, by the id their responses name.
+    calls: HashMap<String, mpsc::Sender<Result<Value, Value>>>,
     session_id: String,
     agent: AgentInfo,
-    updates: acp::Updates,
+    reader: Reader,
     events: File,
     turns: u32,
     turn: Option<Active>,
@@ -419,7 +492,7 @@ struct Active {
     sender: mpsc::Sender<Event>,
     done: Arc<Done>,
     /// The requests waiting for the user's answer, by request id.
-    pending: BTreeMap<String, acp::Pending>,
+    pending: BTreeMap<String, Pending>,
     cancelled_at: Option<Instant>,
     /// The text to send as the next turn once this one ends.
     steer: Option<String>,
@@ -449,9 +522,15 @@ impl State {
 
 impl Conn {
     /// Starts the agent `spec` names (`preset`, else its ACP command) and the threads that talk
-    /// to it.
-    fn spawn(spec: &RunSpec, preset: Option<Cli>) -> Result<(Arc<Conn>, Transcript), Error> {
+    /// to it; Claude opening the session `claude`.
+    fn spawn(
+        spec: &RunSpec,
+        preset: Option<Cli>,
+        claude: Option<&claude::Opening>,
+    ) -> Result<(Arc<Conn>, Transcript), Error> {
+        // Claude always runs in the user's home, its settings turned off by flags.
         let home = match (preset, spec.profile.settings) {
+            (Some(Cli::Claude), _) => RunHome::user(),
             (Some(cli), Settings::None) => RunHome::isolated(cli, &spec.workdir)?,
             _ => RunHome::user(),
         };
@@ -522,7 +601,13 @@ impl Conn {
                 args.extend(options.extra_args_unchecked.iter().cloned());
             }
             Agent::Acp { command, .. } => args.extend(command[1..].iter().cloned()),
-            Agent::Claude { .. } | Agent::Codex { .. } => unreachable!("refused before"),
+            Agent::Claude { model, options } => {
+                let opening = claude.expect("Claude opens a session");
+                let line = claude::command_line(spec, model.as_deref(), options, opening)?;
+                args = line.args;
+                env.extend(line.env);
+            }
+            Agent::Codex { .. } => unreachable!("refused before"),
         }
         let transcript = Transcript {
             raw: folder.join("stream.jsonl"),
@@ -589,7 +674,10 @@ impl Conn {
                     name: name.clone(),
                     version: None,
                 },
-                updates: acp::Updates::default(),
+                reader: match preset {
+                    Some(Cli::Claude) => Reader::Claude(Box::default()),
+                    _ => Reader::Acp(acp::Updates::default()),
+                },
                 events,
                 turns: 0,
                 turn: None,
@@ -606,6 +694,11 @@ impl Conn {
             stderr,
             stderr_done: Mutex::new(stderr_done),
             name,
+            wire: if preset == Some(Cli::Claude) {
+                Wire::Claude
+            } else {
+                Wire::Acp
+            },
             timeout: spec.timeout,
             cleanup: Mutex::new(cleanup),
             home: Mutex::new(Some(home)),
@@ -651,33 +744,49 @@ impl Conn {
         }
     }
 
-    /// Sends a request and waits at most [`SETUP_TIMEOUT`] for its result; its error's message
-    /// when it fails.
+    /// Sends the JSON-RPC request `method` and waits at most [`SETUP_TIMEOUT`] for its result;
+    /// its error's message when it fails.
     fn call(&self, method: &str, params: Value) -> Result<Value, Error> {
+        self.request(method, |id| {
+            (
+                id.to_string(),
+                json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+            )
+        })
+    }
+
+    /// Sends the request `message` makes from the next id, as `(the id its response names, the
+    /// message)`, and waits at most [`SETUP_TIMEOUT`] for its result; `what` names it in errors.
+    fn request(
+        &self,
+        what: &str,
+        message: impl FnOnce(i64) -> (String, Value),
+    ) -> Result<Value, Error> {
         let (sender, receiver) = mpsc::channel();
-        let id = {
+        let (key, message) = {
             let mut state = self.lock();
             if let Some(why) = &state.closed {
                 return Err(failed(why.clone()));
             }
             let id = state.next_id;
             state.next_id += 1;
-            state.calls.insert(id, sender);
-            id
+            let (key, message) = message(id);
+            state.calls.insert(key.clone(), sender);
+            (key, message)
         };
-        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        self.send(message);
         match receiver.recv_timeout(SETUP_TIMEOUT) {
             Ok(Ok(result)) => Ok(result),
             Ok(Err(error)) => Err(failed(format!(
-                "{method} failed: {}",
+                "{what} failed: {}",
                 acp::error_text(&error)
             ))),
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                self.lock().calls.remove(&id);
+                self.lock().calls.remove(&key);
                 Err(Error {
                     kind: Kind::Timeout,
                     message: format!(
-                        "{} didn't answer {method} within {} s",
+                        "{} didn't answer {what} within {} s",
                         self.name,
                         SETUP_TIMEOUT.as_secs()
                     ),
@@ -686,7 +795,7 @@ impl Conn {
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let why = self.lock().closed.clone();
                 Err(failed(why.unwrap_or_else(|| {
-                    format!("{} stopped before answering {method}", self.name)
+                    format!("{} stopped before answering {what}", self.name)
                 })))
             }
         }
@@ -738,14 +847,16 @@ impl Conn {
             agent: Some(state.agent.clone()),
         };
         state.emit(started);
-        self.send(
-            json!({"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt",
-                         "params": {"sessionId": state.session_id, "prompt": blocks}}),
-        );
+        let message = match self.wire {
+            Wire::Acp => json!({"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt",
+                                "params": {"sessionId": state.session_id, "prompt": blocks}}),
+            Wire::Claude => claude::user_message(&state.session_id, blocks),
+        };
+        self.send(message);
     }
 
-    /// Cancels the running turn once: `session/cancel`, and the requests still waiting answered
-    /// cancelled.
+    /// Cancels the running turn once: `session/cancel` (Claude's `interrupt`), and the requests
+    /// still waiting answered cancelled (denied).
     fn cancel(&self, state: &mut State) {
         let Some(active) = state.turn.as_mut() else {
             return;
@@ -755,10 +866,17 @@ impl Conn {
         }
         active.cancelled_at = Some(Instant::now());
         let pending = std::mem::take(&mut active.pending);
-        self.send(json!({"jsonrpc": "2.0", "method": "session/cancel",
-                         "params": {"sessionId": state.session_id}}));
+        match self.wire {
+            Wire::Acp => self.send(json!({"jsonrpc": "2.0", "method": "session/cancel",
+                                          "params": {"sessionId": state.session_id}})),
+            Wire::Claude => {
+                let id = state.next_id;
+                state.next_id += 1;
+                self.send(claude::interrupt(id));
+            }
+        }
         for (_, asked) in pending {
-            self.send(json!({"jsonrpc": "2.0", "id": asked.rpc_id, "result": acp::cancelled()}));
+            self.send(asked.cancelled());
         }
     }
 
@@ -772,35 +890,37 @@ impl Conn {
         let text = String::from_utf8_lossy(bytes);
         let text = text.trim_end_matches(['\n', '\r']);
         let mut state = self.lock();
+        if self.wire == Wire::Claude {
+            self.claude_line(&mut state, text);
+            return;
+        }
         let Some(message) = acp::parse_line(text) else {
             if state.turn.is_some() && !text.trim().is_empty() {
-                let events = state.updates.other(Value::String(text.to_string()));
+                let events = state.reader.acp().other(Value::String(text.to_string()));
                 state.emit_all(events);
             }
             return;
         };
         match message {
             acp::Incoming::Response { id, outcome } => {
-                let id = id.as_i64();
-                if let Some(sender) = id.and_then(|id| state.calls.remove(&id)) {
+                if let Some(sender) = state.calls.remove(&acp::request_key(&id)) {
                     let _ = sender.send(outcome);
-                } else if id.is_some() && state.turn.as_ref().map(|a| a.prompt_id) == id {
+                } else if id.is_i64() && state.turn.as_ref().map(|a| a.prompt_id) == id.as_i64() {
                     self.end_prompt(&mut state, outcome);
                 }
             }
             acp::Incoming::Request { id, method, params } => {
-                self.request(&mut state, id, &method, params);
+                self.acp_request(&mut state, id, &method, params);
             }
             acp::Incoming::Notification { method, params } => {
                 if state.loading || state.turn.is_none() {
                     return;
                 }
+                let updates = state.reader.acp();
                 let events = if method == "session/update" {
-                    state.updates.update(&params)
+                    updates.update(&params)
                 } else {
-                    state
-                        .updates
-                        .other(json!({"method": method, "params": params}))
+                    updates.other(json!({"method": method, "params": params}))
                 };
                 state.emit_all(events);
             }
@@ -809,25 +929,25 @@ impl Conn {
 
     /// A request of the agent's: one the user answers waits for [`Turn::respond`], or is
     /// cancelled when no turn can take it; any other is refused.
-    fn request(&self, state: &mut State, id: Value, method: &str, params: Value) {
+    fn acp_request(&self, state: &mut State, id: Value, method: &str, params: Value) {
         let taking = state
             .turn
             .as_ref()
             .is_some_and(|active| active.cancelled_at.is_none());
-        let asked = state.updates.asked(&id, method, &params);
+        let asked = state.reader.acp().asked(&id, method, &params);
         match asked {
             Some(_) if !taking => {
                 self.send(json!({"jsonrpc": "2.0", "id": id, "result": acp::cancelled()}));
             }
             Some((event, pending)) => {
-                let mut events = state.updates.interrupted();
+                let mut events = state.reader.acp().interrupted();
                 events.push(event);
                 state
                     .turn
                     .as_mut()
                     .expect("taking")
                     .pending
-                    .insert(acp::request_key(&id), pending);
+                    .insert(acp::request_key(&id), Pending::Acp(pending));
                 state.emit_all(events);
             }
             None => {
@@ -836,7 +956,8 @@ impl Conn {
                                  "error": {"code": acp::METHOD_NOT_FOUND, "message": message}}));
                 if state.turn.is_some() {
                     let events = state
-                        .updates
+                        .reader
+                        .acp()
                         .other(json!({"id": id, "method": method, "params": params}));
                     state.emit_all(events);
                 }
@@ -844,7 +965,7 @@ impl Conn {
         }
     }
 
-    /// The prompt's response: the turn ends, and a steered turn's next prompt goes out.
+    /// The prompt's response (ACP): the turn is over.
     fn end_prompt(&self, state: &mut State, outcome: Result<Value, Value>) {
         let (reason, error, usage) = match &outcome {
             Ok(result) => {
@@ -857,6 +978,18 @@ impl Conn {
                 None,
             ),
         };
+        self.turn_over(state, reason, error, usage);
+    }
+
+    /// The agent says its turn is over, ending `reason` with `error` and `usage`: the turn ends
+    /// (interrupted, when it ran past its timeout), and a steered turn's next prompt goes out.
+    fn turn_over(
+        &self,
+        state: &mut State,
+        reason: EndReason,
+        error: Option<String>,
+        usage: Option<Event>,
+    ) {
         let timed_out = state.turn.as_ref().is_some_and(|a| a.timed_out);
         if timed_out {
             let error = format!("timed out after {}s", self.timeout.as_secs_f64());
@@ -909,9 +1042,9 @@ impl Conn {
     ) -> Option<Arc<Done>> {
         let pending = std::mem::take(&mut state.turn.as_mut()?.pending);
         for (_, asked) in pending {
-            self.send(json!({"jsonrpc": "2.0", "id": asked.rpc_id, "result": acp::cancelled()}));
+            self.send(asked.cancelled());
         }
-        let events = state.updates.finish();
+        let events = state.reader.finish();
         state.emit_all(events);
         if let Some(usage) = usage {
             state.emit(usage);
@@ -1077,14 +1210,11 @@ fn refuse(spec: &RunSpec) -> Result<Option<Cli>, Error> {
             }
             None
         }
-        Agent::Claude { .. } => {
-            return Err(refused(
-                "claude has no session yet: sessions run Devin, Cursor, and ACP agents".into(),
-            ));
-        }
+        Agent::Claude { .. } => Some(Cli::Claude),
         Agent::Codex { .. } => {
             return Err(refused(
-                "codex has no session yet: sessions run Devin, Cursor, and ACP agents".into(),
+                "codex has no session yet: sessions run Claude, Devin, Cursor, and ACP agents"
+                    .into(),
             ));
         }
     };

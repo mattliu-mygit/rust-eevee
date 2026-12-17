@@ -33,7 +33,7 @@ use crate::streams::codex::CodexStream;
 use crate::streams::cursor::CursorStream;
 use crate::streams::devin::DevinStream;
 
-mod claude;
+pub(crate) mod claude;
 mod codex;
 mod cursor;
 pub(crate) mod devin;

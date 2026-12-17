@@ -167,7 +167,7 @@ pub(crate) fn command_line(
 }
 
 /// The value Claude's `--effort` takes for `effort`; Claude Code 2.1.314 takes all five.
-fn effort_value(effort: Effort) -> &'static str {
+pub(crate) fn effort_value(effort: Effort) -> &'static str {
     match effort {
         Effort::Low => "low",
         Effort::Medium => "medium",

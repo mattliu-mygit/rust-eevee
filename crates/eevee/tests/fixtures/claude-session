@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""A stand-in for Claude Code's interactive print mode, for eevee's session tests, run as
+`python3 claude-session [args]` with the arguments eevee gives `claude`.
+
+It speaks what `claude --print --input-format stream-json --output-format stream-json` does,
+one JSON object per line, as the recorded protocol of the session it is ported from has it:
+the client's `control_request` initialize (answered `control_response` success with the models), user
+messages `{"type": "user", "message": {"role": "user", "content": ...}, "session_id": ...}`,
+`control_request` interrupt (answered success, then the turn's `result` with
+`terminal_reason` `aborted_streaming`, or `aborted_tools` while a permission prompt waits), and
+the `control_response`s that answer its own `can_use_tool` permission prompts. Every line it
+writes carries the session id its command line names (`--session-id=` or `--resume=`); resuming
+the session `missing-session` fails as Claude does, on stderr. What a user message does depends
+on its text:
+
+- "replay NAME": replays the recorded stream tests/fixtures/claude/NAME.jsonl, its session ids
+  replaced by this session's.
+- "approve": a Write call, then a permission prompt for it (request-1); an allowing answer
+  writes, a denying one doesn't; either way the turn ends with a message saying which.
+- "question": AskUserQuestion's permission prompt (request-2) asking one single-select
+  question; the answer's `updatedInput.answers` go into the reply. "multiple question" asks a
+  multi-select one, which the client denies at once.
+- "compact": compacts the conversation (status compacting, a compact boundary, status null),
+  then answers.
+- "slow": starts a message and holds its turn until interrupted; with "stop slowly", ends it
+  1 s after the interrupt.
+- "crash": writes "crashed on purpose" to stderr and exits 3 mid-turn.
+- "children": starts a child that sleeps, writes its own and the child's ids to pids.json, and
+  holds its turn, reading nothing more; it ignores SIGTERM and its stdin closing, so only
+  SIGKILL stops it.
+- "fail": ends the turn with an error result.
+- anything else: a short reply, and a result with its usage and cost.
+
+It appends what it saw to agent-log.jsonl in its working folder: its start (argv, the folder,
+the environment, its pid), and every message it read.
+"""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "claude")
+args = sys.argv[1:]
+
+
+def flag(name):
+    for i, arg in enumerate(args):
+        if arg.startswith(name + "="):
+            return arg.split("=", 1)[1]
+        if arg == name and i + 1 < len(args):
+            return args[i + 1]
+    return None
+
+
+def log(entry):
+    with open("agent-log.jsonl", "a") as out:
+        out.write(json.dumps(entry) + "\n")
+
+
+log({"event": "started", "argv": args, "cwd": os.getcwd(), "env": dict(os.environ),
+     "pid": os.getpid()})
+SESSION = flag("--session-id") or flag("--resume")
+if flag("--resume") == "missing-session":
+    sys.stderr.write("No conversation found with session ID: missing-session\n")
+    sys.stderr.flush()
+    sys.exit(1)
+
+
+def emit(value):
+    sys.stdout.write(json.dumps(value) + "\n")
+    sys.stdout.flush()
+
+
+def receive():
+    line = sys.stdin.readline()
+    if not line:
+        sys.exit(0)
+    message = json.loads(line)
+    log({"event": "read", "message": message})
+    return message
+
+
+def assistant(content, mid):
+    emit({"type": "assistant", "parent_tool_use_id": None, "session_id": SESSION,
+          "message": {"id": mid, "role": "assistant", "model": "claude-stand-in",
+                      "content": content}})
+
+
+def text(words, mid):
+    assistant([{"type": "text", "text": words}], mid)
+
+
+def tool_result(tool, content, error=False):
+    emit({"type": "user", "parent_tool_use_id": None, "session_id": SESSION,
+          "message": {"role": "user", "content": [
+              {"type": "tool_result", "tool_use_id": tool, "content": content,
+               "is_error": error}]}})
+
+
+def result(**extra):
+    line = {"type": "result", "subtype": "success", "is_error": False,
+            "session_id": SESSION}
+    line.update(extra)
+    emit(line)
+
+
+def permission(rid, tool, data, tool_use_id):
+    emit({"type": "control_request", "request_id": rid, "request": {
+        "subtype": "can_use_tool", "tool_name": tool, "input": data,
+        "tool_use_id": tool_use_id, "permission_suggestions": []}})
+
+
+def acknowledge(message):
+    emit({"type": "control_response", "response": {
+        "subtype": "success", "request_id": message["request_id"]}})
+
+
+def wait_answer(rid):
+    """The answer to the permission prompt `rid`, or None once the turn is interrupted."""
+    while True:
+        message = receive()
+        if message.get("type") == "control_request" and \
+                message["request"].get("subtype") == "interrupt":
+            acknowledge(message)
+            return None
+        if message.get("type") == "control_response" and \
+                message["response"].get("request_id") == rid:
+            return message["response"]["response"]
+
+
+def interrupted(reason):
+    result(subtype="error_during_execution", is_error=True, terminal_reason=reason,
+           result="")
+
+
+def replay(name):
+    with open(os.path.join(FIXTURES, name + ".jsonl")) as recorded:
+        for line in recorded:
+            line = line.rstrip("\n")
+            try:
+                value = json.loads(line)
+            except ValueError:
+                sys.stdout.write(line + "\n")
+                sys.stdout.flush()
+                continue
+            if isinstance(value, dict) and "session_id" in value:
+                value["session_id"] = SESSION
+            emit(value)
+
+
+def turn(words):
+    if words.startswith("replay "):
+        replay(words.split(" ", 1)[1])
+        return
+    if "crash" in words:
+        sys.stderr.write("crashed on purpose\n")
+        sys.stderr.flush()
+        sys.exit(3)
+    if "children" in words:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        child = subprocess.Popen(["/bin/sleep", "300"])
+        with open("pids.json", "w") as out:
+            json.dump({"agent": os.getpid(), "child": child.pid}, out)
+        while True:
+            time.sleep(60)
+    if "slow" in words:
+        emit({"type": "stream_event", "parent_tool_use_id": None, "session_id": SESSION,
+              "event": {"type": "message_start", "message": {"id": "msg-slow"}}})
+        while True:
+            message = receive()
+            if message.get("type") == "control_request" and \
+                    message["request"].get("subtype") == "interrupt":
+                acknowledge(message)
+                if "stop slowly" in words:
+                    time.sleep(1)
+                interrupted("aborted_streaming")
+                return
+    if "approve" in words:
+        data = {"file_path": "notes.txt", "content": "hello"}
+        assistant([{"type": "tool_use", "id": "toolu-write", "name": "Write", "input": data}],
+                  "msg-approve")
+        permission("request-1", "Write", data, "toolu-write")
+        answer = wait_answer("request-1")
+        if answer is None:
+            interrupted("aborted_tools")
+            return
+        if answer["behavior"] == "allow":
+            tool_result("toolu-write", "File created")
+            text("Wrote it.", "msg-approved")
+        else:
+            tool_result("toolu-write", answer["message"], error=True)
+            text("Didn't write it.", "msg-denied")
+        result(result="done")
+        return
+    if "question" in words:
+        multiple = "multiple" in words
+        data = {"questions": [{"question": "Which color?", "header": "Color",
+                               "multiSelect": multiple,
+                               "options": [{"label": "BLUE", "description": "Blue"},
+                                           {"label": "GREEN", "description": "Green"}]}]}
+        permission("request-2", "AskUserQuestion", data, "toolu-ask")
+        answer = wait_answer("request-2")
+        if answer is None:
+            interrupted("aborted_tools")
+            return
+        if answer["behavior"] == "allow":
+            chosen = answer["updatedInput"]["answers"]["Which color?"]
+            text("Chose " + chosen + ".", "msg-answered")
+        else:
+            text("Asked nothing.", "msg-asked-nothing")
+        result(result="done")
+        return
+    if "compact" in words:
+        for event in [{"subtype": "status", "status": "compacting", "uuid": "status-1"},
+                      {"subtype": "compact_boundary", "uuid": "boundary-1",
+                       "compact_metadata": {"trigger": "auto", "pre_tokens": 1000}},
+                      {"subtype": "status", "status": None, "compact_result": "success",
+                       "uuid": "status-2"}]:
+            event.update({"type": "system", "session_id": SESSION})
+            emit(event)
+        text("Compacted.", "msg-compacted")
+        result(result="Compacted.")
+        return
+    if "fail" in words:
+        result(subtype="error_max_turns", is_error=True, result="")
+        return
+    text("Hello.", "msg-hello")
+    result(result="Hello.", total_cost_usd=0.02,
+           usage={"input_tokens": 100, "cache_read_input_tokens": 20,
+                  "cache_creation_input_tokens": 10, "output_tokens": 5})
+
+
+while True:
+    message = receive()
+    kind = message.get("type")
+    if kind == "control_request":
+        subtype = message["request"].get("subtype")
+        if subtype == "initialize":
+            emit({"type": "control_response", "response": {
+                "subtype": "success", "request_id": message["request_id"], "response": {
+                    "commands": [], "models": [{"value": "default",
+                                                "resolvedModel": "claude-stand-in"}]}}})
+        elif subtype == "interrupt":
+            acknowledge(message)
+        else:
+            emit({"type": "control_response", "response": {
+                "subtype": "error", "request_id": message["request_id"],
+                "error": "unknown " + str(subtype)}})
+    elif kind == "user":
+        content = message["message"]["content"]
+        if isinstance(content, list):
+            content = content[-1]["text"]
+        turn(content)
