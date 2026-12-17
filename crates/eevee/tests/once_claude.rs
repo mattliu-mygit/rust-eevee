@@ -548,6 +548,68 @@ fn each_source_form_keeps_its_command_line() {
 }
 
 #[test]
+fn a_tools_entry_that_hides_commands_or_the_web_is_refused() {
+    // Claude's `--tools` splits on commas and reads `default` as its default set, which holds
+    // the shell and the web tools: a list eevee joins can't hide either from the check.
+    let setup = Setup::replaying("claude-tools-hidden", "resumed.jsonl");
+    let base = setup.spec();
+    let mut cases: Vec<(String, RunSpec, &str)> = Vec::new();
+    for tools in [
+        &["Read,Bash"][..],
+        &["default"],
+        &[" Read , Bash "],
+        &["Read", "Default"],
+    ] {
+        for level in [Level::ReadOnly, Level::Auto] {
+            let mut spec = base.clone();
+            spec.profile.level = level;
+            if level == Level::Auto {
+                spec.profile.settings = Settings::User;
+            }
+            spec.profile.web = true;
+            options(&mut spec).tools = Some(strings(tools));
+            cases.push((format!("{tools:?} at {level:?}"), spec, "network: false"));
+        }
+    }
+    for tools in [&["Read,WebFetch"][..], &["default"]] {
+        for level in [Level::ReadOnly, Level::Auto] {
+            let mut spec = base.clone();
+            spec.profile.level = level;
+            spec.profile.network = true;
+            if level == Level::Auto {
+                spec.profile.settings = Settings::User;
+            }
+            options(&mut spec).tools = Some(strings(tools));
+            cases.push((
+                format!("{tools:?} at {level:?}, web off"),
+                spec,
+                "web: false",
+            ));
+        }
+    }
+    // An empty name in a comma list.
+    for tools in [&["Read,,Grep"][..], &["Read,"], &["", "Read"]] {
+        let mut spec = base.clone();
+        spec.profile.level = Level::ReadOnly;
+        options(&mut spec).tools = Some(strings(tools));
+        cases.push((format!("{tools:?}"), spec, "empty"));
+    }
+    for (name, spec, word) in cases {
+        let error = spec.check().unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{name}: {error}");
+        assert!(error.message.contains(word), "{name}: {word:?} in {error}");
+        let error = run(&spec, "Go.").unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{name}: {error}");
+        assert!(!setup.ran(), "{name}: claude ran");
+    }
+    // A list without them still runs.
+    let mut spec = base.clone();
+    spec.profile.level = Level::ReadOnly;
+    options(&mut spec).tools = Some(strings(&["Read,Grep", "Glob"]));
+    assert_eq!(spec.check(), Ok(()));
+}
+
+#[test]
 fn a_setting_claude_cant_enforce_is_refused() {
     let setup = Setup::replaying("claude-refused", "resumed.jsonl");
     let base = setup.spec();

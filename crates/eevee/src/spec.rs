@@ -389,16 +389,43 @@ const CONTEXT_BUDGETS: [u32; 4] = [200_000, 300_000, 400_000, 500_000];
 /// Claude's web search and fetch tools.
 pub(crate) const CLAUDE_WEB_TOOLS: [&str; 2] = ["WebFetch", "WebSearch"];
 
+/// Claude's default tool set as `--tools default` names it: what matters to the checks, its
+/// shell and web tools.
+const CLAUDE_DEFAULT_TOOLS: [&str; 4] = ["Bash", "PowerShell", "WebFetch", "WebSearch"];
+
+/// The tool names Claude reads from `tools`, which eevee joins with commas into one `--tools`:
+/// each entry split on commas and trimmed, and `default` (in any case) as Claude's default set,
+/// which holds its shell and web tools. An empty name in a comma list is refused, so nothing
+/// the check can't read reaches Claude; a list that is empty altogether is no tools.
+fn claude_tool_names(tools: &[String]) -> Result<Vec<String>, Error> {
+    let joined = tools.join(",");
+    if joined.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut names = Vec::new();
+    for name in joined.split(',').map(str::trim) {
+        if name.is_empty() {
+            return Err(refused(format!(
+                "claude: options.tools holds an empty name in {joined:?}"
+            )));
+        }
+        match name.eq_ignore_ascii_case("default") {
+            true => names.extend(CLAUDE_DEFAULT_TOOLS.map(String::from)),
+            false => names.push(name.to_string()),
+        }
+    }
+    Ok(names)
+}
+
 /// `provider`: whether the run is on a provider, whose environment holds no settings or MCP
 /// servers of the user's.
 fn check_claude(profile: &Profile, options: &ClaudeOptions, provider: bool) -> Result<(), Error> {
     let tools = options.tools.as_deref();
+    let listed = claude_tool_names(tools.unwrap_or_default())?;
     let names = |set: &[&str]| -> Vec<String> {
-        tools
-            .unwrap_or_default()
-            .iter()
-            .filter(|tool| set.contains(&tool.as_str()))
-            .cloned()
+        set.iter()
+            .filter(|tool| listed.iter().any(|name| name.eq_ignore_ascii_case(tool)))
+            .map(|tool| tool.to_string())
             .collect()
     };
     if profile.level == Level::None && tools.is_some() {
@@ -1079,7 +1106,10 @@ pub enum Effort {
 /// Claude Code's own options. The default adds nothing to the command line or the environment.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClaudeOptions {
-    /// The built-in tools the run has (`--tools`), replacing the level's list.
+    /// The built-in tools the run has (`--tools`, the entries joined with commas), replacing
+    /// the level's list. [`RunSpec::check`] reads it as Claude does: each entry split on commas,
+    /// and `default` as Claude's default set, shell and web tools included; an empty name in a
+    /// comma list is refused.
     pub tools: Option<Vec<String>>,
     /// Tool rules allowed without asking (`--allowedTools`), such as `Bash(my-tool read *)`.
     pub allowed_tools: Vec<String>,
