@@ -56,7 +56,7 @@ default = "local"
 command = "~/.local/share/eevee/coreweave/bin/coreweave-provider"  # installed by hand
 team = "my-forge-team"        # the Forge team
 
-[whooper]
+[example-product]
 foo = 1
 "#;
 
@@ -65,7 +65,9 @@ fn saving_one_job_keeps_comments_and_unknown_keys() {
     let folder = Folder::new();
     let path = folder.file(HAND_EDITED);
     let mut document = Document::load(&path).unwrap();
-    document.set_job("whooper", "review", Some("coreweave"));
+    document
+        .set_job("example-product", "review", Some("coreweave"))
+        .unwrap();
     document.save(&path).unwrap();
 
     let text = read(&path);
@@ -81,13 +83,15 @@ fn saving_one_job_keeps_comments_and_unknown_keys() {
     let config = Config::load_from(&path).unwrap();
     assert_eq!(
         config
-            .provider_for("whooper", "review")
+            .provider_for("example-product", "review")
             .unwrap()
             .map(|p| p.name),
         Some("coreweave".to_string())
     );
     assert_eq!(
-        Document::load(&path).unwrap().job("whooper", "review"),
+        Document::load(&path)
+            .unwrap()
+            .job("example-product", "review"),
         Some("coreweave".to_string())
     );
 }
@@ -95,17 +99,20 @@ fn saving_one_job_keeps_comments_and_unknown_keys() {
 #[test]
 fn clearing_a_job_removes_its_key() {
     let folder = Folder::new();
-    let path =
-        folder.file("[golem]\ndraft_calls = \"coreweave\"   # for now\njudge_calls = \"local\"\n");
+    let path = folder.file(
+        "[example-product]\ndraft_calls = \"coreweave\"   # for now\njudge_calls = \"local\"\n",
+    );
     let mut document = Document::load(&path).unwrap();
     assert_eq!(
-        document.job("golem", "draft_calls"),
+        document.job("example-product", "draft_calls"),
         Some("coreweave".to_string())
     );
-    document.set_job("golem", "draft_calls", None);
-    assert_eq!(document.job("golem", "draft_calls"), None);
+    document
+        .set_job("example-product", "draft_calls", None)
+        .unwrap();
+    assert_eq!(document.job("example-product", "draft_calls"), None);
     document.save(&path).unwrap();
-    assert_eq!(read(&path), "[golem]\njudge_calls = \"local\"\n");
+    assert_eq!(read(&path), "[example-product]\njudge_calls = \"local\"\n");
 }
 
 #[test]
@@ -113,8 +120,13 @@ fn changing_a_value_keeps_its_comment() {
     let folder = Folder::new();
     let path = folder.file(HAND_EDITED);
     let mut document = Document::load(&path).unwrap();
-    document.set_provider_command("coreweave", "/opt/coreweave/bin/coreweave-provider");
-    document.set_default(Some("coreweave"));
+    document
+        .set_provider_command(
+            "coreweave",
+            &words(&["/opt/coreweave/bin/coreweave-provider"]),
+        )
+        .unwrap();
+    document.set_default(Some("coreweave")).unwrap();
     document.save(&path).unwrap();
     assert_eq!(
         read(&path),
@@ -133,11 +145,24 @@ fn a_missing_file_starts_empty_and_saving_writes_it() {
     let path = folder.0.join("eevee/config.toml");
     let mut document = Document::load(&path).unwrap();
     assert_eq!(document.default_provider(), None);
-    assert_eq!(document.job("golem", "tool_calls"), None);
-    document.set_provider_command("coreweave", "/opt/coreweave/bin/coreweave-provider");
-    document.set_job("golem", "tool_calls", Some("coreweave"));
-    document.set_setting("golem", "tools_image", Some("ghcr.io/example/tools:1"));
-    document.set_default(Some("local"));
+    assert_eq!(document.job("example-product", "tool_calls"), None);
+    document
+        .set_provider_command(
+            "coreweave",
+            &words(&["/opt/coreweave/bin/coreweave-provider"]),
+        )
+        .unwrap();
+    document
+        .set_job("example-product", "tool_calls", Some("coreweave"))
+        .unwrap();
+    document
+        .set_setting(
+            "example-product",
+            "tools_image",
+            Some("ghcr.io/example/tools:1"),
+        )
+        .unwrap();
+    document.set_default(Some("local")).unwrap();
     document.save(&path).unwrap();
 
     assert_eq!(
@@ -145,30 +170,39 @@ fn a_missing_file_starts_empty_and_saving_writes_it() {
         "default = \"local\"\n\n\
          [providers.coreweave]\n\
          command = \"/opt/coreweave/bin/coreweave-provider\"\n\n\
-         [golem]\n\
+         [example-product]\n\
          tool_calls = \"coreweave\"\n\
          tools_image = \"ghcr.io/example/tools:1\"\n"
     );
     let document = Document::load(&path).unwrap();
     assert_eq!(document.default_provider(), Some("local".to_string()));
     assert_eq!(
-        document.setting("golem", "tools_image"),
+        document.setting("example-product", "tools_image"),
         Some("ghcr.io/example/tools:1".to_string())
     );
     let config = Config::load_from(&path).unwrap();
-    let spec = config.provider_for("golem", "tool_calls").unwrap().unwrap();
+    let spec = config
+        .provider_for("example-product", "tool_calls")
+        .unwrap()
+        .unwrap();
     assert_eq!(spec.command, ["/opt/coreweave/bin/coreweave-provider"]);
 }
 
 #[test]
 fn clearing_the_default_and_a_setting_removes_their_keys() {
     let folder = Folder::new();
-    let path = folder.file("default = \"coreweave\"\n\n[golem]\ncalls_image = \"x:1\"\n");
+    let path = folder.file("default = \"coreweave\"\n\n[example-product]\ncalls_image = \"x:1\"\n");
     let mut document = Document::load(&path).unwrap();
-    document.set_default(None);
-    document.set_setting("golem", "calls_image", None);
+    document.set_default(None).unwrap();
+    document
+        .set_setting("example-product", "calls_image", None)
+        .unwrap();
     document.save(&path).unwrap();
-    assert_eq!(read(&path), "\n[golem]\n");
+    assert_eq!(
+        read(&path),
+        "",
+        "the emptied table, which had no comments, goes too"
+    );
 }
 
 #[test]
@@ -185,15 +219,188 @@ fn a_file_that_is_not_toml_is_refused() {
 #[test]
 fn saving_through_a_link_writes_the_file_it_points_to() {
     let folder = Folder::new();
-    let target = folder.file("[whooper]\nfoo = 1\n");
+    let target = folder.file("[example-product]\nfoo = 1\n");
     let link = folder.0.join("link.toml");
     std::os::unix::fs::symlink(&target, &link).unwrap();
     let mut document = Document::load(&link).unwrap();
-    document.set_job("whooper", "review", Some("coreweave"));
+    document
+        .set_job("example-product", "review", Some("coreweave"))
+        .unwrap();
     document.save(&link).unwrap();
     assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
     assert_eq!(
         read(&target),
-        "[whooper]\nfoo = 1\nreview = \"coreweave\"\n"
+        "[example-product]\nfoo = 1\nreview = \"coreweave\"\n"
     );
+}
+
+/// `items` as owned strings, as a command is passed.
+fn words(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| item.to_string()).collect()
+}
+
+/// Loads `text`, changes it, saves it, and returns what was written.
+fn edited(text: &str, change: impl FnOnce(&mut Document)) -> String {
+    let folder = Folder::new();
+    let path = folder.file(text);
+    let mut document = Document::load(&path).unwrap();
+    change(&mut document);
+    document.save(&path).unwrap();
+    read(&path)
+}
+
+#[test]
+fn clearing_a_job_keeps_the_comment_above_it_on_the_next_key() {
+    let text = "[example-product]\n# Drafts run in the sandbox for now.\n\
+                draft_calls = \"coreweave\"\njudge_calls = \"local\"\n";
+    assert_eq!(
+        edited(text, |document| document
+            .set_job("example-product", "draft_calls", None)
+            .unwrap()),
+        "[example-product]\n# Drafts run in the sandbox for now.\njudge_calls = \"local\"\n"
+    );
+}
+
+#[test]
+fn clearing_a_tables_last_key_keeps_its_comment_before_the_next_table() {
+    let text = "[example-product]\nkeep = \"x\"\n# The last one.\nlast = \"y\"\n\n\
+                [other-product]\nk = \"z\"\n";
+    assert_eq!(
+        edited(text, |document| document
+            .set_setting("example-product", "last", None)
+            .unwrap()),
+        "[example-product]\nkeep = \"x\"\n# The last one.\n\n[other-product]\nk = \"z\"\n"
+    );
+}
+
+#[test]
+fn clearing_the_files_last_key_keeps_its_comment_at_the_end() {
+    let text = "[example-product]\nkeep = \"x\"\n# The last one.\nlast = \"y\"\n";
+    assert_eq!(
+        edited(text, |document| document
+            .set_setting("example-product", "last", None)
+            .unwrap()),
+        "[example-product]\nkeep = \"x\"\n# The last one.\n"
+    );
+}
+
+#[test]
+fn clearing_the_default_keeps_the_comment_above_it() {
+    assert_eq!(
+        edited(HAND_EDITED, |document| document.set_default(None).unwrap()),
+        HAND_EDITED.replace("default = \"local\"\n", "")
+    );
+    let text = "# The default.\ndefault = \"local\"\nother = \"x\"\n";
+    assert_eq!(
+        edited(text, |document| document.set_default(None).unwrap()),
+        "# The default.\nother = \"x\"\n"
+    );
+}
+
+#[test]
+fn an_emptied_table_goes_only_when_it_has_no_comments() {
+    let text = "default = \"local\"\n\n[example-product]\nreview = \"coreweave\"\n";
+    let cleared =
+        |document: &mut Document| document.set_job("example-product", "review", None).unwrap();
+    assert_eq!(edited(text, cleared), "default = \"local\"\n");
+    let text =
+        "default = \"local\"\n\n# My product's jobs.\n[example-product]\nreview = \"coreweave\"\n";
+    assert_eq!(
+        edited(text, cleared),
+        "default = \"local\"\n\n# My product's jobs.\n[example-product]\n"
+    );
+    let text = "[example-product]  # jobs\nreview = \"coreweave\"\n";
+    assert_eq!(edited(text, cleared), "[example-product]  # jobs\n");
+    let text = "[example-product]\n# Reviews.\nreview = \"coreweave\"\n";
+    assert_eq!(edited(text, cleared), "[example-product]\n# Reviews.\n");
+    let text = "[example-product]\nreview = \"coreweave\"\n\n[example-product.more]\nx = \"y\"\n";
+    assert_eq!(
+        edited(text, cleared),
+        "[example-product]\n\n[example-product.more]\nx = \"y\"\n",
+        "a table holding another table stays"
+    );
+}
+
+#[test]
+fn a_provider_command_with_arguments_is_an_array_and_keeps_its_comment() {
+    let folder = Folder::new();
+    let path = folder.file(HAND_EDITED);
+    let mut document = Document::load(&path).unwrap();
+    document
+        .set_provider_command("coreweave", &words(&["/opt/cw/bin/provider", "--verbose"]))
+        .unwrap();
+    document.save(&path).unwrap();
+    assert_eq!(
+        read(&path),
+        HAND_EDITED.replace(
+            "\"~/.local/share/eevee/coreweave/bin/coreweave-provider\"",
+            "[\"/opt/cw/bin/provider\", \"--verbose\"]"
+        )
+    );
+    document.set_default(Some("coreweave")).unwrap();
+    document.save(&path).unwrap();
+    assert_eq!(
+        Config::load_from(&path)
+            .unwrap()
+            .provider_for("example-product", "review")
+            .unwrap()
+            .unwrap()
+            .command,
+        ["/opt/cw/bin/provider", "--verbose"]
+    );
+}
+
+#[test]
+fn an_empty_provider_command_is_refused() {
+    let mut document = Document::default();
+    let error = document.set_provider_command("coreweave", &[]).unwrap_err();
+    assert!(error.message.contains("empty"), "unexpected error: {error}");
+    assert_eq!(document.to_string(), "");
+}
+
+#[test]
+fn values_with_control_characters_are_refused() {
+    let mut document = Document::default();
+    for value in [
+        "core\nweave",
+        "core\tweave",
+        "core\u{7}weave",
+        "core\u{7f}weave",
+    ] {
+        let refused = [
+            document.set_default(Some(value)),
+            document.set_job("example-product", "review", Some(value)),
+            document.set_setting("example-product", "image", Some(value)),
+            document.set_provider_command("coreweave", &words(&["/bin/p", value])),
+        ];
+        for result in refused {
+            let error = result.unwrap_err();
+            assert!(
+                error.message.contains("control character"),
+                "unexpected error: {error}"
+            );
+            assert!(
+                !error.message.contains(value),
+                "the value is not quoted raw"
+            );
+        }
+    }
+    assert_eq!(document.to_string(), "", "nothing was written");
+}
+
+#[test]
+fn saving_through_a_dangling_link_is_refused_and_keeps_the_link() {
+    let folder = Folder::new();
+    let link = folder.0.join("link.toml");
+    std::os::unix::fs::symlink(folder.0.join("missing.toml"), &link).unwrap();
+    let mut document = Document::default();
+    document.set_default(Some("local")).unwrap();
+    let error = document.save(&link).unwrap_err();
+    assert!(
+        error.message.contains("doesn't exist"),
+        "unexpected error: {error}"
+    );
+    assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+    assert!(!folder.0.join("missing.toml").exists());
+    assert_eq!(files(&folder.0), ["link.toml"]);
 }

@@ -73,8 +73,9 @@ pub fn providers_dir() -> PathBuf {
 }
 
 /// The providers installed in `dir`, by name. Folders whose names start with `.`, such as a
-/// staging folder, are left out, and so is any folder [`read`] refuses or whose manifest names a
-/// provider other than the folder's name; a missing `dir` holds none.
+/// staging folder, are left out, and so are links, a link to a folder included (an install is a
+/// real folder), any folder [`read`] refuses, and any whose manifest names a provider other than
+/// the folder's name; a missing `dir` holds none.
 pub fn list(dir: &Path) -> Vec<InstalledProvider> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();

@@ -290,7 +290,10 @@ fn json(value: &Value) -> Json {
 /// The config file as text to change: a settings screen loads it, sets the values it shows, and
 /// saves it. Everything else in the file (comments, blank lines, the order of keys, and keys the
 /// screen doesn't know) is written back as it was, and a value that changes keeps the comment
-/// beside it. Getters return only string values; anything else reads as unset.
+/// beside it. Clearing a key keeps the comment lines above it, moving them to the key after it
+/// or, for a table's last key, to whatever the file holds next; a product's table that clearing
+/// empties goes too, unless it or the cleared key has a comment. Getters return only string
+/// values; anything else reads as unset. Its text, as `save` would write it, is its `Display`.
 #[derive(Clone, Debug, Default)]
 pub struct Document {
     document: toml_edit::DocumentMut,
@@ -333,45 +336,95 @@ impl Document {
         string(section.get(key))
     }
 
-    /// Sets the top-level `default`, or removes it for `None`.
-    pub fn set_default(&mut self, provider: Option<&str>) {
-        set(self.document.as_table_mut(), "default", provider);
+    /// Sets the top-level `default`, or removes it for `None`. A value holding a control
+    /// character, such as a line break or a tab, is refused, and the document is left as it was.
+    pub fn set_default(&mut self, provider: Option<&str>) -> Result<(), Error> {
+        let Some(provider) = provider else {
+            self.clear(None, "default");
+            return Ok(());
+        };
+        plain("default", provider)?;
+        set(self.document.as_table_mut(), "default", provider.into());
+        Ok(())
     }
 
     /// Sets the provider `product`'s `job` runs on, or removes the job's key for `None`, so the
-    /// job falls back to the defaults.
-    pub fn set_job(&mut self, product: &str, job: &str, provider: Option<&str>) {
-        self.set_setting(product, job, provider);
+    /// job falls back to the defaults. A value holding a control character is refused.
+    pub fn set_job(
+        &mut self,
+        product: &str,
+        job: &str,
+        provider: Option<&str>,
+    ) -> Result<(), Error> {
+        self.set_setting(product, job, provider)
     }
 
     /// Sets the string `key` in `product`'s table, or removes it for `None`. A missing table is
     /// added at the end of the file; a `product` key that isn't a table, which no reader accepts,
-    /// is replaced by one.
-    pub fn set_setting(&mut self, product: &str, key: &str, value: Option<&str>) {
+    /// is replaced by one. A value holding a control character is refused.
+    pub fn set_setting(
+        &mut self,
+        product: &str,
+        key: &str,
+        value: Option<&str>,
+    ) -> Result<(), Error> {
+        let Some(value) = value else {
+            self.clear(Some(product), key);
+            return Ok(());
+        };
+        plain(&format!("{product}.{key}"), value)?;
         let root = self.document.as_table_mut();
-        if value.is_none() {
-            if let Some(section) = root.get_mut(product).and_then(|i| i.as_table_like_mut()) {
-                section.remove(key);
-            }
-            return;
-        }
-        set(table(root, product, false), key, value);
+        set(table(root, product, false), key, value.into());
+        Ok(())
     }
 
-    /// Sets `[providers.<name>] command`, keeping the rest of the provider's table.
-    pub fn set_provider_command(&mut self, name: &str, command: &str) {
+    /// Sets `[providers.<name>] command`, keeping the rest of the provider's table: a string for
+    /// a program alone, an array for a program and its leading arguments. An empty command, or
+    /// a word holding a control character, is refused.
+    pub fn set_provider_command(&mut self, name: &str, command: &[String]) -> Result<(), Error> {
+        let key = format!("providers.{name}.command");
+        for word in command {
+            plain(&key, word)?;
+        }
+        let value = match command {
+            [] => {
+                return Err(invalid(format!(
+                    "{key} can't be empty: it names the program"
+                )));
+            }
+            [program] => toml_edit::Value::from(program.as_str()),
+            words => toml_edit::Value::Array(words.iter().map(String::as_str).collect()),
+        };
         let providers = table(self.document.as_table_mut(), "providers", true);
-        set(table(providers, name, false), "command", Some(command));
+        set(table(providers, name, false), "command", value);
+        Ok(())
     }
 
     /// Writes the document to `path`: to a temporary file in the same folder, then renamed over
     /// it, so a reader sees the old file or the new one, never part of one. A link at `path` is
-    /// followed, so the file it points to changes and the link stays. The file keeps its
-    /// permissions; a new one gets the process's defaults.
+    /// followed, so the file it points to changes and the link stays; a link to a file that
+    /// doesn't exist is refused rather than replaced. The file keeps its permissions; a new one
+    /// gets the process's defaults.
     pub fn save(&self, path: &Path) -> Result<(), Error> {
         use std::io::Write;
 
-        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let path = match std::fs::canonicalize(path) {
+            Ok(path) => path,
+            Err(_)
+                if path
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.file_type().is_symlink()) =>
+            {
+                return Err(invalid(format!(
+                    "can't write {}: it is a link to {}, which doesn't exist",
+                    path.display(),
+                    std::fs::read_link(path)
+                        .map(|target| target.display().to_string())
+                        .unwrap_or_else(|_| "nothing".into())
+                )));
+            }
+            Err(_) => path.to_path_buf(),
+        };
         let failed = |what: &str, error: std::io::Error| {
             invalid(format!("can't {what} {}: {error}", path.display()))
         };
@@ -405,6 +458,195 @@ impl Document {
             failed("write", error)
         })
     }
+
+    /// Removes `key` from `product`'s table, or from the top level for `None`, keeping the
+    /// comment lines above it: they move to the next key in the table, or, after the table's
+    /// last key, before the next table the file writes, or to the file's end. A product's table
+    /// left empty goes when neither it nor the key had a comment.
+    fn clear(&mut self, product: Option<&str>, key: &str) {
+        let root = self.document.as_table_mut();
+        let section: &mut toml_edit::Table = match product {
+            None => root,
+            Some(product) => match root.get_mut(product) {
+                Some(toml_edit::Item::Table(section)) => section,
+                Some(other) => {
+                    // An inline table holds no comments to keep.
+                    if let Some(section) = other.as_table_like_mut() {
+                        section.remove(key);
+                    }
+                    return;
+                }
+                None => return,
+            },
+        };
+        if !section.get(key).is_some_and(toml_edit::Item::is_value) {
+            section.remove(key);
+            return;
+        }
+        let comment = section
+            .key(key)
+            .and_then(|key| raw(key.leaf_decor().prefix()))
+            .and_then(comment_lines);
+        let next = section
+            .iter()
+            .skip_while(|(name, _)| *name != key)
+            .skip(1)
+            .find(|(_, item)| item.is_value())
+            .map(|(name, _)| name.to_string());
+        section.remove(key);
+        let Some(comment) = comment else {
+            if let Some(product) = product {
+                self.drop_if_bare(product);
+            }
+            return;
+        };
+        if let Some(next) = next {
+            let mut next = section.key_mut(&next).expect("the key is in the table");
+            let decor = next.leaf_decor_mut();
+            let old = raw(decor.prefix()).unwrap_or_default().to_string();
+            decor.set_prefix(comment + &old);
+            return;
+        }
+        let place: Place = product
+            .map(|product| vec![(product.to_string(), None)])
+            .unwrap_or_default();
+        let order = tables_in_order(self.document.as_table());
+        let Some(target) = order
+            .iter()
+            .skip_while(|(at, _)| *at != place)
+            .skip(1)
+            .find(|(_, written)| *written)
+            .map(|(at, _)| at.clone())
+        else {
+            let old = raw(Some(self.document.trailing())).unwrap_or_default();
+            let trailing = comment + old;
+            self.document.set_trailing(trailing);
+            return;
+        };
+        let first = !order
+            .iter()
+            .take_while(|(at, _)| *at != target)
+            .any(|(_, written)| *written);
+        let table = table_at(self.document.as_table_mut(), &target).expect("the table was found");
+        let decor = table.decor_mut();
+        let old = raw(decor.prefix())
+            .map(str::to_string)
+            .unwrap_or_else(|| if first { "" } else { "\n" }.to_string());
+        decor.set_prefix(comment + &old);
+    }
+
+    /// Removes `product`'s table when it holds nothing and has no comment of its own.
+    fn drop_if_bare(&mut self, product: &str) {
+        let root = self.document.as_table_mut();
+        let Some(toml_edit::Item::Table(section)) = root.get(product) else {
+            return;
+        };
+        let commented = |decor: &toml_edit::Decor| {
+            [decor.prefix(), decor.suffix()]
+                .into_iter()
+                .any(|raw_text| raw(raw_text).is_some_and(|text| text.contains('#')))
+        };
+        let header = root.key(product).map(toml_edit::Key::leaf_decor);
+        if section.is_empty() && !commented(section.decor()) && !header.is_some_and(commented) {
+            root.remove(product);
+        }
+    }
+}
+
+impl std::fmt::Display for Document {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.document.fmt(f)
+    }
+}
+
+/// Refuses `value` for `key` when it holds a control character, naming the key, never the value.
+fn plain(key: &str, value: &str) -> Result<(), Error> {
+    if value.chars().any(char::is_control) {
+        return Err(invalid(format!(
+            "the value for {key} holds a control character, such as a line break or a tab, \
+             which the config doesn't take"
+        )));
+    }
+    Ok(())
+}
+
+/// The text of a parsed decoration.
+fn raw(text: Option<&toml_edit::RawString>) -> Option<&str> {
+    text?.as_str()
+}
+
+/// The whole lines of a key's prefix, when they hold a comment: the text up to its last line
+/// break, leaving the key's own indentation.
+fn comment_lines(prefix: &str) -> Option<String> {
+    let end = prefix.rfind('\n')?;
+    let lines = &prefix[..=end];
+    lines.contains('#').then(|| lines.to_string())
+}
+
+/// Where a table is: the keys from the top, each with its index when it is an array of tables.
+type Place = Vec<(String, Option<usize>)>;
+
+/// The document's tables in the order it writes them, as `toml_edit` does, each with whether it
+/// writes anything there (a header, or for the top level, a value).
+fn tables_in_order(root: &toml_edit::Table) -> Vec<(Place, bool)> {
+    fn visit(
+        table: &toml_edit::Table,
+        place: &mut Place,
+        array: bool,
+        last: &mut isize,
+        out: &mut Vec<(isize, Place, bool)>,
+    ) {
+        if !table.is_dotted() {
+            if let Some(position) = table.position() {
+                *last = position;
+            }
+            let written = if place.is_empty() {
+                !table.get_values().is_empty()
+            } else {
+                array || !(table.is_implicit() && table.get_values().is_empty())
+            };
+            out.push((*last, place.clone(), written));
+        }
+        for (key, item) in table.iter() {
+            match item {
+                toml_edit::Item::Table(child) => {
+                    place.push((key.to_string(), None));
+                    visit(child, place, false, last, out);
+                    place.pop();
+                }
+                toml_edit::Item::ArrayOfTables(children) => {
+                    for (index, child) in children.iter().enumerate() {
+                        place.push((key.to_string(), Some(index)));
+                        visit(child, place, true, last, out);
+                        place.pop();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(root, &mut Vec::new(), false, &mut 0, &mut out);
+    out.sort_by_key(|(position, place, _)| (!place.is_empty(), *position));
+    out.into_iter()
+        .map(|(_, place, written)| (place, written))
+        .collect()
+}
+
+/// The table at `place`.
+fn table_at<'a>(
+    root: &'a mut toml_edit::Table,
+    place: &[(String, Option<usize>)],
+) -> Option<&'a mut toml_edit::Table> {
+    let mut table = root;
+    for (key, index) in place {
+        table = match (table.get_mut(key)?, index) {
+            (toml_edit::Item::Table(child), None) => child,
+            (toml_edit::Item::ArrayOfTables(children), Some(index)) => children.get_mut(*index)?,
+            _ => return None,
+        };
+    }
+    Some(table)
 }
 
 /// The string in `item`, if it holds one.
@@ -431,21 +673,16 @@ fn table<'a>(
     item.as_table_like_mut().expect("a table was just put here")
 }
 
-/// Sets the string `key` in `table`, keeping the comment and spacing around a value it replaces,
-/// or removes the key for `None`.
-fn set(table: &mut dyn toml_edit::TableLike, key: &str, value: Option<&str>) {
-    let Some(value) = value else {
-        table.remove(key);
-        return;
-    };
+/// Sets `key` in `table` to `value`, keeping the comment and spacing around a value it replaces.
+fn set(table: &mut dyn toml_edit::TableLike, key: &str, value: toml_edit::Value) {
     match table.get_mut(key).and_then(toml_edit::Item::as_value_mut) {
         Some(old) => {
             let decor = old.decor().clone();
-            *old = toml_edit::Value::from(value);
+            *old = value;
             *old.decor_mut() = decor;
         }
         None => {
-            table.insert(key, toml_edit::value(value));
+            table.insert(key, toml_edit::Item::Value(value));
         }
     }
 }

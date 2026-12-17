@@ -157,3 +157,17 @@ fn providers_dir_is_the_variable_else_under_the_home() {
         Path::new(&home).join(".local/share/eevee")
     );
 }
+
+#[test]
+fn list_skips_a_link_to_a_provider_folder() {
+    let dir = Folder::new();
+    let elsewhere = Folder::new();
+    elsewhere.provider("linked", &manifest("linked"));
+    std::os::unix::fs::symlink(elsewhere.0.join("linked"), dir.0.join("linked")).unwrap();
+    dir.provider("example", &manifest("example"));
+    let names: Vec<String> = installed::list(&dir.0)
+        .into_iter()
+        .map(|provider| provider.name)
+        .collect();
+    assert_eq!(names, ["example"]);
+}
