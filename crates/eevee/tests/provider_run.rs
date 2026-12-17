@@ -485,10 +485,31 @@ fn every_path_deletes_the_environment() {
         json!({}),
     );
     let spec = world.spec(claude(), Level::None, &provider);
-    let error = run(&spec, "Go.").0.unwrap_err();
+    let (result, events) = run(&spec, "Go.");
+    let error = result.unwrap_err();
     assert_eq!(error.kind, Kind::Sandbox(ErrorKind::NoResponse), "{error}");
     let left = world.environments();
     assert_eq!(left.len(), 1, "{left:?}");
+    // The run says which environment it couldn't delete, before its end.
+    let said: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Status { text } if text.starts_with("couldn't delete") => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        said,
+        [format!(
+            "couldn't delete environment {}: no_response",
+            left[0]
+        )],
+        "{events:?}"
+    );
+    assert!(
+        matches!(events.last(), Some(Event::TurnEnded { .. })),
+        "{events:?}"
+    );
     let meta: Value = serde_json::from_slice(
         &std::fs::read(
             world
@@ -814,4 +835,92 @@ fn codex_and_devin_run_without_their_logins_variable() {
             assert!(world.environments().is_empty(), "{name} {level:?}");
         }
     }
+}
+
+#[test]
+fn a_retry_gets_only_what_is_left_of_the_timeout() {
+    // The first attempt's CLI runs 2 seconds before its environment dies; the retry's CLI gets
+    // what is left of the run's 5 seconds, not 5 more.
+    let world = World::new("retry-timeout");
+    world.stand_in(
+        "claude",
+        &format!(
+            "cat >/dev/null\nif [ ! -e \"$dir/ran\" ]; then touch \"$dir/ran\"; sleep 2; fi\n\
+             cat '{}'",
+            fixture("claude/text-blocks.jsonl").display()
+        ),
+    );
+    let provider = world.provider_with(
+        json!([{"method": "exec", "argv": "claude", "kind": "no_response",
+                "after_forwarding": true}]),
+        json!({}),
+    );
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    spec.timeout = Duration::from_secs(5);
+    let outcome = run(&spec, "Go.").0.unwrap();
+    assert_eq!(outcome.answer, "First part.\n\nSecond part.");
+    let timeouts: Vec<u64> = world
+        .sent("exec")
+        .iter()
+        .filter(|exec| exec["argv"].as_array().unwrap().contains(&json!("claude")))
+        .map(|exec| exec["timeout_seconds"].as_u64().unwrap())
+        .collect();
+    assert_eq!(timeouts.len(), 2, "{timeouts:?}");
+    assert!(timeouts[0] <= 5, "{timeouts:?}");
+    assert!(timeouts[1] <= 3, "{timeouts:?}");
+
+    // A first attempt that uses the whole timeout leaves none to retry with: the run times out
+    // without starting another environment.
+    let world = World::new("retry-no-time");
+    world.stand_in("claude", "cat >/dev/null\nsleep 3");
+    let provider = world.provider_with(
+        json!([{"method": "exec", "argv": "claude", "kind": "no_response",
+                "after_forwarding": true}]),
+        json!({}),
+    );
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    spec.timeout = Duration::from_secs(2);
+    let started = Instant::now();
+    let error = run(&spec, "Go.").0.unwrap_err();
+    assert_eq!(error.kind, Kind::Timeout, "{error}");
+    assert_eq!(world.sent("create").len(), 1);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(world.environments().is_empty());
+}
+
+#[test]
+fn an_output_file_over_64_mib_fails_the_run_naming_it() {
+    // The redaction reads at most 64 MiB of a file, so what eevee holds stays bounded; Codex's
+    // answer file is one byte over.
+    let world = World::new("too-large");
+    world.stand_in(
+        "codex",
+        r#"cat >/dev/null
+prev=""
+for arg in "$@"; do
+  [ "$prev" = "-o" ] && answer="${FAKE_PROVIDER_ROOT:?}$arg"
+  prev="$arg"
+done
+echo '{"type":"thread.started","thread_id":"t"}'
+echo '{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1}}'
+dd if=/dev/zero of="$answer" bs=1 count=0 seek=67108865 2>/dev/null
+"#,
+    );
+    let provider = world.provider();
+    let spec = world.spec(codex(), Level::Auto, &provider);
+    let (result, events) = run(&spec, "Fill it.");
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+    assert!(
+        error.message.contains("run/answer.txt is 67108865 bytes")
+            && error.message.contains("64 MiB"),
+        "{error}"
+    );
+    assert!(error.transcript.is_some());
+    assert!(
+        matches!(events.last(), Some(Event::TurnEnded { .. })),
+        "{events:?}"
+    );
+    world.assert_no_secret();
+    assert!(world.environments().is_empty());
 }

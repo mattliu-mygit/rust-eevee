@@ -43,11 +43,16 @@
 //! wait over 10 minutes fails the run instead). Before each retry the run sends a
 //! [`Event::Status`] saying `retrying: <kind>: …`; the events the failed attempt sent stay, in
 //! the events file and on the channel, and the new attempt's follow, while the raw and stderr
-//! transcripts start again. Other kinds fail the run; `command_timeout` is a timeout.
+//! transcripts start again. Other kinds fail the run; `command_timeout` is a timeout. The run's
+//! timeout covers all its attempts but not the waits between them: each attempt's CLI gets what
+//! is left of it once create, login, put, and earlier attempts have run, and a run with none
+//! left ends as a timeout rather than retry. So the CLI's last command ends by the run's timeout
+//! plus its waits; the redaction and the delete after it take their own time.
 //!
 //! An environment is deleted when its run ends, on every path. A provider that can't answer the
 //! delete, as one whose process died mid-run, leaves the environment to its lifetime, the run's
-//! timeout plus 5 minutes, after which the provider ends it; products sweep such environments by
+//! timeout plus 5 minutes, after which the provider ends it; the run sends an [`Event::Status`]
+//! saying `couldn't delete environment <id>: <kind>`, and products sweep such environments by
 //! their labels with `list` and `delete`. A run whose timeout plus 5 minutes is over the
 //! provider's longest lifetime is refused, as is one whose files are over the contract's 64 MiB
 //! for one `put`.
@@ -68,7 +73,7 @@ use eevee_sandbox::types::{
     CreateRequest, EnvironmentDefinition, EnvironmentId, ExecRequest, Network, Resources, Stream,
 };
 
-use super::redact::{redact_command, redacted_files};
+use super::redact::{REDACT_LIMIT, redact_command, redacted_files, too_large};
 use super::{full, login};
 use crate::error::{Error, Kind};
 use crate::events::{EndReason, Event};
@@ -192,6 +197,9 @@ pub(crate) fn run_once(
     let (first_stdin, first_stream) = stream(spec, cli, prompt, &folder, &line);
     let (shared, stderr_file) = Shared::create(first_stream, &transcript, events.cloned())?;
     let mut next = Some((first_stdin, stderr_file));
+    // When the run's time is up: its timeout from now, moved on by each wait between attempts,
+    // so create, login, put, and every earlier attempt count, and the waits don't.
+    let mut deadline = Instant::now() + spec.timeout;
     let (ran, outputs) = loop {
         // Each attempt reads its stream afresh, and its raw and stderr transcripts start again;
         // the events already sent stay, followed by the retry's status.
@@ -211,7 +219,15 @@ pub(crate) fn run_once(
         };
         job.clear_outputs();
         let mut created = false;
-        let failure = match job.attempt(&request, &stdin, &shared, stderr_file, &mut created) {
+        let attempted = job.attempt(
+            &request,
+            &stdin,
+            &shared,
+            stderr_file,
+            deadline,
+            &mut created,
+        );
+        let failure = match attempted {
             Ok(attempted) => break attempted,
             Err(failure) => failure,
         };
@@ -228,6 +244,10 @@ pub(crate) fn run_once(
                         Error::new(Kind::Sandbox(error.kind), message).with_transcript(&transcript)
                     );
                 }
+                // No time is left for another attempt.
+                if Instant::now() >= deadline {
+                    break (job.ran(&shared, Ended::TimedOut), BTreeMap::new());
+                }
                 lock(&shared).send(Event::Status {
                     text: format!(
                         "retrying: {}: {} couldn't {doing} on the provider; attempt {} of {} in \
@@ -242,6 +262,7 @@ pub(crate) fn run_once(
                 if !sleep(wait, cancel) {
                     return Err(cancelled(cli, &shared, &folder, &transcript));
                 }
+                deadline += wait;
                 attempt += 1;
                 // A create that failed may still have made an environment with this key, which
                 // the retry then gets; one that had an environment needs a new one.
@@ -551,28 +572,35 @@ enum Failure {
 type Attempted = (Ran, BTreeMap<PathBuf, Option<Vec<u8>>>);
 
 /// An environment, deleted when dropped, on every path, a panic included. A provider that can't
-/// delete it, such as one that died, leaves it until its lifetime ends; its labels let a product
-/// find it with `list`.
+/// delete it, such as one that died, leaves it until its lifetime ends; the run says so in an
+/// [`Event::Status`], and its labels let a product find it with `list`.
 struct Environment<'a> {
     provider: &'a Provider,
     id: EnvironmentId,
+    shared: &'a Arc<Mutex<Shared>>,
 }
 
 impl Drop for Environment<'_> {
     fn drop(&mut self) {
-        let _ = self.provider.delete(&self.id);
+        if let Err(error) = self.provider.delete(&self.id) {
+            lock(self.shared).send(Event::Status {
+                text: format!("couldn't delete environment {}: {}", self.id.0, error.kind),
+            });
+        }
     }
 }
 
 impl Job<'_> {
     /// One attempt: create, login, put, run, redact; the environment is deleted when it returns.
-    /// `created` says whether an environment was made.
+    /// The CLI gets until `deadline`, when the run's time is up. `created` says whether an
+    /// environment was made.
     fn attempt(
         &self,
         request: &CreateRequest,
         stdin: &str,
         shared: &Arc<Mutex<Shared>>,
         stderr_file: File,
+        deadline: Instant,
         created: &mut bool,
     ) -> Result<Attempted, Failure> {
         let provider_failure = |doing: &str| {
@@ -591,6 +619,7 @@ impl Job<'_> {
         let environment = Environment {
             provider: self.provider,
             id,
+            shared,
         };
         let id = &environment.id;
 
@@ -669,11 +698,16 @@ impl Job<'_> {
             false => path_text(&self.layout.workdir()),
             true => "/".to_string(),
         };
+        // What is left of the run's timeout once create, login, put, and earlier attempts ran.
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return ended(Ended::TimedOut);
+        }
         let run = ExecRequest {
             argv,
             cwd: Some(cwd),
             env: self.env.clone(),
-            timeout_seconds: (self.spec.timeout.as_secs_f64().ceil() as u64).max(1),
+            timeout_seconds: (left.as_secs_f64().ceil() as u64).max(1),
             stdin: reads_stdin(self.cli),
         };
         let sink = Arc::new(Mutex::new(Sink {
@@ -809,8 +843,18 @@ impl Job<'_> {
                 ),
             ))
         };
+        let printed = || stdout.lock().unwrap_or_else(|e| e.into_inner()).clone();
         match command {
             Ok(Command::Exited(0)) => {}
+            Ok(Command::Exited(2)) => {
+                return Err(unread(match too_large(&printed()) {
+                    Some((size, path)) => format!(
+                        "/{path} is {size} bytes, over the {REDACT_LIMIT} bytes (64 MiB) the \
+                         redaction reads of one file"
+                    ),
+                    None => "the redaction printed something unexpected".into(),
+                }));
+            }
             Ok(Command::Exited(code)) => {
                 return Err(unread(format!(
                     "the redaction exited {code}; each of {} must be a plain file or missing",

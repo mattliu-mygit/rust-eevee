@@ -236,8 +236,31 @@ fn mismatched_login_and_placement_are_refused() {
     local.additions.hosts = vec!["pypi.org".into()];
     local.check().unwrap();
     let mut remote = spec(&workdir, Level::None, on_provider(), Login::Secret);
-    remote.additions.hosts = vec!["pypi.org".into()];
+    remote.additions.hosts = vec!["pypi.org".into(), "files.pythonhosted.org".into()];
     remote.check().unwrap();
+
+    // Each host is a plain host name, as the allowlist takes it: anything else is refused on a
+    // provider, naming it.
+    for host in [
+        "https://pypi.org",
+        "pypi.org:443",
+        "pypi.org/simple",
+        "*.example.com",
+        "localhost",
+        "PyPI.org",
+        "pypi..org",
+        ".pypi.org",
+        "-pypi.org",
+        "",
+    ] {
+        let mut bad = spec(&workdir, Level::None, on_provider(), Login::Secret);
+        bad.additions.hosts = vec!["pypi.org".into(), host.into()];
+        let message = refusal(&bad);
+        assert!(
+            message.contains("additions.hosts") && message.contains(&format!("{host:?}")),
+            "{host}: {message}"
+        );
+    }
 
     // A custom ACP agent has no secret to sign in with.
     let mut acp = spec(&workdir, Level::Ask, on_provider(), Login::Secret);

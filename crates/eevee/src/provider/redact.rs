@@ -10,28 +10,34 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
+/// The most the redaction reads of one file: 64 MiB.
+pub(crate) const REDACT_LIMIT: usize = 64 * 1024 * 1024;
+
 /// Reads files in an environment and prints them without the login the environment was given.
-/// Run from `/` as `perl -e REDACT_SCRIPT -- <secret> <login file> <files>`: `<secret>` names the
-/// variable holding the login (the provider's secret, which every command gets), `<login file>`
-/// is where the login was written, relative to `/` (empty for none), read now in case the CLI
-/// refreshed it, and each file is a path relative to `/`.
+/// Run from `/` as `perl -e REDACT_SCRIPT -- <limit> <secret> <login file> <files>`: `<limit>`
+/// is the most it reads of one file ([`REDACT_LIMIT`]), `<secret>` names the variable holding
+/// the login (the provider's secret, which eevee's own steps get), `<login file>` is where the
+/// login was written, relative to `/` (empty for none), read now in case the CLI refreshed it,
+/// and each file is a path relative to `/`.
 ///
-/// What it replaces, with `[redacted]`, longest first, as written and as a JSON string escapes
-/// it: each login's whole text; the value of each of its `key = value` lines whose key names a
-/// key, token, secret, or password; and each quoted string value in it (not a JSON key) that
-/// looks like a token: only letters, digits, and `._~+/=-`. Each at least 8 characters.
+/// What it replaces, with `[redacted]`, longest first, as written, as a JSON string escapes it,
+/// and each of those with `/` escaped as `\/`: each login's whole text; the value of each of its
+/// `key = value` lines whose key names a key, token, secret, or password; and each quoted string
+/// value in it (not a JSON key) that looks like a token: only letters, digits, and `._~+/=-`.
+/// Each at least 8 characters.
 ///
 /// Each file, the login file included, is opened once without following a link and must then be
-/// a plain file; its contents are read once and redacted in memory, so nothing that writes the
-/// file afterwards, such as a child the CLI left running, changes what eevee gets. It prints one
-/// line per file, in order: `missing`, or `file <base64 of the redacted contents>`, all at the
-/// end. Anything else at a path, such as a link, a folder, or a file it can't read, makes it exit
-/// 1 having printed nothing. The values reach it only through its environment and the login
-/// file; it never prints one, and writes nothing to stderr.
+/// a plain file; its contents are read once, up to the limit, and redacted in memory, so nothing
+/// that writes the file afterwards, such as a child the CLI left running, changes what eevee
+/// gets. It prints one line per file, in order: `missing`, or `file <base64 of the redacted
+/// contents>`, all at the end. Anything else at a path, such as a link, a folder, or a file it
+/// can't read, makes it exit 1 having printed nothing; a file over the limit makes it exit 2
+/// having printed only `too-large <size> <path>`. The values reach it only through its
+/// environment and the login file; it never prints one, and writes nothing to stderr.
 pub(crate) const REDACT_SCRIPT: &str = r#"use strict;
 use Fcntl qw(O_RDONLY O_NOFOLLOW O_NONBLOCK);
 use Errno qw(ENOENT);
-my ($name, $login, @files) = @ARGV;
+my ($limit, $name, $login, @files) = @ARGV;
 sub slurp {
   my ($path) = @_;
   my $in;
@@ -41,8 +47,19 @@ sub slurp {
   }
   exit 1 unless -f $in;
   binmode $in;
-  my $content = do { local $/; <$in> };
-  exit 1 unless defined $content;
+  my $content = "";
+  while (1) {
+    my $read = read($in, $content, $limit + 1 - length($content), length($content));
+    exit 1 unless defined $read;
+    last if $read == 0 || length($content) > $limit;
+  }
+  if (length($content) > $limit) {
+    my $size = -s $in;
+    $size = length($content) if !defined $size || $size < length($content);
+    binmode STDOUT;
+    print "too-large $size $path\n";
+    exit 2;
+  }
   close $in;
   return $content;
 }
@@ -76,6 +93,10 @@ for my $secret (keys %found) {
   $json =~ s/\n/\\n/g; $json =~ s/\r/\\r/g; $json =~ s/\t/\\t/g;
   $json =~ s/([\x00-\x1f])/sprintf("\\u%04x", ord($1))/ge;
   push @secrets, $json;
+  for my $form ($secret, $json) {
+    (my $slashed = $form) =~ s{/}{\\/}g;
+    push @secrets, $slashed if $slashed ne $form;
+  }
 }
 @secrets = sort { length($b) <=> length($a) } @secrets;
 sub base64 {
@@ -106,7 +127,8 @@ print $out;
 /// relative to `/`, so a provider that runs commands outside the environment's own `/` (the
 /// fake) still reads the environment's files.
 pub(crate) fn redact_command(secret: &str, login_file: &str, files: &[&str]) -> Vec<String> {
-    let mut command: Vec<String> = ["perl", "-e", REDACT_SCRIPT, "--", secret]
+    let limit = REDACT_LIMIT.to_string();
+    let mut command: Vec<String> = ["perl", "-e", REDACT_SCRIPT, "--", &limit, secret]
         .into_iter()
         .map(String::from)
         .collect();
@@ -142,6 +164,14 @@ pub(crate) fn redacted_files(stdout: &[u8], count: usize) -> Result<Vec<Option<V
             files.len()
         )),
     }
+}
+
+/// The size and path, relative to `/`, of the file over [`REDACT_LIMIT`] that [`REDACT_SCRIPT`]
+/// named when it exited 2.
+pub(crate) fn too_large(stdout: &[u8]) -> Option<(u64, String)> {
+    let line = std::str::from_utf8(stdout).ok()?.strip_suffix('\n')?;
+    let (size, path) = line.strip_prefix("too-large ")?.split_once(' ')?;
+    Some((size.parse().ok()?, path.to_string()))
 }
 
 #[cfg(test)]
@@ -187,8 +217,10 @@ mod tests {
             root.join("out.txt"),
             format!(
                 "whole {json}\nescaped {}\nparts acc.ess-Tok_en+1/2= acct-1234-5678 \
-                 refreshed-token/9\nkept access_token tokens chatgpt 2026-12-01T00:00:00Z\n",
-                serde_json::to_string(json).unwrap()
+                 refreshed-token/9\nslashes {}\nkept access_token tokens chatgpt \
+                 2026-12-01T00:00:00Z\n",
+                serde_json::to_string(json).unwrap(),
+                r"acc.ess-Tok_en+1\/2= refreshed-token\/9",
             ),
         )
         .unwrap();
@@ -199,7 +231,8 @@ mod tests {
         assert_eq!(
             String::from_utf8(files[0].clone().unwrap()).unwrap(),
             "whole [redacted]\nescaped \"[redacted]\"\nparts [redacted] [redacted] \
-             [redacted]\nkept access_token tokens chatgpt 2026-12-01T00:00:00Z\n"
+             [redacted]\nslashes [redacted] [redacted]\nkept access_token tokens chatgpt \
+             2026-12-01T00:00:00Z\n"
         );
 
         // TOML: a key line's value, and a quoted token-like value under any key.
@@ -216,6 +249,41 @@ mod tests {
         assert_eq!(
             files[0].as_deref(),
             Some(&b"[redacted] [redacted] https://example.com/x"[..])
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_file_over_the_limit_fails_naming_it_and_its_size() {
+        let root = folder("too-large");
+        std::fs::write(root.join("small.txt"), "small").unwrap();
+        let big = std::fs::File::create(root.join("big.txt")).unwrap();
+        big.set_len(REDACT_LIMIT as u64 + 1).unwrap();
+        let (code, stdout) = redact(&root, "secret-login-value", "", &["small.txt", "big.txt"]);
+        assert_eq!(code, 2);
+        assert_eq!(
+            String::from_utf8(stdout.clone()).unwrap(),
+            format!("too-large {} big.txt\n", REDACT_LIMIT + 1)
+        );
+        assert_eq!(
+            too_large(&stdout),
+            Some((REDACT_LIMIT as u64 + 1, "big.txt".to_string()))
+        );
+        // At the limit it is read.
+        big.set_len(REDACT_LIMIT as u64).unwrap();
+        let (code, stdout) = redact(&root, "secret-login-value", "", &["big.txt"]);
+        assert_eq!(code, 0);
+        let files = redacted_files(&stdout, 1).unwrap();
+        assert_eq!(files[0].as_ref().unwrap().len(), REDACT_LIMIT);
+        // So is a login file.
+        let (code, stdout) = redact(&root, "secret-login-value", "small.txt", &["small.txt"]);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stdout));
+        big.set_len(REDACT_LIMIT as u64 + 1).unwrap();
+        let (code, stdout) = redact(&root, "secret-login-value", "big.txt", &["small.txt"]);
+        assert_eq!(code, 2);
+        assert_eq!(
+            String::from_utf8(stdout).unwrap(),
+            format!("too-large {} big.txt\n", REDACT_LIMIT + 1)
         );
         let _ = std::fs::remove_dir_all(&root);
     }

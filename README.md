@@ -380,7 +380,8 @@ have. Before anything is created, eevee refuses a run:
 - that asks for `settings: user`, `keep_session`, `resume`, or `folders`: the user's settings
   exist only on this machine, the environment and any session in it are deleted when the run
   ends, and only the workdir is put;
-- whose `additions.env` sets the CLI's login secret;
+- whose `additions.env` sets the CLI's login secret, or whose `additions.hosts` holds anything but
+  plain host names;
 - of a custom ACP agent, which has no provider secret to sign in with.
 
 Each attempt then creates the environment from the image, reaching only the CLI's hosts and the
@@ -431,8 +432,9 @@ only in the environment and deleted with it; the provider's secret keeps the log
 
 ### Hosts
 
-Each environment may reach only its CLI's hosts and the spec's `additions.hosts` (a run on this
-machine has no allowlist and ignores them):
+Each environment may reach only its CLI's hosts and the spec's `additions.hosts`, each a plain
+host name such as `pypi.org` (no scheme, port, path, or wildcard; `RunSpec::check` refuses
+another on a provider). A run on this machine has no allowlist and ignores them.
 
 | CLI | Hosts |
 | --- | --- |
@@ -480,8 +482,12 @@ It is all or nothing: a missing file is reported missing, but a link, a folder, 
 read makes it print nothing, and the run fails saying why, never what. A cancelled run reads
 nothing back; a run that timed out keeps its timeout when the redaction fails too.
 
-Its limits: a login written in another form (base64, URL-encoded, split across lines, or JSON
-with `/` escaped as `\/`) and values under 8 characters pass through. Redaction keeps the login
+Each of those is also replaced with every `/` escaped as `\/`, as some JSON writers do. The
+redaction reads at most 64 MiB of a file, the login file included, so what eevee holds stays
+bounded: a larger file fails the run, naming the file and its size.
+
+Its limits: a login written in another form (base64, URL-encoded, or split across lines) and
+values under 8 characters pass through. Redaction keeps the login
 out of what eevee keeps when an agent prints it by accident; it can't stop an agent at a level
 with tools that sets out to disguise it. It also over-redacts: any token-like value in the login,
 such as an account id, is replaced wherever it appears in the output.
@@ -494,7 +500,13 @@ whichever is longer; a wait over 10 minutes fails the run instead. Before each r
 `Event::Status` with text `retrying: <kind>: <cli> couldn't <step> on the provider; attempt <n> of
 4 in <s>s`. The failed attempt's events stay, in the events file and on the channel, and the new
 attempt's follow; the raw stream and stderr transcripts start again. Any other kind fails the run
-with `Kind::Sandbox(kind)`, except `command_timeout`, which is a timeout. A login step or a
+with `Kind::Sandbox(kind)`, except `command_timeout`, which is a timeout.
+
+The run's `timeout` covers all its attempts but not the waits between them: each attempt's CLI
+gets what is left of it once creating, signing in, putting, and earlier attempts have taken
+theirs, and a run with nothing left ends as a timeout instead of retrying. With a 5-minute
+timeout, an attempt that died after 2 minutes leaves its retry 3; the run's CLI is done by 5
+minutes plus the waits, and only the redaction and the delete follow. A login step or a
 redaction that fails on its own, rather than through a provider error, fails the run at once.
 
 ### Cleanup
@@ -502,7 +514,8 @@ redaction that fails on its own, rather than through a provider error, fails the
 The environment is deleted when its run ends, on every path: an answer, an error, a timeout, a
 cancel, and a panic (a drop guard deletes it). A provider that can't answer the delete, such as
 one whose process died mid-run, leaves the environment until its lifetime ends, the run's timeout
-plus 5 minutes, when the provider ends it. A product sweeps such leftovers when it starts:
+plus 5 minutes, when the provider ends it; the run sends `Event::Status` with text `couldn't
+delete environment <id>: <kind>` before its end. A product sweeps such leftovers when it starts:
 `Provider::list` with the labels it gives its runs, then `delete` for each. The CoreWeave
 provider's `list` and `delete` commands do the same by hand.
 

@@ -173,10 +173,13 @@ change to `src/provider/` (`README.md`'s "Running on a provider" says why for us
   nothing and the run fail, saying why and never what. Never fall back to partial output or to
   reading a file another way, and never put a file's contents in an error message. A redaction
   change keeps its known limits in `README.md` current: it misses a login written in another form
-  (base64, URL-encoded, split, or with `/` escaped) and values under 8 characters, and replaces
-  every token-like value in the login wherever it appears.
+  (base64, URL-encoded, or split) and values under 8 characters, and replaces every token-like
+  value in the login wherever it appears. It reads at most `REDACT_LIMIT` (64 MiB) of each file;
+  a larger one fails the run, naming the file and its size, never reading on.
 - **Every environment is deleted on every path.** Each attempt holds its environment in a drop
   guard; a new step runs inside it, so a timeout, a cancel, an error, or a panic still deletes it.
+  A delete the provider can't answer is sent as an `Event::Status`, never dropped silently: the
+  environment then lives to its lifetime, or until a product's sweep by its labels.
 - **Each environment reaches only its CLI's hosts and `additions.hosts`.** A host is added to a
   CLI's list in `src/provider/login.rs` with the reason; Devin's login adds hosts only from the
   keys `LOGIN_SERVER_KEYS` names, since the allowlist is where a run could send what it read.

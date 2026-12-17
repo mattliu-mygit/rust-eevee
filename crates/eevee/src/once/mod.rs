@@ -564,7 +564,12 @@ impl Shared {
     }
 
     /// One line of the CLI's stream, with its newline when it has one.
+    /// Reads one line of the stream; nothing once the run has ended, as a reader eevee stopped
+    /// waiting for may still hand one over.
     pub(crate) fn line(&mut self, bytes: &[u8]) {
+        if self.ended {
+            return;
+        }
         let _ = self.raw.write_all(bytes);
         let text = String::from_utf8_lossy(bytes);
         let text = text.strip_suffix('\n').unwrap_or(&text);
@@ -583,7 +588,11 @@ impl Shared {
         }
     }
 
+    /// Sends `event`, to the events file and the channel; nothing once the run has ended.
     pub(crate) fn send(&mut self, event: Event) {
+        if self.ended {
+            return;
+        }
         if let Ok(mut json) = serde_json::to_vec(&event) {
             json.push(b'\n');
             let _ = self.events.write_all(&json);
@@ -596,8 +605,8 @@ impl Shared {
     /// Sends the run's last event, how it ended, once: what `run_once` returns, with its error.
     pub(crate) fn ended(&mut self, reason: EndReason, error: Option<String>) {
         if !self.ended {
-            self.ended = true;
             self.send(Event::TurnEnded { reason, error });
+            self.ended = true;
         }
     }
 }
@@ -709,5 +718,51 @@ impl Process {
             shared,
             stderr,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_goes_out_after_the_runs_end() {
+        // A reader eevee stopped waiting for, after a cancel the provider never answered, may
+        // still hand over lines: once the run has ended they go nowhere.
+        let folder = std::env::temp_dir().join(format!("eevee-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let transcript = Transcript {
+            raw: folder.join("raw"),
+            events: folder.join("events"),
+            stderr: folder.join("stderr"),
+            export: None,
+        };
+        let (sender, receiver) = mpsc::channel();
+        let (shared, _) =
+            Shared::create(Box::new(ClaudeStream::new()), &transcript, Some(sender)).unwrap();
+        let line = br#"{"type":"system","subtype":"init","session_id":"s1","model":"m"}"#;
+        let mut shared = shared.lock().unwrap();
+        shared.send(Event::Status {
+            text: "before".into(),
+        });
+        shared.ended(EndReason::Interrupted, Some("cancelled".into()));
+        shared.line(line);
+        shared.send(Event::Status {
+            text: "after".into(),
+        });
+        drop(shared);
+        let sent: Vec<Event> = receiver.try_iter().collect();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(matches!(sent[1], Event::TurnEnded { .. }), "{sent:?}");
+        assert_eq!(
+            std::fs::read_to_string(&transcript.events)
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+        assert_eq!(std::fs::read(&transcript.raw).unwrap(), b"");
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

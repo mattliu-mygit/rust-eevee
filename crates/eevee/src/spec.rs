@@ -76,7 +76,7 @@ impl RunSpec {
 
 /// A login fits its placement: a secret exists only in a provider's environment, which can't
 /// reach the login stored on this machine; a custom ACP agent has no secret to sign in with; and
-/// a provider's labels fit the contract's rule.
+/// a provider's labels fit the contract's rule, and its `additions.hosts` are plain host names.
 fn check_placement(spec: &RunSpec) -> Result<(), Error> {
     match (&spec.placement, &spec.login) {
         (Placement::Local, Login::Secret) => Err(refused(
@@ -98,6 +98,18 @@ fn check_placement(spec: &RunSpec) -> Result<(), Error> {
         (Placement::Provider(placement), _) => {
             if let Some(problem) = labels_problem(&placement.labels) {
                 return Err(refused(format!("placement.labels: {problem}")));
+            }
+            if let Some(host) = spec
+                .additions
+                .hosts
+                .iter()
+                .find(|host| !crate::provider::login::plain_host(host))
+            {
+                return Err(refused(format!(
+                    "additions.hosts: {host:?} isn't a plain host name (lowercase letters, \
+                     digits, `.`, and `-`, with a dot; no scheme, port, path, or wildcard), as \
+                     the provider's allowlist takes it"
+                )));
             }
             check_read_only(&spec.workdir, &placement.read_only)
         }
@@ -1058,7 +1070,8 @@ pub struct Additions {
     pub files: Vec<(PathBuf, Vec<u8>, u32)>,
     pub mcp_servers: Vec<McpServer>,
     /// Hosts a provider's environment may reach besides its CLI's own
-    /// ([`crate::registry::Cli::hosts`]), such as a package registry. A run on this machine has
+    /// ([`crate::registry::Cli::hosts`]), such as a package registry: plain host names, such as
+    /// `pypi.org`, which a provider placement refuses otherwise. A run on this machine has
     /// no allowlist, so it ignores them, which is never weaker: a product keeps one `Additions`
     /// for both placements.
     pub hosts: Vec<String>,

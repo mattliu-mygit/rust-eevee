@@ -67,8 +67,8 @@ pub(crate) fn devin_hosts(home: &Path) -> Result<Vec<String>, Error> {
     Ok(allowed_hosts(&DEVIN_HOSTS, &login))
 }
 
-/// `own`, then each plain host name (letters, digits, `.`, and `-`, with a dot) a
-/// [`LOGIN_SERVER_KEYS`] line of `login` names, lowercased, as a URL or a bare host.
+/// `own`, then each plain host name ([`plain_host`]) a [`LOGIN_SERVER_KEYS`] line of `login`
+/// names, lowercased, as a URL or a bare host.
 fn allowed_hosts(own: &[&str], login: &str) -> Vec<String> {
     let mut hosts: Vec<String> = own.iter().map(|host| host.to_string()).collect();
     for line in login.lines() {
@@ -85,13 +85,25 @@ fn allowed_hosts(own: &[&str], login: &str) -> Vec<String> {
             .next()
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let plain = host.contains('.')
-            && host
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
-        if plain && !hosts.contains(&host) {
+        if plain_host(&host) && !hosts.contains(&host) {
             hosts.push(host);
         }
     }
     hosts
+}
+
+/// Whether `host` is a plain host name, as an allowlist takes it: two or more dot-separated
+/// labels of lowercase letters, digits, and `-`, none empty or starting or ending with `-`. Not
+/// a URL, a port, a path, or a wildcard.
+pub(crate) fn plain_host(host: &str) -> bool {
+    host.len() <= 253
+        && host.split('.').count() >= 2
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        })
 }
