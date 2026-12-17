@@ -1,0 +1,802 @@
+//! The client: starts a provider as `<command> serve` and calls it over JSON-RPC on the provider's
+//! stdin and stdout, as `docs/contract.md` describes.
+//!
+//! One [`Provider`] serves calls from many threads over one provider process. Each call registers
+//! a channel under its request id; one reader thread routes each response, and each `exec/output`
+//! notification, to its call's channel. When the provider's stdout closes or its process exits,
+//! every waiting call and every later one fails with `no_response`, quoting the end of the
+//! provider's stderr.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::error::{Error, ErrorKind};
+use crate::types::*;
+
+/// The contract versions this client speaks.
+const CONTRACT_VERSIONS: [u32; 1] = [1];
+/// How much of the provider's stderr the client keeps for error messages.
+const STDERR_RING: usize = 64 * 1024;
+/// How much of a failed install script's output its error quotes.
+const INSTALL_OUTPUT: usize = 4 * 1024;
+/// How much of a stdout line that isn't JSON-RPC an error quotes.
+const BAD_LINE_QUOTE: usize = 1024;
+/// How often `exec` asks its caller whether to cancel.
+const CANCEL_POLL: Duration = Duration::from_millis(200);
+/// How long a provider may take to answer `initialize`, so a command that isn't a provider
+/// doesn't hang `spawn`.
+const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a dropped provider may take to exit after its stdin closes before it is killed.
+const EXIT_GRACE: Duration = Duration::from_secs(5);
+/// How long the client waits for the rest of a provider's stderr after its stdout closes, so the
+/// `no_response` message quotes what it wrote as it exited.
+const STDERR_GRACE: Duration = Duration::from_millis(500);
+/// How often the client checks whether the provider process has exited.
+const EXIT_POLL: Duration = Duration::from_millis(100);
+/// How long the client keeps reading answers from an exited provider's stdout before it fails
+/// the calls still waiting.
+const STDOUT_GRACE: Duration = Duration::from_millis(500);
+
+/// A running provider process. Dropping it closes the provider's stdin and kills the process if
+/// it hasn't exited 5 seconds later.
+pub struct Provider {
+    process: Process,
+    capabilities: Capabilities,
+}
+
+/// The provider process, shut down when dropped.
+struct Process {
+    connection: Arc<Connection>,
+    child: Arc<Mutex<Child>>,
+    pid: u32,
+}
+
+// Products share one provider between threads.
+const _: () = {
+    const fn shared<T: Send + Sync>() {}
+    shared::<Provider>();
+    shared::<Running>();
+};
+
+impl Provider {
+    /// Starts `<command> serve` with `env` added to this process's environment, and initializes
+    /// it with `options`, the provider's table from the client's config. A provider that speaks
+    /// none of this client's contract versions is refused with `unsupported`.
+    pub fn spawn(
+        command: &[String],
+        options: &Value,
+        env: &[(String, String)],
+    ) -> Result<Provider, Error> {
+        let Some((program, args)) = command.split_first() else {
+            return Err(error(ErrorKind::Invalid, "the provider's command is empty"));
+        };
+        let mut child = Command::new(program)
+            .args(args)
+            .arg("serve")
+            .envs(env.iter().map(|(key, value)| (key, value)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| error(ErrorKind::Provider, format!("can't start {program}: {e}")))?;
+        let stderr = Arc::new(Stderr::default());
+        let pipe = child.stderr.take().expect("stderr is piped");
+        std::thread::spawn({
+            let stderr = stderr.clone();
+            move || stderr.read(pipe)
+        });
+        let connection = Arc::new(Connection {
+            stdin: Mutex::new(child.stdin.take()),
+            next_id: AtomicU64::new(0),
+            calls: Mutex::default(),
+            stderr,
+        });
+        let stdout = child.stdout.take().expect("stdout is piped");
+        std::thread::spawn({
+            let connection = connection.clone();
+            move || connection.read(stdout)
+        });
+
+        let pid = child.id();
+        let child = Arc::new(Mutex::new(child));
+        std::thread::spawn({
+            let (connection, child) = (connection.clone(), child.clone());
+            move || watch(&connection, &child)
+        });
+
+        let process = Process {
+            connection,
+            child,
+            pid,
+        };
+        let capabilities = initialize(&process.connection, options)?;
+        Ok(Provider {
+            process,
+            capabilities,
+        })
+    }
+
+    /// What the provider said it can do in `initialize`.
+    pub fn capabilities(&self) -> &Capabilities {
+        &self.capabilities
+    }
+
+    /// The provider process's id, for tests and logs.
+    pub fn pid(&self) -> u32 {
+        self.process.pid
+    }
+
+    /// Checks that the provider's credentials work and that it has capacity for an environment.
+    pub fn check(&self) -> Result<(), Error> {
+        let Empty {} = self.process.connection.call("check", Empty {})?;
+        Ok(())
+    }
+
+    /// Creates an environment, then runs its definition's `install`, when set, as
+    /// `sh -c <install>` in `workdir` within the environment's remaining lifetime. When the
+    /// install fails, the environment is deleted and the error is `invalid` with the install's
+    /// last 4 KiB of output, or the kind the install's `exec` failed with.
+    pub fn create(&self, request: &CreateRequest) -> Result<EnvironmentId, Error> {
+        let started = Instant::now();
+        let CreateResult { id } = self.process.connection.call("create", request)?;
+        let Some(install) = &request.definition.install else {
+            return Ok(id);
+        };
+        let remaining = request
+            .definition
+            .lifetime_seconds
+            .saturating_sub(started.elapsed().as_secs())
+            .max(1);
+        let install = ExecRequest {
+            argv: vec!["sh".to_string(), "-c".to_string(), install.clone()],
+            cwd: Some(request.definition.workdir.clone()),
+            env: BTreeMap::new(),
+            timeout_seconds: remaining,
+            stdin: false,
+        };
+        let mut tail = VecDeque::new();
+        let result = self.exec(
+            &id,
+            &install,
+            &mut |_, data| keep_last(&mut tail, data, INSTALL_OUTPUT),
+            &|| false,
+        );
+        let mut failure = match result {
+            Ok(0) => return Ok(id),
+            Ok(code) => error(
+                ErrorKind::Invalid,
+                format!(
+                    "the install script exited with code {code}; its output ends:\n{}",
+                    String::from_utf8_lossy(tail.make_contiguous())
+                ),
+            ),
+            Err(e) => Error {
+                message: format!("the install script failed: {}", e.message),
+                ..e
+            },
+        };
+        if let Err(e) = self.delete(&id) {
+            failure.message += &format!("; deleting environment {} failed too: {e}", id.0);
+        }
+        Err(failure)
+    }
+
+    /// Runs a command, passing each chunk of its output to `output` as it arrives, and returns
+    /// its exit code. `cancelled` is asked every 200 ms; once it returns true the command is
+    /// cancelled, and when the provider has stopped it the call fails with kind `provider` and
+    /// message `cancelled`, unless the provider was lost first (`no_response`). A command with
+    /// `stdin: true` gets an empty stdin; use [`Provider::start`] to write to it.
+    pub fn exec(
+        &self,
+        id: &EnvironmentId,
+        request: &ExecRequest,
+        output: &mut dyn FnMut(Stream, &[u8]),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<i32, Error> {
+        let running = self.start(id, request)?;
+        if request.stdin {
+            running.close_stdin()?;
+        }
+        let mut next_poll = Instant::now();
+        loop {
+            let mut timeout = None;
+            if !running.cancelled.load(Ordering::Relaxed) {
+                if Instant::now() >= next_poll {
+                    if cancelled() {
+                        // A cancel that can't be sent means the provider is gone, and the
+                        // command's answer says so.
+                        let _ = running.cancel();
+                        continue;
+                    }
+                    next_poll = Instant::now() + CANCEL_POLL;
+                }
+                timeout = Some(next_poll.saturating_duration_since(Instant::now()));
+            }
+            match running.receive(timeout) {
+                Received::Output(stream, data) => output(stream, &data),
+                Received::Ended => return running.wait(),
+                Received::Waiting => {}
+            }
+        }
+    }
+
+    /// Starts a command and returns it running, to write to its stdin (with `stdin: true`) and
+    /// read its output.
+    pub fn start(&self, id: &EnvironmentId, request: &ExecRequest) -> Result<Running, Error> {
+        let params = ExecParams {
+            id: id.clone(),
+            request: request.clone(),
+        };
+        let (request_id, events) = self.process.connection.send("exec", params)?;
+        Ok(Running {
+            connection: self.process.connection.clone(),
+            request_id,
+            receiving: Mutex::new(Receiving {
+                events,
+                answer: None,
+            }),
+            cancelled: AtomicBool::new(false),
+        })
+    }
+
+    /// Unpacks `tar` into the folder `path` in the environment.
+    pub fn put(&self, id: &EnvironmentId, path: &str, tar: &[u8]) -> Result<(), Error> {
+        let params = PutParams {
+            id: id.clone(),
+            path: path.to_string(),
+            tar_base64: BASE64.encode(tar),
+        };
+        let Empty {} = self.process.connection.call("put", params)?;
+        Ok(())
+    }
+
+    /// Packs `path` in the environment into a tar.
+    pub fn get(&self, id: &EnvironmentId, path: &str) -> Result<Vec<u8>, Error> {
+        let params = GetParams {
+            id: id.clone(),
+            path: path.to_string(),
+        };
+        let GetResult { tar_base64 } = self.process.connection.call("get", params)?;
+        BASE64.decode(tar_base64).map_err(|e| {
+            error(
+                ErrorKind::Provider,
+                format!("the provider's get answer isn't base64: {e}"),
+            )
+        })
+    }
+
+    /// Captures the environment's `workdir`.
+    pub fn snapshot(&self, id: &EnvironmentId) -> Result<SnapshotId, Error> {
+        let params = EnvironmentParams { id: id.clone() };
+        let SnapshotResult { snapshot_id } = self.process.connection.call("snapshot", params)?;
+        Ok(snapshot_id)
+    }
+
+    pub fn delete_snapshot(&self, id: &SnapshotId) -> Result<(), Error> {
+        let params = DeleteSnapshotParams {
+            snapshot_id: id.clone(),
+        };
+        let Empty {} = self.process.connection.call("delete_snapshot", params)?;
+        Ok(())
+    }
+
+    pub fn delete(&self, id: &EnvironmentId) -> Result<(), Error> {
+        let params = EnvironmentParams { id: id.clone() };
+        let Empty {} = self.process.connection.call("delete", params)?;
+        Ok(())
+    }
+
+    /// Lists the environments that carry every one of `labels`.
+    pub fn list(&self, labels: &BTreeMap<String, String>) -> Result<Vec<Listed>, Error> {
+        let params = ListParams {
+            labels: labels.clone(),
+        };
+        let ListResult { environments } = self.process.connection.call("list", params)?;
+        Ok(environments)
+    }
+}
+
+impl Drop for Process {
+    /// Closes the provider's stdin, waits up to 5 seconds for it to exit, and kills it if it
+    /// hasn't.
+    fn drop(&mut self) {
+        drop(self.connection.stdin.lock().unwrap().take());
+        let deadline = Instant::now() + EXIT_GRACE;
+        let mut child = self.child.lock().unwrap();
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Ok(Some(_)) | Err(_) => return,
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Sends `initialize` and returns the provider's capabilities when it speaks a version this
+/// client speaks.
+fn initialize(connection: &Connection, options: &Value) -> Result<Capabilities, Error> {
+    let params = InitializeParams {
+        contract_versions: CONTRACT_VERSIONS.to_vec(),
+        options: options.clone(),
+    };
+    let (_, events) = connection.send("initialize", params)?;
+    let result: InitializeResult = loop {
+        match events.recv_timeout(INITIALIZE_TIMEOUT) {
+            Ok(Event::Answer(answer)) => break decode("initialize", answer?)?,
+            Ok(Event::Output(..)) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(connection.lost(&format!(
+                    "the provider didn't answer initialize within {} seconds",
+                    INITIALIZE_TIMEOUT.as_secs()
+                )));
+            }
+            Err(RecvTimeoutError::Disconnected) => return Err(connection.no_response()),
+        }
+    };
+    if !result
+        .contract_versions
+        .iter()
+        .any(|version| CONTRACT_VERSIONS.contains(version))
+    {
+        return Err(error(
+            ErrorKind::Unsupported,
+            format!(
+                "the provider speaks contract versions {:?}; this client speaks {:?}",
+                result.contract_versions, CONTRACT_VERSIONS
+            ),
+        ));
+    }
+    Ok(result.capabilities)
+}
+
+/// Fails every waiting call once the provider process has exited. Its stdout closing does that
+/// too, but on macOS another process spawned at the same moment can inherit the pipe and hold it
+/// open, because the standard library sets close-on-exec there only after creating the pipe.
+fn watch(connection: &Connection, child: &Mutex<Child>) {
+    loop {
+        std::thread::sleep(EXIT_POLL);
+        if !matches!(child.lock().unwrap().try_wait(), Ok(None)) {
+            break;
+        }
+    }
+    std::thread::sleep(STDOUT_GRACE);
+    connection.close();
+}
+
+/// A command started with [`Provider::start`].
+pub struct Running {
+    connection: Arc<Connection>,
+    request_id: u64,
+    receiving: Mutex<Receiving>,
+    /// `cancel` was sent.
+    cancelled: AtomicBool,
+}
+
+struct Receiving {
+    events: Receiver<Event>,
+    /// The `exec` request's answer, once it has come.
+    answer: Option<Result<Value, Error>>,
+}
+
+enum Received {
+    Output(Stream, Vec<u8>),
+    /// The command's answer has come, after all its output.
+    Ended,
+    /// Nothing came before the timeout.
+    Waiting,
+}
+
+impl Running {
+    /// Writes `data` to the command's stdin.
+    pub fn write(&self, data: &[u8]) -> Result<(), Error> {
+        self.stdin(data, false)
+    }
+
+    /// Closes the command's stdin.
+    pub fn close_stdin(&self) -> Result<(), Error> {
+        self.stdin(&[], true)
+    }
+
+    /// Asks the provider to stop the command; [`Running::wait`] then fails with kind `provider`
+    /// and message `cancelled`.
+    pub fn cancel(&self) -> Result<(), Error> {
+        self.cancelled.store(true, Ordering::Relaxed);
+        // The command's answer confirms the cancel, so `cancel`'s own answer is dropped.
+        self.connection.send(
+            "cancel",
+            CancelParams {
+                request_id: self.request_id,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// The command's next chunk of output, or `None` once it has ended.
+    pub fn next(&self) -> Option<(Stream, Vec<u8>)> {
+        loop {
+            match self.receive(None) {
+                Received::Output(stream, data) => return Some((stream, data)),
+                Received::Ended => return None,
+                Received::Waiting => {}
+            }
+        }
+    }
+
+    /// Waits for the command to end, dropping output not yet read, and returns its exit code.
+    pub fn wait(self) -> Result<i32, Error> {
+        while self.next().is_some() {}
+        let receiving = self
+            .receiving
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        let answer = receiving
+            .answer
+            .expect("next returns None once the answer has come");
+        match answer {
+            Err(e) if e.kind == ErrorKind::NoResponse => Err(e),
+            _ if self.cancelled.into_inner() => Err(error(ErrorKind::Provider, "cancelled")),
+            answer => Ok(decode::<ExecResult>("exec", answer?)?.exit_code),
+        }
+    }
+
+    fn stdin(&self, data: &[u8], close: bool) -> Result<(), Error> {
+        let params = ExecStdin {
+            request_id: self.request_id,
+            data_base64: BASE64.encode(data),
+            close,
+        };
+        self.connection.write(&json!({
+            "jsonrpc": "2.0",
+            "method": "exec/stdin",
+            "params": params,
+        }))
+    }
+
+    /// Waits up to `timeout`, or for ever when `None`, for the command's next output or answer.
+    fn receive(&self, timeout: Option<Duration>) -> Received {
+        let mut receiving = self.receiving.lock().unwrap();
+        if receiving.answer.is_some() {
+            return Received::Ended;
+        }
+        let event = match timeout {
+            Some(timeout) => receiving.events.recv_timeout(timeout),
+            None => receiving
+                .events
+                .recv()
+                .map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match event {
+            Ok(Event::Output(stream, data)) => Received::Output(stream, data),
+            Ok(Event::Answer(answer)) => {
+                receiving.answer = Some(answer);
+                Received::Ended
+            }
+            Err(RecvTimeoutError::Timeout) => Received::Waiting,
+            Err(RecvTimeoutError::Disconnected) => {
+                receiving.answer = Some(Err(self.connection.no_response()));
+                Received::Ended
+            }
+        }
+    }
+}
+
+/// The provider's stdin and stdout, and the calls waiting for answers.
+struct Connection {
+    /// `None` once the provider is being shut down.
+    stdin: Mutex<Option<ChildStdin>>,
+    next_id: AtomicU64,
+    calls: Mutex<Calls>,
+    stderr: Arc<Stderr>,
+}
+
+#[derive(Default)]
+struct Calls {
+    /// Each request not yet answered, by id.
+    waiting: HashMap<u64, Sender<Event>>,
+    /// The provider's stdout has closed, so no answer will come.
+    closed: bool,
+}
+
+/// What the reader routes to a call: its output, for an `exec`, then its answer.
+enum Event {
+    Output(Stream, Vec<u8>),
+    Answer(Result<Value, Error>),
+}
+
+impl Connection {
+    /// Sends a request and waits for its answer.
+    fn call<T: DeserializeOwned>(&self, method: &str, params: impl Serialize) -> Result<T, Error> {
+        let (_, events) = self.send(method, params)?;
+        loop {
+            match events.recv() {
+                Ok(Event::Answer(answer)) => return decode(method, answer?),
+                Ok(Event::Output(..)) => {}
+                Err(_) => return Err(self.no_response()),
+            }
+        }
+    }
+
+    /// Sends a request and returns its id and the channel its output and answer come on.
+    fn send(&self, method: &str, params: impl Serialize) -> Result<(u64, Receiver<Event>), Error> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (sender, events) = channel();
+        {
+            let mut calls = self.calls.lock().unwrap();
+            if calls.closed {
+                return Err(self.no_response());
+            }
+            calls.waiting.insert(id, sender);
+        }
+        let sent = self.write(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }));
+        if let Err(e) = sent {
+            self.calls.lock().unwrap().waiting.remove(&id);
+            return Err(e);
+        }
+        Ok((id, events))
+    }
+
+    /// Writes one message as one line.
+    fn write(&self, message: &Value) -> Result<(), Error> {
+        let mut line = serde_json::to_vec(message).expect("contract types encode to JSON");
+        line.push(b'\n');
+        let mut stdin = self.stdin.lock().unwrap();
+        let Some(stdin) = stdin.as_mut() else {
+            return Err(self.no_response());
+        };
+        stdin
+            .write_all(&line)
+            .and_then(|()| stdin.flush())
+            .map_err(|_| self.no_response())
+    }
+
+    /// Reads the provider's stdout until it closes, routing each line, then fails every waiting
+    /// call with `no_response`.
+    fn read(&self, stdout: ChildStdout) {
+        let mut stdout = BufReader::new(stdout);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match stdout.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => self.route(&line),
+            }
+        }
+        self.close();
+    }
+
+    /// Fails every waiting call, and every later one, with `no_response`.
+    fn close(&self) {
+        if self.calls.lock().unwrap().closed {
+            return;
+        }
+        self.stderr.wait_for_end(STDERR_GRACE);
+        let waiting = {
+            let mut calls = self.calls.lock().unwrap();
+            calls.closed = true;
+            std::mem::take(&mut calls.waiting)
+        };
+        for sender in waiting.into_values() {
+            let _ = sender.send(Event::Answer(Err(self.no_response())));
+        }
+    }
+
+    fn route(&self, line: &[u8]) {
+        if line.trim_ascii().is_empty() {
+            return;
+        }
+        let Ok(Value::Object(mut message)) = serde_json::from_slice::<Value>(line) else {
+            return self.fail_waiting(line);
+        };
+        if let Some(method) = message.get("method").and_then(Value::as_str) {
+            if method == "exec/output" && !message.contains_key("id") {
+                self.output(message.remove("params").unwrap_or_default());
+            } else {
+                self.stderr
+                    .note(&format!("ignored the provider's {method} message"));
+            }
+            return;
+        }
+        let id = match message.get("id") {
+            Some(Value::Null) => {
+                let reason = message
+                    .get("error")
+                    .and_then(|error| error.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("no message");
+                return self.stderr.note(&format!(
+                    "the provider couldn't read a message from the client: {reason}"
+                ));
+            }
+            Some(id) => match id.as_u64() {
+                Some(id) => id,
+                None => return self.fail_waiting(line),
+            },
+            None => return self.fail_waiting(line),
+        };
+        let answer = match (message.remove("result"), message.remove("error")) {
+            (_, Some(object)) => Err(contract_error(object)),
+            (Some(result), None) => Ok(result),
+            (None, None) => Err(error(
+                ErrorKind::Provider,
+                "the provider answered with neither a result nor an error",
+            )),
+        };
+        let Some(sender) = self.calls.lock().unwrap().waiting.remove(&id) else {
+            return self.stderr.note(&format!(
+                "ignored the provider's answer to unknown request {id}"
+            ));
+        };
+        let _ = sender.send(Event::Answer(answer));
+    }
+
+    /// Routes an `exec/output` notification to its `exec`. Output that isn't base64 fails it.
+    fn output(&self, params: Value) {
+        let Ok(output) = serde_json::from_value::<ExecOutput>(params) else {
+            return self
+                .stderr
+                .note("ignored an exec/output notification that doesn't fit the contract");
+        };
+        let data = BASE64.decode(&output.data_base64);
+        let mut calls = self.calls.lock().unwrap();
+        match data {
+            Ok(data) => {
+                if let Some(sender) = calls.waiting.get(&output.request_id) {
+                    let _ = sender.send(Event::Output(output.stream, data));
+                }
+            }
+            Err(_) => {
+                if let Some(sender) = calls.waiting.remove(&output.request_id) {
+                    let _ = sender.send(Event::Answer(Err(error(
+                        ErrorKind::Provider,
+                        "the provider sent output that isn't base64",
+                    ))));
+                }
+            }
+        }
+    }
+
+    /// Fails every waiting call for a stdout line no call can be told from: one that isn't a
+    /// JSON-RPC message, or names no usable id. Such a line breaks the contract, and a call it
+    /// was meant to answer would otherwise wait for ever.
+    fn fail_waiting(&self, line: &[u8]) {
+        let quoted = &line[..line.len().min(BAD_LINE_QUOTE)];
+        let message = format!(
+            "the provider wrote a line to stdout that isn't a JSON-RPC message for this client: \
+             {:?}{}",
+            String::from_utf8_lossy(quoted).trim_end(),
+            self.stderr.quote()
+        );
+        let waiting = std::mem::take(&mut self.calls.lock().unwrap().waiting);
+        for sender in waiting.into_values() {
+            let _ = sender.send(Event::Answer(Err(error(
+                ErrorKind::Provider,
+                message.clone(),
+            ))));
+        }
+    }
+
+    /// The error of every call made or waiting after the provider's stdout has closed.
+    fn no_response(&self) -> Error {
+        self.lost("the provider exited or closed its stdout")
+    }
+
+    fn lost(&self, what: &str) -> Error {
+        error(
+            ErrorKind::NoResponse,
+            format!("{what}{}", self.stderr.quote()),
+        )
+    }
+}
+
+/// The last 64 KiB of the provider's stderr, for error messages.
+#[derive(Default)]
+struct Stderr {
+    state: Mutex<StderrState>,
+    ended: Condvar,
+}
+
+#[derive(Default)]
+struct StderrState {
+    ring: VecDeque<u8>,
+    /// The provider's stderr has closed.
+    ended: bool,
+}
+
+impl Stderr {
+    fn read(&self, mut pipe: ChildStderr) {
+        let mut buffer = [0; 8192];
+        while let Ok(n @ 1..) = pipe.read(&mut buffer) {
+            let mut state = self.state.lock().unwrap();
+            keep_last(&mut state.ring, &buffer[..n], STDERR_RING);
+        }
+        self.state.lock().unwrap().ended = true;
+        self.ended.notify_all();
+    }
+
+    /// Adds a line about something the client ignored, quoting only what the provider wrote.
+    fn note(&self, text: &str) {
+        let line = format!("execution-provider client: {text}\n");
+        keep_last(
+            &mut self.state.lock().unwrap().ring,
+            line.as_bytes(),
+            STDERR_RING,
+        );
+    }
+
+    fn wait_for_end(&self, timeout: Duration) {
+        let state = self.state.lock().unwrap();
+        let _unused = self
+            .ended
+            .wait_timeout_while(state, timeout, |state| !state.ended);
+    }
+
+    /// The end of the provider's stderr, to append to an error message.
+    fn quote(&self) -> String {
+        let mut state = self.state.lock().unwrap();
+        let text = String::from_utf8_lossy(state.ring.make_contiguous());
+        let text = text.trim_end();
+        if text.is_empty() {
+            "; the provider wrote nothing to stderr".to_string()
+        } else {
+            format!("; the provider's stderr ends:\n{text}")
+        }
+    }
+}
+
+/// Appends `data` to `ring`, keeping only its last `limit` bytes.
+fn keep_last(ring: &mut VecDeque<u8>, data: &[u8], limit: usize) {
+    ring.extend(data);
+    let excess = ring.len().saturating_sub(limit);
+    ring.drain(..excess);
+}
+
+/// A JSON-RPC error object as a contract error. A provider built on a JSON-RPC library can answer
+/// with another code, such as -32601 for an unknown method; that becomes kind `provider`.
+fn contract_error(object: Value) -> Error {
+    serde_json::from_value(object.clone()).unwrap_or_else(|_| {
+        let message = object
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("no message");
+        let code = object.get("code").cloned().unwrap_or_default();
+        error(
+            ErrorKind::Provider,
+            format!("the provider answered with JSON-RPC error {code}: {message}"),
+        )
+    })
+}
+
+fn decode<T: DeserializeOwned>(method: &str, result: Value) -> Result<T, Error> {
+    serde_json::from_value(result).map_err(|e| {
+        error(
+            ErrorKind::Provider,
+            format!("the provider's answer to {method} doesn't fit the contract: {e}"),
+        )
+    })
+}
+
+fn error(kind: ErrorKind, message: impl Into<String>) -> Error {
+    Error {
+        kind,
+        message: message.into(),
+        retry_after_seconds: None,
+    }
+}

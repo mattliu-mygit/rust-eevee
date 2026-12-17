@@ -1,0 +1,364 @@
+//! The client against `fake-provider serve`, through the client's own process and transport.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use execution_provider::client::Provider;
+use execution_provider::error::{Error, ErrorKind};
+use execution_provider::types::*;
+
+/// A client of a `fake-provider serve` with its own state folder, which it removes when dropped.
+struct Fake {
+    provider: Option<Provider>,
+    state: PathBuf,
+}
+
+impl Fake {
+    fn start() -> Fake {
+        Fake::try_start(&[]).unwrap()
+    }
+
+    fn try_start(env: &[(&str, &str)]) -> Result<Fake, Error> {
+        let state = std::env::temp_dir().join(format!("fake-provider-client-{}", unique()));
+        let _ = std::fs::remove_dir_all(&state);
+        let mut pairs = vec![(
+            "FAKE_PROVIDER_STATE".to_string(),
+            state.display().to_string(),
+        )];
+        pairs.extend(env.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        let command = [env!("CARGO_BIN_EXE_fake-provider").to_string()];
+        let provider = Provider::spawn(&command, &serde_json::json!({}), &pairs);
+        if provider.is_err() {
+            let _ = std::fs::remove_dir_all(&state);
+        }
+        Ok(Fake {
+            provider: Some(provider?),
+            state,
+        })
+    }
+}
+
+impl std::ops::Deref for Fake {
+    type Target = Provider;
+
+    fn deref(&self) -> &Provider {
+        self.provider.as_ref().unwrap()
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        drop(self.provider.take());
+        let _ = std::fs::remove_dir_all(&self.state);
+    }
+}
+
+/// A number no other call in this test process gets, for folders, labels, and keys.
+fn unique() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn labels() -> BTreeMap<String, String> {
+    BTreeMap::from([("test".to_string(), unique())])
+}
+
+fn create_request(labels: &BTreeMap<String, String>) -> CreateRequest {
+    CreateRequest {
+        definition: EnvironmentDefinition {
+            image: "python:3.12-slim".to_string(),
+            install: None,
+            workdir: "/workspace".to_string(),
+            resources: Resources {
+                cpu: "1".to_string(),
+                memory: "1Gi".to_string(),
+            },
+            lifetime_seconds: 3600,
+            network: Network::Off,
+            secrets: vec![],
+            services: None,
+        },
+        labels: labels.clone(),
+        idempotency_key: unique(),
+        from_snapshot: None,
+    }
+}
+
+fn command(argv: &[&str]) -> ExecRequest {
+    ExecRequest {
+        argv: argv.iter().map(|arg| arg.to_string()).collect(),
+        cwd: None,
+        env: BTreeMap::new(),
+        timeout_seconds: 60,
+        stdin: false,
+    }
+}
+
+/// Runs `request` and returns its exit code, stdout, and stderr.
+fn run(
+    provider: &Provider,
+    id: &EnvironmentId,
+    request: &ExecRequest,
+) -> Result<(i32, Vec<u8>, Vec<u8>), Error> {
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let code = provider.exec(
+        id,
+        request,
+        &mut |stream, data| match stream {
+            Stream::Stdout => stdout.extend_from_slice(data),
+            Stream::Stderr => stderr.extend_from_slice(data),
+        },
+        &|| false,
+    )?;
+    Ok((code, stdout, stderr))
+}
+
+/// The one entry of a tar `get` returned for a single file: its name, mode, and bytes.
+fn only_entry(tar: &[u8]) -> (String, u32, Vec<u8>) {
+    use std::io::Read;
+    let mut archive = tar::Archive::new(tar);
+    let mut entries: Vec<_> = archive
+        .entries()
+        .unwrap()
+        .map(|entry| {
+            let mut entry = entry.unwrap();
+            let name = entry.path().unwrap().display().to_string();
+            let mode = entry.header().mode().unwrap() & 0o7777;
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            (name, mode, data)
+        })
+        .collect();
+    assert_eq!(entries.len(), 1, "one entry");
+    entries.pop().unwrap()
+}
+
+fn ids(listed: Vec<Listed>) -> Vec<EnvironmentId> {
+    let mut ids: Vec<_> = listed.into_iter().map(|listed| listed.id).collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn create_exec_put_get_snapshot_list_delete_against_the_fake() {
+    let fake = Fake::start();
+    let labels = labels();
+    let first = fake.create(&create_request(&labels)).unwrap();
+
+    let (code, stdout, stderr) = run(
+        &fake,
+        &first,
+        &command(&["sh", "-c", "echo out; echo err >&2; exit 3"]),
+    )
+    .unwrap();
+    assert_eq!(code, 3);
+    assert_eq!(stdout, b"out\n");
+    assert_eq!(stderr, b"err\n");
+
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(6);
+    header.set_mode(0o755);
+    builder
+        .append_data(&mut header, "a.txt", &b"hello\n"[..])
+        .unwrap();
+    fake.put(&first, "/workspace", &builder.into_inner().unwrap())
+        .unwrap();
+    let tar = fake.get(&first, "/workspace/a.txt").unwrap();
+    assert_eq!(
+        only_entry(&tar),
+        ("a.txt".to_string(), 0o755, b"hello\n".to_vec())
+    );
+
+    let mut outside = command(&["sh", "-c", "echo x > outside.txt"]);
+    outside.cwd = Some("/".to_string());
+    assert_eq!(run(&fake, &first, &outside).unwrap().0, 0);
+    let check = command(&["sh", "-c", "test -f a.txt && test ! -e ../outside.txt"]);
+    assert_ne!(
+        run(&fake, &first, &check).unwrap().0,
+        0,
+        "the first environment has outside.txt"
+    );
+
+    let snapshot = fake.snapshot(&first).unwrap();
+    let mut restored = create_request(&labels);
+    restored.from_snapshot = Some(snapshot.clone());
+    let second = fake.create(&restored).unwrap();
+    assert_eq!(
+        run(&fake, &second, &check).unwrap().0,
+        0,
+        "the second environment has workdir/a.txt and not outside.txt"
+    );
+    fake.delete_snapshot(&snapshot).unwrap();
+
+    let mut both = vec![first.clone(), second.clone()];
+    both.sort();
+    assert_eq!(ids(fake.list(&labels).unwrap()), both);
+
+    fake.delete(&first).unwrap();
+    fake.delete(&second).unwrap();
+    assert_eq!(ids(fake.list(&labels).unwrap()), []);
+}
+
+#[test]
+fn a_provider_that_dies_fails_every_pending_and_later_call_with_no_response() {
+    let fake = Fake::start();
+    let id = fake.create(&create_request(&labels())).unwrap();
+    std::thread::scope(|scope| {
+        let pending = scope.spawn(|| {
+            let result = run(&fake, &id, &command(&["sleep", "60"]));
+            (result, Instant::now())
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        let status = std::process::Command::new("kill")
+            .args(["-9", &fake.pid().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let killed = Instant::now();
+        let (result, ended) = pending.join().unwrap();
+        assert_eq!(result.unwrap_err().kind, ErrorKind::NoResponse);
+        assert!(
+            ended.duration_since(killed) < Duration::from_secs(2),
+            "exec returned {:?} after the kill",
+            ended.duration_since(killed)
+        );
+    });
+    assert_eq!(fake.check().unwrap_err().kind, ErrorKind::NoResponse);
+}
+
+#[test]
+fn ten_mebibytes_of_binary_output_arrive_intact_and_in_order() {
+    let fake = Fake::start();
+    let id = fake.create(&create_request(&labels())).unwrap();
+    let mut request = command(&["sh", "-c", "head -c 10485760 /dev/urandom | tee out.bin"]);
+    request.cwd = Some("/".to_string());
+    let (code, stdout, _) = run(&fake, &id, &request).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(stdout.len(), 10_485_760);
+    let (_, _, written) = only_entry(&fake.get(&id, "/out.bin").unwrap());
+    assert!(stdout == written, "stdout differs from out.bin");
+}
+
+#[test]
+fn stdin_round_trips_through_start() {
+    let fake = Fake::start();
+    let id = fake.create(&create_request(&labels())).unwrap();
+    let mut request = command(&["cat"]);
+    request.stdin = true;
+    let running = fake.start(&id, &request).unwrap();
+    running.write(b"hello\n").unwrap();
+    running.close_stdin().unwrap();
+    let mut stdout = Vec::new();
+    while let Some((stream, data)) = running.next() {
+        assert_eq!(stream, Stream::Stdout);
+        stdout.extend_from_slice(&data);
+    }
+    assert_eq!(stdout, b"hello\n");
+    assert_eq!(running.wait().unwrap(), 0);
+}
+
+#[test]
+fn cancel_stops_a_running_command() {
+    let fake = Fake::start();
+    let id = fake.create(&create_request(&labels())).unwrap();
+    let started = Instant::now();
+    let error = fake
+        .exec(&id, &command(&["sleep", "60"]), &mut |_, _| {}, &|| {
+            started.elapsed() > Duration::from_millis(300)
+        })
+        .unwrap_err();
+    assert_eq!(
+        (error.kind, error.message.as_str()),
+        (ErrorKind::Provider, "cancelled")
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_failing_install_deletes_the_environment() {
+    let fake = Fake::start();
+    let labels = labels();
+    let mut request = create_request(&labels);
+    request.definition.install = Some("echo broken >&2; exit 1".to_string());
+    let error = fake.create(&request).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid, "{error}");
+    assert!(error.message.contains("broken"), "{error}");
+    assert_eq!(ids(fake.list(&labels).unwrap()), []);
+}
+
+#[test]
+fn a_provider_speaking_only_contract_2_is_refused_naming_both_versions() {
+    let Err(error) = Fake::try_start(&[("FAKE_PROVIDER_CONTRACT_VERSIONS", "[2]")]) else {
+        panic!("a provider speaking only contract 2 was accepted");
+    };
+    assert!(
+        error.message.contains("[1]") && error.message.contains("[2]"),
+        "{error}"
+    );
+}
+
+/// A provider written in `sh`: it answers `initialize`, request 0, then runs `script`.
+fn sh_provider(script: &str) -> Provider {
+    let initialized = r#"{"jsonrpc":"2.0","id":0,"result":{"contract_versions":[1],"capabilities":{"snapshots":false,"network_allowlist":false,"services":false,"stdin":false,"max_lifetime_seconds":60,"max_cpu":null,"max_memory":null}}}"#;
+    let script = format!("read -r line\necho '{initialized}'\n{script}");
+    let command = ["sh", "-c", &script, "sh-provider"].map(String::from);
+    Provider::spawn(&command, &serde_json::json!({}), &[]).unwrap()
+}
+
+#[test]
+fn a_provider_breaking_the_transport_fails_calls_without_hanging() {
+    // The ways a provider built on a JSON-RPC library, or printing to stdout by mistake, could.
+    let provider = sh_provider(
+        r#"
+read -r line
+echo '{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}'
+echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}'
+read -r line
+echo 'debug: not json'
+read -r line
+echo 'leaving' >&2
+"#,
+    );
+
+    let error = provider.check().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Provider, "{error}");
+    assert!(error.message.contains("-32601"), "{error}");
+    assert!(error.message.contains("Method not found"), "{error}");
+
+    let error = provider.check().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Provider, "{error}");
+    assert!(error.message.contains("debug: not json"), "{error}");
+
+    let error = provider.check().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NoResponse, "{error}");
+    assert!(error.message.contains("leaving"), "{error}");
+    assert!(
+        error.message.contains("Parse error"),
+        "the null-id answer is noted: {error}"
+    );
+}
+
+#[test]
+fn a_provider_that_exits_while_another_process_holds_its_stdout_fails_calls_with_no_response() {
+    // The background `sleep` inherits the provider's stdout, which stays open after it exits.
+    let provider = sh_provider("read -r line\nsleep 5 &\n");
+    let started = Instant::now();
+    let error = provider.check().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NoResponse, "{error}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "took {:?}",
+        started.elapsed()
+    );
+}

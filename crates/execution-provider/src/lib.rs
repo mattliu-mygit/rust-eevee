@@ -1,6 +1,8 @@
 //! The execution provider contract: the messages a client and a provider exchange over JSON-RPC,
-//! as `docs/contract.md` describes them and `schema/contract-v1.json` validates them.
+//! as `docs/contract.md` describes them and `schema/contract-v1.json` validates them, and the
+//! client products use to start a provider and call it.
 
+pub mod client;
 pub mod error;
 #[cfg(feature = "fake")]
 pub mod fake;
