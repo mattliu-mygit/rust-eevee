@@ -39,9 +39,31 @@ const CANCEL_POLL: Duration = Duration::from_millis(200);
 /// How long a provider may take to answer `initialize`, so a command that isn't a provider
 /// doesn't hang `spawn`.
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long a provider may take to answer `check`, so a provider that never does can't hang its
-/// caller.
-const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a provider may take to answer each call other than `exec`, so a provider that never
+/// answers can't hang its caller: past its deadline a call fails with `no_response`.
+/// `docs/contract.md` gives the same times as how long a provider has to answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deadlines {
+    /// `check`: 60 seconds.
+    pub check: Duration,
+    /// `create`, not counting its install script: 10 minutes.
+    pub create: Duration,
+    /// `put`, `get`, and `snapshot`: 10 minutes.
+    pub transfer: Duration,
+    /// `delete`, `delete_snapshot`, and `list`: 2 minutes.
+    pub cleanup: Duration,
+}
+
+impl Default for Deadlines {
+    fn default() -> Self {
+        Deadlines {
+            check: Duration::from_secs(60),
+            create: Duration::from_secs(600),
+            transfer: Duration::from_secs(600),
+            cleanup: Duration::from_secs(120),
+        }
+    }
+}
 /// How long a dropped provider may take to exit after its stdin closes before it is killed.
 const EXIT_GRACE: Duration = Duration::from_secs(5);
 /// How long the client waits for the rest of a provider's stderr after its stdout closes, so the
@@ -58,6 +80,7 @@ const STDOUT_GRACE: Duration = Duration::from_millis(500);
 pub struct Provider {
     process: Process,
     capabilities: Capabilities,
+    deadlines: Deadlines,
 }
 
 /// The provider process, shut down when dropped.
@@ -129,7 +152,19 @@ impl Provider {
         Ok(Provider {
             process,
             capabilities,
+            deadlines: Deadlines::default(),
         })
+    }
+
+    /// The provider with other deadlines for its calls, such as short ones in a test.
+    pub fn with_deadlines(mut self, deadlines: Deadlines) -> Provider {
+        self.deadlines = deadlines;
+        self
+    }
+
+    /// How long the provider may take to answer each call.
+    pub fn deadlines(&self) -> Deadlines {
+        self.deadlines
     }
 
     /// What the provider said it can do in `initialize`.
@@ -143,9 +178,10 @@ impl Provider {
     }
 
     /// Checks that the provider's credentials work and that it has capacity for an environment.
-    /// A provider that doesn't answer within 60 seconds fails it with `no_response`.
+    /// A provider that doesn't answer within its `check` deadline, 60 seconds by default, fails
+    /// it with `no_response`.
     pub fn check(&self) -> Result<(), Error> {
-        self.check_within(CHECK_TIMEOUT)
+        self.check_within(self.deadlines.check)
     }
 
     /// `check`, failing with `no_response` when the provider doesn't answer within `deadline`.
@@ -160,10 +196,14 @@ impl Provider {
     /// Creates an environment, then runs its definition's `install`, when set, as
     /// `sh -c <install>` in `workdir` within the environment's remaining lifetime. When the
     /// install fails, the environment is deleted and the error is `invalid` with the install's
-    /// last 4 KiB of output, or the kind the install's `exec` failed with.
+    /// last 4 KiB of output, or the kind the install's `exec` failed with. A provider that doesn't
+    /// answer `create` within its deadline, 10 minutes by default, fails it with `no_response`.
     pub fn create(&self, request: &CreateRequest) -> Result<EnvironmentId, Error> {
         let started = Instant::now();
-        let CreateResult { id } = self.process.connection.call("create", request)?;
+        let CreateResult { id } =
+            self.process
+                .connection
+                .call_within("create", request, self.deadlines.create)?;
         let Some(install) = &request.definition.install else {
             return Ok(id);
         };
@@ -271,7 +311,10 @@ impl Provider {
             path: path.to_string(),
             tar_base64: BASE64.encode(tar),
         };
-        let Empty {} = self.process.connection.call("put", params)?;
+        let Empty {} =
+            self.process
+                .connection
+                .call_within("put", params, self.deadlines.transfer)?;
         Ok(())
     }
 
@@ -281,7 +324,10 @@ impl Provider {
             id: id.clone(),
             path: path.to_string(),
         };
-        let GetResult { tar_base64 } = self.process.connection.call("get", params)?;
+        let GetResult { tar_base64 } =
+            self.process
+                .connection
+                .call_within("get", params, self.deadlines.transfer)?;
         BASE64.decode(tar_base64).map_err(|e| {
             error(
                 ErrorKind::Provider,
@@ -293,21 +339,33 @@ impl Provider {
     /// Captures the environment's `workdir`.
     pub fn snapshot(&self, id: &EnvironmentId) -> Result<SnapshotId, Error> {
         let params = EnvironmentParams { id: id.clone() };
-        let SnapshotResult { snapshot_id } = self.process.connection.call("snapshot", params)?;
+        let SnapshotResult { snapshot_id } =
+            self.process
+                .connection
+                .call_within("snapshot", params, self.deadlines.transfer)?;
         Ok(snapshot_id)
     }
 
+    /// Deletes a snapshot.
     pub fn delete_snapshot(&self, id: &SnapshotId) -> Result<(), Error> {
         let params = DeleteSnapshotParams {
             snapshot_id: id.clone(),
         };
-        let Empty {} = self.process.connection.call("delete_snapshot", params)?;
+        let Empty {} = self.process.connection.call_within(
+            "delete_snapshot",
+            params,
+            self.deadlines.cleanup,
+        )?;
         Ok(())
     }
 
+    /// Deletes an environment with its running commands.
     pub fn delete(&self, id: &EnvironmentId) -> Result<(), Error> {
         let params = EnvironmentParams { id: id.clone() };
-        let Empty {} = self.process.connection.call("delete", params)?;
+        let Empty {} =
+            self.process
+                .connection
+                .call_within("delete", params, self.deadlines.cleanup)?;
         Ok(())
     }
 
@@ -316,7 +374,10 @@ impl Provider {
         let params = ListParams {
             labels: labels.clone(),
         };
-        let ListResult { environments } = self.process.connection.call("list", params)?;
+        let ListResult { environments } =
+            self.process
+                .connection
+                .call_within("list", params, self.deadlines.cleanup)?;
         Ok(environments)
     }
 }
@@ -520,20 +581,8 @@ enum Event {
 }
 
 impl Connection {
-    /// Sends a request and waits for its answer.
-    fn call<T: DeserializeOwned>(&self, method: &str, params: impl Serialize) -> Result<T, Error> {
-        let (_, events) = self.send(method, params)?;
-        loop {
-            match events.recv() {
-                Ok(Event::Answer(answer)) => return decode(method, answer?),
-                Ok(Event::Output(..)) => {}
-                Err(_) => return Err(self.no_response()),
-            }
-        }
-    }
-
-    /// `call`, failing with `no_response` when no answer comes within `deadline`. The request
-    /// stops waiting then, so a late answer is noted and ignored.
+    /// Sends a request and waits for its answer, failing with `no_response` when none comes
+    /// within `deadline`. The request stops waiting then, so a late answer is noted and ignored.
     fn call_within<T: DeserializeOwned>(
         &self,
         method: &str,

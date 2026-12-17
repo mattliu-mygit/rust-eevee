@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use execution_provider::client::Provider;
+use execution_provider::client::{Deadlines, Provider};
 use execution_provider::error::{Error, ErrorKind};
 use execution_provider::types::*;
 
@@ -436,4 +436,48 @@ read -r line
             .contains("ignored the provider's answer to unknown request 1"),
         "the late answer is noted: {error}"
     );
+}
+
+#[test]
+fn calls_the_provider_never_answers_fail_with_no_response_at_their_deadlines() {
+    // It reads create, put, snapshot, and delete, requests 1 to 4, and answers none; it exits
+    // when its stdin closes.
+    let provider = sh_provider("while read -r line; do :; done\n").with_deadlines(Deadlines {
+        check: Duration::from_millis(300),
+        create: Duration::from_millis(300),
+        transfer: Duration::from_millis(300),
+        cleanup: Duration::from_millis(300),
+    });
+    let id = EnvironmentId("env-1".to_string());
+    let started = Instant::now();
+    let failures = [
+        ("create", provider.create(&create_request(&labels())).err()),
+        ("put", provider.put(&id, "/workspace", b"").err()),
+        ("snapshot", provider.snapshot(&id).err()),
+        ("delete", provider.delete(&id).err()),
+    ];
+    for (method, error) in failures {
+        let error = error.unwrap_or_else(|| panic!("{method} succeeded"));
+        assert_eq!(error.kind, ErrorKind::NoResponse, "{method}: {error}");
+        assert!(
+            error
+                .message
+                .contains(&format!("didn't answer {method} within 0.3 seconds")),
+            "{error}"
+        );
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn the_default_deadlines_are_the_contracts() {
+    let deadlines = Deadlines::default();
+    assert_eq!(deadlines.check, Duration::from_secs(60));
+    assert_eq!(deadlines.create, Duration::from_secs(600));
+    assert_eq!(deadlines.transfer, Duration::from_secs(600));
+    assert_eq!(deadlines.cleanup, Duration::from_secs(120));
 }

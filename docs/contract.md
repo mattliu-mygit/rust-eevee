@@ -21,6 +21,22 @@ command: `exec/output` and `exec/stdin` notifications and `cancel` name it as `r
 
 Every path in a message is an absolute path inside the environment, such as `/workspace/src`.
 
+### How long a provider has to answer
+
+A provider answers each request within its deadline below, counted from when the client sends it.
+A client stops waiting at the deadline and treats the call as failed with `no_response`, so a
+provider that hangs can't hang the product; a late answer is ignored. `exec` has no such deadline:
+its `timeout_seconds` and `cancel` bound it.
+
+| Request | Deadline |
+| --- | --- |
+| `initialize`, `check` | 60 seconds |
+| `create` (not counting the `install` script the client runs after it) | 10 minutes |
+| `put`, `get`, `snapshot` | 10 minutes |
+| `delete`, `delete_snapshot`, `list` | 2 minutes |
+
+`initialize`'s answer carries the capabilities, so they come within its 60 seconds.
+
 ## Versioning
 
 The contract has one number, its major version, now `1`. The client lists the versions it speaks
