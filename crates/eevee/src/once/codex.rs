@@ -197,8 +197,9 @@ pub(crate) fn command_line(
     Ok(CommandLine {
         args,
         env: BTreeMap::new(),
-        answer_file: Some(answer),
+        answer_file: Some(answer.clone()),
         files,
+        outputs: vec![answer],
     })
 }
 

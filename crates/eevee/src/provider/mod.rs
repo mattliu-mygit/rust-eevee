@@ -9,3 +9,5 @@
 //! ([`crate::registry::Cli::hosts`]) and the spec's `additions.hosts`.
 
 pub(crate) mod login;
+mod redact;
+pub(crate) mod run;

@@ -100,7 +100,8 @@ pub(crate) fn refuse(spec: &RunSpec) -> Result<(), Error> {
 
 /// Devin's command line for `spec`, starting in `workdir`, with its prompt file and config to
 /// write: the prompt in the run's `folder`, the config in `home` with `settings: none`, else in
-/// `folder` from the user's config under `user_home`.
+/// `folder` from the user's config under `user_home`. Its outputs are the export, in `folder`,
+/// and the answer file, when the spec names one.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn command_line(
     spec: &RunSpec,
@@ -161,11 +162,15 @@ pub(crate) fn command_line(
     if let Some(dir) = &options.sessions_dir {
         env.insert(SESSIONS_DIR.into(), dir.display().to_string());
     }
+    let answer_file = options.answer_file.as_ref().map(|f| workdir.join(f));
+    let mut outputs = vec![folder.join(EXPORT_FILE)];
+    outputs.extend(answer_file.clone());
     Ok(CommandLine {
         args,
         env,
-        answer_file: options.answer_file.as_ref().map(|f| workdir.join(f)),
+        answer_file,
         files,
+        outputs,
     })
 }
 

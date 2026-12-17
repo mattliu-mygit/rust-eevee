@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""A provider double for eevee's provider-run tests, run as `python3 provider-proxy serve`.
+
+It starts the fake provider (`$PROXY_TARGET serve`) with only `PATH`, `TMPDIR`, and the
+`FAKE_PROVIDER_*` variables of its own environment, and passes every message between the client
+and the fake, one JSON-RPC line at a time, recording each line as it went: the client's in
+`$PROXY_LOG/requests.log`, the provider's in `$PROXY_LOG/responses.log`.
+
+`PROXY_FAULTS` (a JSON list) makes it fail requests the fake would answer. Each fault names the
+request's `method` and, for `exec`, an `argv` element the command must hold; it applies `times`
+times (default 1). Its `kind` and `retry_after` make the contract error it answers with:
+
+- by default, the proxy answers the request itself, and the fake never sees it;
+- with `after_forwarding`, the fake runs the request, and the proxy answers its answer with the
+  error instead, as a provider whose environment died mid-command would;
+- with `die`, the proxy passes the request on, waits `after` seconds (default 0.5), then kills
+  the fake and exits, as a provider process that dies mid-run.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+target = os.environ["PROXY_TARGET"]
+log = os.environ["PROXY_LOG"]
+faults = json.loads(os.environ.get("PROXY_FAULTS", "[]"))
+
+kept = {
+    key: value
+    for key, value in os.environ.items()
+    if key in ("PATH", "TMPDIR") or key.startswith("FAKE_PROVIDER_")
+}
+fake = subprocess.Popen(
+    [target, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=kept
+)
+
+lock = threading.Lock()
+requests = open(os.path.join(log, "requests.log"), "a")
+responses = open(os.path.join(log, "responses.log"), "a")
+# Request ids whose answer the proxy replaces, with the error to answer instead.
+replaced = {}
+
+
+def to_client(line):
+    with lock:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+        responses.write(line + "\n")
+        responses.flush()
+
+
+def to_fake(line):
+    fake.stdin.write((line + "\n").encode())
+    fake.stdin.flush()
+
+
+def fault_for(message):
+    if "id" not in message:
+        return None
+    for fault in faults:
+        if fault.get("times", 1) <= 0 or fault["method"] != message.get("method"):
+            continue
+        if "argv" in fault and fault["argv"] not in message["params"].get("argv", []):
+            continue
+        fault["times"] = fault.get("times", 1) - 1
+        return fault
+    return None
+
+
+def error(fault):
+    return {
+        "code": -32000,
+        "message": fault.get("message", "injected by the provider double"),
+        "data": {"kind": fault["kind"], "retry_after_seconds": fault.get("retry_after")},
+    }
+
+
+def from_client():
+    for line in sys.stdin:
+        line = line.rstrip("\n")
+        if not line.strip():
+            continue
+        with lock:
+            requests.write(line + "\n")
+            requests.flush()
+        message = json.loads(line)
+        fault = fault_for(message)
+        if fault is None:
+            to_fake(line)
+        elif fault.get("die"):
+            to_fake(line)
+            time.sleep(fault.get("after", 0.5))
+            fake.kill()
+            os._exit(1)
+        elif fault.get("after_forwarding"):
+            with lock:
+                replaced[message["id"]] = error(fault)
+            to_fake(line)
+        else:
+            reply = {"jsonrpc": "2.0", "id": message["id"], "error": error(fault)}
+            to_client(json.dumps(reply))
+    fake.stdin.close()
+
+
+threading.Thread(target=from_client, daemon=True).start()
+for raw in fake.stdout:
+    line = raw.decode().rstrip("\n")
+    message = json.loads(line)
+    with lock:
+        instead = replaced.pop(message.get("id"), None) if "method" not in message else None
+    if instead is not None:
+        line = json.dumps({"jsonrpc": "2.0", "id": message["id"], "error": instead})
+    to_client(line)
+fake.wait()

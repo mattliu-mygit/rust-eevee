@@ -1,0 +1,1007 @@
+//! `run_once` on a provider: the same print-mode command line a run on this machine uses, run in
+//! an environment of its own.
+//!
+//! ```text
+//! each attempt: create an environment from the placement's image, reaching only the CLI's
+//!               hosts and the spec's, with the CLI's login secret and the caller's labels (and
+//!               `job`), living the run's timeout plus 5 minutes; write the login from the
+//!               secret; put the run's files at /tmp/eevee-run-<random>; run the CLI; read its
+//!               output files there through the redaction, which prints them without the
+//!               login; delete the environment, on every path, a panic included
+//! ```
+//!
+//! The run's files sit in the environment as `work/` (the local workdir's contents, which the
+//! CLI starts in), `run/` (the files the CLI's builder names for the run's folder, such as
+//! Devin's prompt and Codex's schema, and the outputs it writes there), and `home/` (a fresh home
+//! of the run's own, Claude's included; Codex's `CODEX_HOME`, with its `HOME` inside, as on this
+//! machine). Nothing of this machine's home is put: `settings: user` is refused.
+//!
+//! eevee's own steps (the login, the CLI's wrapper, the redaction) run from `/` with paths
+//! relative to it, so a provider that runs commands outside the environment's own `/`, as the
+//! fake does, still keeps them inside the environment; only the CLI gets absolute paths.
+//!
+//! A CLI at level `none` has no tools, so its stdout and stderr stream back as it prints them,
+//! and its events go out as they come. At any other level its stdout and stderr go to files in
+//! the environment and come back only through the redaction, once it has ended. Every output
+//! file comes back only through the redaction; a redaction that fails fails the run, saying why
+//! and never what. eevee never `get`s anything.
+//!
+//! A provider's `no_response` and `quota` are retried, up to 3 times, each in a new environment,
+//! after 1, 2, then 4 seconds or the provider's `retry_after_seconds`, whichever is longer (a
+//! wait over 10 minutes fails the run instead). A retried run's transcript starts again, and the
+//! events the failed attempt sent are followed by the new attempt's. Other kinds fail the run;
+//! `command_timeout` is a timeout.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Write;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use eevee_sandbox::client::Provider;
+use eevee_sandbox::error::{Error as SandboxError, ErrorKind};
+use eevee_sandbox::types::{
+    CreateRequest, EnvironmentDefinition, EnvironmentId, ExecRequest, Network, Resources, Stream,
+};
+
+use super::login;
+use super::redact::{redact_command, redacted_files};
+use crate::error::{Error, Kind};
+use crate::events::{EndReason, Event};
+use crate::home::user_home;
+use crate::once::{
+    CommandLine, Ended, Outcome, Ran, Shared, codex, cursor, devin, finish, stream, transcript,
+};
+use crate::process::{run_folder, tail};
+use crate::registry::Cli;
+use crate::spec::{Agent, Level, ProviderPlacement, RunSpec, Settings};
+
+/// Where each run's files go in its environment, followed by a random name.
+const ROOT_PREFIX: &str = "/tmp/eevee-run-";
+/// How much longer than its run's timeout an environment may live, so one whose run's process
+/// died ends soon after the run would have.
+const LIFETIME_GRACE_SECONDS: u64 = 5 * 60;
+/// How long past a command's timeout the provider may take to stop it before eevee cancels it
+/// itself: the contract's 20 seconds, with room to spare.
+const STOP_GRACE: Duration = Duration::from_secs(60);
+/// How long a cancelled command's answer may take before eevee stops waiting for it.
+const CANCEL_GRACE: Duration = Duration::from_secs(30);
+/// How often a running command checks for a cancel.
+const POLL: Duration = Duration::from_millis(50);
+/// How long the login step and the redaction may each run.
+const STEP_TIMEOUT_SECONDS: u64 = 60;
+/// How many times a provider's passing error is retried.
+const RETRIES: u32 = 3;
+/// The first retry's wait; each later one doubles it.
+const BACKOFF: Duration = Duration::from_secs(1);
+/// The longest wait a provider's `retry_after_seconds` may ask for before the run fails instead.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(10 * 60);
+
+/// Runs the CLI wrapper's command (`$4` on) in the folder `$3`, with its stdout in the file `$1`
+/// and its stderr in `$2`, all relative to `/`, where it starts.
+const WRAPPER: &str = "exec >\"$1\" 2>\"$2\" && cd \"$3\" && shift 3 && exec \"$@\"";
+
+/// The files the CLI's output goes to at a level with tools, in the run's folder.
+const STDOUT_FILE: &str = "stdout.log";
+const STDERR_FILE: &str = "stderr.log";
+
+/// [`crate::once::run_once`] on `placement`, once the spec is checked; `claude_line` is Claude's
+/// command line, built before anything else.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_once(
+    spec: &RunSpec,
+    placement: &ProviderPlacement,
+    prompt: &str,
+    cancel: &AtomicBool,
+    events: Option<&mpsc::Sender<Event>>,
+    cli: Cli,
+    claude_line: Option<CommandLine>,
+    validator: Option<&jsonschema::Validator>,
+) -> Result<Outcome, Error> {
+    let provider = placement.provider.as_ref();
+    refuse(spec, provider, cli)?;
+    let layout = Layout::new()?;
+    let line = match (&spec.agent, claude_line) {
+        (_, Some(line)) => line,
+        (Agent::Codex { model, options }, None) => codex::command_line(
+            spec,
+            model.as_deref(),
+            options,
+            &layout.folder(),
+            &layout.workdir(),
+        )?,
+        (Agent::Devin { model, options }, None) => devin::command_line(
+            spec,
+            model.as_deref(),
+            options,
+            prompt,
+            &layout.folder(),
+            &layout.home(cli),
+            &layout.workdir(),
+            // Never read: `settings: user` was refused above, as the user's home stays here.
+            &layout.home(cli),
+        )?,
+        // The user's own Cursor settings stay on this machine too.
+        (Agent::Cursor { model, options }, None) => cursor::command_line(
+            model.as_deref(),
+            options,
+            &layout.home(cli),
+            &serde_json::Value::Null,
+        )?,
+        _ => unreachable!("every other agent was refused before"),
+    };
+    let tar = layout.pack(spec, cli, &line)?;
+    let mut request = create_request(spec, placement, cli, &layout)?;
+    let folder = run_folder(spec, cli.binary())?;
+    let transcript = transcript(cli, &folder);
+    let job = Job {
+        spec,
+        provider,
+        cli,
+        layout: &layout,
+        env: environment(spec, cli, &layout, &line),
+        line: &line,
+        tar,
+        folder: &folder,
+        cancel,
+    };
+
+    let mut attempt = 0;
+    let (ran, outputs) = loop {
+        // A stream of its own, and transcript files started again, for each attempt.
+        let (stdin, stream) = stream(spec, cli, prompt, &folder, &line);
+        let (shared, stderr_file) = Shared::create(stream, &transcript, events.cloned())?;
+        job.clear_outputs();
+        let mut created = false;
+        let failure = match job.attempt(&request, &stdin, &shared, stderr_file, &mut created) {
+            Ok(attempted) => break attempted,
+            Err(failure) => failure,
+        };
+        let message = match failure {
+            Failure::Final(e) => e.message,
+            Failure::Provider { doing, error } => {
+                let wait = BACKOFF * 2u32.pow(attempt);
+                let wait = wait.max(Duration::from_secs(error.retry_after_seconds.unwrap_or(0)));
+                let passing = matches!(error.kind, ErrorKind::NoResponse | ErrorKind::Quota);
+                let message = provider_message(cli, &doing, &error);
+                if !passing || attempt >= RETRIES || wait > MAX_RETRY_WAIT {
+                    lock(&shared).ended(EndReason::Failed, Some(message.clone()));
+                    return Err(
+                        Error::new(Kind::Sandbox(error.kind), message).with_transcript(&transcript)
+                    );
+                }
+                if !sleep(wait, cancel) {
+                    return Err(cancelled(cli, &shared, &folder, &transcript));
+                }
+                attempt += 1;
+                // A create that failed may still have made an environment with this key, which
+                // the retry then gets; one that had an environment needs a new one.
+                if created {
+                    request.idempotency_key = idempotency_key();
+                }
+                continue;
+            }
+        };
+        lock(&shared).ended(EndReason::Failed, Some(message.clone()));
+        return Err(Error::new(Kind::Failed, message).with_transcript(&transcript));
+    };
+    let answer_file = line.answer_file.clone();
+    finish(
+        spec,
+        cli,
+        &folder,
+        transcript,
+        validator,
+        ran,
+        &|| {
+            answer_file
+                .as_ref()
+                .and_then(|file| outputs.get(file).cloned().flatten())
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+        },
+        None::<fn()>,
+    )
+}
+
+/// Refuses what a provider run can't keep, before anything is created.
+fn refuse(spec: &RunSpec, provider: &Provider, cli: Cli) -> Result<(), Error> {
+    let name = cli.binary();
+    if spec.profile.settings == Settings::User {
+        return Err(refused(format!(
+            "{name} can't keep settings: user on a provider: the user's settings, rules, MCP \
+             servers, and plugins exist only on this machine; use settings: none"
+        )));
+    }
+    if spec.profile.keep_session {
+        return Err(refused(format!(
+            "{name} can't keep_session on a provider: its environment, and the session in it, \
+             is deleted when the run ends"
+        )));
+    }
+    if spec.resume.is_some() {
+        return Err(refused(format!(
+            "{name} can't resume on a provider: a new environment holds no session"
+        )));
+    }
+    if !spec.profile.folders.is_empty() {
+        return Err(refused(format!(
+            "{name} can't give folders besides its workdir on a provider: only the workdir is \
+             put in its environment"
+        )));
+    }
+    if spec.additions.env.contains_key(cli.secret()) {
+        return Err(refused(format!(
+            "additions.env sets {}, which the provider sets from {name}'s login secret",
+            cli.secret()
+        )));
+    }
+    let capabilities = provider.capabilities();
+    if !capabilities.network_allowlist {
+        return Err(refused(format!(
+            "the provider has no network allowlist, so it can't keep {name} to its hosts"
+        )));
+    }
+    if reads_stdin(cli) && !capabilities.stdin {
+        return Err(refused(format!(
+            "the provider can't give a command stdin, where {name} reads its prompt"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether the CLI reads its prompt on stdin; Devin's is a file.
+fn reads_stdin(cli: Cli) -> bool {
+    cli != Cli::Devin
+}
+
+/// The CLI's name in a label and the run's messages.
+fn job_name(cli: Cli) -> &'static str {
+    match cli {
+        Cli::Claude => "claude",
+        Cli::Codex => "codex",
+        Cli::Devin => "devin",
+        Cli::Cursor => "cursor",
+    }
+}
+
+/// The create request: the placement's image and resources, the CLI's hosts (Devin's from the
+/// user's own login, which names its servers) and the spec's, the CLI's secret, and the caller's
+/// labels with `job` when they have none.
+fn create_request(
+    spec: &RunSpec,
+    placement: &ProviderPlacement,
+    cli: Cli,
+    layout: &Layout,
+) -> Result<CreateRequest, Error> {
+    let mut hosts = cli.hosts(&user_home())?;
+    for host in &spec.additions.hosts {
+        if !hosts.contains(host) {
+            hosts.push(host.clone());
+        }
+    }
+    let mut labels = placement.labels.clone();
+    labels
+        .entry("job".into())
+        .or_insert_with(|| job_name(cli).into());
+    let most = placement
+        .provider
+        .capabilities()
+        .max_lifetime_seconds
+        .max(1);
+    let lifetime =
+        (spec.timeout.as_secs_f64().ceil() as u64).saturating_add(LIFETIME_GRACE_SECONDS);
+    Ok(CreateRequest {
+        definition: EnvironmentDefinition {
+            image: placement.image.clone(),
+            install: None,
+            workdir: path_text(&layout.workdir()),
+            resources: Resources {
+                cpu: placement.cpu.clone(),
+                memory: placement.memory.clone(),
+            },
+            lifetime_seconds: lifetime.clamp(1, most),
+            network: Network::Allow { hosts },
+            secrets: vec![cli.secret().to_string()],
+            services: None,
+        },
+        labels,
+        idempotency_key: idempotency_key(),
+        from_snapshot: None,
+    })
+}
+
+/// The CLI's environment there: its home (and Codex's own), the spec's additions, then what its
+/// command line sets. Nothing of this machine's: the image's `PATH` and locale apply.
+fn environment(
+    spec: &RunSpec,
+    cli: Cli,
+    layout: &Layout,
+    line: &CommandLine,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), path_text(&layout.home(cli)));
+    if cli == Cli::Codex {
+        env.insert("CODEX_HOME".to_string(), path_text(&layout.home_root()));
+    }
+    env.extend(spec.additions.env.clone());
+    env.extend(line.env.clone());
+    env
+}
+
+/// Where a run's files go in its environment, under `/tmp/eevee-run-<random>`.
+struct Layout {
+    root: PathBuf,
+}
+
+impl Layout {
+    fn new() -> Result<Layout, Error> {
+        Ok(Layout {
+            root: PathBuf::from(format!("{ROOT_PREFIX}{}", random_hex()?)),
+        })
+    }
+
+    fn workdir(&self) -> PathBuf {
+        self.root.join("work")
+    }
+
+    /// The run's folder there.
+    fn folder(&self) -> PathBuf {
+        self.root.join("run")
+    }
+
+    /// The run's own home: Codex's `CODEX_HOME`, holding its login, for Codex.
+    fn home_root(&self) -> PathBuf {
+        self.root.join("home")
+    }
+
+    /// The run's `HOME`: for Codex a folder inside its own home, as on this machine, so a command
+    /// reading `$HOME` doesn't find the login there.
+    fn home(&self, cli: Cli) -> PathBuf {
+        match cli {
+            Cli::Codex => self.home_root().join("home"),
+            _ => self.home_root(),
+        }
+    }
+
+    /// Where the CLI's login file is written, relative to `/`: Codex's `auth.json` in its own
+    /// home, Devin's credentials in its home; `None` for Claude and Cursor, whose login is their
+    /// variable.
+    fn login_file(&self, cli: Cli) -> Option<PathBuf> {
+        match cli {
+            Cli::Codex => Some(self.home_root().join("auth.json")),
+            Cli::Devin => Some(self.home(cli).join(login::DEVIN_LOGIN)),
+            Cli::Claude | Cli::Cursor => None,
+        }
+    }
+
+    /// A tar of the run's files, to put at the root: the local workdir's contents as `work/`, the
+    /// run's folder and home, and the files the CLI's command line names, each at its path
+    /// relative to the root. Links are kept as links, never followed.
+    fn pack(&self, spec: &RunSpec, cli: Cli, line: &CommandLine) -> Result<Vec<u8>, Error> {
+        let failed = |e: std::io::Error| {
+            Error::new(
+                Kind::Failed,
+                format!(
+                    "can't pack the workdir {} for the provider: {e}",
+                    spec.workdir.display()
+                ),
+            )
+        };
+        let mut builder = tar::Builder::new(Vec::new());
+        builder.follow_symlinks(false);
+        builder
+            .append_dir_all("work", &spec.workdir)
+            .map_err(failed)?;
+        let mut folders = vec![self.folder(), self.home_root(), self.home(cli)];
+        let mut files = Vec::new();
+        for (path, contents) in &line.files {
+            let relative = path.strip_prefix(&self.root).map_err(|_| {
+                Error::new(
+                    Kind::Failed,
+                    format!(
+                        "{} isn't in the run's folder {}",
+                        path.display(),
+                        self.root.display()
+                    ),
+                )
+            })?;
+            for ancestor in path.ancestors().skip(1) {
+                if ancestor == self.root {
+                    break;
+                }
+                folders.push(ancestor.to_path_buf());
+            }
+            files.push((relative.to_path_buf(), contents));
+        }
+        folders.sort();
+        folders.dedup();
+        for folder in folders {
+            let relative = folder.strip_prefix(&self.root).expect("under the root");
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_mode(0o700);
+            header.set_size(0);
+            header.set_mtime(now_seconds());
+            builder
+                .append_data(&mut header, relative, std::io::empty())
+                .map_err(failed)?;
+        }
+        for (relative, contents) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_mode(0o600);
+            header.set_size(contents.len() as u64);
+            header.set_mtime(now_seconds());
+            builder
+                .append_data(&mut header, relative, contents.as_slice())
+                .map_err(failed)?;
+        }
+        builder.into_inner().map_err(failed)
+    }
+}
+
+/// What every attempt of one run shares.
+struct Job<'a> {
+    spec: &'a RunSpec,
+    provider: &'a Provider,
+    cli: Cli,
+    layout: &'a Layout,
+    /// The CLI's environment.
+    env: BTreeMap<String, String>,
+    line: &'a CommandLine,
+    tar: Vec<u8>,
+    /// The run's folder on this machine.
+    folder: &'a Path,
+    cancel: &'a AtomicBool,
+}
+
+/// Why an attempt has no outcome.
+enum Failure {
+    /// A provider's error, which may be retried; `doing` says what eevee couldn't do.
+    Provider { doing: String, error: SandboxError },
+    /// A failure no retry helps, such as a redaction that fails.
+    Final(Error),
+}
+
+/// An attempt that ran to an end, and each output file the redaction read, by its path in the
+/// environment: its redacted contents, or `None` when it was missing.
+type Attempted = (Ran, BTreeMap<PathBuf, Option<Vec<u8>>>);
+
+/// An environment, deleted when dropped, on every path, a panic included. A provider that can't
+/// delete it, such as one that died, leaves it until its lifetime ends; its labels let a product
+/// find it with `list`.
+struct Environment<'a> {
+    provider: &'a Provider,
+    id: EnvironmentId,
+}
+
+impl Drop for Environment<'_> {
+    fn drop(&mut self) {
+        let _ = self.provider.delete(&self.id);
+    }
+}
+
+impl Job<'_> {
+    /// One attempt: create, login, put, run, redact; the environment is deleted when it returns.
+    /// `created` says whether an environment was made.
+    fn attempt(
+        &self,
+        request: &CreateRequest,
+        stdin: &str,
+        shared: &Arc<Mutex<Shared>>,
+        stderr_file: File,
+        created: &mut bool,
+    ) -> Result<Attempted, Failure> {
+        let provider_failure = |doing: &str| {
+            let doing = doing.to_string();
+            move |error| Failure::Provider { doing, error }
+        };
+        let ended = |ended| Ok((self.ran(shared, ended), BTreeMap::new()));
+        if self.cancelled() {
+            return ended(Ended::Cancelled);
+        }
+        let id = self
+            .provider
+            .create(request)
+            .map_err(provider_failure("create the run's environment"))?;
+        *created = true;
+        let environment = Environment {
+            provider: self.provider,
+            id,
+        };
+        let id = &environment.id;
+
+        if let Some(script) = self.cli.login_script() {
+            // Where the login goes, relative to `/`, where the step runs.
+            let place = match self.cli {
+                Cli::Codex => ("CODEX_HOME", self.layout.home_root()),
+                _ => ("HOME", self.layout.home(self.cli)),
+            };
+            let step = ExecRequest {
+                argv: ["sh", "-c", script].map(String::from).to_vec(),
+                cwd: Some("/".into()),
+                env: BTreeMap::from([(place.0.to_string(), relative(&place.1))]),
+                timeout_seconds: STEP_TIMEOUT_SECONDS,
+                stdin: false,
+            };
+            match self.command(id, &step, &[], |_, _| {}) {
+                Ok(Command::Exited(0)) => {}
+                Ok(Command::Exited(code)) => {
+                    return Err(Failure::Final(
+                        self.login_failed(&format!("the login step exited {code}")),
+                    ));
+                }
+                Ok(Command::TimedOut) => {
+                    return Err(Failure::Final(self.login_failed(&format!(
+                        "the login step ran past {STEP_TIMEOUT_SECONDS} seconds"
+                    ))));
+                }
+                Ok(Command::Cancelled) => return ended(Ended::Cancelled),
+                Err((step, error)) => {
+                    return Err(Failure::Provider {
+                        doing: format!("{step} the login step"),
+                        error,
+                    });
+                }
+            }
+        }
+        if self.cancelled() {
+            return ended(Ended::Cancelled);
+        }
+        self.provider
+            .put(id, &path_text(&self.layout.root), &self.tar)
+            .map_err(provider_failure("put the run's files"))?;
+        if self.cancelled() {
+            return ended(Ended::Cancelled);
+        }
+
+        // The CLI, its output streamed back at level none, else written to files there.
+        let tools = self.spec.profile.level != Level::None;
+        let folder = self.layout.folder();
+        let (stdout_path, stderr_path) = (folder.join(STDOUT_FILE), folder.join(STDERR_FILE));
+        let binary = self.cli.binary().to_string();
+        let (argv, cwd) = match tools {
+            false => (
+                std::iter::once(binary)
+                    .chain(self.line.args.iter().cloned())
+                    .collect(),
+                path_text(&self.layout.workdir()),
+            ),
+            true => {
+                let mut argv: Vec<String> = vec![
+                    "sh".into(),
+                    "-c".into(),
+                    WRAPPER.into(),
+                    "sh".into(),
+                    relative(&stdout_path),
+                    relative(&stderr_path),
+                    relative(&self.layout.workdir()),
+                    binary,
+                ];
+                argv.extend(self.line.args.iter().cloned());
+                (argv, "/".to_string())
+            }
+        };
+        let run = ExecRequest {
+            argv,
+            cwd: Some(cwd),
+            env: self.env.clone(),
+            timeout_seconds: (self.spec.timeout.as_secs_f64().ceil() as u64).max(1),
+            stdin: reads_stdin(self.cli),
+        };
+        let sink = Arc::new(Mutex::new(Sink {
+            shared: Arc::clone(shared),
+            pending: Vec::new(),
+            stderr_file,
+            stderr: Vec::new(),
+        }));
+        let command = {
+            let sink = Arc::clone(&sink);
+            self.command(id, &run, stdin.as_bytes(), move |stream, data| {
+                let mut sink = sink.lock().unwrap_or_else(|e| e.into_inner());
+                match stream {
+                    Stream::Stdout => sink.stdout(&data),
+                    Stream::Stderr => sink.stderr(&data),
+                }
+            })
+        };
+        let ended = match command {
+            Ok(Command::Exited(code)) => Ended::Exited(exit_status(code)),
+            Ok(Command::TimedOut) => Ended::TimedOut,
+            Ok(Command::Cancelled) => Ended::Cancelled,
+            Err((step, error)) => {
+                return Err(Failure::Provider {
+                    doing: format!("{step} the CLI"),
+                    error,
+                });
+            }
+        };
+
+        // Everything the CLI left comes back through the redaction, after any end but a cancel.
+        let mut files: Vec<PathBuf> = Vec::new();
+        if tools {
+            files.extend([stdout_path.clone(), stderr_path.clone()]);
+        }
+        files.extend(self.line.outputs.iter().cloned());
+        let mut outputs = BTreeMap::new();
+        if !files.is_empty() && !matches!(ended, Ended::Cancelled) {
+            match self.redact(id, &files) {
+                Ok(read) => outputs = files.into_iter().zip(read).collect(),
+                // A run that already timed out keeps its timeout.
+                Err(_) if matches!(ended, Ended::TimedOut) => {}
+                Err(_) if self.cancelled() => {
+                    return Ok((self.ran(shared, Ended::Cancelled), outputs));
+                }
+                // The CLI's own failure comes first, with why its output is missing.
+                Err(Failure::Final(mut error)) => {
+                    if let Ended::Exited(status) = &ended
+                        && !status.success()
+                    {
+                        error.message =
+                            format!("{} exited ({status}); {}", self.cli.binary(), error.message);
+                    }
+                    return Err(Failure::Final(error));
+                }
+                Err(failure) => return Err(failure),
+            }
+        }
+        let mut sink = sink.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Some(stdout)) = outputs.remove(&stdout_path) {
+            sink.stdout(&stdout);
+        }
+        if let Some(Some(stderr)) = outputs.remove(&stderr_path) {
+            sink.stderr(&stderr);
+        }
+        sink.end();
+        self.keep_outputs(&outputs)?;
+        let stderr = std::mem::take(&mut sink.stderr);
+        drop(environment);
+        Ok((
+            Ran {
+                ended,
+                shared: Arc::clone(shared),
+                stderr,
+            },
+            outputs,
+        ))
+    }
+
+    /// Reads `files` in environment `id` through the redaction, which prints them without the
+    /// CLI's login.
+    fn redact(
+        &self,
+        id: &EnvironmentId,
+        files: &[PathBuf],
+    ) -> Result<Vec<Option<Vec<u8>>>, Failure> {
+        let names: Vec<String> = files.iter().map(|file| path_text(file)).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let login = self
+            .layout
+            .login_file(self.cli)
+            .map(|file| path_text(&file))
+            .unwrap_or_default();
+        let step = ExecRequest {
+            argv: redact_command(self.cli.secret(), &login, &names),
+            cwd: Some("/".into()),
+            env: BTreeMap::new(),
+            timeout_seconds: STEP_TIMEOUT_SECONDS,
+            stdin: false,
+        };
+        let stdout = Arc::new(Mutex::new(Vec::new()));
+        let command = {
+            let stdout = Arc::clone(&stdout);
+            self.command(id, &step, &[], move |stream, data| {
+                if stream == Stream::Stdout {
+                    stdout
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(data);
+                }
+            })
+        };
+        let unread = |why: String| {
+            Failure::Final(Error::new(
+                Kind::Failed,
+                format!(
+                    "{}'s output couldn't be read without its login: {why}",
+                    self.cli.binary()
+                ),
+            ))
+        };
+        match command {
+            Ok(Command::Exited(0)) => {}
+            Ok(Command::Exited(code)) => {
+                return Err(unread(format!(
+                    "the redaction exited {code}; each of {} must be a plain file or missing",
+                    names.join(", ")
+                )));
+            }
+            Ok(Command::TimedOut) => {
+                return Err(unread(format!(
+                    "the redaction ran past {STEP_TIMEOUT_SECONDS} seconds"
+                )));
+            }
+            Ok(Command::Cancelled) => return Err(unread("the run was cancelled".into())),
+            Err((step, error)) => {
+                return Err(Failure::Provider {
+                    doing: format!("{step} the redaction"),
+                    error,
+                });
+            }
+        }
+        let stdout = stdout.lock().unwrap_or_else(|e| e.into_inner());
+        redacted_files(&stdout, files.len()).map_err(unread)
+    }
+
+    /// Writes each output in the run's folder there to the same place in the run's folder here,
+    /// such as Devin's export, which its stream reads.
+    fn keep_outputs(&self, outputs: &BTreeMap<PathBuf, Option<Vec<u8>>>) -> Result<(), Failure> {
+        for (path, contents) in outputs {
+            let (Some(here), Some(contents)) = (self.here(path), contents) else {
+                continue;
+            };
+            std::fs::write(&here, contents).map_err(|e| {
+                Failure::Final(Error::new(
+                    Kind::Failed,
+                    format!("can't write {}: {e}", here.display()),
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Removes the outputs an earlier attempt kept in the run's folder.
+    fn clear_outputs(&self) {
+        for path in &self.line.outputs {
+            if let Some(here) = self.here(path) {
+                let _ = std::fs::remove_file(here);
+            }
+        }
+    }
+
+    /// Where a file of the run's folder there is in the run's folder here; `None` for a file
+    /// elsewhere, or in a folder of the run's folder.
+    fn here(&self, path: &Path) -> Option<PathBuf> {
+        let name = path.strip_prefix(self.layout.folder()).ok()?;
+        (name.components().count() == 1).then(|| self.folder.join(name))
+    }
+
+    /// A run that ended before its CLI's output was read.
+    fn ran(&self, shared: &Arc<Mutex<Shared>>, ended: Ended) -> Ran {
+        Ran {
+            ended,
+            shared: Arc::clone(shared),
+            stderr: Vec::new(),
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    fn login_failed(&self, why: &str) -> Error {
+        Error::new(
+            Kind::Failed,
+            format!(
+                "{}'s login couldn't be written from the provider's secret {}: {why}",
+                self.cli.binary(),
+                self.cli.secret()
+            ),
+        )
+    }
+
+    /// Runs `request` in environment `id` with this run's cancel.
+    fn command(
+        &self,
+        id: &EnvironmentId,
+        request: &ExecRequest,
+        stdin: &[u8],
+        output: impl FnMut(Stream, Vec<u8>) + Send + 'static,
+    ) -> Result<Command, (&'static str, SandboxError)> {
+        let cancel = || self.cancelled();
+        run_command(self.provider, id, request, stdin, &cancel, output)
+    }
+}
+
+/// Where the CLI's output goes as it comes: the stream's lines to the run's transcript and
+/// events, its stderr to the stderr file and the end kept for messages.
+struct Sink {
+    shared: Arc<Mutex<Shared>>,
+    /// The stream's last line, until its newline comes.
+    pending: Vec<u8>,
+    stderr_file: File,
+    /// The last 64 KiB of stderr.
+    stderr: Vec<u8>,
+}
+
+impl Sink {
+    fn stdout(&mut self, data: &[u8]) {
+        self.pending.extend_from_slice(data);
+        while let Some(at) = self.pending.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=at).collect();
+            lock(&self.shared).line(&line);
+        }
+    }
+
+    fn stderr(&mut self, data: &[u8]) {
+        let _ = self.stderr_file.write_all(data);
+        self.stderr.extend_from_slice(data);
+        let excess = self.stderr.len().saturating_sub(64 * 1024);
+        self.stderr.drain(..excess);
+    }
+
+    /// The stream's last line, which has no newline.
+    fn end(&mut self) {
+        if !self.pending.is_empty() {
+            let line = std::mem::take(&mut self.pending);
+            lock(&self.shared).line(&line);
+        }
+    }
+}
+
+/// How a command on a provider ended.
+enum Command {
+    Exited(i32),
+    /// It reached its timeout and was stopped.
+    TimedOut,
+    Cancelled,
+}
+
+/// Runs `request` in environment `id` to its end, its timeout, or a cancel, which `cancelled`
+/// reports and is polled every 50 ms; `stdin` is written and closed first when the request asks
+/// for stdin; `output` gets each chunk of output as it comes. If the provider overruns the
+/// timeout by a minute, eevee cancels the command itself; if a cancel goes unanswered for 30
+/// seconds, eevee stops waiting. An error says which step failed (`start`, `send stdin to`, or
+/// `run`) and the provider's error.
+fn run_command(
+    provider: &Provider,
+    id: &EnvironmentId,
+    request: &ExecRequest,
+    stdin: &[u8],
+    cancelled: &dyn Fn() -> bool,
+    mut output: impl FnMut(Stream, Vec<u8>) + Send + 'static,
+) -> Result<Command, (&'static str, SandboxError)> {
+    let running = Arc::new(provider.start(id, request).map_err(|e| ("start", e))?);
+    if request.stdin {
+        running
+            .write(stdin)
+            .and_then(|()| running.close_stdin())
+            .map_err(|e| ("send stdin to", e))?;
+    }
+    let reader = std::thread::spawn({
+        let running = Arc::clone(&running);
+        move || {
+            while let Some((stream, data)) = running.next() {
+                output(stream, data);
+            }
+        }
+    });
+    let overdue = Instant::now() + Duration::from_secs(request.timeout_seconds) + STOP_GRACE;
+    // When eevee asked the provider to stop it, and whether for a cancel.
+    let mut stopped: Option<(Instant, bool)> = None;
+    while !reader.is_finished() {
+        match stopped {
+            None if cancelled() => {
+                let _ = running.cancel();
+                stopped = Some((Instant::now(), true));
+            }
+            None if Instant::now() > overdue => {
+                let _ = running.cancel();
+                stopped = Some((Instant::now(), false));
+            }
+            // The provider doesn't answer; its reader ends when the provider does.
+            Some((at, by_cancel)) if at.elapsed() > CANCEL_GRACE => {
+                return Ok(match by_cancel {
+                    true => Command::Cancelled,
+                    false => Command::TimedOut,
+                });
+            }
+            _ => {}
+        }
+        std::thread::sleep(POLL);
+    }
+    let _ = reader.join();
+    let ended = match Arc::try_unwrap(running) {
+        Ok(running) => running.wait(),
+        Err(_) => unreachable!("the reader, which held the other reference, has ended"),
+    };
+    match (stopped, ended) {
+        (Some((_, true)), _) => Ok(Command::Cancelled),
+        (Some((_, false)), _) => Ok(Command::TimedOut),
+        (None, Ok(code)) => Ok(Command::Exited(code)),
+        (None, Err(e)) if e.kind == ErrorKind::CommandTimeout => Ok(Command::TimedOut),
+        (None, Err(e)) => Err(("run", e)),
+    }
+}
+
+/// An exit code as the exit status a process on this machine would have had, so a run's
+/// messages read the same in both places.
+fn exit_status(code: i32) -> ExitStatus {
+    ExitStatus::from_raw((code & 0xff) << 8)
+}
+
+/// What a provider's error says, for the run's error.
+fn provider_message(cli: Cli, doing: &str, error: &SandboxError) -> String {
+    format!(
+        "{} couldn't {doing} on the provider: {}: {}",
+        cli.binary(),
+        error.kind,
+        tail(error.message.as_bytes())
+    )
+}
+
+/// The run's error when it was cancelled between attempts.
+fn cancelled(
+    cli: Cli,
+    shared: &Arc<Mutex<Shared>>,
+    folder: &Path,
+    transcript: &crate::once::Transcript,
+) -> Error {
+    lock(shared).ended(EndReason::Interrupted, Some("cancelled".into()));
+    Error::new(
+        Kind::Cancelled,
+        format!(
+            "{} was cancelled (transcript in {})",
+            cli.binary(),
+            folder.display()
+        ),
+    )
+    .with_transcript(transcript)
+}
+
+/// Waits `wait`, or until `cancel` is set; whether it waited it all.
+fn sleep(wait: Duration, cancel: &AtomicBool) -> bool {
+    let until = Instant::now() + wait;
+    while Instant::now() < until {
+        if cancel.load(Ordering::SeqCst) {
+            return false;
+        }
+        std::thread::sleep(POLL.min(until.saturating_duration_since(Instant::now())));
+    }
+    !cancel.load(Ordering::SeqCst)
+}
+
+fn lock(shared: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
+    shared.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `path`, absolute in the environment, relative to `/`.
+fn relative(path: &Path) -> String {
+    path_text(path).trim_start_matches('/').to_string()
+}
+
+fn path_text(path: &Path) -> String {
+    path.display().to_string()
+}
+
+fn now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn idempotency_key() -> String {
+    format!(
+        "eevee-{}",
+        random_hex().unwrap_or_else(|_| now_seconds().to_string())
+    )
+}
+
+/// 16 random hex digits.
+fn random_hex() -> Result<String, Error> {
+    use std::io::Read;
+    let mut bytes = [0u8; 8];
+    File::open("/dev/urandom")
+        .and_then(|mut random| random.read_exact(&mut bytes))
+        .map_err(|e| Error::new(Kind::Failed, format!("can't read /dev/urandom: {e}")))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn refused(message: String) -> Error {
+    Error::new(Kind::Refused, message)
+}

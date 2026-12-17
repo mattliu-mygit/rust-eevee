@@ -5,12 +5,27 @@ edition.workspace = true
 version.workspace = true
 publish.workspace = true
 
+[features]
+# The fake provider's binary, `eevee-fake-provider`, which the provider-run tests start.
+fake = ["eevee-sandbox/fake"]
+
 [dependencies]
+base64 = "0.23.1"
 eevee-sandbox = { path = "../eevee-sandbox" }
 jsonschema = { version = "0.65.0", default-features = false }
 libc = "0.2.191"
 serde = { version = "1.0.230", features = ["derive"] }
+# 0.4.47 was published on 2026-12-14, less than 7 days ago.
+tar = { version = "=0.4.46", default-features = false }
 # The schema keeps its own key order on the command line, which is the order the model writes
 # its answer in.
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 ts-rs = { version = "12.0.1", default-features = false, features = ["serde-compat"] }
+
+[[bin]]
+name = "eevee-fake-provider"
+required-features = ["fake"]
+
+[[test]]
+name = "provider_run"
+required-features = ["fake"]

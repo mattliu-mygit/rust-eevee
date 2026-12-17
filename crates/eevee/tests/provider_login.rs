@@ -9,11 +9,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use eevee::error::Kind;
-use eevee::once::run_once;
 use eevee::registry::Cli;
 use eevee::session::Session;
 use eevee::spec::{
@@ -252,25 +250,11 @@ fn mismatched_login_and_placement_are_refused() {
 }
 
 #[test]
-fn provider_runs_are_refused_until_built_and_sessions_stay_local() {
-    let folder = Folder::new("provider-runs");
+fn sessions_stay_local() {
+    let folder = Folder::new("provider-sessions");
     let workdir = folder.path().join("work");
     std::fs::create_dir_all(&workdir).unwrap();
     let provider = stand_in_provider(&folder);
-
-    // Never silently run on this machine instead.
-    let once = spec(
-        &workdir,
-        Level::None,
-        placement(&provider, &[]),
-        Login::Secret,
-    );
-    let error = run_once(&once, "hello", &AtomicBool::new(false), None).unwrap_err();
-    assert_eq!(error.kind, Kind::Refused, "{error}");
-    assert!(
-        error.message.contains("provider runs aren't built yet"),
-        "{error}"
-    );
 
     let session = spec(
         &workdir,

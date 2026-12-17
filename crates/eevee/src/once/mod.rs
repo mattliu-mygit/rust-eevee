@@ -1,14 +1,23 @@
 //! One print-mode run of an agent CLI: [`run_once`].
 //!
-//! The CLI runs as a process on this machine, in a process group of its own, with the run's
+//! On this machine the CLI runs as a process, in a process group of its own, with the run's
 //! minimal environment ([`crate::env`]) and its prompt on stdin (Devin's in a file). Codex,
 //! Devin, and Cursor without the user's settings run in an isolated home ([`RunHome`]), removed
-//! when the run ends, on every path. Its stream
-//! is read as it comes: each line goes to the run's raw transcript, the events it says go to the
-//! events transcript and to the caller's channel; Devin's events come from the session it
-//! exports, read once it exits. A timeout or a cancel stops the whole group: `SIGTERM`, then
-//! `SIGKILL` after a short grace. When the CLI exits, whatever it left running in its group is
-//! killed too.
+//! when the run ends, on every path. Its stream is read as it comes: each line goes to the run's
+//! raw transcript, the events it says go to the events transcript and to the caller's channel;
+//! Devin's events come from the session it exports, read once it exits. A timeout or a cancel
+//! stops the whole group: `SIGTERM`, then `SIGKILL` after a short grace. When the CLI exits,
+//! whatever it left running in its group is killed too.
+//!
+//! On a provider ([`Placement::Provider`]) the same command line runs in an environment of the
+//! run's own, created from the placement's image for the run and deleted when it ends, on every
+//! path. The CLI signs in there from its provider secret, in a home of the environment's own, and
+//! may reach only its hosts and `additions.hosts`. At level `none` its output streams back as
+//! here; at any other level it goes to files there. Everything the run reads back (that output,
+//! Codex's answer, Devin's export) comes only through a step there that prints it with the
+//! login's secret values and tokens replaced by `[redacted]`; eevee never fetches a file, so
+//! nothing the CLI leaves running changes what it gets. A provider's passing errors
+//! (`no_response`, `quota`) are retried in a new environment, up to 3 times.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -34,14 +43,15 @@ use crate::streams::cursor::CursorStream;
 use crate::streams::devin::DevinStream;
 
 pub(crate) mod claude;
-mod codex;
-mod cursor;
+pub(crate) mod codex;
+pub(crate) mod cursor;
 pub(crate) mod devin;
 
 /// A CLI's command line after the binary, the variables it sets on top of the run's
-/// environment, the file it writes its answer to, when it writes one, and the files it reads that
-/// the run writes before it starts. A builder only names the files, at the paths it was given,
-/// and the run writes them.
+/// environment, the file it writes its answer to, when it writes one, the files it reads that the
+/// run writes before it starts, and the files it writes that the run reads once it ends. A
+/// builder only names the files, at the paths it was given, so a run on this machine writes them
+/// in place and a provider run puts them in its environment.
 #[derive(Default)]
 pub(crate) struct CommandLine {
     pub args: Vec<String>,
@@ -49,6 +59,8 @@ pub(crate) struct CommandLine {
     pub answer_file: Option<PathBuf>,
     /// Each file the run writes before the CLI starts: its path and contents.
     pub files: Vec<(PathBuf, Vec<u8>)>,
+    /// Each file the CLI writes that the run reads afterwards, its answer file included.
+    pub outputs: Vec<PathBuf>,
 }
 
 /// Writes `files` in place, with their folders.
@@ -126,10 +138,14 @@ pub struct Usage {
 }
 
 /// Runs `spec`'s agent once on `prompt`, until it ends, `spec.timeout` passes, or `cancel` is
-/// set. Events go to `events` as they are read. Checks the spec first ([`RunSpec::check`]), and
-/// refuses what this run can't do. A structured answer that doesn't fit `answer_schema` is `AnswerInvalid`. A run whose
-/// CLI exits non-zero, or that completes with no answer, ends `Failed`, with the reason in
-/// [`Outcome::error`].
+/// set, on this machine or in a provider's environment, as `spec.placement` says. Events go to
+/// `events` as they are read. Checks the spec first ([`RunSpec::check`]), and refuses what this
+/// run can't do: on a provider, `settings: user`, `keep_session`, `resume`, `folders`, and an
+/// `additions.env` setting the CLI's login secret. A structured answer that doesn't fit
+/// `answer_schema` is `AnswerInvalid`. A run whose CLI exits non-zero, or that completes with no
+/// answer, ends `Failed`, with the reason in [`Outcome::error`]. A provider's error is
+/// [`Kind::Sandbox`] with its kind, once its passing errors (`no_response`, `quota`) have been
+/// retried.
 pub fn run_once(
     spec: &RunSpec,
     prompt: &str,
@@ -185,9 +201,16 @@ pub fn run_once(
 
     match &spec.placement {
         Placement::Local => run_here(spec, prompt, cancel, events, cli, claude_line, validator),
-        Placement::Provider(_) => Err(refused(
-            "provider runs aren't built yet: run_once runs only on this machine for now".into(),
-        )),
+        Placement::Provider(placement) => crate::provider::run::run_once(
+            spec,
+            placement,
+            prompt,
+            cancel,
+            events,
+            cli,
+            claude_line,
+            validator.as_ref(),
+        ),
     }
 }
 
