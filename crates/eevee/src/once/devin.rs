@@ -14,7 +14,7 @@
 //!   personal plugins off, and rejects any other tool call with a `PreToolUse` hook; Devin's
 //!   default mode (`--permission-mode auto`), which runs only reads, all denied; an empty workdir
 //!   ([`crate::spec::RunSpec::check`]); and a prompt that opens by saying there are no tools
-//!   ([`NO_TOOLS`]), since a denied tool request ends the turn with no answer. Only with
+//!   ([`super::NO_TOOLS`]), since a denied tool request ends the turn with no answer. Only with
 //!   `settings: none`.
 //! - `read_only`: `accept-edits`, which runs reads and edits in the workdir, which must be empty
 //!   and where the run writes its answer file; the user's config without the user's allow rules,
@@ -49,7 +49,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::CommandLine;
+use super::{CommandLine, NO_TOOLS};
 use crate::error::{Error, Kind};
 use crate::home::RunHome;
 use crate::spec::{DevinOptions, Level, RunSpec, Settings};
@@ -66,10 +66,6 @@ const NONE_CONFIG: &str = ".config/devin/config.json";
 const USER_CONFIG: &str = ".config/devin/config.json";
 /// The variable that moves Devin's session store.
 const SESSIONS_DIR: &str = "DEVIN_SESSIONS_DIR";
-
-/// The first line of a level `none` prompt.
-pub(crate) const NO_TOOLS: &str = "You have no tools in this call. Any tool request is denied and \
-ends the call with no answer. Answer from the text below alone.";
 
 /// How long `devin rm` and `devin list` may take.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -232,20 +228,6 @@ fn user_config(path: &Path, spec: &RunSpec, options: &DevinOptions) -> Result<Va
     permissions["allow"] = Value::Array(allow);
     permissions["deny"] = Value::Array(deny);
     Ok(config)
-}
-
-/// `text` with a code fence around the whole of it dropped, when what it holds is one JSON
-/// object, as Devin often writes one.
-pub(crate) fn unfenced(text: &str) -> &str {
-    let trimmed = text.trim();
-    let inner = trimmed
-        .strip_prefix("```")
-        .and_then(|rest| rest.strip_suffix("```"))
-        .map(|rest| rest.strip_prefix("json").unwrap_or(rest).trim());
-    match inner {
-        Some(inner) if inner.starts_with('{') && inner.ends_with('}') => inner,
-        _ => text,
-    }
 }
 
 /// Deletes the run's session: the one its export names, or, when it exported none (a run

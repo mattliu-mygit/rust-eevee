@@ -25,9 +25,17 @@
 //! - JSON schemas, on the command line or in a file, compare as JSON in their own key order:
 //!   the record escapes non-ASCII and spaces its separators, eevee doesn't.
 //!
+//! - Cursor's scenarios aren't in the Python record, which predates Cursor: they were recorded
+//!   from the Rust command line eevee's is ported from, with the same stand-in, installed as
+//!   `agent`, and a user's home holding Cursor's login folder and its own `cli-config.json`.
+//!   Cursor streams (`--output-format stream-json`) where the record has `json`. The record's
+//!   call folder holds its home and its workspace (`<TMP>/home/.cursor-judge/calls/call-X/home`
+//!   and `.../workspace`); eevee's isolated home (`<TMP>/eevee-home-…`) and workdir are
+//!   `<RUN_HOME>` and `<WORKDIR>`. The home's `cli-config.json`, the user's with every tool
+//!   denied, compares by content as JSON in its own key order.
+//!
 //! Each scenario runs in a child test process whose whole environment is the record's parent
-//! environment, so nothing of this process's reaches the comparison. Cursor's scenarios are
-//! skipped until its `run_once` lands (`agent` returns `None`).
+//! environment, so nothing of this process's reaches the comparison.
 
 mod support;
 
@@ -39,8 +47,8 @@ use std::time::Duration;
 
 use eevee::once::run_once;
 use eevee::spec::{
-    Additions, Agent, ClaudeOptions, CodexOptions, DevinOptions, Level, Login, Placement, Profile,
-    RunSpec, Settings,
+    Additions, Agent, ClaudeOptions, CodexOptions, CursorOptions, DevinOptions, Level, Login,
+    Placement, Profile, RunSpec, Settings,
 };
 use serde_json::Value;
 use support::{Folder, assert_same_command_line};
@@ -55,34 +63,36 @@ fn golden() -> Value {
     serde_json::from_str(include_str!("fixtures/cli-golden.json")).unwrap()
 }
 
-/// The agent a scenario's provider runs as at level `none`, or `None` for a CLI whose
-/// `run_once` hasn't landed yet.
-fn agent(provider: &str, model: &str) -> Option<Agent> {
+/// The agent a scenario's provider runs as at level `none`.
+fn agent(provider: &str, model: &str) -> Agent {
     let model = Some(model.to_string());
     match provider {
-        "claude" => Some(Agent::Claude {
+        "claude" => Agent::Claude {
             model,
             options: ClaudeOptions::default(),
-        }),
-        "codex" => Some(Agent::Codex {
+        },
+        "codex" => Agent::Codex {
             model,
             options: CodexOptions {
                 skip_git_repo_check: true,
                 ..CodexOptions::default()
             },
-        }),
-        "devin" => Some(Agent::Devin {
+        },
+        "devin" => Agent::Devin {
             model,
             options: DevinOptions::default(),
-        }),
-        // Cursor's `run_once` adds its arm here.
-        "cursor" => None,
+        },
+        "cursor" => Agent::Cursor {
+            model,
+            options: CursorOptions::default(),
+        },
         other => panic!("unknown provider {other}"),
     }
 }
 
 /// The parent environment the record was made with: platform essentials, an empty one, secrets,
-/// a proxy, and Claude's config folder.
+/// a proxy, and Claude's config folder; and Cursor's login key, which only Cursor gets (the
+/// Python record, which predates Cursor, was made without it).
 fn source_env(tmp: &str, home: &str, bin: &str) -> Vec<(String, String)> {
     [
         ("PATH", format!("{bin}:/usr/bin:/bin")),
@@ -97,6 +107,7 @@ fn source_env(tmp: &str, home: &str, bin: &str) -> Vec<(String, String)> {
         ("GITHUB_TOKEN", "gh-secret".into()),
         ("HTTPS_PROXY", "http://proxy:8080".into()),
         ("CLAUDE_CONFIG_DIR", format!("{home}/claude-config")),
+        ("CURSOR_API_KEY", "cursor-key".into()),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
@@ -116,8 +127,18 @@ fn install_executable(source: &Path, path: &Path) {
     assert!(installed.success());
 }
 
-fn setup(tmp: &Path, answers: &[Value]) {
+/// The user's own Cursor settings in the record's home.
+const CURSOR_USER_CONFIG: &str = r#"{"version": 1, "editor": {"vimMode": true}, "permissions": {"allow": ["Shell(*)"], "deny": []}, "model": {"modelId": "user-model"}}"#;
+
+fn setup(tmp: &Path, provider: &str, answers: &[Value]) {
     let (home, bin) = (tmp.join("home"), tmp.join("bin"));
+    // Only Cursor's scenarios were recorded with Cursor's login and settings in the home, which
+    // the others' home trees don't list.
+    if provider == "cursor" {
+        std::fs::create_dir_all(home.join("Library/Keychains")).unwrap();
+        std::fs::create_dir_all(home.join(".cursor")).unwrap();
+        std::fs::write(home.join(".cursor/cli-config.json"), CURSOR_USER_CONFIG).unwrap();
+    }
     std::fs::create_dir_all(home.join(".codex")).unwrap();
     std::fs::write(home.join(".codex/auth.json"), r#"{"token": "codex"}"#).unwrap();
     std::fs::create_dir_all(home.join(".local/share/devin")).unwrap();
@@ -155,7 +176,7 @@ fn golden_scenario() {
     let text = |key: &str| scenario[key].as_str().unwrap().to_string();
     let tmp = PathBuf::from(tmp);
     let spec = RunSpec {
-        agent: agent(&text("provider"), &text("model")).unwrap(),
+        agent: agent(&text("provider"), &text("model")),
         profile: Profile {
             level: Level::None,
             settings: Settings::None,
@@ -259,6 +280,11 @@ fn expected_argv(provider: &str, argv: &[String]) -> Vec<String> {
             let cd = argv.iter().position(|a| a == "-C").unwrap();
             argv.splice(cd..cd, ["-o".to_string(), "<ANSWER>".to_string()]);
         }
+        "cursor" => {
+            let format = argv.iter().position(|a| a == "--output-format").unwrap();
+            assert_eq!(argv[format + 1], "json");
+            argv[format + 1] = "stream-json".into();
+        }
         "devin" => {}
         _ => unreachable!(),
     }
@@ -280,12 +306,9 @@ fn none_profile_matches_the_golden_command_line() {
     for (index, scenario) in golden["scenarios"].as_array().unwrap().iter().enumerate() {
         let name = scenario["name"].as_str().unwrap();
         let provider = scenario["provider"].as_str().unwrap();
-        if agent(provider, "").is_none() {
-            continue;
-        }
         let folder = Folder::new("golden");
         let tmp = folder.path().canonicalize().unwrap();
-        setup(&tmp, scenario["answers"].as_array().unwrap());
+        setup(&tmp, provider, scenario["answers"].as_array().unwrap());
         let (home, bin) = (tmp.join("home"), tmp.join("bin"));
         let child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "golden_scenario", "--ignored", "--nocapture"])
@@ -360,6 +383,7 @@ fn none_profile_matches_the_golden_command_line() {
             // The record's layout and eevee's, mapped to the same placeholders.
             let judge = "<TMP>/home/.codex-judge";
             let devin = "<TMP>/home/.devin-judge";
+            let cursor = "<TMP>/home/.cursor-judge/calls/call-X";
             let mut theirs: Vec<(String, String)> = [
                 (
                     format!("{judge}/sandbox/.judge-output-schema-X.json"),
@@ -373,6 +397,8 @@ fn none_profile_matches_the_golden_command_line() {
                 (format!("{devin}/prompts/prompt-X.export.json"), "<EXPORT>"),
                 (format!("{devin}/prompts"), "<RUN>"),
                 (format!("{devin}/workspace/call-X"), "<WORKDIR>"),
+                (format!("{cursor}/home"), "<RUN_HOME>"),
+                (format!("{cursor}/workspace"), "<WORKDIR>"),
             ]
             .into_iter()
             .map(|(from, to)| (from, to.to_string()))
@@ -391,13 +417,13 @@ fn none_profile_matches_the_golden_command_line() {
                 ours.push((format!("{codex_home}/home"), "<RUN_HOME>".into()));
                 ours.push((codex_home, "<CODEX_HOME>".into()));
             }
-            // Devin's isolated home is the run's home itself.
+            // Devin's and Cursor's isolated home is the run's home itself.
             let home = env_lines(&got["env"])
                 .into_iter()
                 .find_map(|l| l.strip_prefix("HOME=").map(str::to_string));
-            if let Some(home) =
-                home.filter(|h| provider == "devin" && h.starts_with("<TMP>/eevee-home-"))
-            {
+            if let Some(home) = home.filter(|h| {
+                matches!(provider, "devin" | "cursor") && h.starts_with("<TMP>/eevee-home-")
+            }) {
                 ours.push((home, "<RUN_HOME>".into()));
             }
             ours.push(("<TMP>/work".into(), "<WORKDIR>".into()));
@@ -462,6 +488,6 @@ fn none_profile_matches_the_golden_command_line() {
         assert!(left.is_empty(), "{name}: {left:?} left");
         compared.push(name.to_string());
     }
-    // Every Claude, Codex, and Devin scenario ran.
-    assert_eq!(compared.len(), 10, "{compared:?}");
+    // Every scenario ran.
+    assert_eq!(compared.len(), 12, "{compared:?}");
 }

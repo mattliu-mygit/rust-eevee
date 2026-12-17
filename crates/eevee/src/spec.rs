@@ -18,9 +18,9 @@ pub struct RunSpec {
     pub additions: Additions,
     /// The system prompt, replacing the CLI's own (Claude's `--system-prompt`).
     pub system_prompt: Option<String>,
-    /// A JSON Schema the run's answer must fit. Claude and Codex are given it; Devin has no way
-    /// to take one, so eevee only checks Devin's answer against it, and the product's prompt must
-    /// tell Devin what to answer.
+    /// A JSON Schema the run's answer must fit. Claude and Codex are given it; Devin and Cursor
+    /// have no way to take one, so eevee only checks their answer against it, and the product's
+    /// prompt must tell them what to answer.
     pub answer_schema: Option<serde_json::Value>,
     /// The CLI's session id to continue.
     pub resume: Option<String>,
@@ -54,7 +54,8 @@ impl RunSpec {
                 check_codex(&self.profile, options, self.resume.is_some(), &self.workdir)
             }
             Agent::Devin { options, .. } => check_devin(self, options),
-            _ => Ok(()),
+            Agent::Cursor { .. } => check_cursor(self),
+            Agent::Acp { .. } => Ok(()),
         }
     }
 }
@@ -293,25 +294,12 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
         }
     }
     // The prompt file goes in the run's folder, outside the workdir.
-    if !spec.transcript_dir.as_os_str().is_empty() {
-        let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let workdir = canonical(&spec.workdir);
-        let mut inside = spec.transcript_dir.starts_with(&spec.workdir);
-        // The nearest folder of it that exists, with links resolved.
-        if let Some(existing) = spec.transcript_dir.ancestors().find(|a| a.exists()) {
-            let rest = spec
-                .transcript_dir
-                .strip_prefix(existing)
-                .unwrap_or(Path::new(""));
-            inside |= canonical(existing).join(rest).starts_with(&workdir);
-        }
-        if inside {
-            return Err(refused(format!(
-                "devin's prompt file goes in the run's transcript folder, which would sit \
-                 inside the workdir {}",
-                spec.workdir.display()
-            )));
-        }
+    if transcripts_inside_workdir(spec) {
+        return Err(refused(format!(
+            "devin's prompt file goes in the run's transcript folder, which would sit inside \
+             the workdir {}",
+            spec.workdir.display()
+        )));
     }
     let rules = |prefixes: &[&str]| -> Vec<String> {
         options
@@ -391,6 +379,127 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
              and eevee deletes the sessions it finds there"
                 .into(),
         ));
+    }
+    Ok(())
+}
+
+/// Whether the spec's `transcript_dir`, where each run gets a folder, sits inside its workdir,
+/// with links resolved as far as the folders exist.
+fn transcripts_inside_workdir(spec: &RunSpec) -> bool {
+    if spec.transcript_dir.as_os_str().is_empty() {
+        return false;
+    }
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let workdir = canonical(&spec.workdir);
+    let mut inside = spec.transcript_dir.starts_with(&spec.workdir);
+    // The nearest folder of it that exists, with links resolved.
+    if let Some(existing) = spec.transcript_dir.ancestors().find(|a| a.exists()) {
+        let rest = spec
+            .transcript_dir
+            .strip_prefix(existing)
+            .unwrap_or(Path::new(""));
+        inside |= canonical(existing).join(rest).starts_with(&workdir);
+    }
+    inside
+}
+
+/// The project files Cursor loads from each folder between the repository's root and its
+/// workdir (only the workdir outside a repository): its settings (`cli.json`, whose permissions
+/// would add to the run's), MCP servers, and hooks, and Claude's project settings, whose hooks
+/// it also runs.
+const CURSOR_PROJECT_FILES: [&str; 5] = [
+    ".cursor/cli.json",
+    ".cursor/mcp.json",
+    ".cursor/hooks.json",
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+];
+
+/// Cursor runs only level `none` with `settings: none`, the one form a product runs: its tools
+/// are off only by its settings and an empty workdir, so anything else would need rules no source
+/// has yet.
+fn check_cursor(spec: &RunSpec) -> Result<(), Error> {
+    let profile = &spec.profile;
+    if profile.level != Level::None || profile.settings != Settings::None {
+        return Err(refused(format!(
+            "cursor runs only level none with settings: none, not {} with settings: {}: no run \
+             needs it yet",
+            profile.level.name(),
+            match profile.settings {
+                Settings::User => "user",
+                Settings::None => "none",
+            }
+        )));
+    }
+    // An isolated home, where Cursor keeps its chat, is removed when the run ends.
+    if profile.keep_session {
+        return Err(refused(
+            "cursor can't keep_session with settings: none: its isolated home, where it keeps \
+             its chat, is removed when the run ends"
+                .into(),
+        ));
+    }
+    if spec.resume.is_some() {
+        return Err(refused(
+            "cursor can't resume with settings: none: its isolated home holds no chat".into(),
+        ));
+    }
+    if !profile.folders.is_empty() {
+        return Err(refused(
+            "cursor at level none has no tools to use folders besides its workdir with".into(),
+        ));
+    }
+    if profile.effort.is_some() {
+        return Err(refused(
+            "cursor takes no effort; its model's name carries it".into(),
+        ));
+    }
+    // From the workdir up to the repository's root holding it, if any.
+    let workdir = spec
+        .workdir
+        .canonicalize()
+        .unwrap_or_else(|_| spec.workdir.clone());
+    let root = workdir.ancestors().find(|a| a.join(".git").exists());
+    let folders: Vec<&Path> = match root {
+        Some(root) => workdir
+            .ancestors()
+            .take_while(|a| a.starts_with(root))
+            .collect(),
+        None => vec![&workdir],
+    };
+    for folder in folders {
+        for file in CURSOR_PROJECT_FILES {
+            let path = folder.join(file);
+            if path.symlink_metadata().is_ok() {
+                return Err(refused(format!(
+                    "cursor can't keep settings: none under a project's own config: {} would \
+                     load",
+                    path.display()
+                )));
+            }
+        }
+    }
+    let mut entries = std::fs::read_dir(&spec.workdir).map_err(|e| {
+        refused(format!(
+            "cursor's level none needs an empty workdir, and {} can't be read: {e}",
+            spec.workdir.display()
+        ))
+    })?;
+    if let Some(entry) = entries.next() {
+        let name = entry
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .unwrap_or_default();
+        return Err(refused(format!(
+            "cursor's level none needs an empty workdir, since only its settings turn its \
+             reading tools off: {} holds {name}",
+            spec.workdir.display()
+        )));
+    }
+    if transcripts_inside_workdir(spec) {
+        return Err(refused(format!(
+            "cursor's transcript would sit inside the workdir {}, which it reads",
+            spec.workdir.display()
+        )));
     }
     Ok(())
 }
@@ -493,7 +602,9 @@ pub enum Settings {
     /// with `keep_session` or `resume`, and in a workdir holding `.codex/config.toml`, which
     /// would still load. Devin runs `settings: none` only at level `none`, which needs an empty
     /// workdir (a workdir's `.devin` config would load), and refuses it with `keep_session`,
-    /// `resume`, or a `sessions_dir`.
+    /// `resume`, or a `sessions_dir`. Cursor runs only level `none`, and only with
+    /// `settings: none`, in an empty workdir with no project config of Cursor's or Claude's between
+    /// it and its repository's root, and refuses it with `keep_session` or `resume`.
     None,
 }
 
@@ -566,7 +677,7 @@ pub struct DevinOptions {
 }
 
 /// Cursor's `agent`'s own options. The default adds nothing to the command line or the
-/// environment.
+/// environment. Cursor runs only level `none` with `settings: none` so far.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CursorOptions {
     /// Appended to the command line as given, for a flag eevee doesn't support yet.

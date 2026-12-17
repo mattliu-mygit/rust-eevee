@@ -137,7 +137,7 @@ fn logins(cli: Cli) -> &'static [(&'static str, &'static str)] {
 }
 
 /// The user's home: `HOME`, or `/` without one.
-fn user_home() -> PathBuf {
+pub(crate) fn user_home() -> PathBuf {
     std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)

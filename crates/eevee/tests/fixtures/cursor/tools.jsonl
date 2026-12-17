@@ -1,0 +1,20 @@
+{"type":"system","subtype":"init","apiKeySource":"login","cwd":"/work","session_id":"s-tools","model":"Cursor Model","permissionMode":"default"}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Go."}]},"session_id":"s-tools"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"I'll run the tests."}]},"session_id":"s-tools"}
+{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"cargo test"}}},"session_id":"s-tools"}
+{"type":"tool_call","subtype":"completed","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"cargo test"},"result":{"success":{"exitCode":0,"stdout":"test result: ok"}}}},"session_id":"s-tools"}
+{"type":"tool_call","subtype":"started","call_id":"c2","tool_call":{"grepToolCall":{"args":{"pattern":"fn main","path":"/work"}}},"session_id":"s-tools"}
+{"type":"tool_call","subtype":"completed","call_id":"c2","tool_call":{"grepToolCall":{"args":{"pattern":"fn main","path":"/work"},"result":{"success":{"content":"src/main.rs:1:fn main() {"}}}},"session_id":"s-tools"}
+{"type":"tool_call","subtype":"completed","call_id":"c3","tool_call":{"globToolCall":{"args":{"globPattern":"**/*.rs"},"result":{"success":{"files":["/work/src/main.rs"]}}}},"session_id":"s-tools"}
+{"type":"tool_call","subtype":"started","call_id":"c4","tool_call":{"editToolCall":{"args":{"path":"/work/src/main.rs"}}},"session_id":"s-tools"}
+{"type":"tool_call","subtype":"completed","call_id":"c4","tool_call":{"editToolCall":{"args":{"path":"/work/src/main.rs"},"result":{"success":{"linesAdded":1,"linesRemoved":0}}}},"session_id":"s-tools"}
+{"type":"tool_call","subtype":"completed","call_id":"c5","tool_call":{"deleteToolCall":{"args":{"path":"/work/old.txt"},"result":{"success":{}}}},"session_id":"s-tools"}
+{"type":"tool_call","subtype":"completed","call_id":"c6","tool_call":{"shellToolCall":{"args":{"command":"git push"},"result":{"rejected":{"reason":"Denied by permissions"}}}},"session_id":"s-tools"}
+{"type":"tool_call","subtype":"completed","call_id":"c7","tool_call":{"shellToolCall":{"args":{"command":"ls"}}},"session_id":"s-tools"}
+{"type":"tool_call","subtype":"completed","call_id":"c8","tool_call":{"webSearchToolCall":{"args":{"searchTerm":"latest stable Rust release"},"result":{"success":{"references":[]}}}},"session_id":"s-tools"}
+{"type":"tool_call","subtype":"completed","call_id":"c9","tool_call":{"mcpToolCall":{"args":{"providerIdentifier":"docs","toolName":"search","args":{"q":"x"}},"result":{"success":{"content":[]}}}},"session_id":"s-tools"}
+{"type":"tool_call","subtype":"completed","call_id":"c10","tool_call":{"updateTodosToolCall":{"args":{"todos":[{"content":"Run the tests","status":"completed"}]},"result":{"success":{}}}},"session_id":"s-tools"}
+{"type":"tool_call","subtype":"completed","call_id":"c11","tool_call":{"teleportToolCall":{"args":{"to":"/elsewhere"},"result":{"success":{}}}},"session_id":"s-tools"}
+{"type":"interaction_query","subtype":"request","query":{"kind":"something new"},"session_id":"s-tools"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"{\"reply\":\"hi\"}"}]},"session_id":"s-tools"}
+{"type":"result","subtype":"success","duration_ms":5100,"is_error":false,"result":"{\"reply\":\"hi\"}","session_id":"s-tools","request_id":"r-1","usage":{"inputTokens":1200,"outputTokens":82,"cacheReadTokens":2700,"cacheWriteTokens":600,"reasoningTokens":40}}

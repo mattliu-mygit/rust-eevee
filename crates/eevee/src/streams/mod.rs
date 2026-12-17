@@ -5,6 +5,7 @@ use crate::once::Usage;
 
 pub(crate) mod claude;
 pub(crate) mod codex;
+pub(crate) mod cursor;
 pub(crate) mod devin;
 
 /// A CLI's stream, read one line at a time.

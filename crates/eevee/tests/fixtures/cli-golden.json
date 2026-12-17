@@ -779,6 +779,96 @@
           "links": ""
         }
       ]
+    },
+    {
+      "name": "cursor fenced schema answer",
+      "provider": "cursor",
+      "model": "gemini-4-neon",
+      "schema": true,
+      "system_prompt": "You rate agent sessions.\nBe strict. 😀\n\nREQUIRED_JSON_SCHEMA:\n{\"additionalProperties\":false,\"properties\":{\"note\":{\"description\":\"ünïcode — 日本\",\"type\":\"string\"},\"score\":{\"type\":\"number\"},\"tags\":{\"items\":{\"type\":\"string\"},\"type\":\"array\",\"uniqueItems\":true}},\"required\":[\"score\"],\"type\":\"object\"}\nCANONICAL_JSON_EXAMPLE_1:\n{\"note\":\"é\",\"score\":0.5,\"tags\":[\"a\"]}",
+      "prompt": "Rate this turn:\n$ pytest -q\n12 passed",
+      "answers": [
+        {
+          "out": "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"chat-1\",\"result\":\"```json\\n{\\\"score\\\": 0.9}\\n```\",\"usage\":{\"inputTokens\":120,\"outputTokens\":8,\"cacheReadTokens\":40,\"cacheWriteTokens\":0}}",
+          "err": "",
+          "code": 0
+        }
+      ],
+      "calls": [
+        {
+          "name": "agent\n",
+          "argv": [
+            "-p",
+            "--output-format",
+            "json",
+            "--model",
+            "gemini-4-neon",
+            "--mode",
+            "ask",
+            "--trust",
+            "--disable-auto-update"
+          ],
+          "env": [
+            "CURSOR_API_KEY=cursor-key",
+            "HOME=<TMP>/home/.cursor-judge/calls/call-X/home",
+            "LANG=en_US.UTF-8",
+            "PATH=<TMP>/bin:/usr/bin:/bin",
+            "SHELL=/bin/zsh",
+            "TMPDIR=<TMP>",
+            "USER=judge"
+          ],
+          "cwd": "<TMP>/home/.cursor-judge/calls/call-X/workspace\n",
+          "stdin": "You have no tools in this call. Any tool request is denied and ends the call with no answer. Answer from the text below alone.\n\nYou rate agent sessions.\nBe strict. 😀\n\nREQUIRED_JSON_SCHEMA:\n{\"additionalProperties\":false,\"properties\":{\"note\":{\"description\":\"ünïcode — 日本\",\"type\":\"string\"},\"score\":{\"type\":\"number\"},\"tags\":{\"items\":{\"type\":\"string\"},\"type\":\"array\",\"uniqueItems\":true}},\"required\":[\"score\"],\"type\":\"object\"}\nCANONICAL_JSON_EXAMPLE_1:\n{\"note\":\"é\",\"score\":0.5,\"tags\":[\"a\"]}\n\nRate this turn:\n$ pytest -q\n12 passed",
+          "config": "{\"version\": 1, \"editor\": {\"vimMode\": true}, \"permissions\": {\"allow\": [], \"deny\": [\"Shell(*)\", \"Read(**)\", \"Write(**)\"]}, \"model\": {\"modelId\": \"user-model\"}}",
+          "home": ".\n./.cursor\n./.cursor/cli-config.json\n./Library\n./Library/Keychains\n",
+          "links": "./Library/Keychains -> <TMP>/home/Library/Keychains\n"
+        }
+      ]
+    },
+    {
+      "name": "cursor plain result text",
+      "provider": "cursor",
+      "model": "gpt-5.5",
+      "schema": false,
+      "system_prompt": "",
+      "prompt": "Rate this turn:\n$ pytest -q\n12 passed",
+      "answers": [
+        {
+          "out": "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"chat-2\",\"result\":\"Here: {\\\"score\\\": 2}\"}",
+          "err": "",
+          "code": 0
+        }
+      ],
+      "calls": [
+        {
+          "name": "agent\n",
+          "argv": [
+            "-p",
+            "--output-format",
+            "json",
+            "--model",
+            "gpt-5.5",
+            "--mode",
+            "ask",
+            "--trust",
+            "--disable-auto-update"
+          ],
+          "env": [
+            "CURSOR_API_KEY=cursor-key",
+            "HOME=<TMP>/home/.cursor-judge/calls/call-X/home",
+            "LANG=en_US.UTF-8",
+            "PATH=<TMP>/bin:/usr/bin:/bin",
+            "SHELL=/bin/zsh",
+            "TMPDIR=<TMP>",
+            "USER=judge"
+          ],
+          "cwd": "<TMP>/home/.cursor-judge/calls/call-X/workspace\n",
+          "stdin": "You have no tools in this call. Any tool request is denied and ends the call with no answer. Answer from the text below alone.\n\nRate this turn:\n$ pytest -q\n12 passed",
+          "config": "{\"version\": 1, \"editor\": {\"vimMode\": true}, \"permissions\": {\"allow\": [], \"deny\": [\"Shell(*)\", \"Read(**)\", \"Write(**)\"]}, \"model\": {\"modelId\": \"user-model\"}}",
+          "home": ".\n./.cursor\n./.cursor/cli-config.json\n./Library\n./Library/Keychains\n",
+          "links": "./Library/Keychains -> <TMP>/home/Library/Keychains\n"
+        }
+      ]
     }
   ]
 }

@@ -1,7 +1,9 @@
 //! One print-mode run of an agent CLI: [`run_once`].
 //!
 //! The CLI runs as a process on this machine, in a process group of its own, with the run's
-//! minimal environment ([`crate::env`]) and its prompt on stdin (Devin's in a file). Its stream
+//! minimal environment ([`crate::env`]) and its prompt on stdin (Devin's in a file). Codex,
+//! Devin, and Cursor without the user's settings run in an isolated home ([`RunHome`]), removed
+//! when the run ends, on every path. Its stream
 //! is read as it comes: each line goes to the run's raw transcript, the events it says go to the
 //! events transcript and to the caller's channel; Devin's events come from the session it
 //! exports, read once it exits. A timeout or a cancel stops the whole group: `SIGTERM`, then
@@ -22,16 +24,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::env::run_env;
 use crate::error::{Error, Kind};
 use crate::events::{EndReason, Event};
-use crate::home::RunHome;
+use crate::home::{RunHome, user_home};
 use crate::registry::Cli;
 use crate::spec::{Agent, RunSpec, Settings};
 use crate::streams::Stream;
 use crate::streams::claude::ClaudeStream;
 use crate::streams::codex::CodexStream;
+use crate::streams::cursor::CursorStream;
 use crate::streams::devin::DevinStream;
 
 mod claude;
 mod codex;
+mod cursor;
 mod devin;
 
 /// A CLI's command line after the binary, the variables it sets on top of the run's
@@ -40,6 +44,25 @@ pub(crate) struct CommandLine {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub answer_file: Option<PathBuf>,
+}
+
+/// The first line of a level `none` prompt, for a CLI whose tools are off only by its settings:
+/// a denied tool request ends its turn with no answer.
+pub(crate) const NO_TOOLS: &str = "You have no tools in this call. Any tool request is denied and \
+ends the call with no answer. Answer from the text below alone.";
+
+/// `text` with a code fence around the whole of it dropped, when what it holds is one JSON
+/// object, as Devin and Cursor often write one.
+pub(crate) fn unfenced(text: &str) -> &str {
+    let trimmed = text.trim();
+    let inner = trimmed
+        .strip_prefix("```")
+        .and_then(|rest| rest.strip_suffix("```"))
+        .map(|rest| rest.strip_prefix("json").unwrap_or(rest).trim());
+    match inner {
+        Some(inner) if inner.starts_with('{') && inner.ends_with('}') => inner,
+        _ => text,
+    }
 }
 
 /// How a run went.
@@ -116,7 +139,7 @@ pub fn run_once(
         None => None,
     };
     // Claude's command line is whole before the run's folder exists; Codex's and Devin's name
-    // files in it.
+    // files in it, and Cursor's writes its settings into its home.
     let (cli, claude_line): (Cli, Option<CommandLine>) = match &spec.agent {
         Agent::Claude { model, options } => (
             Cli::Claude,
@@ -130,9 +153,11 @@ pub fn run_once(
             devin::refuse(spec)?;
             (Cli::Devin, None)
         }
-        Agent::Cursor { .. } | Agent::Acp { .. } => {
+        Agent::Cursor { .. } => (Cli::Cursor, None),
+        Agent::Acp { .. } => {
             return Err(refused(
-                "run_once runs only Claude, Codex, and Devin so far".into(),
+                "run_once runs Claude, Codex, Devin, and Cursor; an ACP agent runs as a session"
+                    .into(),
             ));
         }
     };
@@ -143,10 +168,12 @@ pub fn run_once(
         });
     }
 
-    // Claude always runs in the user's home; Codex and Devin without the user's settings in an
-    // isolated one, removed when the run ends, on every path.
+    // Claude always runs in the user's home; Codex, Devin, and Cursor without the user's settings
+    // in an isolated one, removed when the run ends, on every path.
     let home = match (cli, spec.profile.settings) {
-        (Cli::Codex | Cli::Devin, Settings::None) => RunHome::isolated(cli, &spec.workdir)?,
+        (Cli::Codex | Cli::Devin | Cli::Cursor, Settings::None) => {
+            RunHome::isolated(cli, &spec.workdir)?
+        }
         _ => RunHome::user(),
     };
     let mut env = run_env(&home, cli, &spec.additions);
@@ -178,6 +205,10 @@ pub fn run_once(
                 &user_home,
             )?
         }
+        // Its settings are the user's, from the home its login is linked from.
+        (Agent::Cursor { model, options }, None) => {
+            cursor::command_line(model.as_deref(), options, &home, &user_home())?
+        }
         _ => unreachable!("every other agent was refused above"),
     };
     env.extend(line.env);
@@ -193,7 +224,7 @@ pub fn run_once(
                 line.answer_file.is_none(),
             )),
         ),
-        Cli::Cursor => unreachable!("refused above"),
+        Cli::Cursor => (cursor::stdin(spec, prompt), Box::new(CursorStream::new())),
     };
     let transcript = Transcript {
         raw: folder.join(if cli == Cli::Devin {
@@ -312,9 +343,9 @@ pub fn run_once(
                         answer
                     });
         }
-        // Devin's is its answer's JSON, which it often fences.
-        if let (Cli::Devin, Some(_)) = (cli, &spec.answer_schema) {
-            finished.structured = serde_json::from_str(devin::unfenced(&finished.answer)).ok();
+        // Devin's and Cursor's is their answer's JSON, which they often fence.
+        if let (Cli::Devin | Cli::Cursor, Some(_)) = (cli, &spec.answer_schema) {
+            finished.structured = serde_json::from_str(unfenced(&finished.answer)).ok();
         }
     }
     // Without a schema, whose own check says what's missing, a run must answer something.
