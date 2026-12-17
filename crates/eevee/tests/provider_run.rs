@@ -946,24 +946,6 @@ fn a_retry_gets_only_what_is_left_of_the_timeout() {
     assert_eq!(cli_runs(&world), 0);
     assert!(started.elapsed() < Duration::from_secs(10));
     assert!(world.environments().is_empty());
-
-    // A login step whose provider error comes once the time is up: the timeout names it.
-    let world = World::new("retry-no-time-login");
-    let provider = world.provider_with(
-        json!([{"method": "exec", "argv": "sh", "kind": "no_response", "delay": 3}]),
-        json!({}),
-    );
-    let mut spec = world.spec(codex(), Level::None, &provider);
-    spec.timeout = Duration::from_secs(2);
-    let error = run(&spec, "Go.").0.unwrap_err();
-    assert_eq!(error.kind, Kind::Timeout, "{error}");
-    assert!(
-        error.message.contains("no_response")
-            && error.message.contains("injected by the provider double"),
-        "{error}"
-    );
-    assert_eq!(world.sent("create").len(), 1);
-    assert!(world.environments().is_empty());
 }
 
 #[test]
@@ -1573,4 +1555,48 @@ fn output_after_an_unanswered_cancel_never_reaches_the_run() {
         !world.transcripts().contains("late-line"),
         "late output reached the transcript"
     );
+}
+
+#[test]
+fn a_slow_or_lost_login_step_ends_by_the_runs_timeout() {
+    // Codex's login step is an exec before the CLI. The provider holds it back (`delay`) or
+    // never answers it (`drop`); the run's timeout is 2 seconds.
+    for (name, fault) in [
+        ("slow", json!({"method": "exec", "argv": "sh", "delay": 8})),
+        (
+            "lost",
+            json!({"method": "exec", "argv": "sh", "drop": true}),
+        ),
+    ] {
+        let world = World::new("slow-login");
+        world.stand_in("codex", &counting_replay());
+        let provider = world.provider_with(json!([fault]), json!({}));
+        let mut spec = world.spec(codex(), Level::None, &provider);
+        spec.timeout = Duration::from_secs(2);
+        let (result, took) = run_bounded(spec, "Go.".into(), None);
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, Kind::Timeout, "{name}: {error}");
+        assert!(took < Duration::from_secs(7), "{name}: after {took:?}");
+        assert_eq!(cli_runs(&world), 0, "{name}");
+    }
+}
+
+#[test]
+fn a_lost_redaction_ends_by_its_own_minute() {
+    // The provider never answers the redaction: the run fails after the step's minute, not the
+    // minute plus the provider's grace and the cancel's.
+    let world = World::new("lost-redaction");
+    world.stand_in("claude", &counting_replay());
+    let provider = world.provider_with(
+        json!([{"method": "exec", "argv": "perl", "drop": true}]),
+        json!({}),
+    );
+    let spec = world.spec(claude(), Level::ReadOnly, &provider);
+    let started = Instant::now();
+    let error = run(&spec, "Go.").0.unwrap_err();
+    let took = started.elapsed();
+    assert_eq!(error.kind, Kind::Unreadable, "{error}");
+    assert!(error.message.contains("60 seconds"), "{error}");
+    assert!(took < Duration::from_secs(70), "after {took:?}");
+    assert_eq!(cli_runs(&world), 1);
 }

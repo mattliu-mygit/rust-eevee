@@ -646,7 +646,11 @@ theirs, and a run with nothing left ends as a timeout instead of retrying. With 
 timeout, a create that took 2 minutes before failing leaves its retry 3; the run's CLI is done by
 5 minutes plus the waits, and only the redaction and the delete follow. Creating the environment
 and each put stop at the run's timeout and at its cancel too, rather than at the provider's
-10-minute deadlines for them; the login step has its own minute. The CLI's prompt goes to its
+10-minute deadlines for them. The login step stops at its own minute or the run's timeout,
+whichever comes first, the second ending the run as a timeout; the redaction, which brings the
+CLI's output back, has its own minute whatever is left of the run's. At either bound, or a cancel,
+eevee stops waiting at once, without the minute's grace a provider gets to stop the CLI's own
+command. The CLI's prompt goes to its
 stdin as the command runs, so a provider that stops reading its stdin holds off neither. A message
 the provider had read part of when the run stopped waiting goes on out after it, and later calls on
 that `Provider` wait for it, so other runs sharing a provider that only paused go on; a provider

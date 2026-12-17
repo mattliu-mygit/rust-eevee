@@ -62,11 +62,12 @@
 //! gets what is left of it once create, login, put, and earlier attempts have run, and a run with
 //! none left ends as a timeout rather than retry, its message naming the provider's error. So
 //! the CLI's last command ends by the run's timeout plus its waits; the redaction and the delete
-//! after it take their own time. Create and each put stop at the run's timeout and its cancel,
-//! not the client's 10-minute deadlines: a create given up on goes on in a thread of its own,
-//! which deletes the environment once its id comes ([`Job::create`]). The CLI's stdin is written
-//! on a thread of its own, so a provider that stops reading it holds off neither the timeout nor
-//! the cancel ([`run_command`]).
+//! after it take their own time, the redaction at most its minute. Create, the login step (at
+//! most its minute), and each put stop at the run's timeout and its cancel, not the client's
+//! 10-minute deadlines: a create given up on goes on in a thread of its own, which deletes the
+//! environment once its id comes ([`Job::create`]). The CLI's stdin is written on a thread of
+//! its own, so a provider that stops reading it holds off neither the timeout nor the cancel
+//! ([`run_command`]).
 //!
 //! An environment is deleted when its run ends, on every path. A provider that can't answer the
 //! delete, as one whose process died mid-run, leaves the environment to its lifetime, the run's
@@ -817,15 +818,24 @@ impl Job<'_> {
                 Cli::Codex => ("CODEX_HOME", self.layout.home_root()),
                 _ => ("HOME", self.layout.home(self.cli)),
             };
-            let step = ExecRequest {
-                argv: ["sh", "-c", script].map(String::from).to_vec(),
-                cwd: Some("/".into()),
-                env: BTreeMap::from([(place.0.to_string(), relative(&place.1))]),
-                timeout_seconds: STEP_TIMEOUT_SECONDS,
-                stdin: false,
-            };
-            match self.command(id, &step, Vec::new(), |_, _| {}) {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return ended(Ended::TimedOut);
+            }
+            let login = self.step(
+                id,
+                ["sh", "-c", script].map(String::from).to_vec(),
+                BTreeMap::from([(place.0.to_string(), relative(&place.1))]),
+                deadline,
+                |_, _| {},
+            );
+            match login {
                 Ok(Command::Exited(0)) => {}
+                // The run's time ran out first.
+                Ok(Command::TimedOut)
+                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) =>
+                {
+                    return ended(Ended::TimedOut);
+                }
                 Ok(Command::Exited(code)) => {
                     return Err(Failure::Final(
                         self.login_failed(&format!("the login step exited {code}")),
@@ -939,16 +949,22 @@ impl Job<'_> {
         }));
         let command = {
             let sink = Arc::clone(&sink);
-            self.command(id, &run, stdin.as_bytes().to_vec(), move |stream, data| {
-                let mut sink = sink.lock().unwrap_or_else(|e| e.into_inner());
-                match (to_files, stream) {
-                    // Then the CLI's output goes to its files, read only through the redaction: anything that comes back on the command itself, such as what an
-                    // agent wrote into a daemon's pipes, is never read, only counted.
-                    (true, _) => sink.dropped += data.len(),
-                    (false, Stream::Stdout) => sink.stdout(&data),
-                    (false, Stream::Stderr) => sink.stderr(&data),
-                }
-            })
+            self.command(
+                id,
+                &run,
+                stdin.as_bytes().to_vec(),
+                None,
+                move |stream, data| {
+                    let mut sink = sink.lock().unwrap_or_else(|e| e.into_inner());
+                    match (to_files, stream) {
+                        // Then the CLI's output goes to its files, read only through the redaction: anything that comes back on the command itself, such as what an
+                        // agent wrote into a daemon's pipes, is never read, only counted.
+                        (true, _) => sink.dropped += data.len(),
+                        (false, Stream::Stdout) => sink.stdout(&data),
+                        (false, Stream::Stderr) => sink.stderr(&data),
+                    }
+                },
+            )
         };
         let ended = match command {
             Ok(Command::Exited(code)) => Ended::Exited(exit_status(code)),
@@ -1048,17 +1064,13 @@ impl Job<'_> {
             .login_file(self.cli)
             .map(|file| path_text(&file))
             .unwrap_or_default();
-        let step = ExecRequest {
-            argv: redact_command(self.cli.secret(), &login, &names),
-            cwd: Some("/".into()),
-            env: BTreeMap::new(),
-            timeout_seconds: STEP_TIMEOUT_SECONDS,
-            stdin: false,
-        };
+        let argv = redact_command(self.cli.secret(), &login, &names);
         let stdout = Arc::new(Mutex::new(Vec::new()));
+        // Its own minute, which the run's timeout doesn't cut short: the CLI's output comes
+        // only through it.
         let command = {
             let stdout = Arc::clone(&stdout);
-            self.command(id, &step, Vec::new(), move |stream, data| {
+            self.step(id, argv, BTreeMap::new(), None, move |stream, data| {
                 if stream == Stream::Stdout {
                     stdout
                         .lock()
@@ -1239,10 +1251,35 @@ impl Job<'_> {
         id: &EnvironmentId,
         request: &ExecRequest,
         stdin: Vec<u8>,
+        until: Option<Instant>,
         output: impl FnMut(Stream, Vec<u8>) + Send + 'static,
     ) -> Result<Command, (&'static str, SandboxError)> {
         let cancel = || self.cancelled();
-        run_command(self.provider, id, request, stdin, &cancel, output)
+        run_command(self.provider, id, request, stdin, &cancel, until, output)
+    }
+
+    /// One of eevee's own steps, the login or the redaction, in environment `id`: `argv` from
+    /// `/` with `env`, for its minute or until `deadline`, whichever comes first, eevee
+    /// stopping waiting then.
+    fn step(
+        &self,
+        id: &EnvironmentId,
+        argv: Vec<String>,
+        env: BTreeMap<String, String>,
+        deadline: Option<Instant>,
+        output: impl FnMut(Stream, Vec<u8>) + Send + 'static,
+    ) -> Result<Command, (&'static str, SandboxError)> {
+        let minute = Instant::now() + Duration::from_secs(STEP_TIMEOUT_SECONDS);
+        let until = deadline.map_or(minute, |deadline| deadline.min(minute));
+        let left = until.saturating_duration_since(Instant::now());
+        let step = ExecRequest {
+            argv,
+            cwd: Some("/".into()),
+            env,
+            timeout_seconds: (left.as_secs_f64().ceil() as u64).clamp(1, STEP_TIMEOUT_SECONDS),
+            stdin: false,
+        };
+        self.command(id, &step, Vec::new(), Some(until), output)
     }
 }
 
@@ -1307,7 +1344,9 @@ enum Command {
 /// stdin, on a thread of its own, so a provider that stops reading it holds off neither the
 /// timeout nor the cancel; `output` gets each chunk of output as it comes. If the provider
 /// overruns the timeout by a minute, eevee cancels the command itself; if a cancel goes
-/// unanswered for 30 seconds, or can't go out within a second, eevee stops waiting. Once the command ends, or eevee stops it,
+/// unanswered for 30 seconds, or can't go out within a second, eevee stops waiting. For eevee's
+/// own steps, which give `until`, eevee cancels the command and stops waiting at once at a
+/// cancel or at `until`. Once the command ends, or eevee stops it,
 /// eevee stops waiting for the stdin's write (a message the provider read part of goes on out
 /// in the client: its docs say why). An error says which step failed (`start`, `send stdin
 /// to`, or `run`) and the provider's error.
@@ -1317,6 +1356,7 @@ fn run_command(
     request: &ExecRequest,
     stdin: Vec<u8>,
     cancelled: &dyn Fn() -> bool,
+    until: Option<Instant>,
     mut output: impl FnMut(Stream, Vec<u8>) + Send + 'static,
 ) -> Result<Command, (&'static str, SandboxError)> {
     let running = Arc::new(provider.start(id, request).map_err(|e| ("start", e))?);
@@ -1357,7 +1397,17 @@ fn run_command(
     };
     while !reader.is_finished() {
         match stopped {
+            // Eevee's own step stops waiting at once at a cancel, or at its bound, without the
+            // provider's grace: nothing of it matters to the run then.
+            None if cancelled() && until.is_some() => {
+                stop(true);
+                return Ok(Command::Cancelled);
+            }
             None if cancelled() => stopped = stop(true),
+            None if until.is_some_and(|until| Instant::now() >= until) => {
+                stop(false);
+                return Ok(Command::TimedOut);
+            }
             None if overdue.is_some_and(|overdue| Instant::now() > overdue) => {
                 stopped = stop(false);
             }
