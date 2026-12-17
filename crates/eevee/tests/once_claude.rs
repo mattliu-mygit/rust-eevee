@@ -626,6 +626,35 @@ fn a_tools_entry_that_hides_commands_or_the_web_is_refused() {
 }
 
 #[test]
+fn a_padded_or_empty_tool_rule_is_refused_by_name() {
+    // Whether Claude trims a rule is its own; eevee doesn't guess.
+    let setup = Setup::replaying("claude-padded-rules", "resumed.jsonl");
+    let base = setup.spec();
+    for (field, rule) in [
+        ("allowed_tools", " Bash(ls)"),
+        ("allowed_tools", "Read "),
+        ("allowed_tools", ""),
+        ("disallowed_tools", "WebFetch\n"),
+        ("disallowed_tools", ""),
+    ] {
+        let mut spec = base.clone();
+        spec.profile.level = Level::ReadOnly;
+        match field {
+            "allowed_tools" => options(&mut spec).allowed_tools = strings(&["Read", rule]),
+            _ => options(&mut spec).disallowed_tools = strings(&[rule]),
+        }
+        let error = spec.check().unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{field} {rule:?}: {error}");
+        for word in [field, &format!("{rule:?}")] {
+            assert!(error.message.contains(word), "{word:?} in {error}");
+        }
+        let error = run(&spec, "Go.").unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+        assert!(!setup.ran(), "claude ran");
+    }
+}
+
+#[test]
 fn a_setting_claude_cant_enforce_is_refused() {
     let setup = Setup::replaying("claude-refused", "resumed.jsonl");
     let base = setup.spec();

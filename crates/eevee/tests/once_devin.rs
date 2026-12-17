@@ -1477,3 +1477,29 @@ fn a_devin_runs_trajectory_is_its_export_byte_for_byte() {
         std::fs::read(fixture("tools.export.json")).unwrap()
     );
 }
+
+#[test]
+fn a_padded_or_empty_permission_rule_is_refused_by_name() {
+    // Whether Devin trims a rule, such as " Exec(curl)", is its own; eevee doesn't guess.
+    let setup = Setup::new("devin-padded-rules");
+    for (field, rule) in [
+        ("allow", " Exec(curl)"),
+        ("allow", "Read "),
+        ("allow", ""),
+        ("deny", "mcp__chat__*\t"),
+        ("deny", ""),
+    ] {
+        let mut spec = setup.user_spec(Level::Auto);
+        spec.profile.network = true;
+        spec.profile.web = true;
+        match field {
+            "allow" => options(&mut spec).allow = vec!["Read".into(), rule.into()],
+            _ => options(&mut spec).deny = vec![rule.into()],
+        }
+        let error = spec.check().unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{field} {rule:?}: {error}");
+        for word in [format!("options.{field}"), format!("{rule:?}")] {
+            assert!(error.message.contains(&word), "{word:?} in {error}");
+        }
+    }
+}

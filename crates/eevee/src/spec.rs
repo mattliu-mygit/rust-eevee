@@ -61,8 +61,11 @@ impl RunSpec {
     /// read the local workdir, which a provider run puts in its environment, and a provider's
     /// `read_only` inputs must be in it. Two refusals don't apply on a provider, whose
     /// environment holds nothing of the user's: Devin's `settings: none` above level `none`, and
-    /// Claude's `auto` with `settings: none`.
+    /// Claude's `auto` with `settings: none`. A path it would turn into text that isn't valid
+    /// UTF-8, and a permission rule that is empty or padded with whitespace, are refused, by
+    /// name, rather than guessed at.
     pub fn check(&self) -> Result<(), Error> {
+        check_utf8(self)?;
         check_placement(self)?;
         if let (Level::Full, Placement::Local) = (self.profile.level, &self.placement)
             && !self.allow_full_locally
@@ -84,6 +87,77 @@ impl RunSpec {
             Agent::Acp { .. } => check_acp(&self.profile),
         }?;
         check_isolated_env(self)
+    }
+}
+
+/// Every path eevee turns into text for a CLI's flags, config, or environment, or for a
+/// provider's messages, is valid UTF-8: one that isn't would crash the encoding or change on the
+/// way, so it is refused, by name.
+fn check_utf8(spec: &RunSpec) -> Result<(), Error> {
+    let mut paths: Vec<(&str, &Path)> = vec![
+        ("workdir", &spec.workdir),
+        ("transcript_dir", &spec.transcript_dir),
+    ];
+    paths.extend(
+        spec.profile
+            .folders
+            .iter()
+            .map(|p| ("profile.folders", p.as_path())),
+    );
+    if let Agent::Devin { options, .. } = &spec.agent {
+        paths.extend(
+            options
+                .answer_file
+                .iter()
+                .map(|p| ("options.answer_file", p.as_path())),
+        );
+        paths.extend(
+            options
+                .sessions_dir
+                .iter()
+                .map(|p| ("options.sessions_dir", p.as_path())),
+        );
+    }
+    if let Placement::Provider(placement) = &spec.placement {
+        paths.extend(
+            placement
+                .read_only
+                .iter()
+                .map(|p| ("placement.read_only", p.as_path())),
+        );
+        paths.extend(
+            placement
+                .outputs
+                .iter()
+                .map(|p| ("placement.outputs", p.as_path())),
+        );
+        paths.extend(
+            placement
+                .mounts
+                .iter()
+                .map(|m| ("placement.mounts", m.at.as_path())),
+        );
+    }
+    match paths.into_iter().find(|(_, path)| path.to_str().is_none()) {
+        Some((field, path)) => Err(refused(format!(
+            "{field}: {} isn't valid UTF-8, which a CLI's flags and config need",
+            path.display()
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Each permission rule in `rules`, the list `field`, is neither empty nor padded with
+/// whitespace: whether a CLI trims one is its own, so eevee doesn't guess.
+fn check_rules(cli: &str, field: &str, rules: &[String]) -> Result<(), Error> {
+    match rules
+        .iter()
+        .find(|rule| rule.is_empty() || rule.trim() != rule.as_str())
+    {
+        Some(rule) => Err(refused(format!(
+            "{cli}: {field} holds the rule {rule:?}, which is empty or has whitespace around it"
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -459,6 +533,12 @@ fn claude_tool_names(tools: &[String]) -> Result<Vec<String>, Error> {
 /// `provider`: whether the run is on a provider, whose environment holds no settings or MCP
 /// servers of the user's.
 fn check_claude(profile: &Profile, options: &ClaudeOptions, provider: bool) -> Result<(), Error> {
+    check_rules("claude", "options.allowed_tools", &options.allowed_tools)?;
+    check_rules(
+        "claude",
+        "options.disallowed_tools",
+        &options.disallowed_tools,
+    )?;
     let tools = options.tools.as_deref();
     let listed = claude_tool_names(tools.unwrap_or_default())?;
     let names = |set: &[&str]| -> Vec<String> {
@@ -622,6 +702,8 @@ fn check_codex(
 const DEVIN_PROJECT_CONFIG: &str = ".devin";
 
 fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
+    check_rules("devin", "options.allow", &options.allow)?;
+    check_rules("devin", "options.deny", &options.deny)?;
     let profile = &spec.profile;
     let level = profile.level.name();
     let settings_none = profile.settings == Settings::None;
@@ -1182,9 +1264,11 @@ pub struct ClaudeOptions {
     /// shell and web tools included; an empty name between commas, another preset, and
     /// parentheses that don't balance are refused.
     pub tools: Option<Vec<String>>,
-    /// Tool rules allowed without asking (`--allowedTools`), such as `Bash(my-tool read *)`.
+    /// Tool rules allowed without asking (`--allowedTools`), such as `Bash(my-tool read *)`;
+    /// an empty rule, or one with whitespace around it, is refused.
     pub allowed_tools: Vec<String>,
-    /// Tool rules denied (`--disallowedTools`), such as `mcp__chat__*`.
+    /// Tool rules denied (`--disallowedTools`), such as `mcp__chat__*`; an empty rule, or one
+    /// with whitespace around it, is refused.
     pub disallowed_tools: Vec<String>,
     /// The run's spending limit in US dollars (`--max-budget-usd`).
     pub budget_usd: Option<f64>,
@@ -1235,9 +1319,11 @@ pub struct DevinOptions {
     /// Permission rules allowed without asking, in Devin's syntax, such as `Exec(gh pr view)`:
     /// at `read_only` the only ones (the user's own allow rules are dropped), at `auto` and
     /// `full` (which gets the same config as `auto`) added to the user's, and in a session at
-    /// any level added to the user's.
+    /// any level added to the user's. An empty rule, or one with whitespace around it, is
+    /// refused.
     pub allow: Vec<String>,
-    /// Permission rules denied, in Devin's syntax, such as `mcp__chat__*`, added to the user's.
+    /// Permission rules denied, in Devin's syntax, such as `mcp__chat__*`, added to the user's;
+    /// an empty rule, or one with whitespace around it, is refused.
     pub deny: Vec<String>,
     /// The file the prompt asks Devin to write its answer to, relative to the workdir or
     /// absolute: its text is the run's answer, and the run has none without it. `None`: what

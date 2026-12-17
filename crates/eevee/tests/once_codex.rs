@@ -1305,3 +1305,42 @@ fn the_events_file_ends_with_the_runs_real_end() {
     assert_eq!(error.kind, Kind::AnswerInvalid);
     assert_ends(&sent, &written, EndReason::Failed, Some(&error.message));
 }
+
+#[test]
+fn a_path_that_isnt_utf8_is_refused_by_name() {
+    // A path eevee turns into a CLI's flag or config would crash or change on the way; none
+    // needs to exist for the check.
+    use std::os::unix::ffi::OsStringExt;
+    let setup = Setup::replaying("codex-not-utf8", "answer.jsonl");
+    let base = setup.spec();
+    let bad = PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/bad-\xff-name".to_vec()));
+    let cases: Vec<(&str, RunSpec)> = vec![
+        ("profile.folders", {
+            let mut spec = base.clone();
+            spec.profile.level = Level::Auto;
+            spec.profile.keep_session = true;
+            spec.profile.folders = vec![bad.clone()];
+            spec
+        }),
+        ("workdir", {
+            let mut spec = base.clone();
+            spec.workdir = bad.clone();
+            spec
+        }),
+        ("transcript_dir", {
+            let mut spec = base.clone();
+            spec.transcript_dir = bad.clone();
+            spec
+        }),
+    ];
+    for (field, spec) in cases {
+        let error = spec.check().unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{field}: {error}");
+        for word in [field, "UTF-8", "bad-"] {
+            assert!(error.message.contains(word), "{field}: {word:?} in {error}");
+        }
+        let error = run(&spec, "Go.").unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{field}: {error}");
+        assert!(!setup.ran(), "{field}: codex ran");
+    }
+}
