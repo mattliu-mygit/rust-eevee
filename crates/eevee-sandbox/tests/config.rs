@@ -500,3 +500,42 @@ fn a_config_left_at_the_old_path_is_an_error() {
         &["EEVEE_CONFIG"],
     );
 }
+
+#[test]
+fn the_old_config_variable_is_an_error_until_renamed() {
+    if in_child() {
+        if std::env::var_os("EEVEE_CONFIG").is_some() {
+            // Once EEVEE_CONFIG is set, it is the one read.
+            assert_eq!(
+                another_product_review_from_load().as_deref(),
+                Some("coreweave")
+            );
+            return;
+        }
+        let error = Config::load().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
+        assert!(
+            error.message.contains("EXECUTION_PROVIDERS_CONFIG"),
+            "{error:?}"
+        );
+        assert!(error.message.contains("EEVEE_CONFIG"), "{error:?}");
+        assert!(error.message.contains("rename"), "{error:?}");
+        return;
+    }
+    let home = Folder::new();
+    let (_folder, path, _config) = load(EXAMPLE);
+    run_in_child(
+        "the_old_config_variable_is_an_error_until_renamed",
+        &[("HOME", &home.0), ("EXECUTION_PROVIDERS_CONFIG", &path)],
+        &["EEVEE_CONFIG"],
+    );
+    run_in_child(
+        "the_old_config_variable_is_an_error_until_renamed",
+        &[
+            ("HOME", &home.0),
+            ("EXECUTION_PROVIDERS_CONFIG", &path),
+            ("EEVEE_CONFIG", &path),
+        ],
+        &[],
+    );
+}

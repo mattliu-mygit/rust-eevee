@@ -26,6 +26,9 @@ use crate::error::{Error, ErrorKind};
 /// The variable naming a config file to read instead of the default one.
 pub const CONFIG_VARIABLE: &str = "EEVEE_CONFIG";
 
+/// The variable's name before the repository was renamed.
+const OLD_CONFIG_VARIABLE: &str = "EXECUTION_PROVIDERS_CONFIG";
+
 /// Where the config file was before the repository was renamed, under `~/.config`.
 const OLD_CONFIG: &str = "execution-providers/config.toml";
 
@@ -53,10 +56,19 @@ impl Config {
     /// `~/.config/eevee/config.toml`. A missing file means everything runs locally, except that
     /// when the default file is missing but one is left at its old path,
     /// `~/.config/execution-providers/config.toml`, loading fails, naming both paths, rather than
-    /// run every job locally without the settings the user wrote.
+    /// run every job locally without the settings the user wrote. Likewise, the variable's old
+    /// name, `EXECUTION_PROVIDERS_CONFIG`, set while `EEVEE_CONFIG` isn't, is an error naming
+    /// both, rather than ignored.
     pub fn load() -> Result<Config, Error> {
-        if let Some(path) = std::env::var_os(CONFIG_VARIABLE).filter(|path| !path.is_empty()) {
+        let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+        if let Some(path) = set(CONFIG_VARIABLE) {
             return Config::load_from(Path::new(&path));
+        }
+        if set(OLD_CONFIG_VARIABLE).is_some() {
+            return Err(invalid(format!(
+                "{OLD_CONFIG_VARIABLE} is set, but eevee now reads {CONFIG_VARIABLE} and no longer \
+                 reads {OLD_CONFIG_VARIABLE}: rename it to {CONFIG_VARIABLE}"
+            )));
         }
         let Some(home) = home() else {
             return Err(invalid(format!(

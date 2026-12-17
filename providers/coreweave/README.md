@@ -21,8 +21,10 @@ shell history shows it:
 pbpaste | coreweave-provider/bin/coreweave-provider set-key
 ```
 
-The provider reads `WANDB_API_KEY` first when it is set, then the Keychain. Then point a product at
-it in `~/.config/eevee/config.toml`:
+The provider reads `WANDB_API_KEY` first when it is set, then the Keychain. A key stored before the
+rename, under service `execution-providers.coreweave`, isn't read: the provider fails with `auth`
+saying to run `set-key` again, which stores it under the new name. Then point a product at it in
+`~/.config/eevee/config.toml`:
 
 ```toml
 [providers.coreweave]
