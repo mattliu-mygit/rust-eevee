@@ -208,9 +208,13 @@ impl Host {
             if host.stopped {
                 return Err(refused("the session has stopped".into()));
             }
+            // The old process's turn is read before `steering`: a steer sets `steering` while it
+            // holds that process's lock, after clearing its turn, so a check that waited for the
+            // lock there then sees the flag. Read the other way round, the check could see
+            // neither, and start a second Claude beside the steered one.
             let running = host.starting
-                || self.steering.load(Ordering::SeqCst)
-                || host.conn.as_ref().is_some_and(|c| c.lock().turn.is_some());
+                || host.conn.as_ref().is_some_and(|c| c.lock().turn.is_some())
+                || self.steering.load(Ordering::SeqCst);
             if running {
                 return Err(refused(
                     "a turn is running; interrupt or steer it, or wait for it to end".into(),

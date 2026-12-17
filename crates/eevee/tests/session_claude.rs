@@ -1543,3 +1543,89 @@ fn what_claude_does_after_a_turn_reaches_no_turn() {
         setup.log()
     );
 }
+
+/// Asserts that none of the Claudes the session started still runs.
+#[track_caller]
+fn assert_none_run(setup: &Setup) {
+    let starts = setup
+        .log()
+        .into_iter()
+        .filter(|e| e["event"] == "started")
+        .count();
+    for n in 0..starts {
+        assert_exited(pid(setup, n));
+    }
+}
+
+/// A `Session::turn` racing the end of a steered turn, from another thread, is refused while
+/// the steered turn's Claude starts and runs: its check reads the old turn's process before the
+/// steer's flag, which the steer sets while it holds that process's lock.
+#[test]
+fn a_turn_racing_a_steer_is_refused() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut raced = 0;
+    for round in 0..20 {
+        let setup = Setup::new(&format!("claude-session-steer-race-{round}"));
+        let session = Session::start(&setup.spec()).unwrap();
+        let turn = session.turn("Take it slow").unwrap();
+        next(&turn);
+        setup.wait_read(|m| m["type"] == "user");
+        let stop = AtomicBool::new(false);
+        let won = std::thread::scope(|scope| {
+            let racer = scope.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    if let Ok(second) = session.turn("Take it slow, racer") {
+                        return Some(second);
+                    }
+                }
+                None
+            });
+            std::thread::sleep(Duration::from_millis(20));
+            turn.steer("Take it slow, steered").unwrap();
+            // The steered turn holds until interrupted: nothing else may start meanwhile.
+            std::thread::sleep(Duration::from_millis(1500));
+            stop.store(true, Ordering::SeqCst);
+            racer.join().unwrap()
+        });
+        if won.is_some() {
+            raced += 1;
+        }
+        drop(won);
+        drop(turn);
+        session.stop().unwrap();
+        assert_none_run(&setup);
+    }
+    assert_eq!(
+        raced, 0,
+        "a turn started while a steered turn was starting or running"
+    );
+}
+
+/// One thread: a product that sends its next prompt as soon as it reads the steered turn's
+/// `TurnEnded` is refused, and once the session stops, no Claude it started runs.
+#[test]
+fn a_turn_right_after_a_steered_turn_ended_is_refused() {
+    let mut raced = 0;
+    for round in 0..10 {
+        let setup = Setup::new(&format!("claude-session-steer-next-{round}"));
+        let session = Session::start(&setup.spec()).unwrap();
+        let turn = session.turn("Take it slow").unwrap();
+        next(&turn);
+        setup.wait_read(|m| m["type"] == "user");
+        turn.steer("Take it slow, steered").unwrap();
+        until(&turn, ended);
+        let second = session.turn("Take it slow, next");
+        if second.is_ok() {
+            raced += 1;
+            std::thread::sleep(Duration::from_millis(1000));
+        }
+        drop(second);
+        drop(turn);
+        session.stop().unwrap();
+        assert_none_run(&setup);
+    }
+    assert_eq!(
+        raced, 0,
+        "a turn started while the steered turn was starting"
+    );
+}
