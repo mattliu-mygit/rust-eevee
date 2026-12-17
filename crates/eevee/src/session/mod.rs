@@ -4,7 +4,8 @@
 //! --input-format stream-json ...`) for Claude, which `session/claude.rs` describes, with its
 //! command line per level. Both protocols share everything below but the messages on the wire
 //! and how the agent's lines become events; on Claude a `can_use_tool` permission prompt is the
-//! request the user answers, `interrupt` is the cancel, and a request left unanswered is denied.
+//! request the user answers, `interrupt` is the cancel, a request left unanswered is denied, and
+//! each turn runs a Claude process of its own, stopped once the turn has ended.
 //!
 //! [`Session::start`] checks the spec ([`RunSpec::check`]), starts the agent in its workdir, in
 //! a process group of its own, with the run's minimal environment ([`crate::env`]), and opens a
@@ -58,7 +59,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -92,26 +93,40 @@ pub enum Answer {
 
 /// A running agent and its session. Dropping it stops the agent ([`Session::stop`]).
 pub struct Session {
-    /// The agent's process now: a Claude session replaces it when Claude exits between turns.
-    conn: Mutex<Arc<Conn>>,
+    link: Link,
     id: String,
     transcript: Transcript,
-    /// What a Claude session starts Claude again from; `None` for ACP, whose agent isn't
-    /// restarted.
-    restart: Option<Box<RunSpec>>,
 }
 
 /// One turn of a session, from [`Session::turn`] until the agent ends it, through any turns
 /// [`Turn::steer`] starts after it. Dropping it doesn't end the turn.
 pub struct Turn {
-    conn: Arc<Conn>,
+    link: Link,
     events: mpsc::Receiver<Event>,
     done: Arc<Done>,
 }
 
+/// What a session's turns run on: an ACP agent's one process, or Claude's process per turn.
+#[derive(Clone)]
+enum Link {
+    Acp(Arc<Conn>),
+    Claude(Arc<claude::Host>),
+}
+
+impl Link {
+    /// The process the session's turn runs on now (for Claude, the last turn's, which has
+    /// stopped once that turn ended); `None` before a Claude session's first turn.
+    fn conn(&self) -> Option<Arc<Conn>> {
+        match self {
+            Link::Acp(conn) => Some(Arc::clone(conn)),
+            Link::Claude(host) => host.current(),
+        }
+    }
+}
+
 impl Session {
     /// Starts `spec`'s agent and opens a new session, or resumes `spec.resume` when it names
-    /// one.
+    /// one. Claude starts only for each turn ([`claude`]).
     pub fn start(spec: &RunSpec) -> Result<Session, Error> {
         match &spec.resume {
             Some(id) => Session::open(spec, Some(id)),
@@ -119,7 +134,8 @@ impl Session {
         }
     }
 
-    /// Starts `spec`'s agent and loads its session `session_id`.
+    /// Starts `spec`'s agent and loads its session `session_id`. A Claude session finds out
+    /// whether Claude has it at its first turn.
     pub fn resume(spec: &RunSpec, session_id: &str) -> Result<Session, Error> {
         Session::open(spec, Some(session_id))
     }
@@ -139,11 +155,21 @@ impl Session {
 
     /// Sends `input` as the next turn's prompt. A new session's first prompt opens with the
     /// spec's system prompt. Refused while another turn runs or after the session stopped;
-    /// `Failed` once an ACP agent has exited. A Claude that has exited since the last turn is
-    /// started again first, resuming the session once a message was sent to it (`--resume`),
-    /// as its source does; `Failed` when that fails.
+    /// `Failed` once an ACP agent has exited. A Claude turn starts its own Claude, resuming the
+    /// session once a message was sent to it (`--resume`), as its source does; `Failed` when
+    /// Claude can't start or open the session.
     pub fn turn(&self, input: &str) -> Result<Turn, Error> {
-        let conn = &self.current()?;
+        let conn = match &self.link {
+            Link::Acp(conn) => conn,
+            Link::Claude(host) => {
+                let (events, done) = host.turn(input)?;
+                return Ok(Turn {
+                    link: self.link.clone(),
+                    events,
+                    done,
+                });
+            }
+        };
         let mut state = conn.lock();
         if state.stopped {
             return Err(refused("the session has stopped".into()));
@@ -163,7 +189,7 @@ impl Session {
         conn.prompt(&mut state, blocks, sender, Arc::clone(&done));
         drop(state);
         Ok(Turn {
-            conn: Arc::clone(conn),
+            link: self.link.clone(),
             events,
             done,
         })
@@ -171,33 +197,15 @@ impl Session {
 
     /// Stops the agent and everything it started, ending a running turn interrupted.
     pub fn stop(self) -> Result<(), Error> {
-        self.conn().shutdown();
+        self.halt();
         Ok(())
     }
 
-    fn conn(&self) -> Arc<Conn> {
-        Arc::clone(&self.conn.lock().unwrap_or_else(|e| e.into_inner()))
-    }
-
-    /// The agent's process for the next turn: a Claude that has exited between turns is
-    /// started again ([`claude::restart`]).
-    fn current(&self) -> Result<Arc<Conn>, Error> {
-        let mut slot = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(spec) = &self.restart else {
-            return Ok(Arc::clone(&slot));
-        };
-        let gone = {
-            let state = slot.lock();
-            !state.stopped && state.turn.is_none() && (state.closed.is_some() || exited(slot.pid))
-        };
-        if gone {
-            // The old process is reaped and what it left running stopped before the new one
-            // starts.
-            let old = Arc::clone(&slot);
-            old.shutdown();
-            *slot = claude::restart(spec, &old, &self.transcript)?;
+    fn halt(&self) {
+        match &self.link {
+            Link::Acp(conn) => conn.shutdown(),
+            Link::Claude(host) => host.stop(),
         }
-        Ok(Arc::clone(&slot))
     }
 
     fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Error> {
@@ -210,10 +218,9 @@ impl Session {
         let (conn, transcript) = Conn::spawn(spec, preset, None, None)?;
         // From here on, dropping the session stops the agent.
         let mut session = Session {
-            conn: Mutex::new(Arc::clone(&conn)),
+            link: Link::Acp(Arc::clone(&conn)),
             id: String::new(),
             transcript,
-            restart: None,
         };
         let name = conn.name.clone();
         let hello = json!({
@@ -297,7 +304,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.conn().shutdown();
+        self.halt();
     }
 }
 
@@ -310,9 +317,12 @@ impl Turn {
 
     /// Cancels the turn and sends `text` as the next turn's prompt once the cancel lands; the
     /// next turn's events follow on this turn's channel. Text steered twice before then is
-    /// sent together. Refused once the turn has ended or timed out, when nothing would send it.
+    /// sent together. Refused once the turn has ended or timed out, when nothing would send it,
+    /// and while a steered Claude turn's process starts.
     pub fn steer(&self, text: &str) -> Result<(), Error> {
-        let mut state = self.conn.lock();
+        let ended = || refused("the turn has ended; start the next one with Session::turn".into());
+        let conn = self.link.conn().ok_or_else(ended)?;
+        let mut state = conn.lock();
         let Some(active) = state
             .turn
             .as_mut()
@@ -326,14 +336,14 @@ impl Turn {
             return Err(refused(format!(
                 "the turn timed out after {}s and is ending; start the next one with \
                  Session::turn once it has",
-                self.conn.timeout.as_secs_f64()
+                conn.timeout.as_secs_f64()
             )));
         }
         active.steer = Some(match active.steer.take() {
             Some(held) => format!("{held}\n\n{text}"),
             None => text.to_string(),
         });
-        self.conn.cancel(&mut state);
+        conn.cancel(&mut state);
         Ok(())
     }
 
@@ -341,7 +351,11 @@ impl Turn {
     /// [`Event::QuestionAsked`]'s). Refused for a request that isn't waiting, or an answer that
     /// doesn't fit it.
     pub fn respond(&self, request_id: &str, answer: Answer) -> Result<(), Error> {
-        let mut state = self.conn.lock();
+        let conn = self
+            .link
+            .conn()
+            .ok_or_else(|| refused(format!("no request {request_id} is waiting")))?;
+        let mut state = conn.lock();
         let active = state
             .turn
             .as_mut()
@@ -353,19 +367,28 @@ impl Turn {
             .ok_or_else(|| refused(format!("no request {request_id} is waiting")))?;
         let reply = pending.reply(&answer).map_err(refused)?;
         active.pending.remove(request_id);
-        self.conn.send(reply);
+        conn.send(reply);
         Ok(())
     }
 
-    /// Cancels the turn, which ends interrupted; nothing once it has ended.
+    /// Cancels the turn, which ends interrupted; nothing once it has ended. A Claude turn whose
+    /// process is still starting is cancelled as soon as its message is sent.
     pub fn interrupt(&self) -> Result<(), Error> {
-        let mut state = self.conn.lock();
-        if state
-            .turn
-            .as_ref()
-            .is_some_and(|a| Arc::ptr_eq(&a.done, &self.done))
-        {
-            self.conn.cancel(&mut state);
+        if self.done.is_set() {
+            return Ok(());
+        }
+        if let Link::Claude(host) = &self.link {
+            host.interrupt_starting();
+        }
+        if let Some(conn) = self.link.conn() {
+            let mut state = conn.lock();
+            if state
+                .turn
+                .as_ref()
+                .is_some_and(|a| Arc::ptr_eq(&a.done, &self.done))
+            {
+                conn.cancel(&mut state);
+            }
         }
         Ok(())
     }
@@ -392,6 +415,13 @@ impl Done {
             *held = Some(result);
         }
         self.ready.notify_all();
+    }
+
+    fn is_set(&self) -> bool {
+        self.result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
     fn wait(&self) -> Result<EndReason, Error> {
@@ -425,6 +455,11 @@ struct Conn {
     cleanup: Mutex<Option<Cleanup>>,
     /// The agent's home, removed (when isolated) once it has stopped.
     home: Mutex<Option<RunHome>>,
+    /// Held while the agent stops, so a second stop waits for the first.
+    stopping: Mutex<()>,
+    me: Weak<Conn>,
+    /// The Claude session whose turn this process runs, which starts a steered turn's process.
+    host: OnceLock<Weak<claude::Host>>,
 }
 
 /// Deletes a Devin session nobody keeps: Devin's binary, the run's environment, and the folder
@@ -538,12 +573,17 @@ struct Active {
 }
 
 impl State {
-    /// Sends `event` to the running turn and the events file.
-    fn emit(&mut self, event: Event) {
-        if let Ok(mut json) = serde_json::to_vec(&event) {
+    /// Writes `event` to the events file.
+    fn write(&mut self, event: &Event) {
+        if let Ok(mut json) = serde_json::to_vec(event) {
             json.push(b'\n');
             let _ = self.events.write_all(&json);
         }
+    }
+
+    /// Sends `event` to the running turn and the events file.
+    fn emit(&mut self, event: Event) {
+        self.write(&event);
         if let Some(active) = &self.turn {
             let _ = active.sender.send(event);
         }
@@ -650,12 +690,7 @@ impl Conn {
             }
             Agent::Codex { .. } => unreachable!("refused before"),
         }
-        let transcript = Transcript {
-            raw: folder.join("stream.jsonl"),
-            events: folder.join("events.jsonl"),
-            stderr: folder.join("stderr.log"),
-            export: None,
-        };
+        let transcript = transcript_in(&folder);
         let create = |path: &Path| {
             std::fs::OpenOptions::new()
                 .create(true)
@@ -712,7 +747,7 @@ impl Conn {
             }
             let _ = stderr_tx.send(());
         });
-        let conn = Arc::new(Conn {
+        let conn = Arc::new_cyclic(|me| Conn {
             state: Mutex::new(State {
                 next_id: 1,
                 calls: HashMap::new(),
@@ -750,6 +785,9 @@ impl Conn {
             timeout: spec.timeout,
             cleanup: Mutex::new(cleanup),
             home: Mutex::new(Some(home)),
+            stopping: Mutex::new(()),
+            me: me.clone(),
+            host: OnceLock::new(),
         });
         let reader = Arc::clone(&conn);
         std::thread::spawn(move || {
@@ -1066,7 +1104,12 @@ impl Conn {
                 let active = state.turn.as_ref().expect("a turn");
                 let (sender, done) = (active.sender.clone(), Arc::clone(&active.done));
                 self.close_turn(state, reason, error, usage);
-                self.prompt(state, vec![text_block(&text)], sender, done);
+                match self.host.get() {
+                    // Claude's steered message starts the next turn's process, as its source
+                    // starts one per turn, once this one has stopped.
+                    Some(host) => claude::Host::steer(host, text, sender, done),
+                    None => self.prompt(state, vec![text_block(&text)], sender, done),
+                }
             }
             _ => self.end_turn(state, reason, error, usage, Ok(reason)),
         }
@@ -1105,6 +1148,15 @@ impl Conn {
             state.emit(usage);
         }
         state.emit(Event::TurnEnded { reason, error });
+        // A Claude process runs one turn: it stops once the turn has ended.
+        if self.wire == Wire::Claude && !state.stopped {
+            let me = self.me.clone();
+            std::thread::spawn(move || {
+                if let Some(conn) = me.upgrade() {
+                    conn.shutdown();
+                }
+            });
+        }
         state.turn.take().map(|active| active.done)
     }
 
@@ -1190,6 +1242,7 @@ impl Conn {
     /// Stops the agent and everything it started, once: ends a running turn interrupted, closes
     /// its stdin, stops its process group, and runs the cleanup.
     fn shutdown(&self) {
+        let _stopping = self.stopping.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut state = self.lock();
             if state.stopped {
@@ -1383,6 +1436,16 @@ fn mcp_servers(spec: &RunSpec) -> Value {
             })
         })
         .collect()
+}
+
+/// A session's transcript files in `folder`.
+fn transcript_in(folder: &Path) -> Transcript {
+    Transcript {
+        raw: folder.join("stream.jsonl"),
+        events: folder.join("events.jsonl"),
+        stderr: folder.join("stderr.log"),
+        export: None,
+    }
 }
 
 fn text_block(text: &str) -> Value {

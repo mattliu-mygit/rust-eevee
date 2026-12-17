@@ -277,7 +277,17 @@ fn a_turn_streams_messages_and_tool_steps() {
     );
     assert_eq!(&id[14..15], "4", "{id}");
 
-    // The source's command line, in the workdir, with the run's environment.
+    // No Claude runs until a turn starts one, as the source starts one per turn.
+    assert!(setup.log().is_empty(), "{:?}", setup.log());
+
+    // A recorded stream becomes the events run_once reads from it, between the turn's start and
+    // its end.
+    let turn = session.turn("replay partial-messages").unwrap();
+    let events = until(&turn, ended);
+    assert_eq!(turn.wait(), Ok(EndReason::Completed));
+
+    // The turn's Claude ran the source's command line, in the workdir, with the run's
+    // environment, was initialized as the source does, then got the turn's message.
     let log = setup.log();
     assert_eq!(setup.argvs(), [source_argv(&format!("--session-id={id}"))]);
     assert_eq!(
@@ -288,20 +298,13 @@ fn a_turn_streams_messages_and_tool_steps() {
     );
     let env = log[0]["env"].as_object().unwrap();
     assert!(!env.contains_key("CARGO_MANIFEST_DIR"), "{env:?}");
-    // Starting it initializes the session, as the source does, and sends nothing else.
     let read = setup.read();
-    assert_eq!(read.len(), 1, "{read:?}");
+    assert_eq!(read.len(), 2, "{read:?}");
     assert_eq!(read[0]["type"], "control_request");
     assert_eq!(
         read[0]["request"],
         json!({"subtype": "initialize", "hooks": null, "forwardSubagentText": true})
     );
-
-    // A recorded stream becomes the events run_once reads from it, between the turn's start and
-    // its end.
-    let turn = session.turn("replay partial-messages").unwrap();
-    let events = until(&turn, ended);
-    assert_eq!(turn.wait(), Ok(EndReason::Completed));
     let read_call = |status, output: Option<&str>| Event::ToolStep {
         step_id: "toolu_1".into(),
         kind: ToolKind::Read,
@@ -381,7 +384,14 @@ fn a_turn_streams_messages_and_tool_steps() {
             end(EndReason::Completed, None),
         ]
     );
-    assert_eq!(setup.argvs().len(), 1, "one Claude for every turn");
+    // Each turn ran a Claude of its own: the second resumes the session the first saved.
+    assert_eq!(
+        setup.argvs(),
+        [
+            source_argv(&format!("--session-id={id}")),
+            source_argv(&format!("--resume={id}")),
+        ]
+    );
 
     // A failed result fails the turn, saying why.
     let turn = session.turn("fail").unwrap();
@@ -614,24 +624,34 @@ fn steer_cancels_and_sends_next() {
     assert_eq!(events[0], started("turn-2", &id, None));
     assert_eq!(events.last(), Some(&end(EndReason::Completed, None)));
     assert_eq!(turn.wait(), Ok(EndReason::Completed));
-    // The interrupt went first, then the next message.
+    // The interrupt went first; the steered message started the next turn's Claude, which
+    // resumes the session, once the interrupted turn's had stopped.
     let order: Vec<Value> = setup
         .read()
         .into_iter()
-        .skip(1)
         .map(|m| match m["type"].as_str().unwrap() {
             "user" => m["message"]["content"].clone(),
-            _ => m["request"].clone(),
+            _ => m["request"]["subtype"].clone(),
         })
         .collect();
     assert_eq!(
         order,
         [
+            json!("initialize"),
             json!("Take it slow"),
-            json!({"subtype": "interrupt"}),
+            json!("interrupt"),
+            json!("initialize"),
             json!("Hello again"),
         ]
     );
+    assert_eq!(
+        setup.argvs(),
+        [
+            source_argv(&format!("--session-id={id}")),
+            source_argv(&format!("--resume={id}")),
+        ]
+    );
+    assert_exited(pid(&setup, 0));
     let error = turn.steer("Too late").unwrap_err();
     assert_eq!(error.kind, Kind::Refused, "{error}");
 }
@@ -647,25 +667,23 @@ fn interrupt_ends_the_turn_interrupted() {
     turn.interrupt().unwrap();
     assert_eq!(until(&turn, ended), [end(EndReason::Interrupted, None)]);
     assert_eq!(turn.wait(), Ok(EndReason::Interrupted));
-    // The waiting prompt was denied, never allowed, after the interrupt.
-    setup.wait_read(|m| m["response"]["request_id"] == "request-1");
+    // The waiting prompt was denied, never allowed, after the interrupt, as the transcript of
+    // what went to Claude shows (its Claude may stop before it reads the denial).
+    let sent: Vec<Value> = std::fs::read_to_string(&session.transcript().raw)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|m| {
+            m["request"]["subtype"] == "interrupt"
+                || (m["type"] == "control_response" && m["response"]["request_id"] == "request-1")
+        })
+        .collect();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0]["request"]["subtype"], "interrupt");
     assert_eq!(
-        answers_to(&setup, "request-1"),
-        [answered(
-            "request-1",
-            json!({"behavior": "deny", "message": DENIED})
-        )]
+        sent[1],
+        answered("request-1", json!({"behavior": "deny", "message": DENIED}))
     );
-    let read = setup.read();
-    let interrupt = read
-        .iter()
-        .position(|m| m["request"]["subtype"] == "interrupt")
-        .unwrap();
-    let denial = read
-        .iter()
-        .position(|m| m["response"]["request_id"] == "request-1")
-        .unwrap();
-    assert!(interrupt < denial, "{read:?}");
     let error = turn
         .respond("request-1", Answer::Option("allow".into()))
         .unwrap_err();
@@ -692,28 +710,29 @@ fn resume_loads_the_session() {
     };
     let session = Session::resume(&spec, "old-session").unwrap();
     assert_eq!(session.id(), "old-session");
-    let mut argv = source_argv("--resume=old-session");
-    argv.extend(["--model".into(), "sonnet".into()]);
-    assert_eq!(setup.argvs(), [argv]);
     let turn = session.turn("Hello?").unwrap();
     let events = until(&turn, ended);
     assert_eq!(events[0], started("turn-1", "old-session", None));
+    // The turn's Claude resumes it from the first turn on.
+    let mut argv = source_argv("--resume=old-session");
+    argv.extend(["--model".into(), "sonnet".into()]);
+    assert_eq!(setup.argvs(), [argv]);
     assert_eq!(setup.read()[1]["session_id"], "old-session");
 
     // The spec's own resume does the same.
     spec.resume = Some("older-session".into());
     let session = Session::start(&spec).unwrap();
     assert_eq!(session.id(), "older-session");
+    until(&session.turn("Hello?").unwrap(), ended);
     assert!(
         setup.argvs()[1].contains(&"--resume=older-session".to_string()),
         "{:?}",
         setup.argvs()
     );
 
-    // A session Claude doesn't have fails, saying so.
-    let error = Session::resume(&setup.spec(), "missing-session")
-        .map(|_| ())
-        .unwrap_err();
+    // A session Claude doesn't have fails its first turn, saying so, as the source's does.
+    let session = Session::resume(&setup.spec(), "missing-session").unwrap();
+    let error = session.turn("Hello?").map(|_| ()).unwrap_err();
     assert_eq!(error.kind, Kind::Failed, "{error}");
     assert!(error.message.contains("No conversation found"), "{error}");
 }
@@ -874,6 +893,7 @@ fn each_level_and_setting_maps_to_claudes_command_line() {
     // The command line and environment a spec starts Claude with, its session id dropped.
     let started_with = |spec: &RunSpec| -> (Vec<String>, serde_json::Map<String, Value>) {
         let session = Session::start(spec).unwrap();
+        until(&session.turn("Hello?").unwrap(), ended);
         let entry = setup
             .log()
             .into_iter()
@@ -1082,29 +1102,12 @@ fn a_workdirs_own_settings_dont_stop_a_session_that_loads_none() {
     assert_eq!(spec.check(), Ok(()));
     let session = Session::start(&spec).unwrap();
     let id = session.id().to_string();
-    assert_eq!(setup.argvs(), [source_argv(&format!("--session-id={id}"))]);
     let turn = session.turn("Hello?").unwrap();
     assert_eq!(
         until(&turn, ended).last(),
         Some(&end(EndReason::Completed, None))
     );
-}
-
-/// Waits until process `pid` has exited (gone, or a zombie nobody has reaped).
-fn wait_exited(pid: i64) {
-    let since = Instant::now();
-    loop {
-        let out = std::process::Command::new("/bin/ps")
-            .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output()
-            .unwrap();
-        let stat = String::from_utf8_lossy(&out.stdout);
-        if stat.trim().is_empty() || stat.trim().starts_with('Z') {
-            return;
-        }
-        assert!(since.elapsed() < WAIT, "{pid} still runs");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    assert_eq!(setup.argvs(), [source_argv(&format!("--session-id={id}"))]);
 }
 
 /// The pid of the stand-in started `n`th (from 0).
@@ -1321,18 +1324,65 @@ fn an_interrupted_streamed_message_gets_its_final_message() {
     );
 }
 
+/// Asserts process `pid` is gone, reaped: no Claude runs.
+#[track_caller]
+fn assert_exited(pid: i64) {
+    let since = Instant::now();
+    loop {
+        let out = std::process::Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        if String::from_utf8_lossy(&out.stdout).trim().is_empty() {
+            return;
+        }
+        assert!(since.elapsed() < WAIT, "{pid} still runs");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
-fn a_claude_that_exits_between_turns_is_started_again() {
-    // Before any message, the session isn't saved: Claude starts again on the same id
-    // (`--session-id`).
-    let setup = Setup::new("claude-session-restart");
+fn each_turn_runs_its_own_claude_and_none_runs_between_turns() {
+    let setup = Setup::new("claude-session-per-turn");
+    let session = Session::start(&setup.spec()).unwrap();
+    let id = session.id().to_string();
+    for n in 0..2 {
+        let turn = session.turn("Hello?").unwrap();
+        assert_eq!(
+            until(&turn, ended).last(),
+            Some(&end(EndReason::Completed, None))
+        );
+        // Once the turn has ended its Claude is stopped and reaped.
+        assert_exited(pid(&setup, n));
+    }
+    assert_eq!(
+        setup.argvs(),
+        [
+            source_argv(&format!("--session-id={id}")),
+            source_argv(&format!("--resume={id}")),
+        ]
+    );
+    // The turns go on in one transcript, numbered on.
+    let written = read_events(&session.transcript().events);
+    let turns: Vec<&Event> = written
+        .iter()
+        .filter(|e| matches!(e, Event::TurnStarted { .. }))
+        .collect();
+    assert_eq!(
+        turns,
+        [&started("turn-1", &id, None), &started("turn-2", &id, None)]
+    );
+
+    // Until a message has been sent, the session isn't saved: a turn whose Claude didn't start
+    // leaves the next opening it with its id again (`--session-id`).
     let mut spec = setup.spec();
     spec.additions
         .env
         .insert("STAND_IN_EXIT_ONCE".into(), "1".into());
     let session = Session::start(&spec).unwrap();
     let id = session.id().to_string();
-    wait_exited(pid(&setup, 0));
+    let error = session.turn("Hello?").map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error}");
     let turn = session.turn("Hello?").unwrap();
     assert_eq!(next(&turn), started("turn-1", &id, None));
     assert_eq!(
@@ -1340,36 +1390,40 @@ fn a_claude_that_exits_between_turns_is_started_again() {
         Some(&end(EndReason::Completed, None))
     );
     let new = source_argv(&format!("--session-id={id}"));
-    assert_eq!(setup.argvs(), [new.clone(), new.clone()]);
+    assert_eq!(setup.argvs()[2..], [new.clone(), new]);
 
-    // Once a message was sent, it resumes the session (`--resume`), and the turns go on in the
-    // same transcript.
-    let turn = session.turn("exit after").unwrap();
-    until(&turn, ended);
-    wait_exited(pid(&setup, 1));
-    let turn = session.turn("Hello?").unwrap();
-    let events = until(&turn, ended);
-    assert_eq!(events[0], started("turn-3", &id, None));
-    assert_eq!(events.last(), Some(&end(EndReason::Completed, None)));
-    assert_eq!(
-        setup.argvs(),
-        [new.clone(), new, source_argv(&format!("--resume={id}"))]
-    );
-    let written = read_events(&session.transcript().events);
-    let turns: Vec<&Event> = written
-        .iter()
-        .filter(|e| matches!(e, Event::TurnStarted { .. }))
-        .collect();
-    assert_eq!(turns.len(), 3, "{written:?}");
-
-    // A session that isn't kept can't be resumed, so the next turn fails, saying why.
+    // A session that isn't kept can't be resumed, so a turn after the first fails, saying why.
     let mut spec = setup.spec();
     spec.profile.keep_session = false;
     let session = Session::start(&spec).unwrap();
-    let turn = session.turn("exit after").unwrap();
-    until(&turn, ended);
-    wait_exited(pid(&setup, 3));
+    until(&session.turn("Hello?").unwrap(), ended);
     let error = session.turn("Hello?").map(|_| ()).unwrap_err();
     assert_eq!(error.kind, Kind::Failed, "{error}");
     assert!(error.message.contains("isn't kept"), "{error}");
+}
+
+#[test]
+fn what_claude_does_after_a_turn_reaches_no_turn() {
+    // After a background sub-agent finishes, Claude may go on by itself: the turn has ended
+    // and its Claude is stopped by then, so none of that reaches any turn.
+    let setup = Setup::new("claude-session-after");
+    let session = Session::start(&setup.spec()).unwrap();
+    let turn = session
+        .turn("Look around in the background, then go on")
+        .unwrap();
+    let events = until(&turn, ended);
+    assert_eq!(events.last(), Some(&end(EndReason::Completed, None)));
+    assert_exited(pid(&setup, 0));
+    let turn = session.turn("Hello?").unwrap();
+    let next_events = until(&turn, ended);
+    assert_eq!(next_events.last(), Some(&end(EndReason::Completed, None)));
+    let all = format!("{events:?}{next_events:?}");
+    assert!(!all.contains("Unprompted"), "{all}");
+    let raw_lines = std::fs::read_to_string(&session.transcript().raw).unwrap();
+    assert!(!raw_lines.contains("Unprompted"), "{raw_lines}");
+    assert!(
+        !format!("{:?}", setup.log()).contains("went on"),
+        "{:?}",
+        setup.log()
+    );
 }

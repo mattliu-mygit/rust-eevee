@@ -55,23 +55,33 @@
 //! (`task_notification`), since a sub-agent running in the background can finish after the
 //! result. A message an interrupt cut off gets its final [`Event::Message`] at the turn's end.
 //!
-//! Claude saves a new session only once its first message is sent. A Claude that has exited
-//! between turns (or was stopped for breaking its protocol) is started again for the next turn,
-//! as the source starts one per turn: `--resume` once a message was sent, else `--session-id`
-//! with the same id ([`restart`]).
+//! One Claude process runs each turn, as the source runs it: the turn starts it, initializes
+//! it, and sends its message; once the turn has ended (after its sub-agents) it is stopped, its
+//! process group killed, and between turns no Claude runs, so nothing Claude does on its own
+//! after a turn reaches any turn. A turn opens the session with its id (`--session-id`) until a
+//! message has been sent to it, which saves it, and resumes it (`--resume`) after; a steered
+//! turn's message starts the next turn's process once the interrupted turn has ended. Each
+//! turn's process reads the spec afresh, its model and effort included.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc};
 
 use serde_json::{Map, Value, json};
 
-use super::{Answer, Conn, Pending as Waiting, Reader as AnyReader, Session, State, failed};
+use super::{
+    Answer, Conn, Done, Link, Pending as Waiting, Reader as AnyReader, Session, State, failed,
+    refused, text_block, transcript_in,
+};
+use crate::env::run_env;
 use crate::error::{Error, Kind};
 use crate::events::{AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, Question};
+use crate::home::RunHome;
 use crate::once::claude::effort_value;
 use crate::once::{CommandLine, Transcript};
+use crate::process::run_folder;
 use crate::process::signal_group;
 use crate::registry::Cli;
 use crate::spec::{CLAUDE_WEB_TOOLS, ClaudeOptions, Level, RunSpec, Settings};
@@ -95,90 +105,288 @@ pub(super) enum Opening {
     Resume(String),
 }
 
-impl Opening {
-    fn id(&self) -> &str {
-        match self {
-            Opening::New(id) | Opening::Resume(id) => id,
-        }
-    }
-}
-
-/// Starts Claude on `spec`, opening a new session or resuming `resume`, and initializes it.
+/// Opens a Claude session on `spec`, new or resuming `resume`. No Claude runs until a turn:
+/// each turn starts its own ([`Host::turn`]).
 pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Error> {
-    let opening = match resume {
-        Some(id) => Opening::Resume(id.to_string()),
-        None => Opening::New(new_session_id()?),
+    // Claude must be there, as a turn would find out.
+    let env = run_env(&RunHome::user(), Cli::Claude, &spec.additions);
+    Cli::Claude.check(env.get("PATH").map(String::as_str).unwrap_or("").as_ref())?;
+    let id = match resume {
+        Some(id) => id.to_string(),
+        None => new_session_id()?,
     };
-    let (conn, transcript) = Conn::spawn(spec, Some(Cli::Claude), Some(&opening), None)?;
-    // From here on, dropping the session stops Claude.
-    let session = Session {
-        conn: Mutex::new(Arc::clone(&conn)),
-        id: opening.id().to_string(),
-        transcript,
-        restart: Some(Box::new(spec.clone())),
-    };
-    {
-        let mut state = conn.lock();
-        state.session_id = session.id.clone();
-        state.agent = AgentInfo {
-            name: AGENT.into(),
-            version: None,
-        };
-        // A resumed session is saved: any restart resumes it.
-        state.dispatched = resume.is_some();
+    let folder = run_folder(spec, Cli::Claude.binary())?;
+    let transcript = transcript_in(&folder);
+    for path in [&transcript.raw, &transcript.events, &transcript.stderr] {
+        File::create(path).map_err(|e| failed(format!("can't write {}: {e}", path.display())))?;
     }
-    initialize(&conn, &opening)?;
-    Ok(session)
+    let host = Arc::new_cyclic(|me| Host {
+        me: me.clone(),
+        spec: spec.clone(),
+        transcript: transcript.clone(),
+        session_id: id.clone(),
+        resumed: resume.is_some(),
+        steering: AtomicBool::new(false),
+        state: Mutex::new(HostState::default()),
+    });
+    Ok(Session {
+        link: Link::Claude(host),
+        id,
+        transcript,
+    })
 }
 
-/// Starts Claude again on `spec` in place of `old`, which has exited between turns, as the
-/// source starts one per turn: resuming the session (`--resume`) once a message was sent to it,
-/// else opening it anew with its id (`--session-id`), which Claude hasn't saved yet. The turns
-/// keep their count, the transcript goes on in the same files, and Claude's version stays known.
-pub(super) fn restart(
-    spec: &RunSpec,
-    old: &Conn,
-    transcript: &Transcript,
-) -> Result<Arc<Conn>, Error> {
-    let (session_id, dispatched, turns, agent, why) = {
-        let state = old.lock();
-        (
-            state.session_id.clone(),
-            state.dispatched,
-            state.turns,
-            state.agent.clone(),
-            state
-                .closed
-                .clone()
-                .unwrap_or_else(|| "claude exited".into()),
-        )
-    };
-    if dispatched && !spec.profile.keep_session {
-        return Err(failed(format!(
-            "{why}; its session isn't kept (keep_session: false), so it can't be resumed"
-        )));
+/// A Claude session: its spec, its transcript, and the process of its latest turn. Each turn
+/// starts its own Claude, as the source does, which stops once the turn has ended, after its
+/// sub-agents: between turns no Claude runs.
+pub(crate) struct Host {
+    me: Weak<Host>,
+    spec: RunSpec,
+    transcript: Transcript,
+    session_id: String,
+    /// Whether the session was resumed, so Claude has it saved from the first turn.
+    resumed: bool,
+    /// Set while a steered turn's process is about to start.
+    steering: AtomicBool,
+    state: Mutex<HostState>,
+}
+
+#[derive(Default)]
+struct HostState {
+    /// The latest turn's process: running its turn, or stopped once the turn ended.
+    conn: Option<Arc<Conn>>,
+    /// While a turn's process starts, before its message is sent.
+    starting: bool,
+    /// An interrupt that came while a turn's process started.
+    interrupted: bool,
+    stopped: bool,
+}
+
+/// What a turn's process takes over from the last: whether a message went to the session, the
+/// turn count, Claude's name and version, and the stream's reader.
+struct Carry {
+    dispatched: bool,
+    turns: u32,
+    agent: AgentInfo,
+    reader: AnyReader,
+}
+
+impl Host {
+    fn lock(&self) -> MutexGuard<'_, HostState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
-    let opening = if dispatched {
-        Opening::Resume(session_id.clone())
-    } else {
-        Opening::New(session_id.clone())
-    };
-    let (conn, _) = Conn::spawn(spec, Some(Cli::Claude), Some(&opening), Some(transcript))?;
-    {
-        let mut state = conn.lock();
-        state.session_id = session_id;
-        state.dispatched = dispatched;
-        state.turns = turns;
-        state.agent = agent;
+
+    /// The latest turn's process.
+    pub(super) fn current(&self) -> Option<Arc<Conn>> {
+        self.lock().conn.clone()
     }
-    if let Err(e) = initialize(&conn, &opening) {
-        conn.shutdown();
-        return Err(Error {
-            kind: e.kind,
-            message: format!("{why}, and starting it again failed: {}", e.message),
+
+    /// Starts a turn of `input`: its own Claude, initialized, then its message. Refused while
+    /// another turn runs or starts, or once the session has stopped; the error when Claude can't
+    /// start or open the session.
+    pub(super) fn turn(&self, input: &str) -> Result<(mpsc::Receiver<Event>, Arc<Done>), Error> {
+        {
+            let mut host = self.lock();
+            if host.stopped {
+                return Err(refused("the session has stopped".into()));
+            }
+            let running = host.starting
+                || self.steering.load(Ordering::SeqCst)
+                || host.conn.as_ref().is_some_and(|c| c.lock().turn.is_some());
+            if running {
+                return Err(refused(
+                    "a turn is running; interrupt or steer it, or wait for it to end".into(),
+                ));
+            }
+            host.starting = true;
+            host.interrupted = false;
+        }
+        let (sender, events) = mpsc::channel();
+        let done = Arc::new(Done::default());
+        let started = self.begin(vec![text_block(input)], sender, Arc::clone(&done));
+        self.lock().starting = false;
+        started.map(|()| (events, done))
+    }
+
+    /// Starts the steered turn of `text` once the turn it interrupted has ended, in a thread of
+    /// its own; its events follow on the same channel, and a start that fails ends it.
+    pub(super) fn steer(
+        host: &Weak<Host>,
+        text: String,
+        sender: mpsc::Sender<Event>,
+        done: Arc<Done>,
+    ) {
+        let Some(host) = host.upgrade() else {
+            done.set(Ok(EndReason::Interrupted));
+            return;
+        };
+        host.steering.store(true, Ordering::SeqCst);
+        std::thread::spawn(move || {
+            {
+                let mut state = host.lock();
+                state.starting = true;
+                state.interrupted = false;
+                host.steering.store(false, Ordering::SeqCst);
+            }
+            let started = host.begin(vec![text_block(&text)], sender.clone(), Arc::clone(&done));
+            host.lock().starting = false;
+            if let Err(error) = started {
+                host.fail_start(sender, done, error);
+            }
         });
     }
-    Ok(conn)
+
+    /// Notes an interrupt that came while a turn's process starts, which cancels the turn once
+    /// its message is sent.
+    pub(super) fn interrupt_starting(&self) {
+        let mut host = self.lock();
+        if host.starting || self.steering.load(Ordering::SeqCst) {
+            host.interrupted = true;
+        }
+    }
+
+    /// Stops the session: the running turn's Claude, if any, and every turn after.
+    pub(super) fn stop(&self) {
+        let conn = {
+            let mut host = self.lock();
+            host.stopped = true;
+            host.conn.clone()
+        };
+        if let Some(conn) = conn {
+            conn.shutdown();
+        }
+    }
+
+    /// Starts a turn's Claude in place of the last turn's, which is stopped first: resuming
+    /// the session (`--resume`) once a message was sent to it, else opening it with its id
+    /// (`--session-id`). It sends `blocks` as the turn, whose events go to `sender`.
+    fn begin(
+        &self,
+        blocks: Vec<Value>,
+        sender: mpsc::Sender<Event>,
+        done: Arc<Done>,
+    ) -> Result<(), Error> {
+        let carry = match self.current() {
+            Some(old) => {
+                old.shutdown();
+                old.carry()
+            }
+            None => Carry {
+                dispatched: self.resumed,
+                turns: 0,
+                agent: AgentInfo {
+                    name: AGENT.into(),
+                    version: None,
+                },
+                reader: AnyReader::Claude(Box::default()),
+            },
+        };
+        if carry.dispatched && !self.spec.profile.keep_session {
+            return Err(failed(
+                "claude can't resume the session for another turn: it isn't kept \
+                 (keep_session: false)"
+                    .into(),
+            ));
+        }
+        let id = self.session_id.clone();
+        let opening = if carry.dispatched {
+            Opening::Resume(id.clone())
+        } else {
+            Opening::New(id.clone())
+        };
+        let (conn, _) = Conn::spawn(
+            &self.spec,
+            Some(Cli::Claude),
+            Some(&opening),
+            Some(&self.transcript),
+        )?;
+        let _ = conn.host.set(self.me.clone());
+        {
+            let mut state = conn.lock();
+            state.session_id = id;
+            state.dispatched = carry.dispatched;
+            state.turns = carry.turns;
+            state.agent = carry.agent;
+            state.reader = carry.reader;
+        }
+        {
+            let mut host = self.lock();
+            if host.stopped {
+                drop(host);
+                conn.shutdown();
+                return Err(refused("the session has stopped".into()));
+            }
+            host.conn = Some(Arc::clone(&conn));
+        }
+        if let Err(error) = initialize(&conn, &opening) {
+            conn.shutdown();
+            return Err(error);
+        }
+        {
+            let mut state = conn.lock();
+            if state.stopped || state.closed.is_some() {
+                let why = state.closed.clone();
+                drop(state);
+                conn.shutdown();
+                return Err(failed(
+                    why.unwrap_or_else(|| "the session has stopped".into()),
+                ));
+            }
+            conn.prompt(&mut state, blocks, sender, done);
+        }
+        if std::mem::take(&mut self.lock().interrupted) {
+            let mut state = conn.lock();
+            conn.cancel(&mut state);
+        }
+        Ok(())
+    }
+
+    /// Ends a steered turn whose Claude didn't start: interrupted when the session stopped,
+    /// else failed with `error`.
+    fn fail_start(&self, sender: mpsc::Sender<Event>, done: Arc<Done>, error: Error) {
+        let Some(conn) = self.current() else {
+            done.set(Err(error));
+            return;
+        };
+        let (reason, why, result) = if self.lock().stopped {
+            (
+                EndReason::Interrupted,
+                "the session stopped".to_string(),
+                Ok(EndReason::Interrupted),
+            )
+        } else {
+            (EndReason::Failed, error.message.clone(), Err(error))
+        };
+        let mut state = conn.lock();
+        state.turns += 1;
+        let started = Event::TurnStarted {
+            turn_id: format!("turn-{}", state.turns),
+            session_id: Some(state.session_id.clone()),
+            agent: Some(state.agent.clone()),
+        };
+        let _ = sender.send(started.clone());
+        state.write(&started);
+        let ended = Event::TurnEnded {
+            reason,
+            error: Some(why),
+        };
+        let _ = sender.send(ended.clone());
+        state.write(&ended);
+        done.set(result);
+    }
+}
+
+impl Conn {
+    /// What the next turn's process takes over from this one, which has stopped.
+    fn carry(&self) -> Carry {
+        let mut state = self.lock();
+        Carry {
+            dispatched: state.dispatched,
+            turns: state.turns,
+            agent: state.agent.clone(),
+            reader: std::mem::replace(&mut state.reader, AnyReader::Claude(Box::default())),
+        }
+    }
 }
 
 /// Initializes Claude, as the source does before its first message.
