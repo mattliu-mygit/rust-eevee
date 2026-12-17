@@ -22,7 +22,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use eevee::error::Kind;
-use eevee::events::{EndReason, Event, FileChange, FileChangeKind, StepStatus, ToolKind};
+use eevee::events::{
+    AgentInfo, EndReason, Event, FileChange, FileChangeKind, StepStatus, ToolCall, ToolKind,
+};
 use eevee::once::{Outcome, Usage, run_once};
 use eevee::spec::{
     Additions, Agent, CursorOptions, Effort, Level, Login, Placement, Profile, RunSpec, Settings,
@@ -560,7 +562,7 @@ fn a_schema_answer_is_written_to_a_file_and_checked() {
     assert_eq!(outcome.structured, None);
 }
 
-fn step(id: &str, kind: ToolKind, title: &str, status: StepStatus) -> Event {
+fn step(id: &str, kind: ToolKind, title: &str, status: StepStatus, call: ToolCall) -> Event {
     Event::ToolStep {
         step_id: id.into(),
         kind,
@@ -568,10 +570,11 @@ fn step(id: &str, kind: ToolKind, title: &str, status: StepStatus) -> Event {
         status,
         detail: None,
         files_changed: Vec::new(),
+        call: Some(call),
     }
 }
 
-fn edit(id: &str, path: &str, kind: FileChangeKind, status: StepStatus) -> Event {
+fn edit(id: &str, path: &str, kind: FileChangeKind, status: StepStatus, call: ToolCall) -> Event {
     Event::ToolStep {
         step_id: id.into(),
         kind: ToolKind::Edit,
@@ -582,6 +585,29 @@ fn edit(id: &str, path: &str, kind: FileChangeKind, status: StepStatus) -> Event
             path: path.into(),
             kind,
         }],
+        call: Some(call),
+    }
+}
+
+/// A call to the tool `name` with the arguments `input`, and its `output` once completed.
+fn call(name: &str, input: Value, output: Option<&str>) -> ToolCall {
+    ToolCall {
+        message_id: None,
+        name: name.into(),
+        input,
+        output: output.map(str::to_string),
+        outcome: None,
+    }
+}
+
+fn turn_started(session: &str) -> Event {
+    Event::TurnStarted {
+        turn_id: "turn-1".into(),
+        session_id: Some(session.into()),
+        agent: Some(AgentInfo {
+            name: "cursor-agent".into(),
+            version: None,
+        }),
     }
 }
 
@@ -618,35 +644,39 @@ fn the_stream_becomes_events() {
 
     // A recorded stream: thinking, a read, and the answer.
     let (outcome, events) = events_of(&setup, "read.jsonl");
-    let read = |status| {
+    let read = |status, output| {
         step(
             "0_tool_00000000-0000-4000-8000-000000000001",
             ToolKind::Read,
             "/work/note.txt",
             status,
+            call("read", json!({"path": "/work/note.txt"}), output),
         )
     };
     assert_eq!(
         events,
         vec![
-            Event::TurnStarted {
-                turn_id: "turn-1".into()
-            },
+            turn_started("00000000-0000-4000-8000-0000000c0501"),
             // The prompt Cursor echoes says nothing new.
             Event::Thinking {
                 text: "**Processing User's Direct Instruction**\n\nI'm prioritizing the user's \
                        explicit instruction to read a file and format the output as JSON. My \
                        focus is on executing this specific task accurately and solely.\n\n"
-                    .into()
+                    .into(),
+                message_id: None,
             },
-            read(StepStatus::Running),
-            read(StepStatus::Completed),
+            read(StepStatus::Running, None),
+            read(
+                StepStatus::Completed,
+                Some("The note says: pin the toolchain.\n")
+            ),
             Event::Thinking {
                 text: "**Clarifying the reply**\n\nI'm grappling with the precise phrasing for \
                        the \"reply.\" I'm examining whether it should be just `\"pin the \
                        toolchain.\"` or the full `\"The note says: pin the toolchain.\"` based \
                        on the exact content of `note.txt` and the prompt's wording.\n\n"
-                    .into()
+                    .into(),
+                message_id: None,
             },
             Event::Message {
                 message_id: "message-1".into(),
@@ -695,41 +725,154 @@ fn the_stream_becomes_events() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     use StepStatus::{Completed, Failed, Running};
+    let cargo_test = json!({"command": "cargo test"});
+    let grep = json!({"pattern": "fn main", "path": "/work"});
+    let main_rs = json!({"path": "/work/src/main.rs"});
     assert_eq!(
         events,
         vec![
-            Event::TurnStarted {
-                turn_id: "turn-1".into()
-            },
+            turn_started("s-tools"),
             Event::Message {
                 message_id: "message-1".into(),
                 text: "I'll run the tests.".into()
             },
-            step("c1", ToolKind::Execute, "cargo test", Running),
-            step("c1", ToolKind::Execute, "cargo test", Completed),
-            step("c2", ToolKind::Search, "fn main", Running),
-            step("c2", ToolKind::Search, "fn main", Completed),
-            step("c3", ToolKind::Search, "**/*.rs", Completed),
-            edit("c4", "/work/src/main.rs", FileChangeKind::Modified, Running),
+            step(
+                "c1",
+                ToolKind::Execute,
+                "cargo test",
+                Running,
+                call("shell", cargo_test.clone(), None)
+            ),
+            // A result without text content is its JSON.
+            step(
+                "c1",
+                ToolKind::Execute,
+                "cargo test",
+                Completed,
+                call(
+                    "shell",
+                    cargo_test,
+                    Some(r#"{"success":{"exitCode":0,"stdout":"test result: ok"}}"#)
+                )
+            ),
+            step(
+                "c2",
+                ToolKind::Search,
+                "fn main",
+                Running,
+                call("grep", grep.clone(), None)
+            ),
+            step(
+                "c2",
+                ToolKind::Search,
+                "fn main",
+                Completed,
+                call("grep", grep, Some("src/main.rs:1:fn main() {"))
+            ),
+            step(
+                "c3",
+                ToolKind::Search,
+                "**/*.rs",
+                Completed,
+                call(
+                    "glob",
+                    json!({"globPattern": "**/*.rs"}),
+                    Some(r#"{"success":{"files":["/work/src/main.rs"]}}"#)
+                )
+            ),
             edit(
                 "c4",
                 "/work/src/main.rs",
                 FileChangeKind::Modified,
-                Completed
+                Running,
+                call("edit", main_rs.clone(), None)
             ),
-            edit("c5", "/work/old.txt", FileChangeKind::Deleted, Completed),
+            edit(
+                "c4",
+                "/work/src/main.rs",
+                FileChangeKind::Modified,
+                Completed,
+                call(
+                    "edit",
+                    main_rs,
+                    Some(r#"{"success":{"linesAdded":1,"linesRemoved":0}}"#)
+                )
+            ),
+            edit(
+                "c5",
+                "/work/old.txt",
+                FileChangeKind::Deleted,
+                Completed,
+                call(
+                    "delete",
+                    json!({"path": "/work/old.txt"}),
+                    Some(r#"{"success":{}}"#)
+                )
+            ),
             // A refused call failed, as did one with no result.
-            step("c6", ToolKind::Execute, "git push", Failed),
-            step("c7", ToolKind::Execute, "ls", Failed),
+            step(
+                "c6",
+                ToolKind::Execute,
+                "git push",
+                Failed,
+                call(
+                    "shell",
+                    json!({"command": "git push"}),
+                    Some(r#"{"rejected":{"reason":"Denied by permissions"}}"#)
+                )
+            ),
+            step(
+                "c7",
+                ToolKind::Execute,
+                "ls",
+                Failed,
+                call("shell", json!({"command": "ls"}), Some(""))
+            ),
             step(
                 "c8",
                 ToolKind::Fetch,
                 "latest stable Rust release",
-                Completed
+                Completed,
+                call(
+                    "webSearch",
+                    json!({"searchTerm": "latest stable Rust release"}),
+                    Some(r#"{"success":{"references":[]}}"#)
+                )
             ),
-            step("c9", ToolKind::Other, "mcp__docs__search", Completed),
-            step("c10", ToolKind::Think, "updateTodos", Completed),
-            step("c11", ToolKind::Other, "teleport", Completed),
+            step(
+                "c9",
+                ToolKind::Other,
+                "mcp__docs__search",
+                Completed,
+                call(
+                    "mcp",
+                    json!({"providerIdentifier": "docs", "toolName": "search",
+                           "args": {"q": "x"}}),
+                    Some(r#"{"success":{"content":[]}}"#)
+                )
+            ),
+            step(
+                "c10",
+                ToolKind::Think,
+                "updateTodos",
+                Completed,
+                call(
+                    "updateTodos",
+                    json!({"todos": [{"content": "Run the tests", "status": "completed"}]}),
+                    Some(r#"{"success":{}}"#)
+                )
+            ),
+            step(
+                "c11",
+                ToolKind::Other,
+                "teleport",
+                Completed,
+                call(
+                    "teleport",
+                    json!({"to": "/elsewhere"}),
+                    Some(r#"{"success":{}}"#)
+                )
+            ),
             Event::Raw {
                 source: "cursor".into(),
                 value: lines[17].clone(),

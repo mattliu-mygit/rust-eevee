@@ -15,7 +15,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use eevee::error::Kind;
-use eevee::events::{EndReason, Event, FileChange, FileChangeKind, StepStatus, ToolKind};
+use eevee::events::{
+    AgentInfo, EndReason, Event, FileChange, FileChangeKind, StepStatus, TokenCounts, ToolCall,
+    ToolKind,
+};
 use eevee::once::{Outcome, Usage, run_once};
 use eevee::spec::{
     Additions, Agent, DevinOptions, Effort, Level, Login, Placement, Profile, RunSpec, Settings,
@@ -937,7 +940,7 @@ fn a_schema_answer_is_written_to_a_file_and_checked() {
     assert_eq!(outcome.structured, None);
 }
 
-fn step(id: &str, kind: ToolKind, title: &str, status: StepStatus) -> Event {
+fn step(id: &str, kind: ToolKind, title: &str, status: StepStatus, call: ToolCall) -> Event {
     Event::ToolStep {
         step_id: id.into(),
         kind,
@@ -945,10 +948,11 @@ fn step(id: &str, kind: ToolKind, title: &str, status: StepStatus) -> Event {
         status,
         detail: None,
         files_changed: Vec::new(),
+        call: Some(call),
     }
 }
 
-fn edit(id: &str, path: &str, kind: FileChangeKind) -> Event {
+fn edit(id: &str, path: &str, kind: FileChangeKind, call: ToolCall) -> Event {
     Event::ToolStep {
         step_id: id.into(),
         kind: ToolKind::Edit,
@@ -959,6 +963,32 @@ fn edit(id: &str, path: &str, kind: FileChangeKind) -> Event {
             path: path.into(),
             kind,
         }],
+        call: Some(call),
+    }
+}
+
+/// The call export step `step` made to `name`, with the result its observation holds.
+fn call(step: u32, name: &str, input: Value, output: Option<&str>) -> ToolCall {
+    ToolCall {
+        message_id: Some(format!("step-{step}")),
+        name: name.into(),
+        input,
+        output: output.map(str::to_string),
+        outcome: None,
+    }
+}
+
+/// Export step `step`'s model and counts.
+fn info(step: u32, counts: Option<[u64; 4]>) -> Event {
+    Event::MessageInfo {
+        message_id: format!("step-{step}"),
+        model: Some("example-model".into()),
+        usage: counts.map(|[input, output, read, write]| TokenCounts {
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_tokens: read,
+            cache_write_tokens: write,
+        }),
     }
 }
 
@@ -1001,17 +1031,31 @@ fn the_stream_becomes_events() {
         vec![
             // Only the last turn: the steps after the last prompt.
             Event::TurnStarted {
-                turn_id: "turn-1".into()
+                turn_id: "turn-1".into(),
+                session_id: Some("s-tools".into()),
+                agent: Some(AgentInfo {
+                    name: "devin".into(),
+                    version: Some("3000.11.234".into()),
+                }),
             },
+            info(6, Some([500, 30, 200, 500])),
             Event::Thinking {
-                text: "Checking the tests".into()
+                text: "Checking the tests".into(),
+                message_id: Some("step-6".into()),
             },
             step(
                 "call_1",
                 ToolKind::Execute,
                 "cargo test",
-                StepStatus::Completed
+                StepStatus::Completed,
+                call(
+                    6,
+                    "exec",
+                    json!({"command": "cargo test"}),
+                    Some("test result: ok. 3 passed")
+                )
             ),
+            info(7, Some([500, 40, 1000, 0])),
             Event::Message {
                 message_id: "step-7".into(),
                 text: "I'll read the source.".into()
@@ -1020,45 +1064,139 @@ fn the_stream_becomes_events() {
                 "call_2",
                 ToolKind::Read,
                 "/work/src/main.rs",
-                StepStatus::Completed
+                StepStatus::Completed,
+                call(
+                    7,
+                    "read",
+                    json!({"file_path": "/work/src/main.rs"}),
+                    Some("fn main() {}")
+                )
             ),
-            step("call_3", ToolKind::Search, "fn main", StepStatus::Completed),
-            step("call_4", ToolKind::Search, "**/*.rs", StepStatus::Completed),
-            edit("call_5", "/work/notes.txt", FileChangeKind::Added),
-            edit("call_6", "/work/src/main.rs", FileChangeKind::Modified),
+            step(
+                "call_3",
+                ToolKind::Search,
+                "fn main",
+                StepStatus::Completed,
+                call(
+                    7,
+                    "grep",
+                    json!({"pattern": "fn main", "path": "/work"}),
+                    Some("src/main.rs:1")
+                )
+            ),
+            step(
+                "call_4",
+                ToolKind::Search,
+                "**/*.rs",
+                StepStatus::Completed,
+                call(
+                    7,
+                    "find_file_by_name",
+                    json!({"pattern": "**/*.rs"}),
+                    Some("/work/src/main.rs")
+                )
+            ),
+            info(8, None),
+            edit(
+                "call_5",
+                "/work/notes.txt",
+                FileChangeKind::Added,
+                call(
+                    8,
+                    "write",
+                    json!({"file_path": "/work/notes.txt", "content": "ok\n"}),
+                    Some("File created successfully at: /work/notes.txt")
+                )
+            ),
+            edit(
+                "call_6",
+                "/work/src/main.rs",
+                FileChangeKind::Modified,
+                call(
+                    8,
+                    "edit",
+                    json!({"file_path": "/work/src/main.rs", "old_string": "{}",
+                           "new_string": "{ }"}),
+                    Some("The file /work/src/main.rs has been updated.")
+                )
+            ),
+            info(9, None),
             // A rejected call failed, as did one with no result.
-            step("call_7", ToolKind::Execute, "git push", StepStatus::Failed),
+            step(
+                "call_7",
+                ToolKind::Execute,
+                "git push",
+                StepStatus::Failed,
+                call(
+                    9,
+                    "exec",
+                    json!({"command": "git push"}),
+                    Some("Tool execution was rejected by the user")
+                )
+            ),
             step(
                 "call_8",
                 ToolKind::Fetch,
                 "https://example.com/notes",
-                StepStatus::Completed
+                StepStatus::Completed,
+                call(
+                    9,
+                    "webfetch",
+                    json!({"url": "https://example.com/notes"}),
+                    Some("# Notes")
+                )
             ),
             step(
                 "call_9",
                 ToolKind::Fetch,
                 "latest stable Rust release",
-                StepStatus::Completed
+                StepStatus::Completed,
+                call(
+                    9,
+                    "web_search",
+                    json!({"query": "latest stable Rust release"}),
+                    Some("Rust 1.99")
+                )
             ),
             step(
                 "call_10",
                 ToolKind::Other,
                 "mcp__docs__search",
-                StepStatus::Completed
+                StepStatus::Completed,
+                call(
+                    9,
+                    "mcp_call_tool",
+                    json!({"server_name": "docs", "tool_name": "search", "arguments": {}}),
+                    Some("[]")
+                )
             ),
             step(
                 "call_11",
                 ToolKind::Think,
                 "todo_write",
-                StepStatus::Completed
+                StepStatus::Completed,
+                call(9, "todo_write", json!({"todos": []}), Some("Todos updated"))
             ),
             step(
                 "call_12",
                 ToolKind::Other,
                 "skill review",
-                StepStatus::Completed
+                StepStatus::Completed,
+                call(
+                    9,
+                    "skill",
+                    json!({"skill": "review"}),
+                    Some("Instructions for the review skill")
+                )
             ),
-            step("call_13", ToolKind::Other, "get_output", StepStatus::Failed),
+            step(
+                "call_13",
+                ToolKind::Other,
+                "get_output",
+                StepStatus::Failed,
+                call(9, "get_output", json!({"shell_id": "a1"}), None)
+            ),
+            info(10, Some([200, 12, 1500, 100])),
             Event::Message {
                 message_id: "step-10".into(),
                 text: "{\"reply\":\"hi\"}".into()

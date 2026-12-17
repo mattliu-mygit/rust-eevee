@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use eevee::error::Kind;
-use eevee::events::{EndReason, Event, StepStatus, ToolKind};
+use eevee::events::{AgentInfo, EndReason, Event, StepStatus, TokenCounts, ToolCall, ToolKind};
 use eevee::once::{Outcome, Usage, run_once};
 use eevee::spec::{
     Additions, Agent, ClaudeOptions, Effort, Level, Login, Placement, Profile, RunSpec, Settings,
@@ -828,7 +828,7 @@ fn resume_passes_the_session_and_returns_its_id() {
     assert_eq!(outcome.end, EndReason::Completed);
 }
 
-fn step(id: &str, kind: ToolKind, title: &str, status: StepStatus) -> Event {
+fn step(id: &str, kind: ToolKind, title: &str, status: StepStatus, call: ToolCall) -> Event {
     Event::ToolStep {
         step_id: id.into(),
         kind,
@@ -836,6 +836,42 @@ fn step(id: &str, kind: ToolKind, title: &str, status: StepStatus) -> Event {
         status,
         detail: None,
         files_changed: Vec::new(),
+        call: Some(call),
+    }
+}
+
+/// The call `message` made to the tool `name`, with its `output` once it has one.
+fn call(message: &str, name: &str, input: Value, output: Option<&str>) -> ToolCall {
+    ToolCall {
+        message_id: Some(message.into()),
+        name: name.into(),
+        input,
+        output: output.map(str::to_string),
+        outcome: None,
+    }
+}
+
+fn turn_started(session: &str, version: Option<&str>) -> Event {
+    Event::TurnStarted {
+        turn_id: "turn-1".into(),
+        session_id: Some(session.into()),
+        agent: Some(AgentInfo {
+            name: "claude-code".into(),
+            version: version.map(str::to_string),
+        }),
+    }
+}
+
+fn info(message: &str, model: &str, input: u64, output: u64, cache_read: u64) -> Event {
+    Event::MessageInfo {
+        message_id: message.into(),
+        model: Some(model.into()),
+        usage: Some(TokenCounts {
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_tokens: cache_read,
+            cache_write_tokens: 0,
+        }),
     }
 }
 
@@ -881,41 +917,60 @@ fn the_stream_becomes_events() {
         .map(str::to_string)
         .collect();
     let (outcome, events) = events_of("tool-and-subagent.jsonl");
+    let echo = json!({"command": "echo hi"});
+    let task = json!({"description": "Say hi", "prompt": "Say hi in one word."});
+    let in_subagent = |event: Event| Event::SubAgentEvent {
+        agent_id: "toolu_task".into(),
+        event: Box::new(event),
+    };
     assert_eq!(
         events,
         vec![
             raw(&lines[0]),
-            Event::TurnStarted {
-                turn_id: "turn-1".into()
-            },
+            turn_started("c1", Some("2.1.314")),
+            info("msg_1", "claude-sonnet-5-5", 120, 12, 80),
             Event::Thinking {
-                text: "I should run echo first.".into()
+                text: "I should run echo first.".into(),
+                message_id: Some("msg_1".into()),
             },
+            info("msg_1", "claude-sonnet-5-5", 120, 20, 80),
             step(
                 "toolu_echo",
                 ToolKind::Execute,
                 "echo hi",
-                StepStatus::Running
+                StepStatus::Running,
+                call("msg_1", "Bash", echo.clone(), None),
             ),
             step(
                 "toolu_echo",
                 ToolKind::Execute,
                 "echo hi",
-                StepStatus::Completed
+                StepStatus::Completed,
+                call("msg_1", "Bash", echo, Some("hi")),
             ),
+            info("msg_2", "claude-sonnet-5-5", 150, 18, 0),
             Event::SubAgent {
                 agent_id: "toolu_task".into(),
                 title: "Say hi".into(),
-                status: StepStatus::Running
+                status: StepStatus::Running,
+                call: Some(call("msg_2", "Task", task.clone(), None)),
             },
             // The subagent's own lines.
-            raw(&lines[6]),
-            raw(&lines[7]),
+            in_subagent(Event::UserMessage {
+                text: "Say hi in one word.".into(),
+            }),
+            in_subagent(info("msg_s1", "claude-haiku-5", 30, 2, 0)),
+            in_subagent(Event::Message {
+                message_id: "msg_s1".into(),
+                text: "Hi".into(),
+            }),
             Event::SubAgent {
                 agent_id: "toolu_task".into(),
                 title: "Say hi".into(),
-                status: StepStatus::Completed
+                status: StepStatus::Completed,
+                call: Some(call("msg_2", "Task", task, Some("Hi"))),
             },
+            info("msg_3", "claude-sonnet-5-5", 200, 9, 0),
             Event::Message {
                 message_id: "msg_3".into(),
                 text: "{\"reply\": \"hi\"}".into()
@@ -944,6 +999,7 @@ fn the_stream_becomes_events() {
         .map(str::to_string)
         .collect();
     let (outcome, events) = events_of("partial-messages.jsonl");
+    let read = json!({"file_path": "/work/diff.patch"});
     let delta = |id: &str, text: &str| Event::MessageDelta {
         message_id: id.into(),
         text: text.into(),
@@ -951,9 +1007,7 @@ fn the_stream_becomes_events() {
     assert_eq!(
         events,
         vec![
-            Event::TurnStarted {
-                turn_id: "turn-1".into()
-            },
+            turn_started("s1", Some("2.1.314")),
             delta("msg_1", "Let me read "),
             delta("msg_1", "the diff."),
             raw(&lines[4]),
@@ -965,13 +1019,15 @@ fn the_stream_becomes_events() {
                 "toolu_1",
                 ToolKind::Read,
                 "Read /work/diff.patch",
-                StepStatus::Running
+                StepStatus::Running,
+                call("msg_1", "Read", read.clone(), None),
             ),
             step(
                 "toolu_1",
                 ToolKind::Read,
                 "Read /work/diff.patch",
-                StepStatus::Failed
+                StepStatus::Failed,
+                call("msg_1", "Read", read, Some("no such file")),
             ),
             // A message whose start names no id gets one of its own.
             delta("message-1", "Nothing "),
@@ -1056,12 +1112,7 @@ fn cancel_stops_it() {
         scope.spawn(|| {
             // Cancel once the CLI has started and said something.
             let first = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
-            assert_eq!(
-                first,
-                Event::TurnStarted {
-                    turn_id: "turn-1".into()
-                }
-            );
+            assert_eq!(first, turn_started("s-slow", None));
             cancel.store(true, Ordering::SeqCst);
             receiver
         });

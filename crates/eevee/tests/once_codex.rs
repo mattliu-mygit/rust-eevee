@@ -14,7 +14,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use eevee::error::Kind;
-use eevee::events::{EndReason, Event, FileChange, FileChangeKind, StepStatus, ToolKind};
+use eevee::events::{
+    AgentInfo, EndReason, Event, FileChange, FileChangeKind, StepStatus, ToolCall, ToolKind,
+};
 use eevee::once::{Outcome, Usage, run_once};
 use eevee::spec::{
     Additions, Agent, CodexOptions, Effort, Level, Login, Placement, Profile, RunSpec, Settings,
@@ -859,7 +861,7 @@ fn a_schema_answer_is_written_to_a_file_and_checked() {
     );
 }
 
-fn step(id: &str, kind: ToolKind, title: &str, status: StepStatus) -> Event {
+fn step(id: &str, kind: ToolKind, title: &str, status: StepStatus, call: ToolCall) -> Event {
     Event::ToolStep {
         step_id: id.into(),
         kind,
@@ -867,6 +869,29 @@ fn step(id: &str, kind: ToolKind, title: &str, status: StepStatus) -> Event {
         status,
         detail: None,
         files_changed: Vec::new(),
+        call: Some(call),
+    }
+}
+
+/// An item's call to `name`, with its `output` and `outcome` once completed.
+fn call(name: &str, input: Value, output: Option<&str>, outcome: Option<Value>) -> ToolCall {
+    ToolCall {
+        message_id: None,
+        name: name.into(),
+        input,
+        output: output.map(str::to_string),
+        outcome,
+    }
+}
+
+fn turn_started(session: &str) -> Event {
+    Event::TurnStarted {
+        turn_id: "turn-1".into(),
+        session_id: Some(session.into()),
+        agent: Some(AgentInfo {
+            name: "codex".into(),
+            version: None,
+        }),
     }
 }
 
@@ -906,7 +931,9 @@ fn the_stream_becomes_events() {
         .map(str::to_string)
         .collect();
     let (outcome, events) = events_of("tools.jsonl");
-    let edit = |status| Event::ToolStep {
+    let changes = json!({"changes": [{"path": "/work/notes.txt", "kind": "add"},
+                                     {"path": "/work/src/main.rs", "kind": "update"}]});
+    let edit = |status, call| Event::ToolStep {
         step_id: "item_4".into(),
         kind: ToolKind::Edit,
         title: "Edit /work/notes.txt, /work/src/main.rs".into(),
@@ -922,15 +949,18 @@ fn the_stream_becomes_events() {
                 kind: FileChangeKind::Modified,
             },
         ],
+        call: Some(call),
     };
+    let cargo_test = json!({"command": "/bin/zsh -lc 'cargo test'"});
+    let grep = json!({"command": "/bin/bash -lc \"grep -n 'fn main' src/main.rs\""});
+    let mcp = json!({"server": "docs", "tool": "search", "arguments": {"query": "retry"}});
     assert_eq!(
         events,
         vec![
-            Event::TurnStarted {
-                turn_id: "turn-1".into()
-            },
+            turn_started("00000000-0000-4000-8000-00000000c0de"),
             Event::Thinking {
-                text: "**Checking the tests**".into()
+                text: "**Checking the tests**".into(),
+                message_id: None,
             },
             Event::Message {
                 message_id: "item_1".into(),
@@ -941,46 +971,96 @@ fn the_stream_becomes_events() {
                 "item_2",
                 ToolKind::Execute,
                 "cargo test",
-                StepStatus::Running
+                StepStatus::Running,
+                call("command_execution", cargo_test.clone(), None, None),
             ),
             step(
                 "item_2",
                 ToolKind::Execute,
                 "cargo test",
-                StepStatus::Completed
+                StepStatus::Completed,
+                call(
+                    "command_execution",
+                    cargo_test,
+                    Some("12 passed\n"),
+                    Some(json!({"exit_code": 0, "status": "completed"})),
+                ),
             ),
             step(
                 "item_3",
                 ToolKind::Execute,
                 "grep -n 'fn main' src/main.rs",
-                StepStatus::Running
+                StepStatus::Running,
+                call("command_execution", grep.clone(), None, None),
             ),
             step(
                 "item_3",
                 ToolKind::Execute,
                 "grep -n 'fn main' src/main.rs",
-                StepStatus::Failed
+                StepStatus::Failed,
+                call(
+                    "command_execution",
+                    grep,
+                    Some(""),
+                    Some(json!({"exit_code": 1, "status": "failed"})),
+                ),
             ),
-            edit(StepStatus::Running),
-            edit(StepStatus::Completed),
+            edit(
+                StepStatus::Running,
+                call("file_change", changes.clone(), None, None),
+            ),
+            edit(
+                StepStatus::Completed,
+                call(
+                    "file_change",
+                    changes,
+                    Some(""),
+                    Some(json!({"status": "completed"})),
+                ),
+            ),
             step(
                 "item_5",
                 ToolKind::Other,
                 "mcp__docs__search",
-                StepStatus::Running
+                StepStatus::Running,
+                call("mcp_tool_call", mcp.clone(), None, None),
             ),
             step(
                 "item_5",
                 ToolKind::Other,
                 "mcp__docs__search",
-                StepStatus::Failed
+                StepStatus::Failed,
+                call(
+                    "mcp_tool_call",
+                    mcp,
+                    Some("{\"message\":\"not found\"}"),
+                    Some(json!({"status": "failed"})),
+                ),
             ),
-            step("ws_1", ToolKind::Fetch, "web search", StepStatus::Running),
+            step(
+                "ws_1",
+                ToolKind::Fetch,
+                "web search",
+                StepStatus::Running,
+                call(
+                    "web_search",
+                    json!({"query": "", "action": {"type": "other"}}),
+                    None,
+                    None,
+                ),
+            ),
             step(
                 "ws_1",
                 ToolKind::Fetch,
                 "latest stable Rust release",
-                StepStatus::Completed
+                StepStatus::Completed,
+                call(
+                    "web_search",
+                    json!({"query": "latest stable Rust release",
+                           "action": {"type": "search", "query": "latest stable Rust release"}}),
+                    Some(""),
+                    None,
+                ),
             ),
             raw(&lines[14]),
             raw("not json"),
@@ -1015,9 +1095,7 @@ fn the_stream_becomes_events() {
     assert_eq!(
         events,
         vec![
-            Event::TurnStarted {
-                turn_id: "turn-1".into()
-            },
+            turn_started("t-failed"),
             Event::Status {
                 text: "Reconnecting... 1/5".into()
             },
@@ -1120,12 +1198,7 @@ fn timeout_and_cancel_end_it_and_clean_its_session() {
         scope.spawn(|| {
             // Cancel once codex has started and said something.
             let first = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
-            assert_eq!(
-                first,
-                Event::TurnStarted {
-                    turn_id: "turn-1".into()
-                }
-            );
+            assert_eq!(first, turn_started("s-slow"));
             cancel.store(true, Ordering::SeqCst);
             receiver
         });

@@ -1,12 +1,50 @@
 // Generated from crates/eevee/src/events.rs by ts-rs; don't edit. Regenerate with
 // `EEVEE_WRITE_PAGE_TYPES=1 cargo test -p eevee --test events`.
 
-export type Event = { "type": "turn_started", turn_id: string, } | { "type": "message_delta", message_id: string, text: string, } | { "type": "message", message_id: string, text: string, } | { "type": "thinking", text: string, } | { "type": "tool_step", step_id: string, kind: ToolKind, title: string, status: StepStatus, detail: string | null, files_changed: Array<FileChange>, } | { "type": "approval_requested", request_id: string, title: string, detail: string | null, options: Array<ApprovalOption>, } | { "type": "question_asked", request_id: string, questions: Array<Question>, } | { "type": "status", text: string, } | { "type": "usage", 
+export type Event = { "type": "turn_started", turn_id: string, 
+/**
+ * The CLI's session id, once it has named one.
+ */
+session_id: string | null, 
+/**
+ * The CLI running the turn, when the adapter knows it.
+ */
+agent: AgentInfo | null, } | { "type": "message_delta", message_id: string, text: string, } | { "type": "message", message_id: string, text: string, } | { "type": "thinking", text: string, 
+/**
+ * The model message the thinking belongs to, when the CLI says so.
+ */
+message_id: string | null, } | { "type": "message_info", message_id: string, model: string | null, usage: TokenCounts | null, } | { "type": "user_message", text: string, } | { "type": "tool_step", step_id: string, kind: ToolKind, title: string, status: StepStatus, detail: string | null, files_changed: Array<FileChange>, call: ToolCall | null, } | { "type": "approval_requested", request_id: string, title: string, detail: string | null, options: Array<ApprovalOption>, } | { "type": "question_asked", request_id: string, questions: Array<Question>, } | { "type": "status", text: string, } | { "type": "usage", 
 /**
  * Input tokens, not counting those read from the cache (`cache_read_tokens`), on every
  * CLI.
  */
-input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_write_tokens: number, cost_usd: number | null, } | { "type": "compacted", summary: string | null, } | { "type": "sub_agent", agent_id: string, title: string, status: StepStatus, } | { "type": "turn_ended", reason: EndReason, error: string | null, } | { "type": "raw", source: string, value: unknown, };
+input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_write_tokens: number, cost_usd: number | null, } | { "type": "compacted", summary: string | null, } | { "type": "sub_agent", agent_id: string, title: string, status: StepStatus, call: ToolCall | null, } | { "type": "sub_agent_event", agent_id: string, event: Event, } | { "type": "turn_ended", reason: EndReason, error: string | null, } | { "type": "raw", source: string, value: unknown, };
+
+export type AgentInfo = { name: string, version: string | null, };
+
+export type TokenCounts = { input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_write_tokens: number, };
+
+export type ToolCall = { 
+/**
+ * The model message that made the call, when the CLI says so.
+ */
+message_id: string | null, 
+/**
+ * The tool's name, as the CLI names it.
+ */
+name: string, 
+/**
+ * The call's arguments, as the CLI gave them.
+ */
+input: unknown, 
+/**
+ * The result's text, once there is one.
+ */
+output: string | null, 
+/**
+ * What the CLI says about the result besides its text, such as an exit code.
+ */
+outcome: unknown, };
 
 export type ToolKind = "read" | "edit" | "search" | "execute" | "fetch" | "think" | "other";
 

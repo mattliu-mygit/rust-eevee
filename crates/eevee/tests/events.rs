@@ -24,6 +24,24 @@ fn examples() -> Vec<Event> {
     vec![
         Event::TurnStarted {
             turn_id: "turn-1".into(),
+            session_id: Some("session-1".into()),
+            agent: Some(AgentInfo {
+                name: "example-cli".into(),
+                version: Some("1.2.3".into()),
+            }),
+        },
+        Event::TurnStarted {
+            turn_id: "turn-2".into(),
+            session_id: None,
+            agent: Some(AgentInfo {
+                name: "example-cli".into(),
+                version: None,
+            }),
+        },
+        Event::TurnStarted {
+            turn_id: "turn-3".into(),
+            session_id: None,
+            agent: None,
         },
         Event::MessageDelta {
             message_id: "msg-1".into(),
@@ -35,6 +53,29 @@ fn examples() -> Vec<Event> {
         },
         Event::Thinking {
             text: "Reading the file first.".into(),
+            message_id: Some("msg-1".into()),
+        },
+        Event::Thinking {
+            text: "Then the tests.".into(),
+            message_id: None,
+        },
+        Event::MessageInfo {
+            message_id: "msg-1".into(),
+            model: Some("example-model".into()),
+            usage: Some(TokenCounts {
+                input_tokens: 120,
+                output_tokens: 20,
+                cache_read_tokens: 80,
+                cache_write_tokens: 4,
+            }),
+        },
+        Event::MessageInfo {
+            message_id: "msg-2".into(),
+            model: None,
+            usage: None,
+        },
+        Event::UserMessage {
+            text: "Say hi in one word.".into(),
         },
         Event::ToolStep {
             step_id: "step-1".into(),
@@ -52,6 +93,13 @@ fn examples() -> Vec<Event> {
                     kind: FileChangeKind::Added,
                 },
             ],
+            call: Some(ToolCall {
+                message_id: Some("msg-1".into()),
+                name: "edit".into(),
+                input: json!({"path": "src/lib.rs", "old": "a", "new": "b"}),
+                output: Some("Edited src/lib.rs".into()),
+                outcome: Some(json!({"exit_code": 0, "status": "completed"})),
+            }),
         },
         Event::ToolStep {
             step_id: "step-2".into(),
@@ -60,6 +108,22 @@ fn examples() -> Vec<Event> {
             status: StepStatus::Running,
             detail: None,
             files_changed: vec![],
+            call: Some(ToolCall {
+                message_id: None,
+                name: "shell".into(),
+                input: json!({"command": "cargo test"}),
+                output: None,
+                outcome: None,
+            }),
+        },
+        Event::ToolStep {
+            step_id: "step-3".into(),
+            kind: ToolKind::Other,
+            title: "teleport".into(),
+            status: StepStatus::Completed,
+            detail: None,
+            files_changed: vec![],
+            call: None,
         },
         Event::ApprovalRequested {
             request_id: "req-1".into(),
@@ -111,6 +175,36 @@ fn examples() -> Vec<Event> {
             agent_id: "agent-1".into(),
             title: "Search the tests".into(),
             status: StepStatus::Pending,
+            call: None,
+        },
+        Event::SubAgent {
+            agent_id: "agent-2".into(),
+            title: "Say hi".into(),
+            status: StepStatus::Completed,
+            call: Some(ToolCall {
+                message_id: Some("msg-2".into()),
+                name: "Task".into(),
+                input: json!({"description": "Say hi", "prompt": "Say hi in one word."}),
+                output: Some("Hi".into()),
+                outcome: None,
+            }),
+        },
+        Event::SubAgentEvent {
+            agent_id: "agent-2".into(),
+            event: Box::new(Event::Message {
+                message_id: "msg-3".into(),
+                text: "Hi".into(),
+            }),
+        },
+        Event::SubAgentEvent {
+            agent_id: "agent-2".into(),
+            event: Box::new(Event::SubAgentEvent {
+                agent_id: "agent-3".into(),
+                event: Box::new(Event::Thinking {
+                    text: "Nested.".into(),
+                    message_id: None,
+                }),
+            }),
         },
         Event::TurnEnded {
             reason: EndReason::Completed,
@@ -146,6 +240,8 @@ fn every_event_round_trips_and_fits_the_schema() {
         "message_delta",
         "message",
         "thinking",
+        "message_info",
+        "user_message",
         "tool_step",
         "approval_requested",
         "question_asked",
@@ -153,6 +249,7 @@ fn every_event_round_trips_and_fits_the_schema() {
         "usage",
         "compacted",
         "sub_agent",
+        "sub_agent_event",
         "turn_ended",
         "raw",
     ];
@@ -190,6 +287,7 @@ fn the_wire_format_is_snake_case_with_null_for_absent_options() {
             path: "a.rs".into(),
             kind: FileChangeKind::Renamed,
         }],
+        call: None,
     };
     assert_eq!(
         serde_json::to_value(&event).unwrap(),
@@ -201,6 +299,7 @@ fn the_wire_format_is_snake_case_with_null_for_absent_options() {
             "status": "failed",
             "detail": null,
             "files_changed": [{"path": "a.rs", "kind": "renamed"}],
+            "call": null,
         })
     );
     let approval = ApprovalOption {
@@ -226,6 +325,15 @@ fn the_schema_rejects_what_is_not_an_event() {
         json!({"type": "usage", "input_tokens": -1, "output_tokens": 0,
                "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": null}),
         json!({"turn_id": "turn-1"}),
+        json!({"type": "tool_step", "step_id": "s", "kind": "read", "title": "t",
+               "status": "running", "detail": null, "files_changed": [],
+               "call": {"message_id": null, "input": {}, "output": null, "outcome": null}}),
+        json!({"type": "message_info", "message_id": "m", "model": null,
+               "usage": {"input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0}}),
+        json!({"type": "sub_agent_event", "agent_id": "a",
+               "event": {"type": "message", "message_id": "m"}}),
+        json!({"type": "turn_started", "turn_id": "turn-1", "session_id": null,
+               "agent": {"version": "1"}}),
     ];
     for event in wrong {
         assert!(

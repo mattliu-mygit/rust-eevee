@@ -9,7 +9,9 @@
 //! - `tool_call` lines carry one `<kind>ToolCall` each, with its `args`, and once `completed`
 //!   its `result`: a step that is running when `started`, and completed when its result says
 //!   `success`, else failed. The kind says what the step is (a read, a search, an edit, a shell
-//!   command, a web search, a plan, or something else) and its arguments its title.
+//!   command, a web search, a plan, or something else) and its arguments its title. Its call is
+//!   named by the kind, with the `args` as input, and once completed the result's `success`
+//!   content as output (else the result's JSON).
 //! - `result` is the run's answer, its usage (whose input count leaves out cache reads already),
 //!   and its end: failed when `is_error`, with its text as the error.
 //!
@@ -17,11 +19,15 @@
 
 use serde_json::Value;
 
-use super::{Finished, Stream};
-use crate::events::{EndReason, Event, FileChange, FileChangeKind, StepStatus, ToolKind};
+use super::{Finished, Stream, result_text};
+use crate::events::{
+    AgentInfo, EndReason, Event, FileChange, FileChangeKind, StepStatus, ToolCall, ToolKind,
+};
 use crate::once::Usage;
 
 const SOURCE: &str = "cursor";
+/// Cursor's `agent` name in transcripts.
+const AGENT: &str = "cursor-agent";
 
 /// The arguments a step's title comes from, first found first: what a search looks for comes
 /// before the folder it looks in.
@@ -51,7 +57,10 @@ impl CursorStream {
     }
 
     fn thought(&mut self) -> Option<Event> {
-        self.thinking.take().map(|text| Event::Thinking { text })
+        self.thinking.take().map(|text| Event::Thinking {
+            text,
+            message_id: None,
+        })
     }
 
     fn tool_call(&mut self, line: &Value, completed: bool) -> Vec<Event> {
@@ -103,6 +112,11 @@ impl CursorStream {
         } else {
             StepStatus::Completed
         };
+        let result = &call["result"];
+        let output = completed.then(|| match &result["success"]["content"] {
+            Value::String(text) => text.clone(),
+            _ => result_text(result),
+        });
         vec![Event::ToolStep {
             step_id: line["call_id"].as_str().unwrap_or_default().to_string(),
             kind,
@@ -110,6 +124,13 @@ impl CursorStream {
             status,
             detail: None,
             files_changed,
+            call: Some(ToolCall {
+                message_id: None,
+                name: name.to_string(),
+                input: args.clone(),
+                output,
+                outcome: None,
+            }),
         }]
     }
 
@@ -189,6 +210,11 @@ impl Stream for CursorStream {
                 self.turns += 1;
                 vec![Event::TurnStarted {
                     turn_id: format!("turn-{}", self.turns),
+                    session_id: self.session_id.clone(),
+                    agent: Some(AgentInfo {
+                        name: AGENT.into(),
+                        version: None,
+                    }),
                 }]
             }
             (Some("user"), _) => Vec::new(),

@@ -3,7 +3,10 @@
 //! - `thread.started` names the session; `turn.started` starts a turn.
 //! - `item.started`, `item.updated`, and `item.completed` carry one item each, whole: a message
 //!   (`agent_message`, once completed), reasoning (thinking), a shell command, a file change, an
-//!   MCP tool call, or a web search, each a step whose status follows the item's.
+//!   MCP tool call, or a web search, each a step whose status follows the item's. A step's call
+//!   is named by the item's type; its input is the item's other fields but those of the result,
+//!   and once completed its output is the item's output, result, or error, and its outcome the
+//!   item's exit code and status.
 //! - `turn.completed` is the turn's usage (its input count less its cache reads, which Codex
 //!   counts among them) and its end; its answer is its last message.
 //!   `turn.failed` ends it with its error. A top-level `error`, such as a reconnect, is status
@@ -13,11 +16,24 @@
 
 use serde_json::Value;
 
-use super::{Finished, Stream};
-use crate::events::{EndReason, Event, FileChange, FileChangeKind, StepStatus, ToolKind};
+use super::{Finished, Stream, result_text};
+use crate::events::{
+    AgentInfo, EndReason, Event, FileChange, FileChangeKind, StepStatus, ToolCall, ToolKind,
+};
 use crate::once::Usage;
 
 const SOURCE: &str = "codex";
+/// Codex's name in transcripts.
+const AGENT: &str = "codex";
+/// An item's fields that are its result rather than the call.
+const RESULT_FIELDS: [&str; 6] = [
+    "aggregated_output",
+    "result",
+    "error",
+    "exit_code",
+    "status",
+    "id",
+];
 
 #[derive(Default)]
 pub(crate) struct CodexStream {
@@ -57,6 +73,7 @@ impl CodexStream {
                 status,
                 detail: None,
                 files_changed,
+                call: Some(call(item, completed)),
             };
         match item["type"].as_str() {
             Some("agent_message") if completed => {
@@ -67,7 +84,10 @@ impl CodexStream {
                     text: message,
                 }]
             }
-            Some("reasoning") if completed => vec![Event::Thinking { text: text("text") }],
+            Some("reasoning") if completed => vec![Event::Thinking {
+                text: text("text"),
+                message_id: None,
+            }],
             Some("command_execution") => vec![step(
                 ToolKind::Execute,
                 unwrapped(&text("command")),
@@ -184,6 +204,11 @@ impl Stream for CodexStream {
                 self.turns += 1;
                 vec![Event::TurnStarted {
                     turn_id: format!("turn-{}", self.turns),
+                    session_id: self.session_id.clone(),
+                    agent: Some(AgentInfo {
+                        name: AGENT.into(),
+                        version: None,
+                    }),
                 }]
             }
             Some(phase @ ("item.started" | "item.updated" | "item.completed")) => {
@@ -219,6 +244,32 @@ fn raw(value: Value) -> Event {
 
 /// A shell command as the run wrote it, without the shell Codex runs it in: `cat calc.py` for
 /// `/bin/zsh -lc 'cat calc.py'`.
+/// An item's call: its type, its fields but those of the result, and, once `completed`, its
+/// output and outcome.
+fn call(item: &Value, completed: bool) -> ToolCall {
+    let mut input = item.as_object().cloned().unwrap_or_default();
+    input.retain(|key, _| key != "type" && !RESULT_FIELDS.contains(&key.as_str()));
+    let output = completed.then(|| {
+        ["aggregated_output", "result", "error"]
+            .iter()
+            .find_map(|key| item.get(*key).filter(|v| !v.is_null()))
+            .map(result_text)
+            .unwrap_or_default()
+    });
+    let outcome: serde_json::Map<String, Value> = ["exit_code", "status"]
+        .iter()
+        .filter_map(|key| Some((key.to_string(), item.get(*key)?.clone())))
+        .filter(|(_, value)| !value.is_null())
+        .collect();
+    ToolCall {
+        message_id: None,
+        name: item["type"].as_str().unwrap_or_default().to_string(),
+        input: Value::Object(input),
+        output,
+        outcome: (completed && !outcome.is_empty()).then_some(Value::Object(outcome)),
+    }
+}
+
 fn unwrapped(command: &str) -> String {
     let Some((_, inner)) = command.split_once(" -lc ") else {
         return command.to_string();

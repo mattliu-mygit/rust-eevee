@@ -16,6 +16,12 @@
       "$ref": "#/$defs/thinking"
     },
     {
+      "$ref": "#/$defs/message_info"
+    },
+    {
+      "$ref": "#/$defs/user_message"
+    },
+    {
       "$ref": "#/$defs/tool_step"
     },
     {
@@ -37,6 +43,9 @@
       "$ref": "#/$defs/sub_agent"
     },
     {
+      "$ref": "#/$defs/sub_agent_event"
+    },
+    {
       "$ref": "#/$defs/turn_ended"
     },
     {
@@ -48,7 +57,9 @@
       "type": "object",
       "required": [
         "type",
-        "turn_id"
+        "turn_id",
+        "session_id",
+        "agent"
       ],
       "properties": {
         "type": {
@@ -56,6 +67,24 @@
         },
         "turn_id": {
           "type": "string"
+        },
+        "session_id": {
+          "description": "The CLI's session id, once it has named one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "agent": {
+          "description": "The CLI running the turn, when the adapter knows it.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/agent_info"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false
@@ -106,11 +135,71 @@
       "type": "object",
       "required": [
         "type",
-        "text"
+        "text",
+        "message_id"
       ],
       "properties": {
         "type": {
           "const": "thinking"
+        },
+        "text": {
+          "type": "string"
+        },
+        "message_id": {
+          "description": "The model message the thinking belongs to, when the CLI says so.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "message_info": {
+      "description": "What the CLI reports about one model message besides its content: the model that wrote it and the tokens it used. The same message_id may repeat; the latest event wins.",
+      "type": "object",
+      "required": [
+        "type",
+        "message_id",
+        "model",
+        "usage"
+      ],
+      "properties": {
+        "type": {
+          "const": "message_info"
+        },
+        "message_id": {
+          "type": "string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "usage": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/token_counts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "user_message": {
+      "description": "A message the agent was given during the run, such as a subagent's task. The run's own prompt isn't repeated this way.",
+      "type": "object",
+      "required": [
+        "type",
+        "text"
+      ],
+      "properties": {
+        "type": {
+          "const": "user_message"
         },
         "text": {
           "type": "string"
@@ -119,7 +208,7 @@
       "additionalProperties": false
     },
     "tool_step": {
-      "description": "A tool call. The same step_id repeats as its status changes; the latest event wins.",
+      "description": "A tool call. The same step_id repeats as its status changes; the latest event wins. title and detail are for people; call is the call as the CLI made it.",
       "type": "object",
       "required": [
         "type",
@@ -128,7 +217,8 @@
         "title",
         "status",
         "detail",
-        "files_changed"
+        "files_changed",
+        "call"
       ],
       "properties": {
         "type": {
@@ -157,6 +247,16 @@
           "items": {
             "$ref": "#/$defs/file_change"
           }
+        },
+        "call": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/tool_call"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false
@@ -299,12 +399,14 @@
       "additionalProperties": false
     },
     "sub_agent": {
+      "description": "A subagent, launched by a tool call; call is that call as the CLI made it. The same agent_id repeats as its status changes; the latest event wins.",
       "type": "object",
       "required": [
         "type",
         "agent_id",
         "title",
-        "status"
+        "status",
+        "call"
       ],
       "properties": {
         "type": {
@@ -318,6 +420,37 @@
         },
         "status": {
           "$ref": "#/$defs/step_status"
+        },
+        "call": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/tool_call"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "sub_agent_event": {
+      "description": "An event from inside the subagent agent_id.",
+      "type": "object",
+      "required": [
+        "type",
+        "agent_id",
+        "event"
+      ],
+      "properties": {
+        "type": {
+          "const": "sub_agent_event"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "event": {
+          "$ref": "#"
         }
       },
       "additionalProperties": false
@@ -362,6 +495,93 @@
           "type": "string"
         },
         "value": {}
+      },
+      "additionalProperties": false
+    },
+    "agent_info": {
+      "description": "The CLI running a turn: its name in transcripts, and the version it reports.",
+      "type": "object",
+      "required": [
+        "name",
+        "version"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "token_counts": {
+      "description": "Tokens one model message used. input_tokens doesn't count those read from the cache (cache_read_tokens), as in usage.",
+      "type": "object",
+      "required": [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens"
+      ],
+      "properties": {
+        "input_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "output_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cache_read_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cache_write_tokens": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "tool_call": {
+      "description": "A tool call as the CLI made it.",
+      "type": "object",
+      "required": [
+        "message_id",
+        "name",
+        "input",
+        "output",
+        "outcome"
+      ],
+      "properties": {
+        "message_id": {
+          "description": "The model message that made the call, when the CLI says so.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "The tool's name, as the CLI names it.",
+          "type": "string"
+        },
+        "input": {
+          "description": "The call's arguments, as the CLI gave them: any JSON."
+        },
+        "output": {
+          "description": "The result's text, once there is one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outcome": {
+          "description": "What the CLI says about the result besides its text, such as an exit code: any JSON, or null."
+        }
       },
       "additionalProperties": false
     },

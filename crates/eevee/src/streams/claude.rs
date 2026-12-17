@@ -1,27 +1,32 @@
 //! Claude Code's `stream-json` (with `--verbose`, and `--include-partial-messages` when asked)
 //! read into events.
 //!
-//! - `system`/`init` starts a turn and names the session; `system`/`compact_boundary` is a
-//!   compaction.
+//! - `system`/`init` starts a turn and names the session and Claude Code's version;
+//!   `system`/`compact_boundary` is a compaction.
 //! - `assistant` lines hold one content block each once it ends: text (a [`Event::Message`],
-//!   whose text is every text block of that message so far), thinking, or a tool call. A `Task`
-//!   or `Agent` call is a subagent.
-//! - `user` lines hold tool results, which complete or fail the call's step.
+//!   whose text is every text block of that message so far, a blank line between blocks),
+//!   thinking, or a tool call. A `Task` or `Agent` call is a subagent. The message's model and
+//!   usage, which each line repeats, are an [`Event::MessageInfo`].
+//! - `user` lines hold tool results, which complete or fail the call's step with its output.
 //! - `stream_event` lines, with partial messages, carry a message's text as it is written.
 //! - `result` is the run's answer, structured answer, usage, and end.
 //!
-//! A line with a `parent_tool_use_id` belongs to a subagent and is kept as [`Event::Raw`], as is
-//! anything else this reader doesn't use.
+//! A line with a `parent_tool_use_id` belongs to the subagent that call launched: its
+//! `assistant` and `user` lines are read the same way, a `user` line's text being the task the
+//! subagent was given ([`Event::UserMessage`]), and each event is wrapped in an
+//! [`Event::SubAgentEvent`]. Anything else this reader doesn't use is kept as [`Event::Raw`].
 
 use std::collections::HashMap;
 
 use serde_json::Value;
 
-use super::{Finished, Stream};
-use crate::events::{EndReason, Event, StepStatus, ToolKind};
+use super::{Finished, Stream, result_text};
+use crate::events::{AgentInfo, EndReason, Event, StepStatus, TokenCounts, ToolCall, ToolKind};
 use crate::once::Usage;
 
 const SOURCE: &str = "claude";
+/// Claude Code's name in transcripts.
+const AGENT: &str = "claude-code";
 
 #[derive(Default)]
 pub(crate) struct ClaudeStream {
@@ -33,7 +38,7 @@ pub(crate) struct ClaudeStream {
     unnamed: u32,
     /// Each message's text so far, by id.
     texts: HashMap<String, String>,
-    /// Each tool call's step: whether it's a subagent, its kind, and its title.
+    /// Each tool call's step: whether it's a subagent, its kind, its title, and the call.
     calls: HashMap<String, Call>,
     finished: Option<Finished>,
 }
@@ -42,6 +47,7 @@ struct Call {
     subagent: bool,
     kind: ToolKind,
     title: String,
+    call: ToolCall,
 }
 
 impl ClaudeStream {
@@ -54,25 +60,44 @@ impl ClaudeStream {
         format!("message-{}", self.unnamed)
     }
 
-    /// The message an `assistant` line belongs to: its own id, else the one streaming now, else
-    /// a new name.
-    fn message_id(&mut self, line: &Value) -> String {
-        match line["message"]["id"].as_str() {
-            Some(id) => id.to_string(),
-            None => match &self.streaming {
-                Some(id) => id.clone(),
-                None => self.next_unnamed(),
-            },
+    /// The message an `assistant` line belongs to: its own id, else the one streaming now (in
+    /// the main conversation), else a new name.
+    fn message_id(&mut self, line: &Value, subagent: bool) -> String {
+        match (line["message"]["id"].as_str(), &self.streaming) {
+            (Some(id), _) => id.to_string(),
+            (None, Some(id)) if !subagent => id.clone(),
+            _ => self.next_unnamed(),
         }
     }
 
-    fn assistant(&mut self, line: &Value) -> Vec<Event> {
-        let id = self.message_id(line);
+    fn assistant(&mut self, line: &Value, subagent: bool) -> Vec<Event> {
+        let id = self.message_id(line, subagent);
+        let message = &line["message"];
         let mut events = Vec::new();
-        for block in line["message"]["content"].as_array().into_iter().flatten() {
+        let model = message["model"].as_str().map(str::to_string);
+        let usage = message["usage"].is_object().then(|| {
+            let count = |key: &str| message["usage"][key].as_u64().unwrap_or(0);
+            TokenCounts {
+                input_tokens: count("input_tokens"),
+                output_tokens: count("output_tokens"),
+                cache_read_tokens: count("cache_read_input_tokens"),
+                cache_write_tokens: count("cache_creation_input_tokens"),
+            }
+        });
+        if model.is_some() || usage.is_some() {
+            events.push(Event::MessageInfo {
+                message_id: id.clone(),
+                model,
+                usage,
+            });
+        }
+        for block in message["content"].as_array().into_iter().flatten() {
             match block["type"].as_str() {
                 Some("text") => {
                     let text = self.texts.entry(id.clone()).or_default();
+                    if !text.is_empty() {
+                        text.push_str("\n\n");
+                    }
                     text.push_str(block["text"].as_str().unwrap_or_default());
                     events.push(Event::Message {
                         message_id: id.clone(),
@@ -81,11 +106,12 @@ impl ClaudeStream {
                 }
                 Some("thinking") => events.push(Event::Thinking {
                     text: block["thinking"].as_str().unwrap_or_default().to_string(),
+                    message_id: Some(id.clone()),
                 }),
                 Some("tool_use") => {
                     let step = block["id"].as_str().unwrap_or_default().to_string();
                     let name = block["name"].as_str().unwrap_or_default();
-                    let call = call(name, &block["input"]);
+                    let call = call(name, &block["input"], &id);
                     events.push(step_event(&step, &call, StepStatus::Running));
                     self.calls.insert(step, call);
                 }
@@ -95,19 +121,26 @@ impl ClaudeStream {
         events
     }
 
-    fn user(&mut self, line: &Value) -> Vec<Event> {
+    fn user(&mut self, line: &Value, subagent: bool) -> Vec<Event> {
         let mut events = Vec::new();
         for block in line["message"]["content"].as_array().into_iter().flatten() {
             let id = block["tool_use_id"].as_str();
-            match (block["type"].as_str(), id.and_then(|id| self.calls.get(id))) {
+            match (
+                block["type"].as_str(),
+                id.and_then(|id| self.calls.get_mut(id)),
+            ) {
                 (Some("tool_result"), Some(call)) => {
                     let status = if block["is_error"] == Value::Bool(true) {
                         StepStatus::Failed
                     } else {
                         StepStatus::Completed
                     };
+                    call.call.output = Some(result_text(&block["content"]));
                     events.push(step_event(id.unwrap_or_default(), call, status));
                 }
+                (Some("text"), _) if subagent => events.push(Event::UserMessage {
+                    text: block["text"].as_str().unwrap_or_default().to_string(),
+                }),
                 _ => events.push(raw(block.clone())),
             }
         }
@@ -211,6 +244,20 @@ impl Stream for ClaudeStream {
         let Ok(line) = serde_json::from_str::<Value>(text) else {
             return vec![raw(Value::String(text.to_string()))];
         };
+        if let Some(parent) = line["parent_tool_use_id"].as_str() {
+            let events = match line["type"].as_str() {
+                Some("assistant") => self.assistant(&line, true),
+                Some("user") => self.user(&line, true),
+                _ => vec![raw(line.clone())],
+            };
+            return events
+                .into_iter()
+                .map(|event| Event::SubAgentEvent {
+                    agent_id: parent.to_string(),
+                    event: Box::new(event),
+                })
+                .collect();
+        }
         if !line["parent_tool_use_id"].is_null() {
             return vec![raw(line)];
         }
@@ -222,11 +269,16 @@ impl Stream for ClaudeStream {
                 self.turns += 1;
                 vec![Event::TurnStarted {
                     turn_id: format!("turn-{}", self.turns),
+                    session_id: self.session_id.clone(),
+                    agent: Some(AgentInfo {
+                        name: AGENT.into(),
+                        version: line["claude_code_version"].as_str().map(str::to_string),
+                    }),
                 }]
             }
             (Some("system"), Some("compact_boundary")) => vec![Event::Compacted { summary: None }],
-            (Some("assistant"), _) => self.assistant(&line),
-            (Some("user"), _) => self.user(&line),
+            (Some("assistant"), _) => self.assistant(&line, false),
+            (Some("user"), _) => self.user(&line, false),
             (Some("stream_event"), _) => self.stream_event(&line),
             (Some("result"), _) => self.result(&line),
             _ => vec![raw(line)],
@@ -255,6 +307,7 @@ fn step_event(id: &str, call: &Call, status: StepStatus) -> Event {
             agent_id: id.to_string(),
             title: call.title.clone(),
             status,
+            call: Some(call.call.clone()),
         }
     } else {
         Event::ToolStep {
@@ -264,19 +317,29 @@ fn step_event(id: &str, call: &Call, status: StepStatus) -> Event {
             status,
             detail: None,
             files_changed: Vec::new(),
+            call: Some(call.call.clone()),
         }
     }
 }
 
-/// A tool call's kind and title, from Claude Code's tool name and input.
-fn call(name: &str, input: &Value) -> Call {
+/// A tool call's kind, title, and call, from Claude Code's tool name and input and the message
+/// that made it.
+fn call(name: &str, input: &Value, message_id: &str) -> Call {
     let text = |key: &str| input[key].as_str().map(str::to_string);
+    let made = ToolCall {
+        message_id: Some(message_id.to_string()),
+        name: name.to_string(),
+        input: input.clone(),
+        output: None,
+        outcome: None,
+    };
     let (kind, subject) = match name {
         "Bash" | "PowerShell" => {
             return Call {
                 subagent: false,
                 kind: ToolKind::Execute,
                 title: text("command").unwrap_or_else(|| name.to_string()),
+                call: made,
             };
         }
         "Task" | "Agent" => {
@@ -284,6 +347,7 @@ fn call(name: &str, input: &Value) -> Call {
                 subagent: true,
                 kind: ToolKind::Other,
                 title: text("description").unwrap_or_else(|| name.to_string()),
+                call: made,
             };
         }
         "Read" => (ToolKind::Read, text("file_path")),
@@ -304,5 +368,6 @@ fn call(name: &str, input: &Value) -> Call {
             Some(subject) => format!("{name} {subject}"),
             None => name.to_string(),
         },
+        call: made,
     }
 }

@@ -3,13 +3,13 @@
 //!
 //! - The run's turn is the steps after the export's last `user` step (a resumed session's export
 //!   holds the turns before it too); `system` steps are Devin's own prompt and are left out.
-//! - Each `agent` step's reasoning is thinking, its text a message, and each of its tool calls a
-//!   step, completed with the result its observation holds, or failed when it has none or Devin
-//!   rejected the call.
+//! - Each `agent` step is one message (`step-<id>`): its model and counts, its reasoning as
+//!   thinking, its text, and each of its tool calls a step, completed with the result its
+//!   observation holds, or failed when it has none or Devin rejected the call.
 //! - The turn's usage is its agent steps' counts: ATIF's `prompt_tokens` counts cache reads
 //!   (`cached_tokens`) and writes (`extra.cache_creation_input_tokens`), which eevee's input
 //!   doesn't. Devin reports its cost in its own units (ACUs), not dollars.
-//! - The session id is the export's.
+//! - The session id, and Devin's name and version, are the export's.
 //!
 //! What Devin prints is kept as the raw transcript and, unless the run's prompt names an answer
 //! file, is the answer. Any other step is kept as [`Event::Raw`].
@@ -19,7 +19,10 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use super::{Finished, Stream};
-use crate::events::{EndReason, Event, FileChange, FileChangeKind, StepStatus, ToolKind};
+use crate::events::{
+    AgentInfo, EndReason, Event, FileChange, FileChangeKind, StepStatus, TokenCounts, ToolCall,
+    ToolKind,
+};
 use crate::once::Usage;
 
 const SOURCE: &str = "devin";
@@ -68,8 +71,16 @@ impl Stream for DevinStream {
             .as_ref()
             .and_then(|e| e["session_id"].as_str())
             .map(str::to_string);
+        let agent = export.as_ref().and_then(|e| {
+            Some(AgentInfo {
+                name: e["agent"]["name"].as_str()?.to_string(),
+                version: e["agent"]["version"].as_str().map(str::to_string),
+            })
+        });
         let mut events = vec![Event::TurnStarted {
             turn_id: "turn-1".into(),
+            session_id: self.session_id.clone(),
+            agent,
         }];
         let usage = export.as_ref().and_then(|e| turn(e, &mut events));
         if let Some(usage) = &usage {
@@ -127,12 +138,22 @@ fn turn(export: &Value, events: &mut Vec<Event>) -> Option<Usage> {
         match step["source"].as_str() {
             Some("system") => {}
             Some("agent") => {
-                agent_step(step, events);
-                if let Some(metrics) = step.get("metrics").filter(|m| m.is_object()) {
-                    let count = |value: &Value| value.as_u64().unwrap_or(0);
-                    let prompt = count(&metrics["prompt_tokens"]);
-                    let cached = count(&metrics["cached_tokens"]);
-                    let written = count(&metrics["extra"]["cache_creation_input_tokens"]);
+                let counts = step
+                    .get("metrics")
+                    .filter(|m| m.is_object())
+                    .map(|metrics| {
+                        let count = |value: &Value| value.as_u64().unwrap_or(0);
+                        let prompt = count(&metrics["prompt_tokens"]);
+                        let cached = count(&metrics["cached_tokens"]);
+                        let written = count(&metrics["extra"]["cache_creation_input_tokens"]);
+                        TokenCounts {
+                            input_tokens: prompt.saturating_sub(cached + written),
+                            output_tokens: count(&metrics["completion_tokens"]),
+                            cache_read_tokens: cached,
+                            cache_write_tokens: written,
+                        }
+                    });
+                if let Some(counts) = &counts {
                     let total = usage.get_or_insert(Usage {
                         input_tokens: 0,
                         output_tokens: 0,
@@ -140,11 +161,12 @@ fn turn(export: &Value, events: &mut Vec<Event>) -> Option<Usage> {
                         cache_write_tokens: 0,
                         cost_usd: None,
                     });
-                    total.input_tokens += prompt.saturating_sub(cached + written);
-                    total.output_tokens += count(&metrics["completion_tokens"]);
-                    total.cache_read_tokens += cached;
-                    total.cache_write_tokens += written;
+                    total.input_tokens += counts.input_tokens;
+                    total.output_tokens += counts.output_tokens;
+                    total.cache_read_tokens += counts.cache_read_tokens;
+                    total.cache_write_tokens += counts.cache_write_tokens;
                 }
+                agent_step(step, counts, events);
             }
             _ => events.push(Event::Raw {
                 source: SOURCE.into(),
@@ -155,29 +177,42 @@ fn turn(export: &Value, events: &mut Vec<Event>) -> Option<Usage> {
     usage
 }
 
-fn agent_step(step: &Value, events: &mut Vec<Event>) {
+fn agent_step(step: &Value, usage: Option<TokenCounts>, events: &mut Vec<Event>) {
     let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let message_id = match &step["step_id"] {
+        Value::String(id) => format!("step-{id}"),
+        id => format!("step-{id}"),
+    };
+    let model = step["model_name"].as_str().map(str::to_string);
+    if model.is_some() || usage.is_some() {
+        events.push(Event::MessageInfo {
+            message_id: message_id.clone(),
+            model,
+            usage,
+        });
+    }
     let reasoning = text(&step["reasoning_content"]);
     if !reasoning.is_empty() {
-        events.push(Event::Thinking { text: reasoning });
+        events.push(Event::Thinking {
+            text: reasoning,
+            message_id: Some(message_id.clone()),
+        });
     }
     let message = text(&step["message"]);
     if !message.is_empty() {
         events.push(Event::Message {
-            message_id: match &step["step_id"] {
-                Value::String(id) => format!("step-{id}"),
-                id => format!("step-{id}"),
-            },
+            message_id: message_id.clone(),
             text: message,
         });
     }
     let results = step["observation"]["results"].as_array();
     for call in step["tool_calls"].as_array().into_iter().flatten() {
         let id = text(&call["tool_call_id"]);
-        let result = results.into_iter().flatten().find_map(|result| {
-            (result["source_call_id"].as_str() == Some(id.as_str()))
-                .then(|| text(&result["content"]))
-        });
+        let found = results
+            .into_iter()
+            .flatten()
+            .find(|result| result["source_call_id"].as_str() == Some(id.as_str()));
+        let result = found.map(|result| text(&result["content"]));
         let status = match &result {
             Some(content) if !REJECTED.iter().any(|r| content.starts_with(r)) => {
                 StepStatus::Completed
@@ -230,10 +265,20 @@ fn agent_step(step: &Value, events: &mut Vec<Event>) {
         events.push(Event::ToolStep {
             step_id: id,
             kind,
-            title: title.unwrap_or(name),
+            title: title.clone().unwrap_or_else(|| name.clone()),
             status,
             detail: None,
             files_changed,
+            call: Some(ToolCall {
+                message_id: Some(message_id.clone()),
+                name,
+                input: arguments.clone(),
+                output: result,
+                outcome: found
+                    .and_then(|result| result.get("extra"))
+                    .filter(|extra| !extra.is_null())
+                    .cloned(),
+            }),
         });
     }
 }

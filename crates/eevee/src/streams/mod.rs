@@ -27,6 +27,22 @@ pub(crate) trait Stream: Send {
     }
 }
 
+/// A tool result's text: the text itself, the text parts of a content list joined by line, or
+/// else its JSON; nothing for `null`.
+pub(crate) fn result_text(value: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
 /// What a stream's last word says.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Finished {

@@ -15,22 +15,33 @@ use ts_rs::TS;
 pub enum Event {
     TurnStarted {
         turn_id: String,
+        /// The CLI's session id, once it has named one.
+        session_id: Option<String>,
+        /// The CLI running the turn, when the adapter knows it.
+        agent: Option<AgentInfo>,
     },
     /// A chunk of a message the agent is still writing; the chunks of one `message_id` joined
     /// in order are its text so far.
-    MessageDelta {
-        message_id: String,
-        text: String,
-    },
+    MessageDelta { message_id: String, text: String },
     /// A finished message: its whole text, which replaces the deltas before it.
-    Message {
-        message_id: String,
-        text: String,
-    },
+    Message { message_id: String, text: String },
     Thinking {
         text: String,
+        /// The model message the thinking belongs to, when the CLI says so.
+        message_id: Option<String>,
     },
+    /// What the CLI reports about one model message besides its content: the model that wrote
+    /// it and the tokens it used. The same `message_id` may repeat; the latest event wins.
+    MessageInfo {
+        message_id: String,
+        model: Option<String>,
+        usage: Option<TokenCounts>,
+    },
+    /// A message the agent was given during the run, such as a subagent's task. The run's own
+    /// prompt isn't repeated this way.
+    UserMessage { text: String },
     /// A tool call. The same `step_id` repeats as its status changes; the latest event wins.
+    /// `title` and `detail` are for people; `call` is the call as the CLI made it.
     ToolStep {
         step_id: String,
         kind: ToolKind,
@@ -38,6 +49,7 @@ pub enum Event {
         status: StepStatus,
         detail: Option<String>,
         files_changed: Vec<FileChange>,
+        call: Option<ToolCall>,
     },
     /// The agent waits until the user picks one of `options`.
     ApprovalRequested {
@@ -52,9 +64,7 @@ pub enum Event {
         questions: Vec<Question>,
     },
     /// Progress text for people, such as "Compacting".
-    Status {
-        text: String,
-    },
+    Status { text: String },
     /// Tokens used so far in the turn, and their cost when the CLI reports it.
     Usage {
         /// Input tokens, not counting those read from the cache (`cache_read_tokens`), on every
@@ -70,13 +80,20 @@ pub enum Event {
         cost_usd: Option<f64>,
     },
     /// The CLI compacted its context, with the summary it kept when it reports one.
-    Compacted {
-        summary: Option<String>,
-    },
+    Compacted { summary: Option<String> },
+    /// A subagent, launched by a tool call; `call` is that call as the CLI made it. The same
+    /// `agent_id` repeats as its status changes; the latest event wins.
     SubAgent {
         agent_id: String,
         title: String,
         status: StepStatus,
+        call: Option<ToolCall>,
+    },
+    /// An event from inside the subagent `agent_id`.
+    SubAgentEvent {
+        agent_id: String,
+        #[ts(as = "Event")]
+        event: Box<Event>,
     },
     /// The turn's last event.
     TurnEnded {
@@ -90,6 +107,44 @@ pub enum Event {
         #[ts(type = "unknown")]
         value: serde_json::Value,
     },
+}
+
+/// The CLI running a turn: its name in transcripts, and the version it reports.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AgentInfo {
+    pub name: String,
+    pub version: Option<String>,
+}
+
+/// Tokens one model message used. Input tokens don't count those read from the cache
+/// (`cache_read_tokens`), as in [`Event::Usage`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct TokenCounts {
+    #[ts(type = "number")]
+    pub input_tokens: u64,
+    #[ts(type = "number")]
+    pub output_tokens: u64,
+    #[ts(type = "number")]
+    pub cache_read_tokens: u64,
+    #[ts(type = "number")]
+    pub cache_write_tokens: u64,
+}
+
+/// A tool call as the CLI made it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+pub struct ToolCall {
+    /// The model message that made the call, when the CLI says so.
+    pub message_id: Option<String>,
+    /// The tool's name, as the CLI names it.
+    pub name: String,
+    /// The call's arguments, as the CLI gave them.
+    #[ts(type = "unknown")]
+    pub input: serde_json::Value,
+    /// The result's text, once there is one.
+    pub output: Option<String>,
+    /// What the CLI says about the result besides its text, such as an exit code.
+    #[ts(type = "unknown")]
+    pub outcome: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -167,6 +222,9 @@ pub fn page_types() -> String {
     let config = ts_rs::Config::default();
     let declarations = [
         Event::decl(&config),
+        AgentInfo::decl(&config),
+        TokenCounts::decl(&config),
+        ToolCall::decl(&config),
         ToolKind::decl(&config),
         StepStatus::decl(&config),
         FileChange::decl(&config),
