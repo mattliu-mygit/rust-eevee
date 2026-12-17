@@ -132,8 +132,8 @@ restriction.
 
 | Level | Meaning | Used by today |
 | --- | --- | --- |
-| `none` | No tools: deny-all configs, Devin's tool-blocking hook, an empty workspace, a prompt that opens by saying there are no tools | Golem's draft and judge calls, Whooper's polls |
-| `read_only` | Reading tools, plus anything the CLI's own options allow by name; everything else is refused without asking (Claude's `dontAsk`, Codex's read-only sandbox, Devin's deny rules) | Whooper's Read runs and resolutions |
+| `none` | No tools: deny-all configs, Devin's tool-blocking hook, an empty workspace, a prompt that opens by saying there are no tools | Golem's draft and judge calls, Whooper's polls on Claude |
+| `read_only` | Reading tools, plus anything the CLI's own options allow by name; everything else is refused without asking (Claude's `dontAsk`, Codex's read-only sandbox, Devin's deny rules). Devin also writes in its workdir (its accept-edits mode, so it can write its answer file), so Devin's `read_only` requires an empty workdir of the run's own | Whooper's Read runs and resolutions; its polls on Codex and Devin |
 | `ask` | Every action waits for an approval | Prompting Time chats |
 | `auto` | The CLI's own safe mode: Claude's auto mode, Devin's smart mode, Codex's workspace-write sandbox; anything the mode doesn't allow becomes an approval request, or is refused when nobody can answer (`run_once`) | Whooper's reviews and asks, Golem's chat |
 | `full` | Everything allowed; refused on the Mac unless the spec sets `allow_full_locally`, which a product sets only from an explicit user setting | Golem's tool-using calls on a provider |
@@ -170,7 +170,7 @@ escape hatch for a flag a CLI added before eevee supports it. Nothing uses it in
 review should question any use.
 
 Each level's mapping onto each CLI is ported from the product that does it today and pinned by that
-product's tests: `none` from Golem's experiment calls (with its golden fixtures) and Whooper's polls,
+product's tests: `none` from Golem's experiment calls (with its golden fixtures) and Whooper's Claude polls,
 `read_only` from Whooper's Read runs and resolutions, `ask` from Prompting Time, `auto` from
 Whooper's reviews and asks and Golem's chat. When a source's command line has a flag the three
 layers don't express, it becomes a typed option of that CLI, not an `extra_args_unchecked` entry.
