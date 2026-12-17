@@ -29,6 +29,9 @@ pub struct RunSpec {
     pub answer_schema: Option<serde_json::Value>,
     /// The CLI's session id to continue.
     pub resume: Option<String>,
+    /// How long the run, or each session turn, may take. One too far off to add to the clock,
+    /// such as `Duration::MAX`, is no deadline; on a provider the environment must still be
+    /// allowed to live this long plus 5 minutes.
     pub timeout: Duration,
     /// Where a run's transcript goes: each run gets a folder of its own inside it. Empty means
     /// the workdir's parent.
@@ -1089,8 +1092,9 @@ pub struct CodexOptions {
     pub skip_git_repo_check: bool,
     /// The context window auto-compaction keeps a session within, in tokens: 200 000, 300 000,
     /// 400 000, or 500 000, as the source offers (the thread's
-    /// `model_auto_compact_token_limit`). Sessions only, and only on Codex 0.153.4, the one
-    /// version the source sets it on; `run_once` refuses it.
+    /// `model_auto_compact_token_limit`). Sessions only, and only on Codex 0.153.4, the version
+    /// the source sets it on, through Codex's last tested version
+    /// ([`crate::registry::Cli::last_tested_version`]); `run_once` refuses it.
     pub context_budget: Option<u32>,
     /// Appended to the command line as given, for a flag eevee doesn't support yet.
     pub extra_args_unchecked: Vec<String>,

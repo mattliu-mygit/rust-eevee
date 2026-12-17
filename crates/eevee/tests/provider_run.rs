@@ -1203,3 +1203,41 @@ fn a_provider_run_doesnt_check_the_clis_version() {
         "{events:?}"
     );
 }
+
+#[test]
+fn a_timeout_too_far_off_to_say_is_refused_on_a_provider() {
+    // The environment would live past any provider's longest lifetime.
+    let world = World::new("provider-no-deadline");
+    world.stand_in("claude", "cat >/dev/null");
+    let provider = world.provider();
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    spec.timeout = Duration::MAX;
+    let (result, _) = run(&spec, "Go.");
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("lifetime"), "{error}");
+    assert!(world.sent("create").is_empty());
+
+    // A provider whose environments may live that long runs it with no deadline: its command
+    // may run as long as the environment lives.
+    let world = World::new("provider-no-deadline-allowed");
+    world.stand_in(
+        "claude",
+        &format!(
+            "cat >/dev/null\ncat '{}'",
+            fixture("claude/text-blocks.jsonl").display()
+        ),
+    );
+    let provider = world.provider_with(json!([]), json!({"max_lifetime_seconds": u64::MAX}));
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    spec.timeout = Duration::MAX;
+    let outcome = run(&spec, "Go.").0.unwrap();
+    assert_eq!(outcome.exit_code, Some(0));
+    let exec = world
+        .sent("exec")
+        .into_iter()
+        .find(|exec| exec["argv"].to_string().contains("claude"))
+        .unwrap();
+    assert_eq!(exec["timeout_seconds"], json!(u64::MAX));
+    assert!(world.environments().is_empty());
+}

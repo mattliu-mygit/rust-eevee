@@ -806,7 +806,8 @@ impl Process {
             let _ = done_tx.send(());
         });
 
-        let deadline = Instant::now() + timeout;
+        // A timeout too far off to add to the clock is no deadline, as a session's turn has none.
+        let deadline = Instant::now().checked_add(timeout);
         let ended = loop {
             if exited(pid) {
                 // Whatever the CLI left running in its group goes with it.
@@ -819,7 +820,7 @@ impl Process {
                 stop(pid, &mut child);
                 break Ended::Cancelled;
             }
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 stop(pid, &mut child);
                 break Ended::TimedOut;
             }

@@ -26,6 +26,9 @@ use crate::error::{Error, ErrorKind};
 /// The variable naming a config file to read instead of the default one.
 pub const CONFIG_VARIABLE: &str = "EEVEE_CONFIG";
 
+/// Where the config file was before the repository was renamed, under `~/.config`.
+const OLD_CONFIG: &str = "execution-providers/config.toml";
+
 /// The reserved name for the product's own code path.
 const LOCAL: &str = "local";
 
@@ -47,19 +50,31 @@ pub struct ProviderSpec {
 
 impl Config {
     /// Reads the file `$EEVEE_CONFIG` names, when set and not empty, else
-    /// `~/.config/eevee/config.toml`. A missing file means everything runs locally.
+    /// `~/.config/eevee/config.toml`. A missing file means everything runs locally, except that
+    /// when the default file is missing but one is left at its old path,
+    /// `~/.config/execution-providers/config.toml`, loading fails, naming both paths, rather than
+    /// run every job locally without the settings the user wrote.
     pub fn load() -> Result<Config, Error> {
-        let path = match std::env::var_os(CONFIG_VARIABLE) {
-            Some(path) if !path.is_empty() => PathBuf::from(path),
-            _ => match home() {
-                Some(home) => PathBuf::from(home).join(".config/eevee/config.toml"),
-                None => {
-                    return Err(invalid(format!(
-                        "HOME is not set, so the eevee config can't be found; set {CONFIG_VARIABLE}"
-                    )));
-                }
-            },
+        if let Some(path) = std::env::var_os(CONFIG_VARIABLE).filter(|path| !path.is_empty()) {
+            return Config::load_from(Path::new(&path));
+        }
+        let Some(home) = home() else {
+            return Err(invalid(format!(
+                "HOME is not set, so the eevee config can't be found; set {CONFIG_VARIABLE}"
+            )));
         };
+        let base = PathBuf::from(home).join(".config");
+        let path = base.join("eevee/config.toml");
+        let old = base.join(OLD_CONFIG);
+        if !exists(&path) && exists(&old) {
+            return Err(invalid(format!(
+                "the eevee config is now {}, but there is none there and one is left at its old \
+                 path, {}, which eevee no longer reads: move the file to {}",
+                path.display(),
+                old.display(),
+                path.display()
+            )));
+        }
         Config::load_from(&path)
     }
 
@@ -218,6 +233,11 @@ fn expand_home(word: &str) -> Option<String> {
     } else {
         Some(word.to_string())
     }
+}
+
+/// Whether anything is at `path`, a link that leads nowhere included.
+fn exists(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
 }
 
 fn home() -> Option<String> {

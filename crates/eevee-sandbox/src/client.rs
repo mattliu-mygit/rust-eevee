@@ -590,9 +590,13 @@ impl Connection {
         deadline: Duration,
     ) -> Result<T, Error> {
         let (id, events) = self.send(method, params)?;
-        let end = Instant::now() + deadline;
+        // A deadline too far off to add to the clock is none.
+        let end = Instant::now().checked_add(deadline);
         loop {
-            match events.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            let left = end.map_or(Duration::MAX, |end| {
+                end.saturating_duration_since(Instant::now())
+            });
+            match events.recv_timeout(left) {
                 Ok(Event::Answer(answer)) => return decode(method, answer?),
                 Ok(Event::Output(..)) => {}
                 Err(RecvTimeoutError::Timeout) => {

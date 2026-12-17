@@ -132,7 +132,10 @@ impl Store {
                 Some(snapshot) => copy_folder(snapshot, &into)?,
                 None => fs::create_dir_all(&into)?,
             }
-            let deadline = SystemTime::now() + Duration::from_secs(lifetime);
+            // A lifetime too long to add to the clock lasts as long as the clock can say.
+            let deadline = SystemTime::now()
+                .checked_add(Duration::from_secs(lifetime))
+                .unwrap_or_else(|| UNIX_EPOCH + Duration::from_millis(u64::MAX));
             let meta = Meta {
                 definition: definition.clone(),
                 labels: request.labels.clone(),

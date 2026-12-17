@@ -463,3 +463,40 @@ fn load_reads_the_config_under_home_by_default() {
         &["EEVEE_CONFIG"],
     );
 }
+
+#[test]
+fn a_config_left_at_the_old_path_is_an_error() {
+    if in_child() {
+        let home = std::env::var("HOME").unwrap();
+        let error = Config::load().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
+        let old = Path::new(&home).join(".config/execution-providers/config.toml");
+        let new = Path::new(&home).join(".config/eevee/config.toml");
+        assert!(
+            error.message.contains(&old.display().to_string()),
+            "{error:?}"
+        );
+        assert!(
+            error.message.contains(&new.display().to_string()),
+            "{error:?}"
+        );
+        assert!(error.message.contains("move"), "{error:?}");
+        // Once the file is at the new path, the old one is ignored.
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::write(&new, EXAMPLE).unwrap();
+        assert_eq!(
+            another_product_review_from_load().as_deref(),
+            Some("coreweave")
+        );
+        return;
+    }
+    let home = Folder::new();
+    let old = home.0.join(".config/execution-providers");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("config.toml"), EXAMPLE).unwrap();
+    run_in_child(
+        "a_config_left_at_the_old_path_is_an_error",
+        &[("HOME", &home.0)],
+        &["EEVEE_CONFIG"],
+    );
+}

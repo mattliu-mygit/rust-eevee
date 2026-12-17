@@ -1319,3 +1319,15 @@ fn a_context_budget_is_refused() {
     assert!(error.message.contains("context_budget"), "{error}");
     assert!(!setup.ran(), "a refused run started claude");
 }
+
+#[test]
+fn a_timeout_too_far_off_to_say_is_no_deadline() {
+    // `Duration::MAX` can't be added to the clock; the run has no deadline, as a session's turn
+    // then has none, and ends when Claude does.
+    let setup = Setup::replaying("claude-no-deadline", "resumed.jsonl");
+    let mut spec = setup.spec();
+    spec.timeout = Duration::MAX;
+    let outcome = run(&spec, "Go.").unwrap();
+    assert_eq!(outcome.end, EndReason::Completed);
+    assert_eq!(outcome.exit_code, Some(0));
+}

@@ -345,7 +345,10 @@ Sessions run only on this machine for now; a session with a provider placement i
 ### Choosing and starting a provider
 
 The config file, `~/.config/eevee/config.toml` or the file `$EEVEE_CONFIG` names, says which
-provider runs each of a product's jobs:
+provider runs each of a product's jobs. A file left at its path before the rename,
+`~/.config/execution-providers/config.toml`, is no longer read: while there is none at the new
+path, loading the config fails with an error naming both paths, so jobs don't quietly run locally,
+until it is moved.
 
 ```toml
 default = "local"

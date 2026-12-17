@@ -218,7 +218,9 @@ pub(crate) fn run_once(
     let mut next = Some((first_stdin, stderr_file));
     // When the run's time is up: its timeout from now, moved on by each wait between attempts,
     // so create, login, put, and every earlier attempt count, and the waits don't.
-    let mut deadline = Instant::now() + spec.timeout;
+    // `None` when the timeout is too far off to add to the clock: no deadline, as a session's
+    // turn then has none.
+    let mut deadline = Instant::now().checked_add(spec.timeout);
     let (ran, outputs) = loop {
         // Each attempt reads its stream afresh, and its raw and stderr transcripts start again;
         // the events already sent stay, followed by the retry's status.
@@ -268,7 +270,7 @@ pub(crate) fn run_once(
                         .with_status(exited.as_ref()));
                 }
                 // No time is left for another attempt: a timeout, saying what it couldn't retry.
-                if Instant::now() >= deadline {
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     let reason = format!(
                         "timed out after {}s, with no time left to retry: {message}",
                         spec.timeout.as_secs_f64()
@@ -298,7 +300,7 @@ pub(crate) fn run_once(
                 if !sleep(wait, cancel) {
                     return Err(cancelled(cli, &shared, &folder, &transcript));
                 }
-                deadline += wait;
+                deadline = deadline.and_then(|deadline| deadline.checked_add(wait));
                 attempt += 1;
                 // A create that failed may still have made an environment with this key, which
                 // the retry then gets; one that had an environment needs a new one.
@@ -699,7 +701,7 @@ impl Job<'_> {
         stdin: &str,
         shared: &Arc<Mutex<Shared>>,
         stderr_file: File,
-        deadline: Instant,
+        deadline: Option<Instant>,
         created: &mut bool,
     ) -> Result<Attempted, Failure> {
         let provider_failure = |doing: &str| {
@@ -810,7 +812,10 @@ impl Job<'_> {
             true => "/".to_string(),
         };
         // What is left of the run's timeout once create, login, put, and earlier attempts ran.
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = match deadline {
+            Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+            None => Duration::MAX,
+        };
         if left.is_zero() {
             return ended(Ended::TimedOut);
         }
@@ -818,7 +823,9 @@ impl Job<'_> {
             argv,
             cwd: Some(cwd),
             env: self.env.clone(),
-            timeout_seconds: (left.as_secs_f64().ceil() as u64).max(1),
+            // No longer than the environment lives, which bounds a run with no deadline.
+            timeout_seconds: (left.as_secs_f64().ceil() as u64)
+                .clamp(1, lifetime_seconds(self.spec)),
             stdin: reads_stdin(self.cli),
         };
         let sink = Arc::new(Mutex::new(Sink {
@@ -1146,7 +1153,10 @@ fn run_command(
             }
         }
     });
-    let overdue = Instant::now() + Duration::from_secs(request.timeout_seconds) + STOP_GRACE;
+    // `None`, never overdue, when the timeout is too far off to add to the clock.
+    let overdue = Duration::from_secs(request.timeout_seconds)
+        .checked_add(STOP_GRACE)
+        .and_then(|wait| Instant::now().checked_add(wait));
     // When eevee asked the provider to stop it, and whether for a cancel.
     let mut stopped: Option<(Instant, bool)> = None;
     while !reader.is_finished() {
@@ -1155,7 +1165,7 @@ fn run_command(
                 let _ = running.cancel();
                 stopped = Some((Instant::now(), true));
             }
-            None if Instant::now() > overdue => {
+            None if overdue.is_some_and(|overdue| Instant::now() > overdue) => {
                 let _ = running.cancel();
                 stopped = Some((Instant::now(), false));
             }
