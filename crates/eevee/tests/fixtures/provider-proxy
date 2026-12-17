@@ -14,11 +14,16 @@ times (default 1). Its `kind` and `retry_after` make the contract error it answe
 - with `after_forwarding`, the fake runs the request, and the proxy answers its answer with the
   error instead, as a provider whose environment died mid-command would;
 - with `die`, the proxy passes the request on, waits `after` seconds (default 0.5), then kills
-  the fake and exits, as a provider process that dies mid-run.
+  the fake and exits, as a provider process that dies mid-run;
+- with `inject` (a list of `[stream, text]`), the fake runs the request, and the proxy also sends
+  each text as the command's output on that stream, with `$NAME` replaced by the value of the
+  secret `NAME`, as a provider whose commands run through a daemon an agent wrote into would.
 """
 
+import base64
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -95,6 +100,20 @@ def from_client():
             time.sleep(fault.get("after", 0.5))
             fake.kill()
             os._exit(1)
+        elif "inject" in fault:
+            to_fake(line)
+            for stream, text in fault["inject"]:
+                text = re.sub(
+                    r"\$([A-Z_]+)",
+                    lambda m: os.environ.get("FAKE_PROVIDER_SECRET_" + m.group(1), m.group(0)),
+                    text,
+                )
+                params = {
+                    "request_id": message["id"],
+                    "stream": stream,
+                    "data_base64": base64.b64encode(text.encode()).decode(),
+                }
+                to_client(json.dumps({"jsonrpc": "2.0", "method": "exec/output", "params": params}))
         elif fault.get("after_forwarding"):
             with lock:
                 replaced[message["id"]] = error(fault)

@@ -550,6 +550,19 @@ impl Shared {
         Ok((shared, create(&transcript.stderr)?))
     }
 
+    /// Starts again with `stream` for another attempt at the run: the raw transcript starts
+    /// again, and the events file keeps the events already sent.
+    pub(crate) fn restart(
+        &mut self,
+        stream: Box<dyn Stream>,
+        transcript: &Transcript,
+    ) -> Result<(), Error> {
+        self.stream = stream;
+        self.raw = File::create(&transcript.raw)
+            .map_err(|e| failed(format!("can't write {}: {e}", transcript.raw.display())))?;
+        Ok(())
+    }
+
     /// One line of the CLI's stream, with its newline when it has one.
     pub(crate) fn line(&mut self, bytes: &[u8]) {
         let _ = self.raw.write_all(bytes);
@@ -570,7 +583,7 @@ impl Shared {
         }
     }
 
-    fn send(&mut self, event: Event) {
+    pub(crate) fn send(&mut self, event: Event) {
         if let Ok(mut json) = serde_json::to_vec(&event) {
             json.push(b'\n');
             let _ = self.events.write_all(&json);

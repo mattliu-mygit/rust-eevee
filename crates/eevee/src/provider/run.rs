@@ -22,15 +22,25 @@
 //!
 //! A CLI at level `none` has no tools, so its stdout and stderr stream back as it prints them,
 //! and its events go out as they come. At any other level its stdout and stderr go to files in
-//! the environment and come back only through the redaction, once it has ended. Every output
-//! file comes back only through the redaction; a redaction that fails fails the run, saying why
-//! and never what. eevee never `get`s anything.
+//! the environment and come back only through the redaction, once it has ended; whatever the
+//! provider sends back on the command itself (an agent with tools could write into the pipes of
+//! a daemon that runs commands there) is dropped unread, and only its size noted in the stderr
+//! transcript. Every output file comes back only through the redaction; a redaction that fails
+//! fails the run, saying why and never what. eevee never `get`s anything.
 //!
 //! A provider's `no_response` and `quota` are retried, up to 3 times, each in a new environment,
 //! after 1, 2, then 4 seconds or the provider's `retry_after_seconds`, whichever is longer (a
-//! wait over 10 minutes fails the run instead). A retried run's transcript starts again, and the
-//! events the failed attempt sent are followed by the new attempt's. Other kinds fail the run;
-//! `command_timeout` is a timeout.
+//! wait over 10 minutes fails the run instead). Before each retry the run sends a
+//! [`Event::Status`] saying `retrying: <kind>: …`; the events the failed attempt sent stay, in
+//! the events file and on the channel, and the new attempt's follow, while the raw and stderr
+//! transcripts start again. Other kinds fail the run; `command_timeout` is a timeout.
+//!
+//! An environment is deleted when its run ends, on every path. A provider that can't answer the
+//! delete, as one whose process died mid-run, leaves the environment to its lifetime, the run's
+//! timeout plus 5 minutes, after which the provider ends it; products sweep such environments by
+//! their labels with `list` and `delete`. A run whose timeout plus 5 minutes is over the
+//! provider's longest lifetime is refused, as is one whose files are over the contract's 64 MiB
+//! for one `put`.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -85,6 +95,9 @@ const MAX_RETRY_WAIT: Duration = Duration::from_secs(10 * 60);
 /// and its stderr in `$2`, all relative to `/`, where it starts.
 const WRAPPER: &str = "exec >\"$1\" 2>\"$2\" && cd \"$3\" && shift 3 && exec \"$@\"";
 
+/// The most one `put`'s tar may hold, as the contract says: 64 MiB.
+const PUT_LIMIT: usize = 64 * 1024 * 1024;
+
 /// The files the CLI's output goes to at a level with tools, in the run's folder.
 const STDOUT_FILE: &str = "stdout.log";
 const STDERR_FILE: &str = "stderr.log";
@@ -135,6 +148,14 @@ pub(crate) fn run_once(
         _ => unreachable!("every other agent was refused before"),
     };
     let tar = layout.pack(spec, cli, &line)?;
+    if tar.len() > PUT_LIMIT {
+        return Err(refused(format!(
+            "the run's files are {} bytes as a tar, over the contract's limit of 64 MiB \
+             ({PUT_LIMIT} bytes) for one put: the workdir {} is too large to put",
+            tar.len(),
+            spec.workdir.display()
+        )));
+    }
     let mut request = create_request(spec, placement, cli, &layout)?;
     let folder = run_folder(spec, cli.binary())?;
     let transcript = transcript(cli, &folder);
@@ -151,10 +172,26 @@ pub(crate) fn run_once(
     };
 
     let mut attempt = 0;
+    let (first_stdin, first_stream) = stream(spec, cli, prompt, &folder, &line);
+    let (shared, stderr_file) = Shared::create(first_stream, &transcript, events.cloned())?;
+    let mut next = Some((first_stdin, stderr_file));
     let (ran, outputs) = loop {
-        // A stream of its own, and transcript files started again, for each attempt.
-        let (stdin, stream) = stream(spec, cli, prompt, &folder, &line);
-        let (shared, stderr_file) = Shared::create(stream, &transcript, events.cloned())?;
+        // Each attempt reads its stream afresh, and its raw and stderr transcripts start again;
+        // the events already sent stay, followed by the retry's status.
+        let (stdin, stderr_file) = match next.take() {
+            Some(first) => first,
+            None => {
+                let (stdin, stream) = stream(spec, cli, prompt, &folder, &line);
+                lock(&shared).restart(stream, &transcript)?;
+                let stderr_file = File::create(&transcript.stderr).map_err(|e| {
+                    Error::new(
+                        Kind::Failed,
+                        format!("can't write {}: {e}", transcript.stderr.display()),
+                    )
+                })?;
+                (stdin, stderr_file)
+            }
+        };
         job.clear_outputs();
         let mut created = false;
         let failure = match job.attempt(&request, &stdin, &shared, stderr_file, &mut created) {
@@ -174,6 +211,17 @@ pub(crate) fn run_once(
                         Error::new(Kind::Sandbox(error.kind), message).with_transcript(&transcript)
                     );
                 }
+                lock(&shared).send(Event::Status {
+                    text: format!(
+                        "retrying: {}: {} couldn't {doing} on the provider; attempt {} of {} in \
+                         {}s",
+                        error.kind,
+                        cli.binary(),
+                        attempt + 2,
+                        RETRIES + 1,
+                        wait.as_secs_f64()
+                    ),
+                });
                 if !sleep(wait, cancel) {
                     return Err(cancelled(cli, &shared, &folder, &transcript));
                 }
@@ -245,12 +293,27 @@ fn refuse(spec: &RunSpec, provider: &Provider, cli: Cli) -> Result<(), Error> {
             "the provider has no network allowlist, so it can't keep {name} to its hosts"
         )));
     }
+    let lifetime = lifetime_seconds(spec);
+    if lifetime > capabilities.max_lifetime_seconds {
+        return Err(refused(format!(
+            "{name}'s environment would live {lifetime} seconds (the run's timeout of {} \
+             seconds plus {LIFETIME_GRACE_SECONDS}), over the provider's longest lifetime of {} \
+             seconds",
+            lifetime - LIFETIME_GRACE_SECONDS,
+            capabilities.max_lifetime_seconds
+        )));
+    }
     if reads_stdin(cli) && !capabilities.stdin {
         return Err(refused(format!(
             "the provider can't give a command stdin, where {name} reads its prompt"
         )));
     }
     Ok(())
+}
+
+/// How long the run's environment may live: its timeout, in whole seconds, plus 5 minutes.
+fn lifetime_seconds(spec: &RunSpec) -> u64 {
+    (spec.timeout.as_secs_f64().ceil() as u64).saturating_add(LIFETIME_GRACE_SECONDS)
 }
 
 /// Whether the CLI reads its prompt on stdin; Devin's is a file.
@@ -287,13 +350,7 @@ fn create_request(
     labels
         .entry("job".into())
         .or_insert_with(|| job_name(cli).into());
-    let most = placement
-        .provider
-        .capabilities()
-        .max_lifetime_seconds
-        .max(1);
-    let lifetime =
-        (spec.timeout.as_secs_f64().ceil() as u64).saturating_add(LIFETIME_GRACE_SECONDS);
+    let lifetime = lifetime_seconds(spec);
     Ok(CreateRequest {
         definition: EnvironmentDefinition {
             image: placement.image.clone(),
@@ -303,7 +360,7 @@ fn create_request(
                 cpu: placement.cpu.clone(),
                 memory: placement.memory.clone(),
             },
-            lifetime_seconds: lifetime.clamp(1, most),
+            lifetime_seconds: lifetime,
             network: Network::Allow { hosts },
             secrets: vec![cli.secret().to_string()],
             services: None,
@@ -598,14 +655,19 @@ impl Job<'_> {
             pending: Vec::new(),
             stderr_file,
             stderr: Vec::new(),
+            dropped: 0,
         }));
         let command = {
             let sink = Arc::clone(&sink);
             self.command(id, &run, stdin.as_bytes(), move |stream, data| {
                 let mut sink = sink.lock().unwrap_or_else(|e| e.into_inner());
-                match stream {
-                    Stream::Stdout => sink.stdout(&data),
-                    Stream::Stderr => sink.stderr(&data),
+                match (tools, stream) {
+                    // With tools the CLI's output goes to its files, read only through the
+                    // redaction: anything that comes back on the command itself, such as what an
+                    // agent wrote into a daemon's pipes, is never read, only counted.
+                    (true, _) => sink.dropped += data.len(),
+                    (false, Stream::Stdout) => sink.stdout(&data),
+                    (false, Stream::Stderr) => sink.stderr(&data),
                 }
             })
         };
@@ -657,6 +719,15 @@ impl Job<'_> {
             sink.stderr(&stderr);
         }
         sink.end();
+        if sink.dropped > 0 {
+            let note = format!(
+                "eevee: dropped {} bytes the provider sent back on {}'s command, outside its \
+                 output files\n",
+                sink.dropped,
+                self.cli.binary()
+            );
+            sink.stderr(note.as_bytes());
+        }
         self.keep_outputs(&outputs)?;
         let stderr = std::mem::take(&mut sink.stderr);
         drop(environment);
@@ -816,6 +887,9 @@ struct Sink {
     stderr_file: File,
     /// The last 64 KiB of stderr.
     stderr: Vec<u8>,
+    /// How many bytes came back on a command with tools, whose output goes to its files: dropped
+    /// unread.
+    dropped: usize,
 }
 
 impl Sink {

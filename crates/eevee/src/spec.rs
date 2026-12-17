@@ -891,6 +891,12 @@ pub enum Placement {
 
 /// A provider's environment: the started provider, the image the environment comes from, the
 /// labels it carries, and its resources.
+///
+/// eevee deletes the environment when its run ends, on every path. A provider that can't answer
+/// that delete, such as one whose process died mid-run, leaves the environment until its
+/// lifetime ends (the run's timeout plus 5 minutes), when the provider ends it; a product sweeps
+/// such environments by their labels (`list`, then `delete`), so give each run labels a sweep
+/// can find, such as the product's name.
 #[derive(Clone)]
 pub struct ProviderPlacement {
     /// The provider, started by the product, which may share it between runs.
