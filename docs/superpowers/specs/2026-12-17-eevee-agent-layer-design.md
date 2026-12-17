@@ -93,8 +93,20 @@ Sessions:
   `respond(id, answer)` for an approval or a question, and `interrupt()`. `wait()` returns how the
   turn ended.
 - `session.stop()` always removes the process or the environment.
-- `run_once(spec, prompt) -> Outcome`: start, one turn, stop. The outcome holds the answer, the
-  structured answer when a schema was given, the transcript, usage, and how the run ended.
+- `run_once(spec, prompt) -> Outcome`: one print-mode run (below), optionally resuming a CLI session.
+  The outcome holds the answer, the structured answer when a schema was given, the CLI's session id,
+  the transcript, usage, and how the run ended.
+
+## Two modes per CLI
+
+`run_once` uses each CLI's print mode, as every product does today, so moving a product over keeps
+its exact command lines: `claude -p` (stream-json, with `--json-schema` for a structured answer),
+`codex exec --json`, `devin -p --export`, and Cursor's `agent -p`. A spec may name a CLI session to
+resume (`--resume`, `codex exec resume`), which is how Whooper's Ask continues a conversation one
+message at a time.
+
+Sessions use each CLI's long-lived protocol: Claude's `--print --input-format stream-json`, Codex's
+`app-server`, and ACP for Devin, Cursor, and custom agents. Both modes emit the same events.
 
 ## Events (`events-v1`)
 
