@@ -38,8 +38,11 @@ the document, the schema, and the types together.
 - The CoreWeave provider reads the Forge API key from `WANDB_API_KEY` when set, else from the macOS
   Keychain item with service `execution-providers.coreweave` and account `forge-api-key`. Never from
   the config file.
-- Every environment carries the labels the caller passes; the CoreWeave provider stores label `k` =
-  `v` as the tag `k=v`.
+- Every environment carries the labels the caller passes. A label's key and value use only letters,
+  digits, `_`, and `-`, the value ends in a letter or digit, and the two together are at most 58
+  characters (`types::label_problem`); anything else is `invalid`. The CoreWeave provider stores
+  label `k` = `v` as the tag `k.v`, because CoreWeave tags allow only letters, digits, `.`, `_`,
+  and `-`, at most 59 characters.
 - Config file: `~/.config/execution-providers/config.toml`; `default` and any job set to `local`
   mean the product's own code path, not a provider.
 - Nothing is pushed or published without the owner's say-so.

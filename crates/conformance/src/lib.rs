@@ -535,6 +535,7 @@ const CASES: &[Case] = &[
     case!(put_past_64_mib_is_invalid_naming_the_limit),
     case!(a_snapshot_restores_only_the_workdir),
     case!(list_finds_by_labels_and_forgets_after_delete),
+    case!(a_label_outside_the_rule_is_invalid),
     case!(deleting_twice_or_a_never_created_id_succeeds),
     case!(an_unknown_id_is_not_found),
     case!(a_secret_reaches_commands_and_never_the_messages),
@@ -1292,6 +1293,44 @@ fn list_finds_by_labels_and_forgets_after_delete(context: &Context) -> CaseResul
     Ok(())
 }
 
+/// A label must be letters, digits, `_`, and `-`, with a value that ends in a letter or digit, and
+/// key and value at most 58 characters together; `create` and `list` refuse any other, naming it.
+fn a_label_outside_the_rule_is_invalid(context: &Context) -> CaseResult {
+    let provider = context.provider()?;
+    let long = "v".repeat(55);
+    let bad = [
+        ("bad=key", "v"),
+        ("bad.key", "v"),
+        ("key", "a=b"),
+        ("key", "a.b"),
+        ("key", "a b"),
+        ("key", "ends_"),
+        ("key", ""),
+        ("long", long.as_str()),
+    ];
+    for (key, value) in bad {
+        let mut request = context.request();
+        request.labels.insert(key.to_string(), value.to_string());
+        let what = format!("create with the label {key:?} = {value:?}");
+        let e = must_fail(
+            context.create_from(&provider, &request),
+            ErrorKind::Invalid,
+            &what,
+        )?;
+        ensure!(
+            e.message.contains(key),
+            "{what} failed with {e:?}, whose message doesn't name {key:?}"
+        );
+        let labels = BTreeMap::from([(key.to_string(), value.to_string())]);
+        must_fail(
+            provider.list(&labels),
+            ErrorKind::Invalid,
+            &format!("list of the label {key:?} = {value:?}"),
+        )?;
+    }
+    Ok(())
+}
+
 fn deleting_twice_or_a_never_created_id_succeeds(context: &Context) -> CaseResult {
     let provider = context.provider()?;
     let id = context.create(&provider)?;
@@ -1736,6 +1775,19 @@ mod tests {
         );
         assert_eq!(settings.image, DEFAULT_IMAGE);
         assert_eq!(settings.skip, ["a_lifetime_ends_the_environment"]);
+    }
+
+    #[test]
+    fn every_label_the_suite_uses_fits_the_rule() {
+        use execution_provider::types::label_problem;
+        let run = random_label();
+        assert_eq!(label_problem("conformance", &run), None, "{run}");
+        for which in ["a", "b"] {
+            assert_eq!(label_problem("which", which), None);
+        }
+        for name in case_names() {
+            assert_eq!(label_problem("case", name), None, "{name}");
+        }
     }
 
     #[test]

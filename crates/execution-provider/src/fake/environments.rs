@@ -19,6 +19,7 @@ use super::{error, invalid, provider, unsupported};
 use crate::error::{Error, ErrorKind};
 use crate::types::{
     Capabilities, CreateRequest, EnvironmentDefinition, EnvironmentId, Listed, Network, SnapshotId,
+    labels_problem,
 };
 
 /// The most one `put` or `get` tar may hold, decoded.
@@ -72,6 +73,9 @@ impl Store {
         request: &CreateRequest,
         capabilities: &Capabilities,
     ) -> Result<EnvironmentId, Error> {
+        if let Some(problem) = labels_problem(&request.labels) {
+            return Err(invalid(problem));
+        }
         // A retry answers the first environment even when its new definition would be refused.
         let _creating = self.creating.lock().unwrap();
         for found in self.environments()? {
@@ -189,6 +193,9 @@ impl Store {
     }
 
     pub(super) fn list(&self, labels: &BTreeMap<String, String>) -> Result<Vec<Listed>, Error> {
+        if let Some(problem) = labels_problem(labels) {
+            return Err(invalid(problem));
+        }
         let mut listed: Vec<Listed> = self
             .environments()?
             .into_iter()

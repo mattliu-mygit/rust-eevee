@@ -41,7 +41,7 @@ fn the_fake_passes_every_case_it_can_run() {
         skipped,
         ["the_network_allowlist_reaches_only_allowed_hosts"]
     );
-    assert_eq!(report.cases.len(), 17);
+    assert_eq!(report.cases.len(), 18);
 }
 
 /// `--skip` flags for every case but `keep`.

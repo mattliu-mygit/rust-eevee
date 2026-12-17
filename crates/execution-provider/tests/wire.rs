@@ -553,6 +553,50 @@ fn list_matches_every_given_label() {
 }
 
 #[test]
+fn a_label_outside_the_rule_is_invalid_naming_it() {
+    let mut session = Session::start();
+    let long = "v".repeat(55);
+    let bad = [
+        ("bad=key", "v"),
+        ("bad.key", "v"),
+        ("key", "a.b"),
+        ("key", "a b"),
+        ("key", "ends_"),
+        ("key", ""),
+        ("long", long.as_str()),
+    ];
+    for (key, value) in bad {
+        let error = session.error(
+            "create",
+            json!({
+                "definition": definition(),
+                "labels": {"owner": "test", key: value},
+                "idempotency_key": format!("bad-label-{key}-{value}"),
+                "from_snapshot": null,
+            }),
+        );
+        assert_eq!(kind(&error), "invalid", "{key}={value}: {error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains(key), "{key}={value}: {message}");
+        let error = session.error("list", json!({"labels": {key: value}}));
+        assert_eq!(kind(&error), "invalid", "list {key}={value}: {error}");
+    }
+    let listed = session.call("list", json!({"labels": {"owner": "test"}}));
+    assert_eq!(listed, json!({"environments": []}));
+    // At the limit: key and value 58 characters together.
+    let fits = "v".repeat(54);
+    session.call(
+        "create",
+        json!({
+            "definition": definition(),
+            "labels": {"long": fits},
+            "idempotency_key": "fits",
+            "from_snapshot": null,
+        }),
+    );
+}
+
+#[test]
 fn settings_override_versions_and_capabilities_and_refusals_follow_them() {
     let mut session = Session::start_with(&[
         ("FAKE_PROVIDER_CONTRACT_VERSIONS", "[2]"),

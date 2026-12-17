@@ -17,9 +17,14 @@
       "minimum": 0
     },
     "labels": {
+      "description": "Keys and values of ASCII letters, digits, '_' and '-'; a value ends in a letter or digit; key and value together at most 58 characters (docs/contract.md).",
       "type": "object",
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9_-]{1,57}$"
+      },
       "additionalProperties": {
-        "type": "string"
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{0,56}[A-Za-z0-9]$"
       }
     },
     "base64": {

@@ -98,6 +98,43 @@ pub struct CreateRequest {
     pub from_snapshot: Option<SnapshotId>,
 }
 
+/// The most characters a label's key and value may have together.
+pub const LABEL_MAX_CHARS: usize = 58;
+
+/// What's wrong with the label `key` = `value`, or `None` when it fits the contract's rule: the
+/// key and the value use only ASCII letters, digits, `_`, and `-`; neither is empty; the value
+/// ends in a letter or digit; and the two together are at most [`LABEL_MAX_CHARS`] characters.
+/// A provider refuses any other label with `invalid` and this message.
+pub fn label_problem(key: &str, value: &str) -> Option<String> {
+    let allowed = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    };
+    let problem = if key.is_empty() {
+        "its key is empty"
+    } else if value.is_empty() {
+        "its value is empty"
+    } else if !allowed(key) || !allowed(value) {
+        "a label may use only letters, digits, '_', and '-'"
+    } else if !value.ends_with(|c: char| c.is_ascii_alphanumeric()) {
+        "its value must end in a letter or digit"
+    } else if key.len() + value.len() > LABEL_MAX_CHARS {
+        "its key and value are over 58 characters together"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "the label {key:?} = {value:?} is refused: {problem}"
+    ))
+}
+
+/// The first label in `labels` that breaks the rule of [`label_problem`], with what's wrong.
+pub fn labels_problem(labels: &BTreeMap<String, String>) -> Option<String> {
+    labels
+        .iter()
+        .find_map(|(key, value)| label_problem(key, value))
+}
+
 /// `create` result.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateResult {

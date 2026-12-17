@@ -105,7 +105,8 @@ The environment definition holds:
   whose lifetime has ended behaves as deleted. A lifetime above `max_lifetime_seconds` is
   `invalid`.
 - `network`: which hosts commands may reach: `{"mode": "off"}` for none, `{"mode": "allow",
-  "hosts": [...]}` for only those DNS names, or `{"mode": "open"}` for any.
+  "hosts": [...]}` for only those DNS names, or `{"mode": "open"}` for any. `allow` permits HTTPS
+  (TCP port 443) to the named hosts; a provider may block their other ports.
 - `secrets`: the names of secrets every command in the environment receives as environment
   variables of the same names. See [Secrets](#secrets).
 - `services`: the text of a Docker Compose file describing extra containers, such as MySQL, for a
@@ -129,7 +130,10 @@ The params also hold:
 
 - `labels`: string pairs the environment carries, which `list` matches. Products label every
   environment with at least `owner`, `product`, and `job`, so each can find and delete its own
-  leftovers.
+  leftovers. A label's key and value use only ASCII letters, digits, `_`, and `-`; neither is
+  empty; the value ends in a letter or digit; and key and value together are at most 58
+  characters. `create` and `list` refuse any other label with `invalid`, naming it. (The rule
+  lets a provider store a label as a platform tag such as `owner.a1b2`.)
 - `idempotency_key`: a second `create` with the same key answers the environment first created
   with it, whatever the new definition says, instead of creating another, so a client can retry a
   `create` whose answer it lost. Once that environment is deleted or its lifetime has ended, the
@@ -200,7 +204,9 @@ shell. A command still running when its environment is deleted or its lifetime e
 ### `exec/output` (notification, provider to client)
 
 A chunk of a running command's output, in base64 because output may be binary. Chunks of one
-stream arrive in order; the order between stdout and stderr chunks isn't kept.
+stream arrive in order; the order between stdout and stderr chunks isn't kept. A provider whose
+platform carries output as text, such as CoreWeave's, may alter output that isn't UTF-8, so move
+binary data with `put` and `get`.
 
 ```json contract-example exec_output
 {"request_id": 3, "stream": "stdout", "data_base64": "b3V0Cg=="}
@@ -385,6 +391,17 @@ provider's log, or in a file the environment's commands can read.
 Every provider must pass the conformance suite in `crates/conformance`, run as
 `conformance [flags] <provider command...>`; `conformance --help` lists the flags. Its test runs
 it against the fake provider below; a provider on a cloud runs it by hand with a live account.
+
+## The CoreWeave provider
+
+`providers/coreweave` serves this contract on CoreWeave Sandboxes through CoreWeave's SDK
+`@coreweave/cwsandbox`; its README says how it maps each method. Where it differs from what the
+contract allows:
+
+- It stores label `k` = `v` as the sandbox tag `k.v`.
+- Output reaches it as UTF-8 text, so output that isn't UTF-8 may change on the way.
+- `allow` grants HTTPS (port 443) to each host and nothing else.
+- It reports `services` false.
 
 ## The fake provider
 
