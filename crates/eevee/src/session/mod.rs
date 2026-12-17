@@ -142,8 +142,8 @@ impl Session {
 
     /// The agent's session id, which [`Session::resume`] takes. A new Claude session's id is
     /// one eevee chose (`--session-id`): Claude saves the session only once its first turn's
-    /// message is sent, and never with `keep_session: false`, so until then the id names nothing
-    /// [`Session::resume`] can load.
+    /// message is sent, so until then the id names nothing [`Session::resume`] can load. (A
+    /// Claude session needs `keep_session: true`, since each turn resumes the one before.)
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -1317,6 +1317,14 @@ fn refuse(spec: &RunSpec) -> Result<Option<Cli>, Error> {
                 return Err(refused("an ACP agent's command must name a program".into()));
             }
             None
+        }
+        // Each turn runs its own Claude, which resumes the session the last turn saved.
+        Agent::Claude { .. } if !spec.profile.keep_session => {
+            return Err(refused(
+                "claude: a session needs keep_session: true: each turn runs a Claude of its own, \
+                 which resumes the session the turn before saved"
+                    .into(),
+            ));
         }
         Agent::Claude { .. } => Some(Cli::Claude),
         Agent::Codex { .. } => {

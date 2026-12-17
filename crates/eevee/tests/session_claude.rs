@@ -998,7 +998,6 @@ fn each_level_and_setting_maps_to_claudes_command_line() {
         };
         s.profile.folders = vec!["/elsewhere".into()];
         s.profile.effort = Some(Effort::High);
-        s.profile.keep_session = false;
         s.system_prompt = Some("Be brief.".into());
         s.additions.mcp_servers = vec![McpServer {
             name: "notes".into(),
@@ -1032,7 +1031,6 @@ fn each_level_and_setting_maps_to_claudes_command_line() {
             "mcp__chat__*",
             "--max-budget-usd",
             "2.5",
-            "--no-session-persistence",
             "--system-prompt",
             "Be brief.",
             "--extra",
@@ -1391,15 +1389,88 @@ fn each_turn_runs_its_own_claude_and_none_runs_between_turns() {
     );
     let new = source_argv(&format!("--session-id={id}"));
     assert_eq!(setup.argvs()[2..], [new.clone(), new]);
+}
 
-    // A session that isn't kept can't be resumed, so a turn after the first fails, saying why.
+#[test]
+fn a_session_that_isnt_kept_is_refused() {
+    // Each turn's Claude resumes the session the turn before saved, so a Claude session that
+    // isn't kept could run only its first turn: it is refused before anything starts.
+    let setup = Setup::new("claude-session-not-kept");
     let mut spec = setup.spec();
     spec.profile.keep_session = false;
-    let session = Session::start(&spec).unwrap();
-    until(&session.turn("Hello?").unwrap(), ended);
-    let error = session.turn("Hello?").map(|_| ()).unwrap_err();
-    assert_eq!(error.kind, Kind::Failed, "{error}");
-    assert!(error.message.contains("isn't kept"), "{error}");
+    assert_eq!(spec.check(), Ok(()), "run_once's check is unaffected");
+    for start in [Session::start(&spec), Session::resume(&spec, "old-session")] {
+        let error = start.map(|_| ()).unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+        assert!(error.message.contains("keep_session"), "{error}");
+    }
+    assert!(setup.log().is_empty(), "{:?}", setup.log());
+}
+
+/// Steers a turn whose Claude is slow to stop (it ignores `SIGTERM`), toward `text`, and
+/// returns once the interrupted turn has ended, while the steered turn's start waits for that
+/// Claude to stop.
+fn steer_a_lingering_turn(setup: &Setup, session: &Session, text: &str) -> Turn {
+    let turn = session.turn("Take it slow, linger").unwrap();
+    next(&turn);
+    setup.wait_read(|m| m["type"] == "user");
+    turn.steer(text).unwrap();
+    assert_eq!(until(&turn, ended), [end(EndReason::Interrupted, None)]);
+    turn
+}
+
+#[test]
+fn an_interrupt_during_a_steered_start_holds() {
+    let setup = Setup::new("claude-session-steer-interrupt");
+    let session = Session::start(&setup.spec()).unwrap();
+    let id = session.id().to_string();
+    let turn = steer_a_lingering_turn(&setup, &session, "Take it slow again");
+    // The steered turn's Claude hasn't started yet: the interrupt is kept for it.
+    assert_eq!(setup.argvs().len(), 1);
+    turn.interrupt().unwrap();
+    let events = until(&turn, ended);
+    assert_eq!(events[0], started("turn-2", &id, None));
+    assert_eq!(events.last(), Some(&end(EndReason::Interrupted, None)));
+    assert_eq!(turn.wait(), Ok(EndReason::Interrupted));
+    // The steered message went out, then the interrupt.
+    let read: Vec<Value> = setup
+        .read()
+        .into_iter()
+        .map(|m| match m["type"].as_str().unwrap() {
+            "user" => m["message"]["content"].clone(),
+            _ => m["request"]["subtype"].clone(),
+        })
+        .collect();
+    assert_eq!(
+        read[read.len() - 3..],
+        [
+            json!("initialize"),
+            json!("Take it slow again"),
+            json!("interrupt"),
+        ]
+    );
+}
+
+#[test]
+fn a_stop_during_a_steered_start_starts_no_claude() {
+    let setup = Setup::new("claude-session-steer-stop");
+    let session = Session::start(&setup.spec()).unwrap();
+    let id = session.id().to_string();
+    let turn = steer_a_lingering_turn(&setup, &session, "Hello again");
+    assert_eq!(setup.argvs().len(), 1);
+    session.stop().unwrap();
+    let events = until(&turn, ended);
+    assert_eq!(
+        events,
+        [
+            started("turn-2", &id, None),
+            end(EndReason::Interrupted, Some("the session stopped")),
+        ]
+    );
+    assert_eq!(turn.wait(), Ok(EndReason::Interrupted));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(setup.argvs().len(), 1, "{:?}", setup.argvs());
+    assert_exited(pid(&setup, 0));
 }
 
 #[test]

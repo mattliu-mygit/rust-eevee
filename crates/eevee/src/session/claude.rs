@@ -61,7 +61,8 @@
 //! after a turn reaches any turn. A turn opens the session with its id (`--session-id`) until a
 //! message has been sent to it, which saves it, and resumes it (`--resume`) after; a steered
 //! turn's message starts the next turn's process once the interrupted turn has ended. Each
-//! turn's process reads the spec afresh, its model and effort included.
+//! turn's process reads the spec afresh, its model and effort included. Since each turn
+//! resumes the session the one before saved, a Claude session needs `keep_session: true`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
@@ -127,6 +128,7 @@ pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Erro
         session_id: id.clone(),
         resumed: resume.is_some(),
         steering: AtomicBool::new(false),
+        interrupted: AtomicBool::new(false),
         state: Mutex::new(HostState::default()),
     });
     Ok(Session {
@@ -148,6 +150,10 @@ pub(crate) struct Host {
     resumed: bool,
     /// Set while a steered turn's process is about to start.
     steering: AtomicBool,
+    /// An interrupt that came while a turn's process started, which cancels the turn once its
+    /// message is sent. An atomic, so a steered start, which a reader holding its process's
+    /// state begins, can clear it without the session's lock.
+    interrupted: AtomicBool,
     state: Mutex<HostState>,
 }
 
@@ -157,8 +163,6 @@ struct HostState {
     conn: Option<Arc<Conn>>,
     /// While a turn's process starts, before its message is sent.
     starting: bool,
-    /// An interrupt that came while a turn's process started.
-    interrupted: bool,
     stopped: bool,
 }
 
@@ -199,7 +203,7 @@ impl Host {
                 ));
             }
             host.starting = true;
-            host.interrupted = false;
+            self.interrupted.store(false, Ordering::SeqCst);
         }
         let (sender, events) = mpsc::channel();
         let done = Arc::new(Done::default());
@@ -220,12 +224,13 @@ impl Host {
             done.set(Ok(EndReason::Interrupted));
             return;
         };
+        // Cleared before the start is announced: an interrupt from here on holds.
+        host.interrupted.store(false, Ordering::SeqCst);
         host.steering.store(true, Ordering::SeqCst);
         std::thread::spawn(move || {
             {
                 let mut state = host.lock();
                 state.starting = true;
-                state.interrupted = false;
                 host.steering.store(false, Ordering::SeqCst);
             }
             let started = host.begin(vec![text_block(&text)], sender.clone(), Arc::clone(&done));
@@ -239,9 +244,9 @@ impl Host {
     /// Notes an interrupt that came while a turn's process starts, which cancels the turn once
     /// its message is sent.
     pub(super) fn interrupt_starting(&self) {
-        let mut host = self.lock();
+        let host = self.lock();
         if host.starting || self.steering.load(Ordering::SeqCst) {
-            host.interrupted = true;
+            self.interrupted.store(true, Ordering::SeqCst);
         }
     }
 
@@ -281,12 +286,9 @@ impl Host {
                 reader: AnyReader::Claude(Box::default()),
             },
         };
-        if carry.dispatched && !self.spec.profile.keep_session {
-            return Err(failed(
-                "claude can't resume the session for another turn: it isn't kept \
-                 (keep_session: false)"
-                    .into(),
-            ));
+        // A session stopped while the last turn's Claude stopped starts no Claude.
+        if self.lock().stopped {
+            return Err(refused("the session has stopped".into()));
         }
         let id = self.session_id.clone();
         let opening = if carry.dispatched {
@@ -334,7 +336,7 @@ impl Host {
             }
             conn.prompt(&mut state, blocks, sender, done);
         }
-        if std::mem::take(&mut self.lock().interrupted) {
+        if self.interrupted.swap(false, Ordering::SeqCst) {
             let mut state = conn.lock();
             conn.cancel(&mut state);
         }
@@ -499,9 +501,6 @@ pub(super) fn command_line(
     }
     if let Some(budget) = options.budget_usd {
         args.extend(["--max-budget-usd".into(), budget.to_string()]);
-    }
-    if !profile.keep_session {
-        args.push("--no-session-persistence".into());
     }
     // An empty system prompt leaves Claude's own.
     if let Some(system) = spec.system_prompt.as_ref().filter(|s| !s.is_empty()) {

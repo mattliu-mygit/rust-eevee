@@ -29,6 +29,8 @@ on its text:
 - "reuse": a permission prompt (request-4), then another with the same id, and waits.
 - "trickle": streams "Work" and "ing" of a message, then holds its turn until interrupted.
 - "exit after": a short reply, then exits once its result is out.
+- "linger" (with any other case): ignores SIGTERM and its stdin closing from then on, so only
+  SIGKILL stops it.
 - "compact": compacts the conversation (status compacting, a compact boundary, status null),
   then answers.
 - "slow": starts a message and holds its turn until interrupted; with "stop slowly", ends it
@@ -87,9 +89,14 @@ def emit(value):
     sys.stdout.flush()
 
 
+LINGER = False
+
+
 def receive():
     line = sys.stdin.readline()
     if not line:
+        while LINGER:
+            time.sleep(60)
         sys.exit(0)
     message = json.loads(line)
     log({"event": "read", "message": message})
@@ -165,6 +172,11 @@ def replay(name):
 
 
 def turn(words):
+    global LINGER
+    if "linger" in words:
+        # Slow to stop: only SIGKILL ends it, so the next turn's start waits for it.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        LINGER = True
     if words.startswith("replay "):
         replay(words.split(" ", 1)[1])
         return
