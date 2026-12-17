@@ -103,7 +103,10 @@ answers an approval or a question, `interrupt()` cancels it, and `steer(text)` r
 turn). `wait()` says how it ended. Dropping a `Turn` before it ends interrupts it and returns at
 once; the session's next `turn` waits for the dropped one to end. `stop()`, or dropping the
 session, stops the agent and everything it started. A job whose approvals a person should see and
-answer runs as a session at level `ask`.
+answer runs as a session at level `ask`. Opening a session waits up to 180 s for each answer of
+the agent's (`initialize`, `authenticate`, `session/new` or `session/load`, setting the mode, and
+Codex's thread requests and `turn/start`), since an agent may connect the user's MCP servers or
+sign in first; one that doesn't answer in time fails the session with `timeout`.
 
 ```rust,no_run
 use std::time::Duration;

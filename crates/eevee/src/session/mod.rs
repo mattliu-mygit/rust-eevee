@@ -15,7 +15,8 @@
 //! [`Session::start`] checks the spec ([`RunSpec::check`]), starts the agent in its workdir, in
 //! a process group of its own, with the run's minimal environment ([`crate::env`]), and opens a
 //! session: `initialize`, then `session/new` (or `session/load` to resume), after
-//! `authenticate` when Cursor asks for its login. Then it sets the mode the spec's level needs:
+//! `authenticate` when Cursor asks for its login, waiting up to 180 s for each answer
+//! (`SETUP_TIMEOUT`). Then it sets the mode the spec's level needs:
 //!
 //! | Level  | Devin          | Cursor  | Custom ACP command   |
 //! | ------ | -------------- | ------- | -------------------- |
@@ -81,9 +82,11 @@ use crate::process::{self, GRACE, POLL, exited, signal_group, tail};
 use crate::registry::{Cli, which};
 use crate::spec::{Agent, Level, Placement, RunSpec, Settings};
 
-/// How long `initialize`, `session/new`, `session/load`, and setting the mode may take: the
-/// agent connects the user's MCP servers first.
-const SETUP_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the agent may take to answer each of eevee's requests: `initialize`,
+/// `authenticate`, `session/new` or `session/load`, setting the mode or a config option, and
+/// Codex's thread requests and `turn/start`. 180 s, since the agent may connect the user's MCP
+/// servers or sign in first.
+const SETUP_TIMEOUT: Duration = Duration::from_secs(180);
 /// How long the agent may take to end its turn after `session/cancel`.
 const CANCEL_GRACE: Duration = Duration::from_secs(30);
 
@@ -1610,4 +1613,15 @@ fn failed(message: String) -> Error {
 
 fn protocol(message: String) -> Error {
     Error::new(Kind::Protocol, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_waits_up_to_180_seconds_for_each_answer() {
+        // An agent may connect the user's MCP servers or sign in before it answers.
+        assert_eq!(SETUP_TIMEOUT, Duration::from_secs(180));
+    }
 }
