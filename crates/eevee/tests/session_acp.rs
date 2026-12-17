@@ -566,6 +566,31 @@ fn interrupt_ends_the_turn_interrupted() {
 }
 
 #[test]
+fn dropping_a_turn_interrupts_it() {
+    let setup = Setup::new("session-drop-turn");
+    let session = Session::start(&setup.devin()).unwrap();
+    let turn = session.turn("Please approve the build").unwrap();
+    until(&turn, |e| matches!(e, Event::ApprovalRequested { .. }));
+    drop(turn);
+    // The dropped turn was cancelled and has ended, so the next turn starts at once.
+    let turn = session.turn("Hello?").unwrap();
+    assert_eq!(
+        until(&turn, ended).last(),
+        Some(&end(EndReason::Completed, None))
+    );
+    assert_eq!(setup.logged("cancel").len(), 1);
+    // Its waiting approval was answered cancelled, never approved.
+    let answer = setup.wait_logged("answer", |e| e["id"] == 101);
+    assert_eq!(
+        answer["result"],
+        json!({"outcome": {"outcome": "cancelled"}})
+    );
+    // Dropping an ended turn sends nothing.
+    drop(turn);
+    assert_eq!(setup.logged("cancel").len(), 1);
+}
+
+#[test]
 fn resume_loads_the_session() {
     let setup = Setup::new("session-resume");
     let mut spec = setup.devin();
@@ -901,6 +926,7 @@ fn a_turn_past_its_timeout_ends_interrupted() {
     );
     let error = turn.wait().unwrap_err();
     assert_eq!(error.kind, Kind::Timeout, "{error}");
+    assert_eq!(error.transcript.as_deref(), Some(session.transcript()));
     let error = turn.steer("Hello again").unwrap_err();
     assert_eq!(error.kind, Kind::Refused, "{error}");
     // Nothing was sent after the timed-out turn, and the session runs the next turn.

@@ -9,9 +9,11 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-/// One thing a running agent reported.
+/// One thing a running agent reported. `events-v1` may gain events, so a `match` on it needs a
+/// `_` arm.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Event {
     TurnStarted {
         turn_id: String,

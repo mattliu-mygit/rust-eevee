@@ -5,14 +5,43 @@ use std::fmt;
 
 use eevee_sandbox::error::ErrorKind;
 
-/// A failed run: its kind and a message for people.
+use crate::once::Transcript;
+
+/// A failed run: its kind, a message for people, and the run's transcript when it has one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
     pub kind: Kind,
     pub message: String,
+    /// The transcript of the run or session the error is about, once its files exist, so a
+    /// product can keep a failed run's stderr: `run_once`'s failures from starting the CLI on (a
+    /// CLI that can't start, a timeout, a cancel, an answer that doesn't fit `answer_schema`, a
+    /// run that ends without a result), a session's failures once its agent has started, and
+    /// every error `Session::turn`, `Turn::steer`, and `Turn::wait` return. `None` for a refusal
+    /// or a failure before then. Boxed, so a `Result` carrying an `Error` stays small.
+    pub transcript: Option<Box<Transcript>>,
 }
 
+impl Error {
+    /// An error of `kind` saying `message`, without a transcript.
+    pub fn new(kind: Kind, message: String) -> Error {
+        Error {
+            kind,
+            message,
+            transcript: None,
+        }
+    }
+
+    /// This error with `transcript`, unless it names one already.
+    pub fn with_transcript(mut self, transcript: &Transcript) -> Error {
+        self.transcript
+            .get_or_insert_with(|| Box::new(transcript.clone()));
+        self
+    }
+}
+
+/// What kind of failure an [`Error`] is. New kinds may come, so a `match` on it needs a `_` arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Kind {
     /// The CLI isn't installed.
     CliMissing,

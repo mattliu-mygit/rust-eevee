@@ -874,6 +874,27 @@ fn steer_goes_into_the_running_turn() {
 }
 
 #[test]
+fn dropping_a_turn_interrupts_it() {
+    let setup = Setup::new("codex-session-drop-turn");
+    let session = Session::start(&setup.spec()).unwrap();
+    let turn = session.turn("Take it slow approval").unwrap();
+    until(&turn, asked);
+    drop(turn);
+    // The dropped turn was interrupted and has ended, so the next turn starts at once.
+    let turn = session.turn("Hello?").unwrap();
+    assert_eq!(
+        until(&turn, ended).last(),
+        Some(&end(EndReason::Completed, None))
+    );
+    let interrupts = setup
+        .read()
+        .into_iter()
+        .filter(|m| m["method"] == "turn/interrupt")
+        .count();
+    assert_eq!(interrupts, 1);
+}
+
+#[test]
 fn interrupt_ends_the_turn_interrupted() {
     let setup = Setup::new("codex-session-interrupt");
     let session = Session::start(&setup.spec()).unwrap();
@@ -961,6 +982,9 @@ fn resume_loads_the_session() {
     assert_eq!(error.kind, Kind::Failed, "{error}");
     assert!(error.message.contains("no rollout found"), "{error}");
     assert!(error.message.contains("missing-thread"), "{error}");
+    // Its transcript is the session's, kept for the failure.
+    let transcript = error.transcript.as_ref().expect("a transcript");
+    assert!(transcript.raw.exists(), "{}", transcript.raw.display());
     let (start, _) = setup.last_run();
     let pid = start["pid"].as_i64().unwrap() as i32;
     assert_gone([pid, pid]);
@@ -1051,6 +1075,7 @@ fn a_turn_past_its_timeout_ends_interrupted() {
     );
     let error = turn.wait().unwrap_err();
     assert_eq!(error.kind, Kind::Timeout, "{error}");
+    assert_eq!(error.transcript.as_deref(), Some(session.transcript()));
     let turn = session.turn("Hello?").unwrap();
     assert_eq!(
         until(&turn, ended).last(),

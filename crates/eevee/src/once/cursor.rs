@@ -49,13 +49,13 @@ fn none_config(user: &Value) -> Value {
 pub(crate) fn refuse(spec: &RunSpec) -> Result<(), Error> {
     match spec.profile.level {
         Level::None => Ok(()),
-        level => Err(Error {
-            kind: Kind::Refused,
-            message: format!(
+        level => Err(Error::new(
+            Kind::Refused,
+            format!(
                 "cursor runs only level none in run_once, not {}; ask runs as a session",
                 level.name()
             ),
-        }),
+        )),
     }
 }
 
@@ -111,8 +111,5 @@ pub(crate) fn stdin(spec: &RunSpec, prompt: &str) -> String {
 }
 
 fn failed(message: String) -> Error {
-    Error {
-        kind: Kind::Failed,
-        message,
-    }
+    Error::new(Kind::Failed, message)
 }

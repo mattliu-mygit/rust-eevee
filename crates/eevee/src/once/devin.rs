@@ -337,15 +337,9 @@ fn write(path: &Path, text: &str) -> Result<(), Error> {
 }
 
 fn refused(message: String) -> Error {
-    Error {
-        kind: Kind::Refused,
-        message,
-    }
+    Error::new(Kind::Refused, message)
 }
 
 fn failed(message: String) -> Error {
-    Error {
-        kind: Kind::Failed,
-        message,
-    }
+    Error::new(Kind::Failed, message)
 }

@@ -31,9 +31,11 @@ impl Cli {
     /// The CLI's binary: the first executable file named [`Cli::binary`] in the folders of
     /// `path`, a `PATH` value; `CliMissing` naming the binary when none is.
     pub fn check(self, path: &OsStr) -> Result<PathBuf, Error> {
-        which(self.binary(), path).ok_or_else(|| Error {
-            kind: Kind::CliMissing,
-            message: format!("`{}` isn't on PATH", self.binary()),
+        which(self.binary(), path).ok_or_else(|| {
+            Error::new(
+                Kind::CliMissing,
+                format!("`{}` isn't on PATH", self.binary()),
+            )
         })
     }
 }

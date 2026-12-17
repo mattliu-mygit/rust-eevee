@@ -767,6 +767,14 @@ fn a_setting_devin_cant_enforce_is_refused() {
             }),
             strings(&["devin", "network: false", "read_only"]),
         ),
+        // So do the MCP tools it may call, which run outside it.
+        (
+            with(&user(Level::ReadOnly), &|s| {
+                s.profile.network = false;
+                options(s).allow = strings(&["mcp__chat__send"]);
+            }),
+            strings(&["devin", "network: false", "read_only", "mcp__chat__send"]),
+        ),
         (
             with(&user(Level::Auto), &|s| s.profile.network = false),
             strings(&["devin", "network: false", "auto"]),

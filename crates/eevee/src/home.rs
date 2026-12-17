@@ -33,12 +33,12 @@ impl RunHome {
     /// [`RunHome::isolated`] with the user's home at `real`.
     pub fn isolated_from(real: &Path, cli: Cli, workdir: &Path) -> Result<RunHome, Error> {
         if cli == Cli::Claude {
-            return Err(Error {
-                kind: Kind::Refused,
-                message: "Claude runs in the user's home; its tools are turned off by its \
+            return Err(Error::new(
+                Kind::Refused,
+                "Claude runs in the user's home; its tools are turned off by its \
                           command line"
                     .into(),
-            });
+            ));
         }
         let root = fresh_folder()?;
         // Dropped, and so removed, on any error below.
@@ -50,13 +50,13 @@ impl RunHome {
         };
         let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if canonical(&home.root).starts_with(canonical(workdir)) {
-            return Err(Error {
-                kind: Kind::Refused,
-                message: format!(
+            return Err(Error::new(
+                Kind::Refused,
+                format!(
                     "an isolated home would sit inside the workdir {}",
                     workdir.display()
                 ),
-            });
+            ));
         }
         if cli == Cli::Codex {
             let path = home.root.join("home");
@@ -189,8 +189,5 @@ fn fresh_folder() -> Result<PathBuf, Error> {
 }
 
 fn failed(message: String) -> Error {
-    Error {
-        kind: Kind::Failed,
-        message,
-    }
+    Error::new(Kind::Failed, message)
 }

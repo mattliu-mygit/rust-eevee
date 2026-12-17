@@ -266,9 +266,6 @@ fn call(conn: &Conn, method: &str, params: Value) -> Result<Value, Error> {
 
 /// Starts Codex's app-server for `spec` and opens its thread: a new one, or `resume`.
 pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Error> {
-    let Agent::Codex { options, .. } = &spec.agent else {
-        unreachable!("a Codex spec");
-    };
     let (conn, transcript) = Conn::spawn(spec, Some(Cli::Codex), None, None)?;
     // From here on, dropping the session stops Codex.
     let mut session = Session {
@@ -276,8 +273,24 @@ pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Erro
         id: String::new(),
         transcript,
     };
+    match open_thread(&mut session, spec, resume, &conn) {
+        Ok(()) => Ok(session),
+        Err(error) => Err(error.with_transcript(&session.transcript)),
+    }
+}
+
+/// Initializes the app-server `conn` has started and starts or resumes the session's thread.
+fn open_thread(
+    session: &mut Session,
+    spec: &RunSpec,
+    resume: Option<&str>,
+    conn: &Arc<Conn>,
+) -> Result<(), Error> {
+    let Agent::Codex { options, .. } = &spec.agent else {
+        unreachable!("a Codex spec");
+    };
     let initialized = call(
-        &conn,
+        conn,
         "initialize",
         json!({"clientInfo": {"name": "eevee", "title": "eevee",
                               "version": env!("CARGO_PKG_VERSION")}}),
@@ -306,9 +319,11 @@ pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Erro
             if let Some(tokens) = options.context_budget {
                 params["config"] = json!({"model_auto_compact_token_limit": tokens});
             }
-            call(&conn, "thread/resume", params).map_err(|e| Error {
-                kind: e.kind,
-                message: format!("codex couldn't resume the thread {id}: {}", e.message),
+            call(conn, "thread/resume", params).map_err(|e| {
+                Error::new(
+                    e.kind,
+                    format!("codex couldn't resume the thread {id}: {}", e.message),
+                )
             })?
         }
         None => {
@@ -318,7 +333,7 @@ pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Erro
             if let Some(tokens) = options.context_budget {
                 params["config"] = json!({"model_auto_compact_token_limit": tokens});
             }
-            call(&conn, "thread/start", params)?
+            call(conn, "thread/start", params)?
         }
     };
     session.id = opened["thread"]["id"]
@@ -341,7 +356,7 @@ pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Erro
         reader.system = Some(system.to_string());
     }
     drop(state);
-    Ok(session)
+    Ok(())
 }
 
 /// Starts a turn of `input` on the session's thread, and waits for Codex to name it
@@ -905,7 +920,7 @@ impl Conn {
             EndReason::Failed,
             Some(why.clone()),
             None,
-            Err(Error { kind, message: why }),
+            Err(Error::new(kind, why)),
         );
         // Closing its stdin lets the writer finish what is queued; then Codex is stopped.
         self.outgoing
@@ -916,10 +931,13 @@ impl Conn {
         let me = self.me.clone();
         std::thread::spawn(move || {
             std::thread::sleep(GRACE);
-            if let Some(conn) = me.upgrade()
-                && !conn.lock().stopped
-                && !exited(pid)
-            {
+            let Some(conn) = me.upgrade() else {
+                return;
+            };
+            // Held across the signal: a stop sets `stopped` under it before reaping Codex, so
+            // Codex is still unreaped here and its group is still its own.
+            let state = conn.lock();
+            if !state.stopped && !exited(pid) {
                 signal_group(pid, libc::SIGKILL);
             }
         });
@@ -938,7 +956,7 @@ impl Conn {
             EndReason::Failed,
             Some(why.clone()),
             None,
-            Err(Error { kind, message: why }),
+            Err(Error::new(kind, why)),
         );
         self.outgoing
             .lock()

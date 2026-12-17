@@ -159,10 +159,10 @@ pub fn run_once(
         }
     };
     if cancel.load(Ordering::SeqCst) {
-        return Err(Error {
-            kind: Kind::Cancelled,
-            message: format!("{} was cancelled before it started", cli.binary()),
-        });
+        return Err(Error::new(
+            Kind::Cancelled,
+            format!("{} was cancelled before it started", cli.binary()),
+        ));
     }
 
     // Claude always runs in the user's home; Codex, Devin, and Cursor without the user's settings
@@ -283,18 +283,18 @@ pub fn run_once(
     let status = match ended {
         Ended::Cancelled => {
             shared.ended(EndReason::Interrupted, Some("cancelled".into()));
-            return Err(Error {
-                kind: Kind::Cancelled,
-                message: format!("{name} was cancelled ({place})"),
-            });
+            return Err(
+                Error::new(Kind::Cancelled, format!("{name} was cancelled ({place})"))
+                    .with_transcript(&transcript),
+            );
         }
         Ended::TimedOut => {
             let reason = format!("timed out after {}s", spec.timeout.as_secs_f64());
             shared.ended(EndReason::Interrupted, Some(reason.clone()));
-            return Err(Error {
-                kind: Kind::Timeout,
-                message: format!("{name} {reason} ({place})"),
-            });
+            return Err(
+                Error::new(Kind::Timeout, format!("{name} {reason} ({place})"))
+                    .with_transcript(&transcript),
+            );
         }
         Ended::Exited(status) => status,
     };
@@ -305,10 +305,7 @@ pub fn run_once(
             tail(&stderr)
         );
         shared.ended(EndReason::Failed, Some(message.clone()));
-        return Err(Error {
-            kind: Kind::Failed,
-            message,
-        });
+        return Err(Error::new(Kind::Failed, message).with_transcript(&transcript));
     };
     // A non-zero exit fails a run even after its stream said the turn completed.
     if finished.end == EndReason::Completed && !status.success() {
@@ -357,10 +354,7 @@ pub fn run_once(
         let Some(structured) = &finished.structured else {
             let message = format!("{name} gave no structured answer ({place})");
             shared.ended(EndReason::Failed, Some(message.clone()));
-            return Err(Error {
-                kind: Kind::AnswerInvalid,
-                message,
-            });
+            return Err(Error::new(Kind::AnswerInvalid, message).with_transcript(&transcript));
         };
         let problems: Vec<String> = validator
             .iter_errors(structured)
@@ -373,10 +367,7 @@ pub fn run_once(
                 problems.join("; ")
             );
             shared.ended(EndReason::Failed, Some(message.clone()));
-            return Err(Error {
-                kind: Kind::AnswerInvalid,
-                message,
-            });
+            return Err(Error::new(Kind::AnswerInvalid, message).with_transcript(&transcript));
         }
     }
     let error = match finished.end {
@@ -398,17 +389,11 @@ pub fn run_once(
 }
 
 fn refused(message: String) -> Error {
-    Error {
-        kind: Kind::Refused,
-        message,
-    }
+    Error::new(Kind::Refused, message)
 }
 
 fn failed(message: String) -> Error {
-    Error {
-        kind: Kind::Failed,
-        message,
-    }
+    Error::new(Kind::Failed, message)
 }
 
 /// A CLI to start.
@@ -503,7 +488,7 @@ impl Process {
         }));
         let mut stderr_file = create(&transcript.stderr)?;
         let name = cli.binary();
-        let mut child = Command::new(&self.binary)
+        let child = Command::new(&self.binary)
             .args(&self.args)
             .env_clear()
             .envs(&self.env)
@@ -512,8 +497,19 @@ impl Process {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0)
-            .spawn()
-            .map_err(|e| failed(format!("can't start {name} in {}: {e}", self.cwd.display())))?;
+            .spawn();
+        let mut child = match child {
+            Ok(child) => child,
+            Err(e) => {
+                // The run's last event says it failed, as on every other path.
+                let message = format!("can't start {name} in {}: {e}", self.cwd.display());
+                shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .ended(EndReason::Failed, Some(message.clone()));
+                return Err(failed(message).with_transcript(transcript));
+            }
+        };
         let pid = child.id();
 
         // The prompt goes on stdin; a CLI that never reads it ends the write when it exits.
@@ -558,11 +554,9 @@ impl Process {
             if exited(pid) {
                 // Whatever the CLI left running in its group goes with it.
                 signal_group(pid, libc::SIGKILL);
-                break Ended::Exited(
-                    child
-                        .wait()
-                        .map_err(|e| failed(format!("can't wait for {name}: {e}")))?,
-                );
+                break Ended::Exited(child.wait().map_err(|e| {
+                    failed(format!("can't wait for {name}: {e}")).with_transcript(transcript)
+                })?);
             }
             if cancel.load(Ordering::SeqCst) {
                 stop(pid, &mut child);

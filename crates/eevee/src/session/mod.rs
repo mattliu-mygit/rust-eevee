@@ -105,11 +105,15 @@ pub struct Session {
 }
 
 /// One turn of a session, from [`Session::turn`] until the agent ends it, through any turns
-/// [`Turn::steer`] starts after it. Dropping it doesn't end the turn.
+/// [`Turn::steer`] starts after it. Dropping it before then interrupts it ([`Turn::interrupt`],
+/// dropping a steer not yet sent) and waits for it to end, which an agent that ignores the
+/// cancel holds up for at most its 30 s grace, so the session's next turn can start at once.
 pub struct Turn {
     link: Link,
     events: mpsc::Receiver<Event>,
     done: Arc<Done>,
+    /// The session's transcript, which the turn's errors name.
+    transcript: Transcript,
 }
 
 /// What a session's turns run on: one process for the session (an ACP agent's, or Codex's
@@ -168,6 +172,11 @@ impl Session {
     /// `Failed` when Claude can't start or open the session. A Codex turn returns once Codex has
     /// named it (`turn/start`'s result), as its source waits; a turn Codex refuses ends failed.
     pub fn turn(&self, input: &str) -> Result<Turn, Error> {
+        self.start_turn(input)
+            .map_err(|error| error.with_transcript(&self.transcript))
+    }
+
+    fn start_turn(&self, input: &str) -> Result<Turn, Error> {
         let conn = match &self.link {
             Link::Agent(conn) => conn,
             Link::Claude(host) => {
@@ -176,6 +185,7 @@ impl Session {
                     link: self.link.clone(),
                     events,
                     done,
+                    transcript: self.transcript.clone(),
                 });
             }
         };
@@ -185,6 +195,7 @@ impl Session {
                 link: self.link.clone(),
                 events,
                 done,
+                transcript: self.transcript.clone(),
             });
         }
         let mut state = conn.lock();
@@ -209,6 +220,7 @@ impl Session {
             link: self.link.clone(),
             events,
             done,
+            transcript: self.transcript.clone(),
         })
     }
 
@@ -227,15 +239,13 @@ impl Session {
 
     fn open(spec: &RunSpec) -> Result<Session, Error> {
         spec.check()?;
-        let resume = spec.resume.as_deref();
         let preset = refuse(spec)?;
         if preset == Some(Cli::Claude) {
-            return claude::open(spec, resume);
+            return claude::open(spec, spec.resume.as_deref());
         }
         if preset == Some(Cli::Codex) {
-            return codex::open(spec, resume);
+            return codex::open(spec, spec.resume.as_deref());
         }
-        let workdir = spec.workdir.display().to_string();
         let (conn, transcript) = Conn::spawn(spec, preset, None, None)?;
         // From here on, dropping the session stops the agent.
         let mut session = Session {
@@ -243,6 +253,22 @@ impl Session {
             id: String::new(),
             transcript,
         };
+        match session.open_acp(spec, preset, &conn) {
+            Ok(()) => Ok(session),
+            Err(error) => Err(error.with_transcript(&session.transcript)),
+        }
+    }
+
+    /// Opens the session on the ACP agent `conn` has started: `initialize`, then `session/new`
+    /// or `session/load`, and the level's mode.
+    fn open_acp(
+        &mut self,
+        spec: &RunSpec,
+        preset: Option<Cli>,
+        conn: &Arc<Conn>,
+    ) -> Result<(), Error> {
+        let resume = spec.resume.as_deref();
+        let workdir = spec.workdir.display().to_string();
         let name = conn.name.clone();
         let hello = json!({
             "protocolVersion": acp::PROTOCOL_VERSION,
@@ -286,9 +312,9 @@ impl Session {
                 let mut current = loaded
                     .map_err(|e| failed(format!("{name} couldn't load the session {id}: {e}")))?;
                 if let Some(wanted) = wanted {
-                    current = switch_model(&conn, id, &wanted, current);
+                    current = switch_model(conn, id, &wanted, current);
                 }
-                session.id = id.to_string();
+                self.id = id.to_string();
                 current
             }
             None => {
@@ -297,7 +323,7 @@ impl Session {
                     params["_meta"] = json!({"cognition.ai/persistOnCreate": true});
                 }
                 let created = conn.open(login, "session/new", params)?;
-                session.id = created["sessionId"]
+                self.id = created["sessionId"]
                     .as_str()
                     .ok_or_else(|| protocol(format!("{name} created a session without an id")))?
                     .to_string();
@@ -305,10 +331,10 @@ impl Session {
             }
         };
         if let Some(mode) = mode(preset, spec.profile.level) {
-            set_mode(&conn, &session.id, spec.profile.level, mode, &opened)?;
+            set_mode(conn, &self.id, spec.profile.level, mode, &opened)?;
         }
         let mut state = conn.lock();
-        state.session_id = session.id.clone();
+        state.session_id = self.id.clone();
         state.agent = AgentInfo {
             name: agent,
             version,
@@ -319,7 +345,7 @@ impl Session {
             state.preamble = vec![text_block(system)];
         }
         drop(state);
-        Ok(session)
+        Ok(())
     }
 }
 
@@ -343,6 +369,11 @@ impl Turn {
     /// turn instead (`turn/steer`), which goes on: this waits for Codex to take it, and is
     /// refused while the turn is being interrupted; `Failed` when Codex doesn't take it.
     pub fn steer(&self, text: &str) -> Result<(), Error> {
+        self.steer_turn(text)
+            .map_err(|error| error.with_transcript(&self.transcript))
+    }
+
+    fn steer_turn(&self, text: &str) -> Result<(), Error> {
         let ended = || refused("the turn has ended; start the next one with Session::turn".into());
         let conn = self.link.conn().ok_or_else(ended)?;
         if conn.wire == Wire::Codex {
@@ -423,7 +454,31 @@ impl Turn {
     /// ended: `Timeout` when it ran past the spec's `timeout`, `Failed` when the agent exited
     /// during it.
     pub fn wait(&self) -> Result<EndReason, Error> {
-        self.done.wait()
+        self.done
+            .wait()
+            .map_err(|error| error.with_transcript(&self.transcript))
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if self.done.is_set() {
+            return;
+        }
+        // A steer not yet sent would start a turn nobody reads.
+        if let Some(conn) = self.link.conn() {
+            let mut state = conn.lock();
+            if let Some(active) = state
+                .turn
+                .as_mut()
+                .filter(|a| Arc::ptr_eq(&a.done, &self.done))
+            {
+                active.steer = None;
+            }
+        }
+        let _ = self.interrupt();
+        // The agent ends the turn, or is stopped once the cancel's grace has passed.
+        self.done.wait_for(CANCEL_GRACE + 2 * GRACE);
     }
 }
 
@@ -458,6 +513,14 @@ impl Done {
             }
             held = self.ready.wait(held).unwrap_or_else(|e| e.into_inner());
         }
+    }
+
+    /// Waits up to `limit` for the turn to end.
+    fn wait_for(&self, limit: Duration) {
+        let held = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self
+            .ready
+            .wait_timeout_while(held, limit, |result| result.is_none());
     }
 }
 
@@ -657,9 +720,8 @@ impl Conn {
                 let binary = if program.contains('/') {
                     PathBuf::from(program)
                 } else {
-                    which(program, path.as_ref()).ok_or_else(|| Error {
-                        kind: Kind::CliMissing,
-                        message: format!("`{program}` isn't on PATH"),
+                    which(program, path.as_ref()).ok_or_else(|| {
+                        Error::new(Kind::CliMissing, format!("`{program}` isn't on PATH"))
                     })?
                 };
                 let name = Path::new(program)
@@ -753,6 +815,7 @@ impl Conn {
                     "can't start {name} in {}: {e}",
                     spec.workdir.display()
                 ))
+                .with_transcript(&transcript)
             })?;
         let pid = child.id();
         let mut stdin = child.stdin.take().expect("stdin is piped");
@@ -906,14 +969,14 @@ impl Conn {
             ))),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 self.lock().calls.remove(&key);
-                Err(Error {
-                    kind: Kind::Timeout,
-                    message: format!(
+                Err(Error::new(
+                    Kind::Timeout,
+                    format!(
                         "{} didn't answer {what} within {} s",
                         self.name,
                         SETUP_TIMEOUT.as_secs()
                     ),
-                })
+                ))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let why = self.lock().closed.clone();
@@ -1138,10 +1201,7 @@ impl Conn {
                 EndReason::Interrupted,
                 Some(error.clone()),
                 usage,
-                Err(Error {
-                    kind: Kind::Timeout,
-                    message: format!("{} {error}", self.name),
-                }),
+                Err(Error::new(Kind::Timeout, format!("{} {error}", self.name))),
             );
             return;
         }
@@ -1278,14 +1338,14 @@ impl Conn {
         state.calls.clear();
         signal_group(self.pid, libc::SIGKILL);
         let result = if timed_out {
-            Err(Error {
-                kind: Kind::Timeout,
-                message: format!(
+            Err(Error::new(
+                Kind::Timeout,
+                format!(
                     "{} timed out after {}s; {why}",
                     self.name,
                     self.timeout.as_secs_f64()
                 ),
-            })
+            ))
         } else {
             Ok(EndReason::Interrupted)
         };
@@ -1513,22 +1573,13 @@ fn text_block(text: &str) -> Value {
 }
 
 fn refused(message: String) -> Error {
-    Error {
-        kind: Kind::Refused,
-        message,
-    }
+    Error::new(Kind::Refused, message)
 }
 
 fn failed(message: String) -> Error {
-    Error {
-        kind: Kind::Failed,
-        message,
-    }
+    Error::new(Kind::Failed, message)
 }
 
 fn protocol(message: String) -> Error {
-    Error {
-        kind: Kind::Protocol,
-        message,
-    }
+    Error::new(Kind::Protocol, message)
 }

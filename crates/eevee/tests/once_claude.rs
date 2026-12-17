@@ -1136,6 +1136,16 @@ fn a_timeout_kills_the_process_group() {
     let error = run(&spec, "Go.").unwrap_err();
     assert_eq!(error.kind, Kind::Timeout, "{error}");
     assert!(started.elapsed() < Duration::from_secs(10));
+    // The error names the run's transcript, whose files are there to keep.
+    let transcript = error.transcript.as_ref().expect("a transcript");
+    assert!(
+        transcript
+            .stderr
+            .starts_with(setup.path().join("transcripts"))
+    );
+    for file in [&transcript.raw, &transcript.events, &transcript.stderr] {
+        assert!(file.exists(), "{}", file.display());
+    }
     let (leader, child) = pids(&setup);
     assert!(gone_soon(leader), "the CLI outlived its timeout");
     assert!(gone_soon(child), "the CLI's child outlived its timeout");
@@ -1168,6 +1178,10 @@ fn cancel_stops_it() {
         .map(|entry| entry.unwrap().path())
         .collect();
     assert_eq!(runs.len(), 1);
+    assert_eq!(
+        error.transcript.as_ref().map(|t| t.events.clone()),
+        Some(runs[0].join("events.jsonl"))
+    );
     let events = std::fs::read_to_string(runs[0].join("events.jsonl")).unwrap();
     let last: Event = serde_json::from_str(events.lines().last().unwrap()).unwrap();
     assert_eq!(
@@ -1182,6 +1196,7 @@ fn cancel_stops_it() {
     let setup = Setup::replaying("claude-cancelled-early", "resumed.jsonl");
     let error = run_once(&setup.spec(), "Go.", &AtomicBool::new(true), None).unwrap_err();
     assert_eq!(error.kind, Kind::Cancelled);
+    assert_eq!(error.transcript, None);
     assert!(!setup.ran());
 }
 
@@ -1202,6 +1217,7 @@ fn the_events_file_ends_with_the_runs_real_end() {
     let (result, sent, written) = run_with_events(&spec, "Rate it.");
     let error = result.unwrap_err();
     assert_eq!(error.kind, Kind::AnswerInvalid);
+    assert!(error.transcript.is_some(), "{error:?}");
     assert_ends(&sent, &written, EndReason::Failed, Some(&error.message));
 
     // A non-zero exit after a result that said it succeeded.
@@ -1231,6 +1247,22 @@ fn the_events_file_ends_with_the_runs_real_end() {
     );
     let (result, sent, written) = run_with_events(&setup.spec(), "Go.");
     let error = result.unwrap_err();
+    assert_ends(&sent, &written, EndReason::Failed, Some(&error.message));
+    let stderr = std::fs::read_to_string(&error.transcript.unwrap().stderr).unwrap();
+    assert_eq!(stderr, "cannot reach the model\n");
+
+    // A CLI that can't start: its interpreter is missing.
+    let setup = Setup::running("claude-end-unstarted", "exit 0");
+    std::fs::write(
+        setup.folder.bin().join("claude"),
+        "#!/nonexistent/interpreter\n",
+    )
+    .unwrap();
+    let (result, sent, written) = run_with_events(&setup.spec(), "Go.");
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+    assert!(error.message.starts_with("can't start claude"), "{error}");
+    assert!(error.transcript.is_some(), "{error:?}");
     assert_ends(&sent, &written, EndReason::Failed, Some(&error.message));
 }
 

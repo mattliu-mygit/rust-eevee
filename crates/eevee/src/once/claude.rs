@@ -149,9 +149,11 @@ pub(crate) fn command_line(
         args.push("--no-session-persistence".into());
     }
     if let Some(schema) = &spec.answer_schema {
-        let compact = serde_json::to_string(schema).map_err(|e| Error {
-            kind: Kind::Refused,
-            message: format!("answer_schema can't be written as JSON: {e}"),
+        let compact = serde_json::to_string(schema).map_err(|e| {
+            Error::new(
+                Kind::Refused,
+                format!("answer_schema can't be written as JSON: {e}"),
+            )
         })?;
         args.extend(["--json-schema".into(), compact]);
     }
@@ -184,14 +186,14 @@ fn refuse_project_settings(workdir: &Path) -> Result<(), Error> {
     for file in PROJECT_SETTINGS {
         let path = workdir.join(".claude").join(file);
         if path.symlink_metadata().is_ok() {
-            return Err(Error {
-                kind: Kind::Refused,
-                message: format!(
+            return Err(Error::new(
+                Kind::Refused,
+                format!(
                     "claude can't keep settings: none in a workdir with settings of its own: {} \
                      would load, with its allow rules and hooks",
                     path.display()
                 ),
-            });
+            ));
         }
     }
     Ok(())
@@ -209,8 +211,5 @@ pub(crate) fn effort_value(effort: Effort) -> &'static str {
 }
 
 fn refused(message: &str) -> Error {
-    Error {
-        kind: Kind::Refused,
-        message: message.into(),
-    }
+    Error::new(Kind::Refused, message.into())
 }

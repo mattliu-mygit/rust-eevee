@@ -351,8 +351,5 @@ pub(crate) fn drop_optional_nulls(answer: &mut Value, schema: &Value) {
 }
 
 fn refused(message: &str) -> Error {
-    Error {
-        kind: Kind::Refused,
-        message: message.into(),
-    }
+    Error::new(Kind::Refused, message.into())
 }

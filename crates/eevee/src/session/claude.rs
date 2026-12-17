@@ -401,10 +401,10 @@ fn initialize(conn: &Conn, opening: &Opening) -> Result<(), Error> {
     })
     .map(|_| ())
     .map_err(|e| match opening {
-        Opening::Resume(id) => Error {
-            kind: e.kind,
-            message: format!("claude couldn't resume the session {id}: {}", e.message),
-        },
+        Opening::Resume(id) => Error::new(
+            e.kind,
+            format!("claude couldn't resume the session {id}: {}", e.message),
+        ),
         Opening::New(_) => e,
     })
 }
@@ -440,13 +440,13 @@ pub(super) fn command_line(
             "--allow-dangerously-skip-permissions",
         ],
         Level::None | Level::ReadOnly => {
-            return Err(Error {
-                kind: Kind::Refused,
-                message: format!(
+            return Err(Error::new(
+                Kind::Refused,
+                format!(
                     "claude: a session has no level {} yet",
                     profile.level.name()
                 ),
-            });
+            ));
         }
     };
     args.extend(mode.iter().map(|a| a.to_string()));
@@ -1038,10 +1038,7 @@ impl Conn {
             EndReason::Failed,
             Some(why.clone()),
             None,
-            Err(Error {
-                kind: Kind::Protocol,
-                message: why,
-            }),
+            Err(Error::new(Kind::Protocol, why)),
         );
     }
 

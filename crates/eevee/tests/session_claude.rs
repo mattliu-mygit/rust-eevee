@@ -657,6 +657,28 @@ fn steer_cancels_and_sends_next() {
 }
 
 #[test]
+fn dropping_a_turn_interrupts_it() {
+    let setup = Setup::new("claude-session-drop-turn");
+    let session = Session::start(&setup.spec()).unwrap();
+    let turn = session.turn("Please approve the write").unwrap();
+    until(&turn, |e| matches!(e, Event::ApprovalRequested { .. }));
+    drop(turn);
+    // The dropped turn was interrupted and has ended, so the next turn starts at once.
+    let turn = session.turn("Hello?").unwrap();
+    assert_eq!(
+        until(&turn, ended).last(),
+        Some(&end(EndReason::Completed, None))
+    );
+    let interrupts = std::fs::read_to_string(&session.transcript().raw)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|m| m["request"]["subtype"] == "interrupt")
+        .count();
+    assert_eq!(interrupts, 1);
+}
+
+#[test]
 fn interrupt_ends_the_turn_interrupted() {
     let setup = Setup::new("claude-session-interrupt");
     let session = Session::start(&setup.spec()).unwrap();
@@ -874,6 +896,7 @@ fn a_turn_past_its_timeout_ends_interrupted() {
     );
     let error = turn.wait().unwrap_err();
     assert_eq!(error.kind, Kind::Timeout, "{error}");
+    assert_eq!(error.transcript.as_deref(), Some(session.transcript()));
     let turn = session.turn("Hello?").unwrap();
     assert_eq!(
         until(&turn, ended).last(),

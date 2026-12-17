@@ -383,18 +383,29 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
             .cloned()
             .collect()
     };
-    // At read_only only the commands options.allow names run; at auto smart mode runs those it
-    // judges safe. Either way they can reach the network.
-    let commands = match profile.level {
-        Level::None => false,
-        Level::ReadOnly => !rules(&["exec"]).is_empty(),
-        Level::Ask | Level::Auto | Level::Full => true,
-    };
-    if commands && !profile.network {
-        return Err(refused(format!(
-            "devin can't enforce network: false at level {level}: its commands can reach the \
-             network"
-        )));
+    // At read_only only the commands and MCP tools options.allow names run; at auto smart mode
+    // runs those it judges safe. Either way they can reach the network: MCP tools run outside
+    // Devin.
+    if !profile.network {
+        match profile.level {
+            Level::None => {}
+            Level::ReadOnly => {
+                let named = rules(&["exec", "mcp__"]);
+                if !named.is_empty() {
+                    return Err(refused(format!(
+                        "devin can't enforce network: false at level read_only: options.allow \
+                         names {}, which can reach the network",
+                        named.join(", ")
+                    )));
+                }
+            }
+            Level::Ask | Level::Auto | Level::Full => {
+                return Err(refused(format!(
+                    "devin can't enforce network: false at level {level}: its commands can \
+                     reach the network"
+                )));
+            }
+        }
     }
     let fetches = rules(&["fetch", "webfetch", "web_search"]);
     if !profile.web && profile.level == Level::ReadOnly && !fetches.is_empty() {
@@ -631,10 +642,7 @@ fn check_cursor_ask(profile: &Profile) -> Result<(), Error> {
 }
 
 fn refused(message: String) -> Error {
-    Error {
-        kind: Kind::Refused,
-        message,
-    }
+    Error::new(Kind::Refused, message)
 }
 
 /// The agent CLI to run, with that CLI's own options. `model` `None` means the CLI's default
@@ -831,15 +839,19 @@ pub struct CursorOptions {
     pub extra_args_unchecked: Vec<String>,
 }
 
-/// Where the run happens.
+/// Where the run happens. More placements are coming (a provider's environment), so a `match`
+/// on it needs a `_` arm.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Placement {
     /// A process on this machine.
     Local,
 }
 
-/// Which login the CLI uses.
+/// Which login the CLI uses. More logins are coming (a secret the provider holds), so a `match`
+/// on it needs a `_` arm.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Login {
     /// The CLI's login stored on this machine.
     Stored,

@@ -103,8 +103,5 @@ pub(crate) fn run_folder(spec: &RunSpec, name: &str) -> Result<PathBuf, Error> {
 }
 
 fn failed(message: String) -> Error {
-    Error {
-        kind: Kind::Failed,
-        message,
-    }
+    Error::new(Kind::Failed, message)
 }
