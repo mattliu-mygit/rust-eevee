@@ -175,8 +175,11 @@ impl Provider {
             }
             "delete" => {
                 let params: EnvironmentParams = parse(params)?;
-                self.store.delete(&params.id)?;
+                let trashed = self.store.trash(&params.id)?;
                 self.commands.stop_environment(&params.id);
+                if let Some(trashed) = trashed {
+                    self.store.empty_trash(&trashed);
+                }
                 reply(Empty {})
             }
             "list" => {

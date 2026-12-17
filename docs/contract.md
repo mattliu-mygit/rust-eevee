@@ -376,7 +376,8 @@ binary from `execution_provider::fake::serve`.
 
 - Its state lives in the folder `$FAKE_PROVIDER_STATE`. Environment `<id>` is `envs/<id>/`, whose
   `root/` stands for the environment's `/`, so `/workspace/x` is `envs/<id>/root/workspace/x`.
-  Snapshot `<id>` is `snapshots/<id>/`, a copy of the environment's `root/<workdir>`.
+  Snapshot `<id>` is `snapshots/<id>/`, a copy of the environment's `root/<workdir>`. A deleted
+  or expired environment's folder moves to `trash/` and is removed from there.
 - Commands run on the Mac as the provider's user, in `root/` plus `cwd`, each in a process group
   of its own that `cancel`, a timeout, `delete`, and the end of the lifetime kill. Commands see
   the Mac's paths, not the environment's, so they should use paths relative to their folder.

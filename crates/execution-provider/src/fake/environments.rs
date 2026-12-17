@@ -1,6 +1,7 @@
 //! Environments as folders. Environment `<id>` is `<state>/envs/<id>/`, holding `meta.json` and
 //! `root/`, the folder that stands for the environment's `/`. Snapshot `<id>` is
-//! `<state>/snapshots/<id>/`, a copy of an environment's `root/<workdir>`.
+//! `<state>/snapshots/<id>/`, a copy of an environment's `root/<workdir>`. A deleted or expired
+//! environment's folder moves to `<state>/trash/<id>/` in one rename, and is removed from there.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -29,6 +30,7 @@ const SECRET_PREFIX: &str = "FAKE_PROVIDER_SECRET_";
 pub(super) struct Store {
     envs: PathBuf,
     snapshots: PathBuf,
+    trash: PathBuf,
     /// Held across a `create`, so two with one idempotency key can't both create.
     creating: Mutex<()>,
 }
@@ -54,10 +56,14 @@ impl Store {
         let store = Store {
             envs: state.join("envs"),
             snapshots: state.join("snapshots"),
+            trash: state.join("trash"),
             creating: Mutex::new(()),
         };
         fs::create_dir_all(&store.envs)?;
         fs::create_dir_all(&store.snapshots)?;
+        // Folders an earlier provider couldn't remove; nothing runs in them now.
+        let _ = fs::remove_dir_all(&store.trash);
+        fs::create_dir_all(&store.trash)?;
         Ok(store)
     }
 
@@ -150,17 +156,35 @@ impl Store {
             meta,
         };
         if SystemTime::now() >= environment.deadline() {
-            let _ = fs::remove_dir_all(&folder);
+            // Its commands' timers stop them at the deadline.
+            if let Ok(Some(trashed)) = self.trash(id) {
+                self.empty_trash(&trashed);
+            }
             return Err(not_found());
         }
         Ok(environment)
     }
 
-    pub(super) fn delete(&self, id: &EnvironmentId) -> Result<(), Error> {
-        match self.env_folder(id).map(fs::remove_dir_all) {
-            None | Some(Ok(())) => Ok(()),
-            Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Some(Err(e)) => Err(provider(format!("can't remove {}: {e}", id.0))),
+    /// Moves environment `id`'s folder to the trash in one rename, so from then on the environment
+    /// doesn't exist for any request and a command can't start in it, and returns where the
+    /// folder went; `None` when there was none.
+    pub(super) fn trash(&self, id: &EnvironmentId) -> Result<Option<PathBuf>, Error> {
+        let Some(folder) = self.env_folder(id) else {
+            return Ok(None);
+        };
+        let trashed = self.trash.join(&id.0);
+        match fs::rename(&folder, &trashed) {
+            Ok(()) => Ok(Some(trashed)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(provider(format!("can't remove {}: {e}", id.0))),
+        }
+    }
+
+    /// Removes a trashed folder once nothing runs in it. A failure only leaves the folder until
+    /// the next provider starts, so it is logged, not returned.
+    pub(super) fn empty_trash(&self, trashed: &Path) {
+        if let Err(e) = fs::remove_dir_all(trashed) {
+            eprintln!("fake-provider: left {trashed:?}: {e}");
         }
     }
 

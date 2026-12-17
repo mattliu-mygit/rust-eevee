@@ -445,16 +445,64 @@ fn an_exec_sent_just_before_delete_fails_as_gone_and_leaves_nothing_running() {
         assert_eq!(kind(&exec_answer["error"]), "not_found", "{exec_answer}");
         assert_eq!(delete_answer["result"], json!({}), "{delete_answer}");
     }
+    assert_none_running("sleep 17.4242");
+}
+
+/// Asserts no process whose command line holds `marker` is left, after a moment for kills to land.
+fn assert_none_running(marker: &str) {
     std::thread::sleep(Duration::from_millis(200));
-    let survivors = Command::new("pgrep")
-        .args(["-f", "sleep 17.4242"])
-        .output()
-        .unwrap();
+    let survivors = Command::new("pgrep").args(["-f", marker]).output().unwrap();
     assert!(
         survivors.stdout.is_empty(),
         "commands survived their environment: {}",
         String::from_utf8_lossy(&survivors.stdout)
     );
+}
+
+#[test]
+fn delete_stops_a_command_that_keeps_writing_files() {
+    let mut session = Session::start();
+    let env = session.create(definition());
+    let script = ": writer-5521; i=0; while true; do i=$((i+1)); mkdir -p d$i; touch d$i/f; done";
+    let exec = session.send("exec", exec_params(&env, &["sh", "-c", script]));
+    std::thread::sleep(Duration::from_secs(1));
+    let delete = session.send("delete", json!({"id": env}));
+    let [exec_answer, delete_answer] = two_responses(&session, exec, delete);
+    assert_eq!(kind(&exec_answer["error"]), "not_found", "{exec_answer}");
+    assert_eq!(delete_answer["result"], json!({}), "{delete_answer}");
+    assert_none_running("writer-5521");
+}
+
+#[test]
+fn an_exec_racing_delete_fails_as_gone_with_many_files_beside_the_workdir() {
+    use base64::Engine;
+    let mut builder = tar::Builder::new(Vec::new());
+    for folder in 0..16 {
+        for file in 0..300 {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(0);
+            header.set_mode(0o644);
+            builder
+                .append_data(&mut header, format!("f{folder}/{file}"), &b""[..])
+                .unwrap();
+        }
+    }
+    let tar = base64::engine::general_purpose::STANDARD.encode(builder.into_inner().unwrap());
+
+    let mut session = Session::start();
+    for _ in 0..2 {
+        let env = session.create(definition());
+        session.call(
+            "put",
+            json!({"id": env, "path": "/data", "tar_base64": tar}),
+        );
+        let exec = session.send("exec", exec_params(&env, &["sleep", "17.5353"]));
+        let delete = session.send("delete", json!({"id": env}));
+        let [exec_answer, delete_answer] = two_responses(&session, exec, delete);
+        assert_eq!(kind(&exec_answer["error"]), "not_found", "{exec_answer}");
+        assert_eq!(delete_answer["result"], json!({}), "{delete_answer}");
+    }
+    assert_none_running("sleep 17.5353");
 }
 
 #[test]

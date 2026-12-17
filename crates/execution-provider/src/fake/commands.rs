@@ -71,8 +71,9 @@ impl Commands {
     }
 
     /// Notes the environment of `exec` request `request_id` before it is looked up. A `delete`
-    /// removes the folder before stopping the environment's commands, so a request either finds
-    /// no environment or is stopped by that `delete`, before or after its command starts.
+    /// moves the folder to the trash before stopping the environment's commands, so a request
+    /// either finds no environment or is stopped by that `delete`, before or after its command
+    /// starts.
     pub(super) fn claim(&self, request_id: u64, environment: &EnvironmentId) {
         if let Some(running) = self.find(request_id) {
             running.state.lock().unwrap().environment = Some(environment.clone());
@@ -237,7 +238,7 @@ fn execute(
             return Err(provider("stopped before it started"));
         }
         let child = command.spawn().map_err(|e| {
-            // A `delete` may have removed the folder and not yet stopped this request.
+            // A `delete` may have trashed the folder and not yet stopped this request.
             if environment.exists() {
                 provider(format!("can't start {program} in {cwd:?}: {e}"))
             } else {
