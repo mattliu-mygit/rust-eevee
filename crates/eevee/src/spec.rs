@@ -94,7 +94,7 @@ fn check_acp(profile: &Profile) -> Result<(), Error> {
 /// Claude's built-in tools that run commands.
 const CLAUDE_COMMAND_TOOLS: [&str; 2] = ["Bash", "PowerShell"];
 /// The context windows, in tokens, a Claude session's auto-compaction can keep it within.
-const CLAUDE_CONTEXT_BUDGETS: [u32; 4] = [200_000, 300_000, 400_000, 500_000];
+const CONTEXT_BUDGETS: [u32; 4] = [200_000, 300_000, 400_000, 500_000];
 
 /// Claude's web search and fetch tools.
 pub(crate) const CLAUDE_WEB_TOOLS: [&str; 2] = ["WebFetch", "WebSearch"];
@@ -134,7 +134,7 @@ fn check_claude(profile: &Profile, options: &ClaudeOptions) -> Result<(), Error>
     // `--setting-sources project`, which refuses them there (`once::claude`); a session with
     // settings off loads no settings files at all (`--setting-sources=`).
     if let Some(tokens) = options.context_budget
-        && !CLAUDE_CONTEXT_BUDGETS.contains(&tokens)
+        && !CONTEXT_BUDGETS.contains(&tokens)
     {
         return Err(refused(format!(
             "claude: context_budget must be 200000, 300000, 400000, or 500000 tokens, not {tokens}"
@@ -243,7 +243,7 @@ fn check_codex(
         ));
     }
     if let Some(tokens) = options.context_budget
-        && !CLAUDE_CONTEXT_BUDGETS.contains(&tokens)
+        && !CONTEXT_BUDGETS.contains(&tokens)
     {
         return Err(refused(format!(
             "codex: context_budget must be 200000, 300000, 400000, or 500000 tokens, not {tokens}"

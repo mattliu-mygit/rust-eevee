@@ -24,7 +24,11 @@ client's answers to its own requests. What a turn does depends on its text:
   interrupt ends it interrupted. "slow approval" asks for an approval (approval-slow) first.
 - "early end": an approval request (approval-early), then completes the turn at once.
 - "duplicate": the same request id (dup-1) twice, then holds.
-- "unsupported": a server request the client doesn't offer (item/tool/call), then holds.
+- "unsupported": a server request the client doesn't offer (item/tool/call), then holds; with
+  "deaf", it never answers the interrupt that follows.
+- "orphan": a sub-agent thread and its turn, then the root's turn completes with the sub-agent's
+  still running; with "deaf", the sub-agent's interrupt is never answered, and with "refuse" it
+  is answered with an error.
 - "unknown": an unknown notification (the recording), one without a turn, then a message.
 - "children cancel": a sub-agent thread, its turn, and its approval request (child-approval);
   holds until the root is interrupted, then reads the child's interrupt.
@@ -371,7 +375,20 @@ def turn(start):
         hold()
     elif "unsupported" in words:
         request("tool-call-1", "item/tool/call", {"tool": "lookup", "arguments": {}})
+        if "deaf" in words:
+            while True:
+                wait()
         hold()
+    elif "orphan" in words:
+        notify("thread/started", {"thread": {"id": "orphan", "parentThreadId": THREAD}})
+        notify("turn/started", {"threadId": "orphan", "turn": {"id": "orphan-turn"}})
+        completed()
+        if "deaf" in words:
+            while True:
+                wait()
+        if "refuse" in words:
+            got = wait()
+            emit({"id": got["id"], "error": {"code": -32600, "message": "no such turn"}})
     elif "unknown" in words:
         for line in open(os.path.join(FIXTURES, "unknown_notification.jsonl")):
             value = json.loads(line)["message"]

@@ -1247,6 +1247,10 @@ impl Conn {
             state.swept = true;
             signal_group(self.pid, libc::SIGKILL);
         }
+        // An interrupt Codex had to confirm and didn't: it is stopped.
+        if self.wire == Wire::Codex && self.codex_overdue(&mut state) {
+            return true;
+        }
         let Some(active) = state.turn.as_mut() else {
             return true;
         };

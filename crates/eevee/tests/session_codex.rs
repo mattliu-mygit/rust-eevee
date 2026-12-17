@@ -1085,10 +1085,8 @@ fn codex_child_agents_become_sub_agent_events() {
             agent: agent(),
         },
     );
-    let approval = sub(
-        "thread-child",
-        command_approval("string:child-approval", "ls", &cwd, None),
-    );
+    // A sub-agent's request comes top-level, where the turn's user answers it.
+    let approval = command_approval("string:child-approval", "ls", &cwd, None);
     assert_eq!(
         until(&turn, asked),
         [
@@ -1557,4 +1555,96 @@ fn settings_a_session_cant_keep_are_refused() {
     );
     // Nothing started.
     assert!(setup.log().is_empty(), "{:?}", setup.log());
+}
+
+/// Whether `pid` has exited: gone, or a zombie its session hasn't reaped yet (a session reaps
+/// its agent when it stops).
+fn exited(pid: i32) -> bool {
+    let stat = std::process::Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&stat.stdout);
+    gone(pid) || stat.trim().is_empty() || stat.trim().starts_with('Z')
+}
+
+/// Waits until `pid` has exited, at most `within`, and says how long it took.
+#[track_caller]
+fn exits_within(pid: i32, within: Duration) -> Duration {
+    let since = Instant::now();
+    while !exited(pid) {
+        assert!(
+            since.elapsed() < within,
+            "{pid} still runs after {within:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    since.elapsed()
+}
+
+#[test]
+fn an_unconfirmed_interrupt_of_a_failed_turn_stops_codex() {
+    let setup = Setup::new("codex-session-deaf");
+    let session = Session::start(&setup.spec()).unwrap();
+    let pid = setup.last_run().0["pid"].as_i64().unwrap() as i32;
+    let turn = session.turn("unsupported, deaf").unwrap();
+    let events = until(&turn, ended);
+    assert!(
+        matches!(
+            events.last(),
+            Some(Event::TurnEnded {
+                reason: EndReason::Failed,
+                ..
+            })
+        ),
+        "{events:?}"
+    );
+    setup.wait_read(|m| m["method"] == "turn/interrupt");
+    // Codex never confirms the interrupt: it is stopped about 1 s on, not after 30.
+    let took = exits_within(pid, Duration::from_secs(5));
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    // The session is closed, as after Codex exits.
+    let error = session.turn("Hello?").map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+    assert!(error.message.contains("interrupt"), "{error}");
+}
+
+#[test]
+fn a_sub_agent_still_running_after_its_turn_is_interrupted_and_must_confirm() {
+    // Confirmed: the session goes on.
+    let setup = Setup::new("codex-session-orphan");
+    let session = Session::start(&setup.spec()).unwrap();
+    let turn = session.turn("orphan").unwrap();
+    assert_eq!(
+        until(&turn, ended).last(),
+        Some(&end(EndReason::Completed, None))
+    );
+    let interrupt = setup.wait_read(|m| m["method"] == "turn/interrupt");
+    assert_eq!(
+        interrupt["params"],
+        json!({"threadId": "orphan", "turnId": "orphan-turn"})
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    let turn = session.turn("Hello?").unwrap();
+    assert_eq!(
+        until(&turn, ended).last(),
+        Some(&end(EndReason::Completed, None))
+    );
+    session.stop().unwrap();
+
+    // Never confirmed, or refused: Codex is stopped and the session closed.
+    for words in ["orphan, deaf", "orphan, refuse"] {
+        let setup = Setup::new("codex-session-orphan-stopped");
+        let session = Session::start(&setup.spec()).unwrap();
+        let pid = setup.last_run().0["pid"].as_i64().unwrap() as i32;
+        let turn = session.turn(words).unwrap();
+        assert_eq!(
+            until(&turn, ended).last(),
+            Some(&end(EndReason::Completed, None))
+        );
+        let took = exits_within(pid, Duration::from_secs(5));
+        assert!(took < Duration::from_secs(3), "{words}: {took:?}");
+        let error = session.turn("Hello?").map(|_| ()).unwrap_err();
+        assert_eq!(error.kind, Kind::Failed, "{words}: {error}");
+    }
 }

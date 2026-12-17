@@ -62,11 +62,17 @@
 //! thread or one of its sub-agents (`thread/started` with `parentThreadId`), each receiver of a
 //! `spawnAgent` call (`collabAgentToolCall`), and the agent a `subAgentActivity` item names, is
 //! a sub-agent of the turn: the calls and activity are [`Event::SubAgent`]s, keyed by the
-//! sub-agent's thread, and everything on a sub-agent's thread, its turns and requests included,
-//! comes as an [`Event::SubAgentEvent`] of that thread. A turn's sub-agents are forgotten when the
+//! sub-agent's thread, and everything on a sub-agent's thread, its turns included, comes as an
+//! [`Event::SubAgentEvent`] of that thread; but its approval requests and questions, which the
+//! turn's user answers, come top-level, like the session thread's own. A turn's sub-agents are forgotten when the
 //! next turn starts, as the source forgets them. When a turn is interrupted, its sub-agents'
 //! waiting requests are rejected first; once a turn has ended, its sub-agents' turns still
 //! running are interrupted, as the source interrupts them once the turn's owner lets it go.
+//! Such an interrupt, and a failed turn's (below), is eevee's own: as in the source, Codex must
+//! confirm it within 1 s (by answering it, or ending the turn), or the app-server is stopped and
+//! the session closed, since Codex would otherwise go on acting with no turn to bound it; an
+//! error answer to it stops Codex too. A user's interrupt, a timeout's, and a stop keep the
+//! shared 30 s grace.
 //!
 //! Each request of Codex's becomes an [`Event::ApprovalRequested`] (request id `string:<id>` or
 //! `number:<id>`, as the source keeps the two apart) offering `accept` and `decline`, or, for
@@ -89,6 +95,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -114,6 +121,9 @@ const ACCEPT: &str = "accept";
 const DECLINE: &str = "decline";
 /// The one Codex version the source sets a context budget on.
 const BUDGET_VERSION: &str = "0.153.4";
+/// How long Codex has to confirm an interrupt eevee sends on its own (a failed turn's, a
+/// sub-agent's once its turn has ended) before the app-server is stopped, as the source stops it.
+const CONFIRM: Duration = Duration::from_secs(1);
 /// How many answered request ids are remembered, so one used again is caught.
 const REMEMBERED: usize = 256;
 /// The requests eevee takes.
@@ -460,6 +470,17 @@ pub(crate) struct Reader {
     last_error: Option<String>,
     /// The request ids Codex used lately.
     seen: VecDeque<String>,
+    /// Interrupts eevee sent on its own that Codex hasn't confirmed yet; kept across turns.
+    confirming: Vec<Confirming>,
+}
+
+/// An interrupt Codex must confirm by [`CONFIRM`]: its answer, or the turn's `turn/completed`.
+struct Confirming {
+    /// The interrupt request's key; `None` when the turn had no id to interrupt.
+    key: Option<String>,
+    thread: String,
+    turn: Option<String>,
+    deadline: Instant,
 }
 
 /// A sub-agent's thread: whose it is, and its turn.
@@ -662,6 +683,22 @@ impl Conn {
             let _ = sender.send(outcome);
             return;
         }
+        let confirming = &mut reader(state).confirming;
+        if let Some(at) = confirming
+            .iter()
+            .position(|c| c.key.as_deref() == Some(&key))
+        {
+            let confirmed = confirming.remove(at);
+            if let Err(error) = outcome {
+                let why = format!(
+                    "codex refused to interrupt {}'s turn: {}",
+                    confirmed.thread,
+                    super::acp::error_text(&error)
+                );
+                self.codex_stop(state, Kind::Protocol, why);
+            }
+            return;
+        }
         if state.turn.is_none() || reader(state).interrupt.as_deref() != Some(key.as_str()) {
             return;
         }
@@ -793,11 +830,65 @@ impl Conn {
         reader.interrupt = None;
         running.sort();
         for (thread, turn) in running {
+            self.interrupt_confirmed(state, thread, Some(turn));
+        }
+    }
+
+    /// Sends `turn/interrupt` for `thread`'s `turn` on eevee's own account, which Codex must
+    /// confirm within [`CONFIRM`] or be stopped ([`Conn::codex_overdue`]); with no turn to name,
+    /// Codex is stopped once the time is up.
+    fn interrupt_confirmed(&self, state: &mut State, thread: String, turn: Option<String>) {
+        let key = turn.as_ref().map(|turn| {
             let id = state.next_id;
             state.next_id += 1;
             self.send(json!({"method": "turn/interrupt", "id": id,
                              "params": {"threadId": thread, "turnId": turn}}));
+            id.to_string()
+        });
+        reader(state).confirming.push(Confirming {
+            key,
+            thread,
+            turn,
+            deadline: Instant::now() + CONFIRM,
+        });
+    }
+
+    /// Whether an interrupt eevee sent on its own went unconfirmed past [`CONFIRM`]: Codex may
+    /// still be acting with no turn to bound it, so it is stopped and the session closed, as the
+    /// source stops its app-server. Called by the session's watcher.
+    pub(super) fn codex_overdue(&self, state: &mut State) -> bool {
+        if state.closed.is_some() {
+            return false;
         }
+        let now = Instant::now();
+        let Some(late) = reader(state)
+            .confirming
+            .iter()
+            .find(|c| now >= c.deadline)
+            .map(|c| (c.thread.clone(), c.turn.clone()))
+        else {
+            return false;
+        };
+        let why = match late {
+            (thread, Some(turn)) => format!(
+                "codex didn't confirm the interrupt of {thread}'s turn {turn} within {} s, so \
+                 eevee stopped it",
+                CONFIRM.as_secs()
+            ),
+            (thread, None) => format!(
+                "codex didn't name {thread}'s failed turn within {} s, so eevee stopped it",
+                CONFIRM.as_secs()
+            ),
+        };
+        self.codex_stop(state, Kind::Protocol, why);
+        true
+    }
+
+    /// Codex confirmed the interrupt of `thread`'s `turn` by ending it.
+    fn codex_confirmed(&self, state: &mut State, thread: &str, turn: &str) {
+        reader(state)
+            .confirming
+            .retain(|c| !(c.thread == thread && c.turn.as_deref() == Some(turn)));
     }
 
     /// Codex broke its protocol: the turn fails, and Codex is stopped, as the source stops it
@@ -834,6 +925,28 @@ impl Conn {
         });
     }
 
+    /// Stops Codex at once and closes the session, `why`: a running turn fails with `kind`.
+    fn codex_stop(&self, state: &mut State, kind: Kind, why: String) {
+        state.closed = Some(why.clone());
+        state.calls.clear();
+        reader(state).confirming.clear();
+        if let Some(active) = state.turn.as_mut() {
+            active.pending.clear();
+        }
+        self.end_turn(
+            state,
+            EndReason::Failed,
+            Some(why.clone()),
+            None,
+            Err(Error { kind, message: why }),
+        );
+        self.outgoing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        signal_group(self.pid, libc::SIGKILL);
+    }
+
     /// The turn fails because of a request or item it can't take, `why`; Codex's turn is
     /// interrupted, as the source's owner interrupts a turn whose stream failed.
     fn codex_turn_failed(&self, state: &mut State, why: String) {
@@ -841,11 +954,13 @@ impl Conn {
             return;
         }
         if let Some(active) = state.turn.as_mut() {
-            active
-                .cancelled_at
-                .get_or_insert_with(std::time::Instant::now);
+            active.cancelled_at.get_or_insert_with(Instant::now);
         }
-        self.interrupt_if_cancelled(state);
+        let (thread, turn) = {
+            let codex = reader(state);
+            (codex.thread.clone(), codex.turn_id.clone())
+        };
+        self.interrupt_confirmed(state, thread, turn);
         self.end_turn(
             state,
             EndReason::Failed,
@@ -941,10 +1056,8 @@ impl Conn {
                 return;
             }
         };
-        let event = match &child {
-            Some(child) => sub(child, event),
-            None => event,
-        };
+        // A sub-agent's request is the turn's to answer, so it comes top-level, where a product
+        // that leaves sub-agents' events aside still sees it; `child` keeps who asked.
         state.turn.as_mut().expect("active").pending.insert(
             key,
             Waiting::Codex(Pending {
@@ -959,6 +1072,12 @@ impl Conn {
 
     /// A notification of Codex's: the running turn's events, or nothing outside a turn.
     fn codex_notification(&self, state: &mut State, method: &str, params: &Value) {
+        if method == "turn/completed"
+            && let (Some(thread), Some(turn)) =
+                (params["threadId"].as_str(), params["turn"]["id"].as_str())
+        {
+            self.codex_confirmed(state, thread, turn);
+        }
         if state.turn.is_none() || matches!(method, "thread/compacted" | "thread/status/changed") {
             return;
         }
