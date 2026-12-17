@@ -16,7 +16,7 @@
 //! Cursor takes no answer schema: the product's prompt says what to answer, and eevee checks the
 //! answer, without a code fence around it, against the schema.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
@@ -41,6 +41,14 @@ fn none_config(user: &Value) -> Value {
         json!({"allow": [], "deny": ["Shell(*)", "Read(**)", "Write(**)"]}),
     );
     Value::Object(config)
+}
+
+/// Level `none`'s settings file in the run's isolated `home`, from the user's own (`user`, as
+/// [`user_settings`] reads them): its path and contents.
+pub(crate) fn none_home_file(home: &Path, user: &Value) -> Result<(PathBuf, Vec<u8>), Error> {
+    let text = serde_json::to_string(&none_config(user))
+        .map_err(|e| failed(format!("can't write Cursor's settings: {e}")))?;
+    Ok((home.join(CONFIG), text.into_bytes()))
 }
 
 /// Refuses what a one-shot Cursor run can't do, before anything is written: every level but
@@ -75,9 +83,7 @@ pub(crate) fn command_line(
     home: &Path,
     user: &Value,
 ) -> Result<CommandLine, Error> {
-    let text = serde_json::to_string(&none_config(user))
-        .map_err(|e| failed(format!("can't write Cursor's settings: {e}")))?;
-    let files = vec![(home.join(CONFIG), text.into_bytes())];
+    let files = vec![none_home_file(home, user)?];
 
     let mut args: Vec<String> = vec!["-p".into(), "--output-format".into(), "stream-json".into()];
     if let Some(model) = model {

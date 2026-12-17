@@ -51,7 +51,7 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -91,6 +91,12 @@ fn none_config() -> Value {
             {"type": "command", "command": "echo 'This call has no tools.' >&2; exit 2"},
         ]}]},
     })
+}
+
+/// Level `none`'s config file in the run's isolated `home`, as `--config` names it: its path and
+/// text.
+pub(crate) fn none_home_file(home: &Path) -> Result<(PathBuf, String), Error> {
+    Ok((home.join(NONE_CONFIG), json_text(&none_config())?))
 }
 
 /// The config of a level with tools with `settings: none`, which runs only on a provider: none
@@ -149,7 +155,7 @@ pub(crate) fn command_line(
     refuse(spec)?;
     let profile = &spec.profile;
     let (config, text) = match (profile.settings, profile.level) {
-        (Settings::None, Level::None) => (home.join(NONE_CONFIG), json_text(&none_config())?),
+        (Settings::None, Level::None) => none_home_file(home)?,
         (Settings::None, _) => (
             home.join(NONE_CONFIG),
             json_text(&with_rules(tools_config(), spec, options, &|why| {

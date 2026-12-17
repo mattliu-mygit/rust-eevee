@@ -258,6 +258,13 @@ custom ACP agent's spec names; the variables a CLI's own options set (such as Cl
 isolated home, `additions.env` may not set `HOME`, `CODEX_HOME`, `DEVIN_SESSIONS_DIR`,
 `XDG_CONFIG_HOME`, or `XDG_DATA_HOME`, which would point the CLI back at the user's files.
 
+A product that checks a CLI's sign-in by running the CLI's own status command can run it where
+its runs sign in: `RunHome::isolated_from` makes the isolated home, `once::write_none_home` writes
+into it the files a level `none` run puts there (Devin's config, which keeps its first-run
+banner off stdout, and Cursor's settings, the user's own with every tool denied), from the same
+code `run_once` uses, and `env::run_env_from` gives the environment. `once::NO_TOOLS` is the line
+Devin's and Cursor's level `none` prompts open with.
+
 The parent is this process's environment unless the spec gives one of its own in `parent_env`,
 such as the environment of the user's login shell. eevee then filters that map instead, by the
 same rules, and its `HOME` is the user's home for everything eevee reads there: the stored logins

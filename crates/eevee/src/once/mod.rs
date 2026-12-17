@@ -76,10 +76,39 @@ pub(crate) fn write_files(files: &[(PathBuf, Vec<u8>)]) -> Result<(), Error> {
     Ok(())
 }
 
-/// The first line of a level `none` prompt, for a CLI whose tools are off only by its settings:
-/// a denied tool request ends its turn with no answer.
-pub(crate) const NO_TOOLS: &str = "You have no tools in this call. Any tool request is denied and \
+/// The first line of a level `none` prompt, for a CLI whose tools are off only by its settings
+/// (Devin and Cursor): a denied tool request ends its turn with no answer. Public so a product can
+/// count, or drop from a diagnostic, the prompt the CLI received.
+pub const NO_TOOLS: &str = "You have no tools in this call. Any tool request is denied and \
 ends the call with no answer. Answer from the text below alone.";
+
+/// Writes into `home`, an isolated home for `cli`, the files a level `none` run with
+/// `settings: none` puts in its home, with the same code [`run_once`] uses: Devin's config
+/// (every tool denied, and `setup_complete`, which keeps its first-run banner off stdout) and
+/// Cursor's `cli-config.json` (the user's own settings under `user_home`, which may hold its
+/// sign-in details, with every tool denied). Claude and Codex have none. For a product's
+/// sign-in check, which runs the CLI's own status command in the home its runs get. Refused for
+/// the user's own home, which this would overwrite.
+pub fn write_none_home(cli: Cli, home: &RunHome, user_home: &Path) -> Result<(), Error> {
+    if !home.is_isolated() {
+        return Err(refused(format!(
+            "{}'s level none files go only in an isolated home, not the user's",
+            cli.binary()
+        )));
+    }
+    let files = match cli {
+        Cli::Devin => {
+            let (path, text) = devin::none_home_file(home.path())?;
+            vec![(path, text.into_bytes())]
+        }
+        Cli::Cursor => vec![cursor::none_home_file(
+            home.path(),
+            &cursor::user_settings(user_home),
+        )?],
+        Cli::Claude | Cli::Codex => Vec::new(),
+    };
+    write_files(&files)
+}
 
 /// `text` with a code fence around the whole of it dropped, when what it holds is one JSON
 /// object, as Devin and Cursor often write one.
