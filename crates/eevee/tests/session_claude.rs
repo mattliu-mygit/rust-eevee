@@ -1629,3 +1629,26 @@ fn a_turn_right_after_a_steered_turn_ended_is_refused() {
         "a turn started while the steered turn was starting"
     );
 }
+
+#[test]
+fn an_interrupt_while_a_steer_lands_drops_the_steer() {
+    // Claude ends the first turn 1 s after the steer's interrupt; the user interrupts 200 ms
+    // after steering, before the steered turn's Claude starts.
+    let setup = Setup::new("claude-session-steer-then-interrupt");
+    let session = Session::start(&setup.spec()).unwrap();
+    let turn = session.turn("Take it slow, stop slowly").unwrap();
+    next(&turn);
+    setup.wait_read(|m| m["type"] == "user");
+    turn.steer("Take it slow, steered").unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    turn.interrupt().unwrap();
+    let events = until(&turn, ended);
+    assert_eq!(events.last(), Some(&end(EndReason::Interrupted, None)));
+    assert_eq!(turn.wait(), Ok(EndReason::Interrupted));
+    // Nothing follows: no Claude started for the steered message.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(turn.events().try_recv().is_err());
+    assert_eq!(setup.argvs().len(), 1);
+    session.stop().unwrap();
+    assert_none_run(&setup);
+}

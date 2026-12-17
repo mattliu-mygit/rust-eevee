@@ -1063,3 +1063,35 @@ fn settings_an_agent_cant_enforce_are_refused() {
     }
     assert!(setup.logged("started").is_empty());
 }
+
+#[test]
+fn an_interrupt_while_a_steer_lands_drops_the_steer() {
+    // The agent ends the first turn 1 s after the steer's cancel; the user interrupts 200 ms
+    // after steering, before the steered prompt goes out.
+    let setup = Setup::new("session-steer-then-interrupt");
+    let session = Session::start(&setup.devin()).unwrap();
+    let turn = session.turn("Take it slow, stop slowly").unwrap();
+    next(&turn);
+    setup.wait_logged("prompt", |_| true);
+    turn.steer("Take it slow, steered").unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    turn.interrupt().unwrap();
+    let events = until(&turn, ended);
+    assert!(
+        matches!(
+            events.last(),
+            Some(Event::TurnEnded {
+                reason: EndReason::Interrupted,
+                ..
+            })
+        ),
+        "{events:?}"
+    );
+    assert_eq!(turn.wait(), Ok(EndReason::Interrupted));
+    // Nothing follows: the steered prompt never went out.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(turn.events().try_recv().is_err());
+    let prompts = setup.logged("prompt");
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    session.stop().unwrap();
+}

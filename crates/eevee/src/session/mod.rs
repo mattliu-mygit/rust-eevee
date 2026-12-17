@@ -461,8 +461,9 @@ impl Turn {
         Ok(())
     }
 
-    /// Cancels the turn, which ends interrupted; nothing once it has ended. A Claude turn whose
-    /// process is still starting is cancelled as soon as its message is sent.
+    /// Cancels the turn, which ends interrupted; nothing once it has ended. A steer not yet sent
+    /// is dropped, so the steered turn never starts. A Claude turn whose process is still
+    /// starting is cancelled as soon as its message is sent.
     pub fn interrupt(&self) -> Result<(), Error> {
         if self.done.is_set() {
             return Ok(());
@@ -472,11 +473,14 @@ impl Turn {
         }
         if let Some(conn) = self.link.conn() {
             let mut state = conn.lock();
-            if state
+            if let Some(active) = state
                 .turn
-                .as_ref()
-                .is_some_and(|a| Arc::ptr_eq(&a.done, &self.done))
+                .as_mut()
+                .filter(|a| Arc::ptr_eq(&a.done, &self.done))
             {
+                // A steer not yet sent is dropped: the steer already cancelled the turn, so the
+                // cancel below changes nothing, and the turn then ends interrupted.
+                active.steer = None;
                 conn.cancel(&mut state);
             }
         }
