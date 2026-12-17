@@ -312,3 +312,41 @@ pub fn assert_ends_soon(pid: i32, what: &str) {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
+
+/// Rewrites the stand-in `bin/name` so that, before its last `exec`, the first one to run
+/// detaches a sleeper into a session of its own that keeps the stand-in's stdout and stderr
+/// open, and writes its pid to `pid_file` ([`sleeper_pid`]): a pipe that outlives the agent.
+#[allow(dead_code)]
+pub fn holding_stdout(bin: &Path, name: &str, pid_file: &Path) {
+    let path = bin.join(name);
+    let script = std::fs::read_to_string(&path).unwrap();
+    let at = script.rfind("\nexec ").expect("the stand-in ends in exec") + 1;
+    let file = shell_quote(&pid_file.display().to_string());
+    let start = "POSIX::setsid() or die \"setsid: $!\"; \
+                 open(my $f, \">\", \"$ARGV[0].tmp\") or die; print $f $$; close $f; \
+                 rename(\"$ARGV[0].tmp\", $ARGV[0]) or die; exec \"/bin/sleep\", \"120\";";
+    let detach = format!(
+        "[ -f {file} ] || {{\n/usr/bin/perl -MPOSIX -e {} {file} </dev/null &\n\
+         while [ ! -f {file} ]; do /bin/sleep 0.05; done\n}}\n",
+        shell_quote(start)
+    );
+    std::fs::write(&path, format!("{}{detach}{}", &script[..at], &script[at..])).unwrap();
+}
+
+/// Reads `spec`'s CLI's version into eevee's cache, as a run would, so a run with a short
+/// timeout spends none of it on `--version`, however slow a loaded machine starts it.
+#[allow(dead_code)]
+pub fn warm_version(spec: &eevee::spec::RunSpec) {
+    use eevee::registry::Cli;
+    use eevee::spec::Agent;
+    let cli = match &spec.agent {
+        Agent::Claude { .. } => Cli::Claude,
+        Agent::Codex { .. } => Cli::Codex,
+        Agent::Devin { .. } => Cli::Devin,
+        Agent::Cursor { .. } => Cli::Cursor,
+        Agent::Acp { .. } => return,
+    };
+    let path = spec.additions.env.get("PATH").cloned().unwrap_or_default();
+    let binary = cli.check(path.as_ref()).unwrap();
+    eevee::version::check(cli, &binary, &spec.additions.env).unwrap();
+}

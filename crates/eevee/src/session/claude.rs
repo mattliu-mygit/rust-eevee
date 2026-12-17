@@ -56,9 +56,10 @@
 //! result. A message an interrupt cut off gets its final [`Event::Message`] at the turn's end.
 //!
 //! One Claude process runs each turn, as the source runs it: the turn starts it, initializes
-//! it, and sends its message; once the turn has ended (after its sub-agents) it is stopped, its
-//! process group and every group below it killed, and between turns no Claude runs, so nothing Claude does on its own
-//! after a turn reaches any turn. A turn opens the session with its id (`--session-id`) until a
+//! it, and sends its message; once the turn is over (after its sub-agents) it is stopped, its
+//! process group and every group below it killed, before the turn's `TurnEnded` and its wait,
+//! so between turns no Claude runs, and nothing Claude does on its own after a turn reaches any
+//! turn. A turn opens the session with its id (`--session-id`) until a
 //! message has been sent to it, which saves it, and resumes it (`--resume`) after; a steered
 //! turn's message starts the next turn's process once the interrupted turn has ended. Each
 //! turn's process reads the spec afresh, its model and effort included. Since each turn
@@ -153,8 +154,8 @@ pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Erro
 }
 
 /// A Claude session: its spec, its transcript, and the process of its latest turn. Each turn
-/// starts its own Claude, as the source does, which stops once the turn has ended, after its
-/// sub-agents: between turns no Claude runs.
+/// starts its own Claude, as the source does, which is ended, after the turn's sub-agents, before
+/// the turn's `TurnEnded` and its wait: between turns no Claude runs.
 pub(crate) struct Host {
     me: Weak<Host>,
     spec: RunSpec,

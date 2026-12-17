@@ -703,6 +703,9 @@ struct State {
     /// Whether what the agent left running in its group, and below it, has been killed since it
     /// exited.
     swept: bool,
+    /// When the agent's process was seen to have exited, which its stdout's end may not follow:
+    /// a child it left running can hold the pipe open.
+    exited_at: Option<Instant>,
     /// What a new session's first prompt opens with.
     preamble: Vec<Value>,
     /// The CLI's version as eevee read it before starting it, for the turns' `agent` when the
@@ -952,6 +955,7 @@ impl Conn {
                 closed: None,
                 stopped: false,
                 swept: false,
+                exited_at: None,
                 preamble: Vec::new(),
                 cli_version: checked.as_ref().map(|checked| checked.version.clone()),
                 version_warning: checked.and_then(|checked| checked.warning),
@@ -1347,11 +1351,23 @@ impl Conn {
         if let Some(usage) = usage {
             state.emit(usage);
         }
+        // A Claude process runs one turn, its sub-agents' included: it is ended before the
+        // turn's end is told, so no Claude runs once a turn has ended. (Unreaped until the
+        // session stops, after this, so the group is its.)
+        if self.wire == Wire::Claude
+            && self
+                .child
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        {
+            process::end(self.pid, process::tree(self.pid));
+        }
         state.emit(Event::TurnEnded { reason, error });
         if self.wire == Wire::Codex {
             self.codex_turn_closed(state);
         }
-        // A Claude process runs one turn: it stops once the turn has ended.
+        // The rest of its stop: its stdin, and what it leaves.
         if self.wire == Wire::Claude && !state.stopped {
             let me = self.me.clone();
             std::thread::spawn(move || {
@@ -1371,17 +1387,23 @@ impl Conn {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .recv_timeout(GRACE);
-        let stderr = tail(&self.stderr.lock().unwrap_or_else(|e| e.into_inner()));
         let mut state = self.lock();
         if state.stopped {
             return;
         }
+        self.closed_by_exit(&mut state);
+    }
+
+    /// Closes the session on the agent's exit, failing a running turn, saying what its stderr
+    /// last said.
+    fn closed_by_exit(&self, state: &mut State) {
+        let stderr = tail(&self.stderr.lock().unwrap_or_else(|e| e.into_inner()));
         let why = format!("{} exited: {stderr}", self.name);
         state.closed.get_or_insert(why.clone());
         state.calls.clear();
         let error = format!("{} exited during the turn: {stderr}", self.name);
         self.end_turn(
-            &mut state,
+            state,
             EndReason::Failed,
             Some(error.clone()),
             None,
@@ -1400,7 +1422,15 @@ impl Conn {
         // Unreaped until the session stops (which sets `stopped` first), so the group is its.
         if !state.swept && exited(self.pid) {
             state.swept = true;
+            state.exited_at = Some(Instant::now());
             kill_tree(self.pid);
+        }
+        // Its stdout's end, which normally follows, with the lines before it: a child the agent
+        // left, out of reach of its tree, can hold the pipe open, so past a grace its exit
+        // closes the session by itself.
+        if state.closed.is_none() && state.exited_at.is_some_and(|at| at.elapsed() >= GRACE) {
+            self.closed_by_exit(&mut state);
+            return true;
         }
         // An interrupt Codex had to confirm and didn't: it is stopped.
         if self.wire == Wire::Codex && self.codex_overdue(&mut state) {

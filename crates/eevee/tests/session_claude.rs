@@ -1729,3 +1729,56 @@ fn a_flag_shaped_session_id_is_refused() {
     }
     assert!(setup.argvs().is_empty());
 }
+
+#[test]
+fn an_agent_exiting_mid_turn_fails_the_turn_while_a_child_holds_its_stdout() {
+    // The agent's stdout never closes, since a child it detached keeps it: its exit is seen by
+    // its process.
+    let setup = Setup::new("claude-session-exit-held");
+    let pid_file = setup.folder.path().join("holder.pid");
+    support::holding_stdout(&setup.folder.bin(), "claude", &pid_file);
+    let session = Session::start(&setup.spec()).unwrap();
+    let started = Instant::now();
+    let turn = session.turn("crash").unwrap();
+    let events = until(&turn, ended);
+    let took = started.elapsed();
+    unsafe { libc::kill(support::sleeper_pid(&pid_file), libc::SIGKILL) };
+    assert!(
+        matches!(events.last(), Some(Event::TurnEnded { reason: EndReason::Failed, error: Some(e) })
+            if e.contains("exited during the turn")),
+        "after {took:?}: {events:?}"
+    );
+    assert!(took < Duration::from_secs(5), "after {took:?}");
+    assert_eq!(turn.wait().unwrap_err().kind, Kind::Failed);
+}
+
+#[test]
+fn a_turns_claude_has_ended_when_the_turn_has() {
+    // Between turns no Claude runs: the turn's end comes once its Claude has exited.
+    let running = |pid: i64| {
+        let out = std::process::Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        !stat.is_empty() && !stat.starts_with('Z')
+    };
+    let mut still_running = Vec::new();
+    for round in 0..10 {
+        let setup = Setup::new(&format!("claude-session-ended-{round}"));
+        let session = Session::start(&setup.spec()).unwrap();
+        let turn = session.turn("Hello?").unwrap();
+        until(&turn, ended);
+        assert_eq!(turn.wait().unwrap(), EndReason::Completed);
+        if running(pid(&setup, 0)) {
+            still_running.push(round);
+        }
+        drop(turn);
+        session.stop().unwrap();
+    }
+    assert_eq!(
+        still_running,
+        Vec::<i32>::new(),
+        "rounds whose Claude ran on"
+    );
+}

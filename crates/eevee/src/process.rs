@@ -31,13 +31,19 @@ pub(crate) const POLL: Duration = Duration::from_millis(20);
 /// `groups` is [`tree`] of the CLI, found while the CLI was still running, before anything that
 /// can end it, since what the CLI started itself has a new parent once it exits.
 pub(crate) fn stop(pid: u32, child: &mut Child, groups: BTreeSet<i32>) {
+    end(pid, groups);
+    let _ = child.wait();
+}
+
+/// [`stop`] without reaping: `SIGTERM`s the CLI `pid`'s group, waits up to [`GRACE`] for the
+/// CLI to exit, then kills `groups`. Only while the CLI is unreaped.
+pub(crate) fn end(pid: u32, groups: BTreeSet<i32>) {
     signal_group(pid, libc::SIGTERM);
     let since = Instant::now();
     while !exited(pid) && since.elapsed() < GRACE {
         std::thread::sleep(POLL);
     }
     kill(groups);
-    let _ = child.wait();
 }
 
 /// `SIGKILL`s the group the CLI `pid` leads and every group below it; only while the CLI is
