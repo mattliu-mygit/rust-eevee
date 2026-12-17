@@ -139,6 +139,7 @@ fn placement(provider: &Arc<Provider>, labels: &[(&str, &str)]) -> Placement {
             .collect(),
         cpu: "2".into(),
         memory: "4Gi".into(),
+        read_only: Vec::new(),
     })
 }
 

@@ -96,6 +96,7 @@ Where each mapping came from, and what pins it:
 | Claude `none` with `settings: user` | a PR review tool's polls | `tests/once_claude.rs` |
 | `read_only` (`run_once`) | the review tool's code-reading runs and finding resolutions, and its polls on Codex and Devin | `tests/once_claude.rs`, `once_codex.rs`, `once_devin.rs` |
 | `auto` (`run_once`), Devin's `full`, structured answers outside the golden record (Codex's `-o` and `--output-schema`, Devin's answer file), and `resume` | the review tool's PR review jobs and its ask conversations, which continue one message at a time | the same `tests/once_*.rs` |
+| `full` on a provider (`run_once`), with read-only inputs | Devin: the experiment calls' tool-using steps on a provider (dangerous mode, output to files read back redacted, read-only folders by tar modes); Claude's and Codex's everything-allowed flags are the CLIs' own | `tests/provider_full.rs` |
 | ACP sessions (Devin, Cursor, custom agents) | an experiment-planning chat's ACP client | `tests/session_acp.rs` with `tests/fixtures/acp-agent` |
 | Claude sessions | a desktop chat app's Claude adapter (stream-json control protocol) | `tests/session_claude.rs` with `tests/fixtures/claude-session` |
 | Codex sessions | the desktop chat app's `codex app-server` adapter | `tests/session_codex.rs` with `tests/fixtures/codex-app-server` and the recorded protocol in `tests/fixtures/codex-app/` |

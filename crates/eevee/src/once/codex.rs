@@ -13,9 +13,12 @@
 //! - `read_only`: the read-only sandbox, whose commands can't write or reach the network.
 //! - `auto`: the workspace-write sandbox: commands may write in the workdir and the profile's
 //!   `folders`, and reach the network only with `network`.
+//! - `full`: no sandbox and no approvals (`--dangerously-bypass-approvals-and-sandbox`); only on
+//!   a provider ([`crate::spec::Placement::Provider`]), whose environment is the sandbox, even
+//!   with `allow_full_locally`.
 //! - `read_only` and `auto` ask for no approval (`approval_policy="never"`), which nobody would
 //!   give, so a command the sandbox blocks fails. `ask` needs someone to answer approvals, which
-//!   a one-shot run hasn't, and `full` a provider; both are refused.
+//!   a one-shot run hasn't, and is refused.
 //!
 //! `settings: none` loads none of the user's config or rules (`--ignore-user-config
 //! --ignore-rules`) and runs in an isolated home holding only Codex's login; `settings: user`
@@ -40,7 +43,7 @@ use serde_json::{Map, Value, json};
 
 use super::CommandLine;
 use crate::error::{Error, Kind};
-use crate::spec::{Agent, CodexOptions, Effort, Level, RunSpec, Settings};
+use crate::spec::{Agent, CodexOptions, Effort, Level, Placement, RunSpec, Settings};
 
 /// Level `none`'s deny-by-default permission profile: commands may read only the workdir and
 /// the minimal OS runtime paths; `CODEX_HOME` is outside what they may read.
@@ -80,10 +83,10 @@ pub(crate) fn refuse(spec: &RunSpec) -> Result<(), Error> {
             "codex: level ask needs someone to answer approvals, which run_once hasn't; use a \
              session",
         )),
-        Level::Full => Err(refused(
-            "codex: run_once has no level full for codex yet; it needs a provider placement",
+        Level::Full if !matches!(spec.placement, Placement::Provider(_)) => Err(refused(
+            "codex: run_once runs level full only on a provider, even with allow_full_locally",
         )),
-        Level::None | Level::ReadOnly | Level::Auto => Ok(()),
+        Level::None | Level::ReadOnly | Level::Auto | Level::Full => Ok(()),
     }
 }
 
@@ -162,7 +165,9 @@ pub(crate) fn command_line(
                 }
             }
         }
-        Level::Ask | Level::Full => unreachable!("refused above"),
+        // Its sandbox off: a provider's environment is the sandbox.
+        Level::Full => args.push("--dangerously-bypass-approvals-and-sandbox".into()),
+        Level::Ask => unreachable!("refused above"),
     }
     for name in &options.disabled_mcp_servers {
         config(&mut args, format!("mcp_servers.{name}.enabled=false"));

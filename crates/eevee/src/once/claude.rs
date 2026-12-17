@@ -13,8 +13,10 @@
 //! - `auto`: auto mode, where Claude's classifier approves the calls it judges safe, and nobody
 //!   answers the rest (`--permission-prompts none`), so they are refused. With `web` off, the
 //!   web tools are denied.
-//! - `ask` needs someone to answer approvals, which a one-shot run hasn't, and `full` a
-//!   provider; both are refused.
+//! - `full`: every call allowed (`--dangerously-skip-permissions`), with the tools and web rules
+//!   `auto` gets; only on a provider ([`crate::spec::Placement::Provider`]), even with
+//!   `allow_full_locally`.
+//! - `ask` needs someone to answer approvals, which a one-shot run hasn't, and is refused.
 //!
 //! `settings: user` loads the user's own settings: only those at level `none`
 //! (`--setting-sources user`), and everything the user's own session in the workdir would load
@@ -23,15 +25,17 @@
 //! (`--setting-sources project`), so no allow rule of the user's approves a command while a
 //! product can still give the run skills in the workdir's `.claude/skills`; a workdir holding
 //! settings of its own (`.claude/settings.json` or `.claude/settings.local.json`) is refused here,
-//! since this form loads them. `read_only` with `settings: user` and `auto` with
-//! `settings: none` are refused ([`crate::spec::RunSpec::check`]).
+//! since this form loads them. At `auto` and `full`, `settings: none` loads those project
+//! settings too, and no MCP server (`--strict-mcp-config`): it runs only on a provider, whose
+//! fresh home holds nothing of the user's. `read_only` with `settings: user`, and `auto` with
+//! `settings: none` on this machine, are refused ([`crate::spec::RunSpec::check`]).
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::CommandLine;
 use crate::error::{Error, Kind};
-use crate::spec::{CLAUDE_WEB_TOOLS, ClaudeOptions, Effort, Level, RunSpec, Settings};
+use crate::spec::{CLAUDE_WEB_TOOLS, ClaudeOptions, Effort, Level, Placement, RunSpec, Settings};
 
 pub(crate) fn command_line(
     spec: &RunSpec,
@@ -39,6 +43,7 @@ pub(crate) fn command_line(
     options: &ClaudeOptions,
 ) -> Result<CommandLine, Error> {
     let profile = &spec.profile;
+    let on_provider = matches!(spec.placement, Placement::Provider(_));
     if options.context_budget.is_some() {
         return Err(refused(
             "claude: run_once takes no context_budget; a session's auto-compaction window \
@@ -92,25 +97,33 @@ pub(crate) fn command_line(
                 "dontAsk".into(),
             ]);
         }
-        Level::Auto => {
+        Level::Auto | Level::Full => {
+            if profile.level == Level::Full && !on_provider {
+                return Err(refused(
+                    "claude: run_once runs level full only on a provider, even with \
+                     allow_full_locally",
+                ));
+            }
             if let Some(tools) = &options.tools {
                 args.extend(["--tools".into(), tools.join(",")]);
             } else if !profile.web {
                 disallowed.extend(CLAUDE_WEB_TOOLS.map(String::from));
             }
-            args.extend(
-                ["--permission-mode", "auto", "--permission-prompts", "none"].map(String::from),
-            );
+            match profile.level {
+                Level::Auto => args.extend(
+                    ["--permission-mode", "auto", "--permission-prompts", "none"].map(String::from),
+                ),
+                _ => args.push("--dangerously-skip-permissions".into()),
+            }
+            // Settings off on a provider load no MCP server, as at read_only.
+            if profile.settings == Settings::None {
+                args.push("--strict-mcp-config".into());
+            }
         }
         Level::Ask => {
             return Err(refused(
                 "claude: level ask needs someone to answer approvals, which run_once hasn't; \
                  use a session",
-            ));
-        }
-        Level::Full => {
-            return Err(refused(
-                "claude: run_once has no level full for claude yet; it needs a provider placement",
             ));
         }
     }

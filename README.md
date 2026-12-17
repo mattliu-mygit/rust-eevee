@@ -186,14 +186,14 @@ and the setting) rather than running it with a weaker restriction.
 | `read_only` | Reading tools, plus anything the CLI's own options allow by name; everything else is refused without asking (Claude's `dontAsk`, Codex's read-only sandbox, Devin's rules). Devin also writes in its workdir (its accept-edits mode, so it can write an answer file), so Devin's `read_only` needs an empty workdir of the run's own. |
 | `ask` | A person approves what the agent's default mode doesn't run on its own: commands and anything outside the workspace always; Claude and Codex also ask before workspace edits, while Devin's and Cursor's default modes edit the workspace without asking. Sessions only. |
 | `auto` | The CLI's own safe mode: Claude's auto mode, Codex's workspace-write sandbox, Devin's smart mode. What the mode doesn't allow becomes an approval request in a session, and is refused in `run_once`, where nobody answers. Cursor has no such mode. |
-| `full` | Everything allowed. Refused on this machine unless the spec sets `allow_full_locally`, which a product sets only from an explicit setting of the user's. |
+| `full` | Everything allowed: Claude's `--dangerously-skip-permissions`, Codex's `--dangerously-bypass-approvals-and-sandbox`, Devin's dangerous mode. Runs on a provider, whose environment holds only what eevee puts; inputs the placement names in `read_only` arrive there read-only. On this machine only Devin's runs, and only when the spec sets `allow_full_locally`, which a product sets only from an explicit setting of the user's. Cursor has no such mode. |
 
 What runs where today (anything else is refused):
 
 | | `run_once` | `Session` |
 | --- | --- | --- |
-| Claude | `none`, `read_only`, `auto` | `ask`, `auto`, `full` |
-| Codex | `none`, `read_only`, `auto` | `ask`, `auto`, `full` |
+| Claude | `none`, `read_only`, `auto`, and `full` on a provider | `ask`, `auto`, `full` |
+| Codex | `none`, `read_only`, `auto`, and `full` on a provider | `ask`, `auto`, `full` |
 | Devin | `none`, `read_only`, `auto`, `full` | `ask`, `auto`, `full` |
 | Cursor | `none` | `ask` |
 | Custom ACP command | — | `ask`, `auto`, `full`, all in its own default mode |
@@ -203,7 +203,8 @@ What runs where today (anything else is refused):
 - `settings`: `user` (the user's own settings, rules, MCP servers, and plugins load) or `none`
   (they don't: Codex, Devin, and Cursor run in an isolated home holding only the stored login,
   removed when the run ends; Claude always runs in the user's home and turns its settings off by
-  flags).
+  flags). On a provider, where nothing of the user's exists, runs take `settings: none`, which
+  there also runs Devin above level `none` and Claude's `auto`.
 - `folders`: extra folders the run may use besides its workdir.
 - `network`: whether the agent's commands may reach the network.
 - `web`: whether its web search and fetch tools are on.

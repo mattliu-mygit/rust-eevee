@@ -14,7 +14,8 @@
 //!   `devin -p`, Cursor's `agent -p`) until it answers, and returns an [`once::Outcome`]: the
 //!   answer, the structured answer when the spec gives a JSON Schema, the CLI's session id, the
 //!   transcript files, and usage. Nobody answers approvals, so it runs levels `none`,
-//!   `read_only`, `auto`, and (Devin only) `full`.
+//!   `read_only`, `auto`, and `full` (on a provider; on this machine Devin's only, with
+//!   `allow_full_locally`).
 //! - [`session::Session`] keeps an agent up for turn after turn over its long-lived protocol
 //!   (Claude's stream-json control protocol, `codex app-server`, or ACP for Devin, Cursor, and
 //!   custom agents). Each [`session::Turn`] streams events; approvals and questions wait for

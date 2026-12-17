@@ -45,7 +45,10 @@ impl RunSpec {
     /// [`Login::Stored`]), and any setting the chosen CLI can't enforce, naming the CLI and the
     /// setting, rather than running with a weaker restriction than the spec asks for. A local
     /// run ignores `additions.hosts`, which only widen a provider's allowlist. Its workdir checks
-    /// read the local workdir, which a provider run puts in its environment.
+    /// read the local workdir, which a provider run puts in its environment, and a provider's
+    /// `read_only` inputs must be in it. Two refusals don't apply on a provider, whose
+    /// environment holds nothing of the user's: Devin's `settings: none` above level `none`, and
+    /// Claude's `auto` with `settings: none`.
     pub fn check(&self) -> Result<(), Error> {
         check_placement(self)?;
         if let (Level::Full, Placement::Local) = (self.profile.level, &self.placement)
@@ -57,8 +60,9 @@ impl RunSpec {
                     .into(),
             ));
         }
+        let provider = matches!(self.placement, Placement::Provider(_));
         match &self.agent {
-            Agent::Claude { options, .. } => check_claude(&self.profile, options),
+            Agent::Claude { options, .. } => check_claude(&self.profile, options, provider),
             Agent::Codex { options, .. } => {
                 check_codex(&self.profile, options, self.resume.is_some(), &self.workdir)
             }
@@ -91,12 +95,40 @@ fn check_placement(spec: &RunSpec) -> Result<(), Error> {
                     .into(),
             ))
         }
-        (Placement::Provider(placement), _) => match labels_problem(&placement.labels) {
-            Some(problem) => Err(refused(format!("placement.labels: {problem}"))),
-            None => Ok(()),
-        },
+        (Placement::Provider(placement), _) => {
+            if let Some(problem) = labels_problem(&placement.labels) {
+                return Err(refused(format!("placement.labels: {problem}")));
+            }
+            check_read_only(&spec.workdir, &placement.read_only)
+        }
         _ => Ok(()),
     }
+}
+
+/// Each read-only input is a plain relative path (no `..`, no root, not empty) to something
+/// that exists in the workdir, without following a link at its end.
+fn check_read_only(workdir: &Path, paths: &[PathBuf]) -> Result<(), Error> {
+    for path in paths {
+        let plain = path.components().next().is_some()
+            && path
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)));
+        if !plain {
+            return Err(refused(format!(
+                "placement.read_only: {:?} must be a plain path relative to the workdir, \
+                 without `..`",
+                path.display().to_string()
+            )));
+        }
+        if workdir.join(path).symlink_metadata().is_err() {
+            return Err(refused(format!(
+                "placement.read_only: {} isn't in the workdir {}",
+                path.display(),
+                workdir.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The variables that say where a CLI keeps its login, settings, and sessions: an isolated
@@ -174,7 +206,9 @@ const CONTEXT_BUDGETS: [u32; 4] = [200_000, 300_000, 400_000, 500_000];
 /// Claude's web search and fetch tools.
 pub(crate) const CLAUDE_WEB_TOOLS: [&str; 2] = ["WebFetch", "WebSearch"];
 
-fn check_claude(profile: &Profile, options: &ClaudeOptions) -> Result<(), Error> {
+/// `provider`: whether the run is on a provider, whose environment holds no settings or MCP
+/// servers of the user's.
+fn check_claude(profile: &Profile, options: &ClaudeOptions, provider: bool) -> Result<(), Error> {
     let tools = options.tools.as_deref();
     let names = |set: &[&str]| -> Vec<String> {
         tools
@@ -196,9 +230,11 @@ fn check_claude(profile: &Profile, options: &ClaudeOptions) -> Result<(), Error>
                 .into(),
         ));
     }
-    // Auto mode with settings off has no source, and `--setting-sources project` without
-    // `--strict-mcp-config` would still load the user's and the workdir's MCP servers.
-    if profile.level == Level::Auto && profile.settings == Settings::None {
+    // Auto mode with settings off has no source here, and `--setting-sources project` without
+    // `--strict-mcp-config` would still load the user's and the workdir's MCP servers. On a
+    // provider the environment's fresh home holds none of the user's, and the run loads no MCP
+    // server at all (`--strict-mcp-config`, as at `read_only`).
+    if profile.level == Level::Auto && profile.settings == Settings::None && !provider {
         return Err(refused(
             "claude can't keep auto with settings: none: the user's and the workdir's MCP \
              servers would still load"
@@ -281,6 +317,13 @@ fn check_codex(
                 .into(),
         ));
     }
+    if profile.level == Level::Full && !profile.network {
+        return Err(refused(
+            "codex can't enforce network: false at level full: without its sandbox its commands \
+             can reach the network"
+                .into(),
+        ));
+    }
     // An isolated home, where Codex keeps its sessions, is removed when the run ends.
     if !settings_user && profile.keep_session {
         return Err(refused(
@@ -346,6 +389,10 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
                     .into(),
             ));
         }
+        // A provider's environment is fresh: it holds none of the user's files, only the
+        // workdir eevee puts, whose own config is refused below as here.
+        (Level::ReadOnly | Level::Auto | Level::Full, Settings::None)
+            if matches!(spec.placement, Placement::Provider(_)) => {}
         (Level::ReadOnly | Level::Auto | Level::Ask | Level::Full, Settings::None) => {
             return Err(refused(format!(
                 "devin runs settings: none only at level none, not at {level}: no run needs it \
@@ -368,18 +415,20 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
             ));
         }
     }
+    // Settings off load no config but the run's; a workdir's own would load whatever
+    // `--config` says.
+    let project = spec.workdir.join(DEVIN_PROJECT_CONFIG);
+    if settings_none && project.symlink_metadata().is_ok() {
+        return Err(refused(format!(
+            "devin can't keep settings: none in a workdir with a config of its own: {} would \
+             load, with its allow rules and hooks",
+            project.display()
+        )));
+    }
     // Level none's tools are off only by its config, its hook, and an empty folder to start in;
     // read_only edits its workdir (accept-edits), where it writes its answer file. Either way the
-    // workdir holds nothing, a config of Devin's own least of all.
+    // workdir holds nothing.
     if matches!(profile.level, Level::None | Level::ReadOnly) {
-        let project = spec.workdir.join(DEVIN_PROJECT_CONFIG);
-        if settings_none && project.symlink_metadata().is_ok() {
-            return Err(refused(format!(
-                "devin can't keep settings: none in a workdir with a config of its own: {} \
-                 would load, with its allow rules and hooks",
-                project.display()
-            )));
-        }
         let mut entries = std::fs::read_dir(&spec.workdir).map_err(|e| {
             refused(format!(
                 "devin's level {level} needs an empty workdir, and {} can't be read: {e}",
@@ -748,7 +797,8 @@ pub enum Level {
     /// The CLI's own safe mode; anything it doesn't allow becomes an approval request, or is
     /// refused when nobody can answer.
     Auto,
-    /// Everything allowed; refused on this machine unless [`RunSpec::allow_full_locally`] is set.
+    /// Everything allowed. Runs on a provider (Claude, Codex, and Devin; Cursor has no such
+    /// mode); on this machine only Devin's, and only with [`RunSpec::allow_full_locally`].
     Full,
 }
 
@@ -771,17 +821,21 @@ pub enum Settings {
     /// The user's own settings, rules, MCP servers, and plugins.
     User,
     /// None of them: Codex, Devin, and Cursor get an isolated home holding only the stored
-    /// login; Claude, which always runs in the user's home, turns them off by flags. A Claude
-    /// `run_once` at a level with tools (`read_only`) still loads the workdir's own project
+    /// login; Claude, which always runs in the user's home here, turns them off by flags. On a
+    /// provider every CLI runs in a fresh home of the environment's own. A Claude `run_once` at
+    /// a level with tools still loads the workdir's own project
     /// settings (`--setting-sources project`, so a product can give it skills), so it needs a
     /// workdir without `.claude/settings.json` or `.claude/settings.local.json` (refused
     /// otherwise); a Claude session loads no settings files (`--setting-sources=`) and starts in
-    /// any workdir. Claude refuses `settings: none` at `auto`. Codex's isolated home,
-    /// where it keeps its sessions, goes when the run ends, so Codex refuses `settings: none`
-    /// with `keep_session` or `resume`, and in a workdir holding `.codex/config.toml`, which
-    /// would still load. Devin runs `settings: none` only at level `none`, which needs an empty
-    /// workdir (a workdir's `.devin` config would load), and refuses it with `keep_session`,
-    /// `resume`, or a `sessions_dir`. Cursor runs level `none` only with `settings: none`, in an
+    /// any workdir. Claude refuses `settings: none` at `auto` on this machine; on a provider,
+    /// where the user's MCP servers don't exist, it runs `auto` and `full` with none
+    /// (`--strict-mcp-config`). Codex's isolated home, where it keeps its sessions, goes when
+    /// the run ends, so Codex refuses `settings: none` with `keep_session` or `resume`, and in a
+    /// workdir holding `.codex/config.toml`, which would still load. Devin runs
+    /// `settings: none` on this machine only at level `none`, which needs an empty workdir; on a
+    /// provider, whose home holds nothing of the user's, at every level `run_once` runs. It
+    /// refuses a workdir holding its own `.devin` config, which would load, and
+    /// `keep_session`, `resume`, or a `sessions_dir`. Cursor runs level `none` only with `settings: none`, in an
     /// empty workdir with no project config of Cursor's or Claude's between it and its
     /// repository's root, and refuses it with `keep_session` or `resume`; its other level, `ask`
     /// (a session), runs only with the user's settings and `keep_session`, since its chat stays
@@ -911,6 +965,11 @@ pub struct ProviderPlacement {
     pub cpu: String,
     /// Memory as a Kubernetes quantity, such as `"4Gi"`.
     pub memory: String,
+    /// Paths in the workdir, relative to it, that arrive in the environment read-only, such as
+    /// inputs a `full` run must not change: their files without write bits and their folders
+    /// 0555, by the modes in the put's tar. Each must exist in the workdir, as a plain relative
+    /// path; [`RunSpec::check`] refuses one that isn't. A command running as root ignores modes.
+    pub read_only: Vec<PathBuf>,
 }
 
 /// Two placements are equal when they name the same started provider (the same `Arc`) and the
@@ -922,6 +981,7 @@ impl PartialEq for ProviderPlacement {
             && self.labels == other.labels
             && self.cpu == other.cpu
             && self.memory == other.memory
+            && self.read_only == other.read_only
     }
 }
 
@@ -936,6 +996,7 @@ impl fmt::Debug for ProviderPlacement {
             .field("labels", &self.labels)
             .field("cpu", &self.cpu)
             .field("memory", &self.memory)
+            .field("read_only", &self.read_only)
             .finish()
     }
 }

@@ -58,8 +58,8 @@ use eevee_sandbox::types::{
     CreateRequest, EnvironmentDefinition, EnvironmentId, ExecRequest, Network, Resources, Stream,
 };
 
-use super::login;
 use super::redact::{redact_command, redacted_files};
+use super::{full, login};
 use crate::error::{Error, Kind};
 use crate::events::{EndReason, Event};
 use crate::home::user_home;
@@ -147,7 +147,7 @@ pub(crate) fn run_once(
         )?,
         _ => unreachable!("every other agent was refused before"),
     };
-    let tar = layout.pack(spec, cli, &line)?;
+    let tar = layout.pack(spec, placement, cli, &line)?;
     if tar.len() > PUT_LIMIT {
         return Err(refused(format!(
             "the run's files are {} bytes as a tar, over the contract's limit of 64 MiB \
@@ -436,9 +436,16 @@ impl Layout {
     }
 
     /// A tar of the run's files, to put at the root: the local workdir's contents as `work/`, the
+    /// placement's read-only inputs among them by their modes ([`full::append_workdir`]), the
     /// run's folder and home, and the files the CLI's command line names, each at its path
     /// relative to the root. Links are kept as links, never followed.
-    fn pack(&self, spec: &RunSpec, cli: Cli, line: &CommandLine) -> Result<Vec<u8>, Error> {
+    fn pack(
+        &self,
+        spec: &RunSpec,
+        placement: &ProviderPlacement,
+        cli: Cli,
+        line: &CommandLine,
+    ) -> Result<Vec<u8>, Error> {
         let failed = |e: std::io::Error| {
             Error::new(
                 Kind::Failed,
@@ -450,9 +457,7 @@ impl Layout {
         };
         let mut builder = tar::Builder::new(Vec::new());
         builder.follow_symlinks(false);
-        builder
-            .append_dir_all("work", &spec.workdir)
-            .map_err(failed)?;
+        full::append_workdir(&mut builder, &spec.workdir, &placement.read_only).map_err(failed)?;
         let mut folders = vec![self.folder(), self.home_root(), self.home(cli)];
         let mut files = Vec::new();
         for (path, contents) in &line.files {

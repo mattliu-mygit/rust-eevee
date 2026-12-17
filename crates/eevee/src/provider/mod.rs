@@ -8,6 +8,7 @@
 //! from the variable. Each environment may reach only its CLI's hosts
 //! ([`crate::registry::Cli::hosts`]) and the spec's `additions.hosts`.
 
+mod full;
 pub(crate) mod login;
 mod redact;
 pub(crate) mod run;

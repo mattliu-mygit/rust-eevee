@@ -24,14 +24,19 @@
 //!   the rest; the user's config with [`DevinOptions::allow`] added.
 //! - `full`: Devin's dangerous mode, which approves every call but those the deny rules name,
 //!   with the config `auto` gets; on this machine only with
-//!   [`crate::spec::RunSpec::allow_full_locally`], the user's own opt-in.
+//!   [`crate::spec::RunSpec::allow_full_locally`], the user's own opt-in. On a provider it is
+//!   the command line tool-using calls already run there with (`-p --permission-mode dangerous
+//!   --respect-workspace-trust false`), plus eevee's own `--config`, `--prompt-file`, and
+//!   `--export`.
 //! - `ask` needs someone to answer approvals, which a one-shot run hasn't, and is refused.
 //!
 //! With `settings: user` the config is the user's own `~/.config/devin/config.json` (under the
 //! run's `HOME`) with [`DevinOptions::deny`] added to its deny rules, written to the run's
 //! folder, since Devin rewrites the file it is given; a user's config that isn't a JSON object
 //! is refused rather than dropped. `settings: none` runs in an isolated home holding only
-//! Devin's login.
+//! Devin's login; above level `none` (only on a provider, whose home is fresh) its config is in
+//! that home, holding only the run's rules as `settings: user` adds them to an empty config,
+//! with Devin's first-run banner and the account's personal plugins off.
 //!
 //! Devin keeps every session. A run with `keep_session: false` deletes the one its export names
 //! once it ends, after a timeout or a cancel too ([`forget_session`]). A run stopped before Devin
@@ -85,6 +90,17 @@ fn none_config() -> Value {
     })
 }
 
+/// The config of a level with tools with `settings: none`, which runs only on a provider: none
+/// of the user's rules, `setup_complete` keeping Devin's first-run banner off stdout, and the
+/// account's personal plugins off; the run's rules go in [`with_rules`].
+fn tools_config() -> Value {
+    json!({
+        "version": 1,
+        "shell": {"setup_complete": true},
+        "read_config_from": {"cloud": false},
+    })
+}
+
 /// Refuses what a one-shot Devin run can't do, before anything is written.
 pub(crate) fn refuse(spec: &RunSpec) -> Result<(), Error> {
     match spec.profile.level {
@@ -115,9 +131,15 @@ pub(crate) fn command_line(
 ) -> Result<CommandLine, Error> {
     refuse(spec)?;
     let profile = &spec.profile;
-    let (config, text) = match profile.settings {
-        Settings::None => (home.join(NONE_CONFIG), json_text(&none_config())?),
-        Settings::User => {
+    let (config, text) = match (profile.settings, profile.level) {
+        (Settings::None, Level::None) => (home.join(NONE_CONFIG), json_text(&none_config())?),
+        (Settings::None, _) => (
+            home.join(NONE_CONFIG),
+            json_text(&with_rules(tools_config(), spec, options, &|why| {
+                failed(format!("can't write Devin's config: {why}"))
+            })?)?,
+        ),
+        (Settings::User, _) => {
             let config = user_config(&user_home.join(USER_CONFIG), spec, options)?;
             let mut text = serde_json::to_string_pretty(&config)
                 .map_err(|e| failed(format!("can't write Devin's config: {e}")))?;
@@ -203,7 +225,7 @@ pub(crate) fn user_config(
             path.display()
         ))
     };
-    let mut config = match std::fs::read_to_string(path) {
+    let config = match std::fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(value @ Value::Object(_)) => value,
             Ok(_) => return Err(unusable("isn't a JSON object".into())),
@@ -212,6 +234,18 @@ pub(crate) fn user_config(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
         Err(e) => return Err(unusable(format!("can't be read ({e})"))),
     };
+    with_rules(config, spec, options, &unusable)
+}
+
+/// `config` with the run's rules: at `read_only` only [`DevinOptions::allow`] allowed (and
+/// fetches with `web`), at `auto` and `full` those added to the config's own;
+/// [`DevinOptions::deny`] added to its deny rules. `unusable` says why a config can't take them.
+fn with_rules(
+    mut config: Value,
+    spec: &RunSpec,
+    options: &DevinOptions,
+    unusable: &dyn Fn(String) -> Error,
+) -> Result<Value, Error> {
     let permissions = config
         .as_object_mut()
         .expect("an object")
