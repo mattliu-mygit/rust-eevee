@@ -22,10 +22,11 @@ pub struct Error {
     /// The CLI's exit status, when the CLI exited before the run failed: a `run_once` that
     /// ended without a result, with an answer that doesn't fit `answer_schema`, or, on a
     /// provider, whose output couldn't be read back. On a provider it is the status the provider
-    /// reported for the CLI's command, the CLI's own: a CLI a signal ended there reads as 128
-    /// plus the signal's number, as in a shell. `None` for a timeout, a cancel, a CLI a signal
-    /// ended on this machine, a refusal, a provider's error before the CLI exited, and every
-    /// session error.
+    /// reported for the CLI's command, the CLI's own. A signal ends the two differently: on
+    /// this machine a CLI a signal ended has `None`; on a provider it has `Some(128 + N)` for
+    /// signal `N`, since the contract reports only that, as a shell does. `None` too for a
+    /// timeout, a cancel, a refusal, a provider's error before the CLI exited, and every session
+    /// error.
     pub exit_code: Option<i32>,
 }
 

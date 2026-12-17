@@ -112,9 +112,9 @@ pub struct Outcome {
     /// stderr; `None` when it didn't fail.
     pub error: Option<String>,
     /// The CLI's exit status: on this machine its process's, on a provider the status the
-    /// provider reported for its command, the CLI's own (a CLI a signal ended there reads as
-    /// 128 plus the signal's number, as in a shell). `None` when a signal ended it on this
-    /// machine.
+    /// provider reported for its command, the CLI's own. A signal ends the two differently: on
+    /// this machine a CLI a signal ended has `None`; on a provider it has `Some(128 + N)` for
+    /// signal `N`, since the contract reports only that, as a shell does.
     pub exit_code: Option<i32>,
     /// On a provider, each of [`crate::spec::ProviderPlacement::outputs`] the CLI left, by its
     /// path there: its contents as the redaction printed them, the login replaced. A file the

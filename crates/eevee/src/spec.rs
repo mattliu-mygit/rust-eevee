@@ -240,7 +240,8 @@ fn check_mounts(placement: &ProviderPlacement) -> Result<(), Error> {
         }
         if holds_or_in_run_folder(at) {
             return Err(refused(format!(
-                "placement.mounts: {} is, holds, or is in the run's folder ({}…), where eevee                  puts the run's own files",
+                "placement.mounts: {} is, holds, or is in the run's folder ({}…), where eevee \
+                 puts the run's own files",
                 at.display(),
                 crate::provider::run::ROOT_PREFIX
             )));
@@ -280,14 +281,28 @@ fn check_mounts(placement: &ProviderPlacement) -> Result<(), Error> {
         }
         if holds_or_in_run_folder(output) {
             return Err(refused(format!(
-                "placement.outputs: {} is, holds, or is in the run's folder ({}…), whose files                  are eevee's own",
+                "placement.outputs: {} is, holds, or is in the run's folder ({}…), whose files \
+                 are eevee's own",
                 output.display(),
                 crate::provider::run::ROOT_PREFIX
             )));
         }
+        if let Some(mount) = placement
+            .mounts
+            .iter()
+            .find(|mount| mount.at.starts_with(output) && mount.at != *output)
+        {
+            return Err(refused(format!(
+                "placement.outputs: {} is a folder above the mount at {}, so it can't be a \
+                 file the CLI writes",
+                output.display(),
+                mount.at.display()
+            )));
+        }
         if let Some(mount) = mount_putting(placement, output) {
             return Err(refused(format!(
-                "placement.outputs: {} is put by the mount at {}, so what it put could become                  the run's output",
+                "placement.outputs: {} is put by the mount at {}, so what it put could become \
+                 the run's output",
                 output.display(),
                 mount.at.display()
             )));
@@ -684,14 +699,16 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
         if let (Placement::Provider(placement), true) = (&spec.placement, file.is_absolute()) {
             if !plain_absolute(file) || holds_or_in_run_folder(file) {
                 return Err(refused(format!(
-                    "devin's answer file {} must be a plain absolute path outside the run's                      folder ({}…)",
+                    "devin's answer file {} must be a plain absolute path outside the run's \
+                     folder ({}…)",
                     file.display(),
                     crate::provider::run::ROOT_PREFIX
                 )));
             }
             if let Some(mount) = mount_putting(placement, file) {
                 return Err(refused(format!(
-                    "devin's answer file {} is put by the mount at {}: what it put could                      become this run's answer",
+                    "devin's answer file {} is put by the mount at {}: what it put could \
+                     become this run's answer",
                     file.display(),
                     mount.at.display()
                 )));
@@ -1165,7 +1182,8 @@ pub struct ProviderPlacement {
     /// which come back redacted in [`crate::once::Outcome::outputs`], read only through the
     /// redaction, as every output is: each must end up a plain file or missing, and a link or a
     /// folder there fails the run. [`RunSpec::check`] refuses a path that isn't absolute, holds
-    /// `..`, is in the run's folder (`/tmp/eevee-run-…`), or that a mount puts.
+    /// `..`, is in the run's folder (`/tmp/eevee-run-…`), that a mount puts, or that is a folder
+    /// above a mount.
     pub outputs: Vec<PathBuf>,
 }
 
@@ -1188,7 +1206,7 @@ pub struct Mount {
 }
 
 /// Two placements are equal when they name the same started provider (the same `Arc`) and the
-/// same image, labels, and resources.
+/// same image, labels, resources, read-only inputs, mounts, and outputs.
 impl PartialEq for ProviderPlacement {
     fn eq(&self, other: &ProviderPlacement) -> bool {
         Arc::ptr_eq(&self.provider, &other.provider)

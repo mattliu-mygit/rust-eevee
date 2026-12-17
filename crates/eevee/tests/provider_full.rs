@@ -842,6 +842,12 @@ fn mounts_and_outputs_that_dont_fit_are_refused() {
             vec!["/in/answer.txt"],
             &["outputs", "/in/answer.txt", "mount"],
         ),
+        // A folder above a mount can't be a file the CLI writes.
+        (
+            vec![mount(&inputs, "/in/items", false)],
+            vec!["/in"],
+            &["outputs", "/in", "folder above the mount at /in/items"],
+        ),
     ];
     for (mounts, outputs, words) in cases {
         let mut spec = full(&world, claude(), &provider);
@@ -856,15 +862,23 @@ fn mounts_and_outputs_that_dont_fit_are_refused() {
         for word in words {
             assert!(error.message.contains(word), "{label}: {word} in {error}");
         }
+        assert!(!error.message.contains("  "), "{label}: {error:?}");
     }
-    // Devin's absolute answer file, when a mount puts it.
-    let mut spec = full(&world, devin(), &provider);
-    with_mounts(&mut spec, vec![mount(&inputs, "/in", true)], Vec::new());
-    if let Agent::Devin { options, .. } = &mut spec.agent {
-        options.answer_file = Some(PathBuf::from("/in/answer.txt"));
+    // Devin's absolute answer file, when a mount puts it or it is in the run's folder.
+    for (answer, word) in [
+        ("/in/answer.txt", "put by the mount at /in"),
+        ("/tmp/eevee-run-x/answer.txt", "outside the run's folder"),
+    ] {
+        let mut spec = full(&world, devin(), &provider);
+        with_mounts(&mut spec, vec![mount(&inputs, "/in", true)], Vec::new());
+        if let Agent::Devin { options, .. } = &mut spec.agent {
+            options.answer_file = Some(PathBuf::from(answer));
+        }
+        let error = spec.check().unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{answer}: {error}");
+        assert!(error.message.contains(answer), "{error}");
+        assert!(error.message.contains(word), "{answer}: {error}");
+        assert!(!error.message.contains("  "), "{answer}: {error:?}");
     }
-    let error = spec.check().unwrap_err();
-    assert_eq!(error.kind, Kind::Refused, "{error}");
-    assert!(error.message.contains("/in/answer.txt"), "{error}");
     assert!(world.sent("create").is_empty());
 }

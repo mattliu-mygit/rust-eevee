@@ -398,7 +398,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   back redacted in `Outcome::outputs`, by path; one the CLI didn't write is absent. They are read
   like every output (see [What comes back](#what-comes-back)), so a link or a folder there fails
   the run. `RunSpec::check` refuses a path that isn't plain and absolute, that is in a run's
-  folder, or that a mount puts. Devin's `answer_file` may be absolute on a provider too, with the
+  folder, that a mount puts, or that is a folder above a mount. Devin's `answer_file` may be absolute on a provider too, with the
   same rules, and comes back the same way, as the run's answer.
 
 The spec takes `login: Login::Secret` and `settings: none`. The environment lives the run's

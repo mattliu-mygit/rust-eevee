@@ -67,46 +67,10 @@ pub(crate) fn append_workdir(
     workdir: &Path,
     read_only: &[PathBuf],
 ) -> io::Result<()> {
-    append(builder, workdir, Path::new(""), read_only)
-}
-
-fn append(
-    builder: &mut tar::Builder<Vec<u8>>,
-    here: &Path,
-    relative: &Path,
-    read_only: &[PathBuf],
-) -> io::Result<()> {
-    let metadata = std::fs::symlink_metadata(here)?;
-    let name = Path::new("work").join(relative);
-    let locked =
-        !relative.as_os_str().is_empty() && read_only.iter().any(|path| relative.starts_with(path));
-    let mut header = tar::Header::new_gnu();
-    header.set_metadata(&metadata);
-    let kind = metadata.file_type();
-    if kind.is_dir() {
-        if locked {
-            header.set_mode(0o555);
-        }
-        builder.append_data(&mut header, &name, io::empty())?;
-        let mut entries: Vec<_> = std::fs::read_dir(here)?.collect::<Result<_, _>>()?;
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            append(
-                builder,
-                &entry.path(),
-                &relative.join(entry.file_name()),
-                read_only,
-            )?;
-        }
-    } else if kind.is_symlink() {
-        builder.append_link(&mut header, &name, std::fs::read_link(here)?)?;
-    } else if kind.is_file() {
-        if locked {
-            header.set_mode(metadata.permissions().mode() & 0o555);
-        }
-        builder.append_data(&mut header, &name, File::open(here)?)?;
-    }
-    Ok(())
+    let locked = |relative: &Path| {
+        !relative.as_os_str().is_empty() && read_only.iter().any(|path| relative.starts_with(path))
+    };
+    append(builder, workdir, Path::new("work/"), Path::new(""), &locked)
 }
 
 /// Appends the mount of `local` (a file or a folder, a link to one put as what it points to) at
@@ -121,41 +85,53 @@ pub(crate) fn append_mount(
 ) -> io::Result<()> {
     let local = local.canonicalize()?;
     let name = at.strip_prefix("/").unwrap_or(at);
-    append_tree(builder, &local, name, read_only)
+    append(builder, &local, name, Path::new(""), &|_| read_only)
 }
 
-fn append_tree(
+/// Appends `here`, at `relative` under what is put, as the entry `prefix` joined with
+/// `relative` (`prefix` itself for the top), and, for a folder, everything in it: links kept as
+/// links, never followed, anything but folders, files, and links left out. An entry `locked`
+/// says is locked by its `relative` path gets folder mode 0555 or loses its write bits; the rest
+/// keep their own modes.
+fn append(
     builder: &mut tar::Builder<Vec<u8>>,
     here: &Path,
-    name: &Path,
-    locked: bool,
+    prefix: &Path,
+    relative: &Path,
+    locked: &dyn Fn(&Path) -> bool,
 ) -> io::Result<()> {
     let metadata = std::fs::symlink_metadata(here)?;
+    let name = match relative.as_os_str().is_empty() {
+        true => prefix.to_path_buf(),
+        false => prefix.join(relative),
+    };
+    let lock = locked(relative);
     let mut header = tar::Header::new_gnu();
     header.set_metadata(&metadata);
     let kind = metadata.file_type();
     if kind.is_dir() {
-        if locked {
+        if lock {
             header.set_mode(0o555);
         }
-        builder.append_data(&mut header, name, io::empty())?;
+        builder.append_data(&mut header, &name, io::empty())?;
         let mut entries: Vec<_> = std::fs::read_dir(here)?.collect::<Result<_, _>>()?;
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
-            append_tree(
+            append(
                 builder,
                 &entry.path(),
-                &name.join(entry.file_name()),
+                prefix,
+                &relative.join(entry.file_name()),
                 locked,
             )?;
         }
     } else if kind.is_symlink() {
-        builder.append_link(&mut header, name, std::fs::read_link(here)?)?;
+        builder.append_link(&mut header, &name, std::fs::read_link(here)?)?;
     } else if kind.is_file() {
-        if locked {
+        if lock {
             header.set_mode(metadata.permissions().mode() & 0o555);
         }
-        builder.append_data(&mut header, name, File::open(here)?)?;
+        builder.append_data(&mut header, &name, File::open(here)?)?;
     }
     Ok(())
 }
