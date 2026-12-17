@@ -106,11 +106,7 @@ impl Config {
 
     /// The provider that runs `product`'s `job`, or `None` when it runs locally.
     pub fn provider_for(&self, product: &str, job: &str) -> Result<Option<ProviderSpec>, Error> {
-        let section = match self.table.get(product) {
-            None => None,
-            Some(Value::Table(section)) => Some(section),
-            Some(_) => return Err(self.invalid(format!("[{product}] must be a table"))),
-        };
+        let section = self.section(product)?;
         let setting = [
             section
                 .and_then(|s| s.get(job))
@@ -150,6 +146,25 @@ impl Config {
             command,
             options: Json::Object(options),
         }))
+    }
+
+    /// The string `key` in `product`'s table, such as the image `[golem] tools_image` names, or
+    /// `None` when it isn't set.
+    pub fn setting(&self, product: &str, key: &str) -> Result<Option<String>, Error> {
+        match self.section(product)?.and_then(|section| section.get(key)) {
+            None => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(self.invalid(format!("{product}.{key} must be a string"))),
+        }
+    }
+
+    /// `product`'s table, if there is one.
+    fn section(&self, product: &str) -> Result<Option<&Table>, Error> {
+        match self.table.get(product) {
+            None => Ok(None),
+            Some(Value::Table(section)) => Ok(Some(section)),
+            Some(_) => Err(self.invalid(format!("[{product}] must be a table"))),
+        }
     }
 
     /// The `[providers]` table, if there is one.

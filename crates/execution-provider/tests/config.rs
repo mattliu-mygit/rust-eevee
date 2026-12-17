@@ -309,6 +309,42 @@ fn a_product_section_that_is_not_a_table_is_invalid() {
     );
 }
 
+#[test]
+fn setting_reads_a_string_from_the_products_table() {
+    let (_folder, path, config) = load(
+        r#"
+calls_image = "top-level, not golem's"
+[golem]
+calls_image = "registry.example/golem-calls:1"
+tools_image = 7
+[whooper]
+review = "local"
+"#,
+    );
+    assert_eq!(
+        config.setting("golem", "calls_image").unwrap().as_deref(),
+        Some("registry.example/golem-calls:1")
+    );
+    assert_eq!(config.setting("golem", "missing").unwrap(), None);
+    assert_eq!(
+        config.setting("prompting-time", "calls_image").unwrap(),
+        None
+    );
+    let error = config.setting("golem", "tools_image").unwrap_err();
+    assert_invalid(error, &path, "golem.tools_image");
+
+    let (_folder, path, config) = load("golem = 3\n");
+    assert_invalid(
+        config.setting("golem", "tools_image").unwrap_err(),
+        &path,
+        "golem",
+    );
+
+    let folder = Folder::new();
+    let config = Config::load_from(&folder.0.join("config.toml")).unwrap();
+    assert_eq!(config.setting("golem", "tools_image").unwrap(), None);
+}
+
 /// Runs `test` again in a child run of this test binary with `env` set, and checks that it ran and
 /// passed. Changing the environment of a running test is unsafe, so tests that need a different
 /// environment run in a child.
