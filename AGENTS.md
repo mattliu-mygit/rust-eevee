@@ -273,8 +273,12 @@ version of a CLI, check on a real install, by hand and outside the tests:
 6. On a provider, what only a live run there confirms: Claude's first run in a fresh home signed
    in only by `CLAUDE_CODE_OAUTH_TOKEN`, and its `--dangerously-skip-permissions` refusing root
    (the image's user); the keys Devin imports other tools' config by, which its config turns off
-   (`read_config_from`); and that the redaction still catches each CLI's login as the CLI writes
-   and refreshes it (Codex's `auth.json`, Devin's `credentials.toml`).
+   (`read_config_from`); that the redaction still catches each CLI's login as the CLI writes
+   and refreshes it (Codex's `auth.json`, Devin's `credentials.toml`); whether a Codex ChatGPT
+   login refreshed in an environment signs out the copy the secret holds (`README.md`'s Logins);
+   and that Cursor's `agent` at level `none` signs in from `CURSOR_API_KEY` alone, in a fresh
+   home holding only the deny-all `cli-config.json` eevee writes, whose permissions still deny
+   its tools there.
 
 Then update the stand-ins, fixtures, module docs, and tests in the same commit as any adapter
 change.

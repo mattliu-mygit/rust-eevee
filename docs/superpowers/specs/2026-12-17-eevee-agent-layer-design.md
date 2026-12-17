@@ -188,10 +188,16 @@ On the Mac, a run uses the CLI's stored login, linked into an isolated home or u
 `settings: user`).
 
 On a provider, the login is a provider secret (`CLAUDE_CODE_OAUTH_TOKEN`, `CODEX_AUTH_JSON`,
-`DEVIN_CREDS`, `CURSOR_API_KEY`), written into place by a short setup step inside the environment.
-Secret values never reach eevee: redaction runs inside the environment, and results come back as the
+`DEVIN_CREDS`, `CURSOR_API_KEY`) the provider gives every command in the environment. Claude and
+Cursor read the variable; only Codex's and Devin's logins are files, written into place by a short
+setup step inside the environment, and their CLI then runs with the variable unset. Secret values
+never reach eevee: redaction runs inside the environment, and results come back only as the
 redaction step's own output, never as files fetched afterwards, so nothing the agent leaves running
-can change them. Every environment is deleted when its run ends, on every path. A provider's passing
+can change them. The exception is level `none`, where the CLI's stream comes back directly as it
+prints it; that is safe because nothing the CLI runs there can print the login: Claude, Cursor, and
+Devin have no working tools there, and Codex (whose sandboxed shell tool stays on) and Devin run
+with the secret unset. Redaction protects against an agent printing the login by accident, not
+against an agent with tools that sets out to disguise it. Every environment is deleted when its run ends, on every path. A provider's passing
 errors (`no_response`, `quota`) are retried with backoff; others fail the run. This is the design
 Golem's provider work settled; it moves into eevee.
 

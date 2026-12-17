@@ -419,7 +419,7 @@ secret store (for the CoreWeave provider, team secrets of that name in the team 
 | CLI | Secret | Its value | How the CLI gets it |
 | --- | --- | --- | --- |
 | Claude | `CLAUDE_CODE_OAUTH_TOKEN` | a long-lived token, such as `claude setup-token` prints | Claude reads the variable |
-| Codex | `CODEX_AUTH_JSON` | the text of Codex's `auth.json` | written to `$CODEX_HOME/auth.json` |
+| Codex | `CODEX_AUTH_JSON` | the text of an `auth.json` of its own (see below) | written to `$CODEX_HOME/auth.json` |
 | Devin | `DEVIN_CREDS` | the text of Devin's `credentials.toml` | written to `$HOME/.local/share/devin/credentials.toml` |
 | Cursor | `CURSOR_API_KEY` | a Cursor API key | Cursor reads the variable |
 
@@ -429,6 +429,13 @@ own commands only name it. The login step is a short `sh` script that reads the 
 writes the file readable only by its owner, prints nothing, and fails when the secret is unset or
 empty; the run then fails naming the secret. A login the CLI refreshes during the run is refreshed
 only in the environment and deleted with it; the provider's secret keeps the login it was given.
+
+Give `CODEX_AUTH_JSON` a login of its own, not a copy of the `auth.json` on your machine: either
+one signed in with an API key, or a ChatGPT sign-in made only for the provider. A ChatGPT login
+refreshes its tokens as Codex runs, and each environment's refreshed tokens are deleted with it;
+if the service rotates the refresh token on use, the next run, or the machine the copy came from,
+can find its login signed out. Whether that happens is checked only by a live run (see
+`AGENTS.md`, "Bumping a CLI").
 
 ### Hosts
 
@@ -500,14 +507,14 @@ whichever is longer; a wait over 10 minutes fails the run instead. Before each r
 `Event::Status` with text `retrying: <kind>: <cli> couldn't <step> on the provider; attempt <n> of
 4 in <s>s`. The failed attempt's events stay, in the events file and on the channel, and the new
 attempt's follow; the raw stream and stderr transcripts start again. Any other kind fails the run
-with `Kind::Sandbox(kind)`, except `command_timeout`, which is a timeout.
+with `Kind::Sandbox(kind)`, except `command_timeout`, which is a timeout. A login step or a
+redaction that fails on its own, rather than through a provider error, fails the run at once.
 
 The run's `timeout` covers all its attempts but not the waits between them: each attempt's CLI
 gets what is left of it once creating, signing in, putting, and earlier attempts have taken
 theirs, and a run with nothing left ends as a timeout instead of retrying. With a 5-minute
 timeout, an attempt that died after 2 minutes leaves its retry 3; the run's CLI is done by 5
-minutes plus the waits, and only the redaction and the delete follow. A login step or a
-redaction that fails on its own, rather than through a provider error, fails the run at once.
+minutes plus the waits, and only the redaction and the delete follow.
 
 ### Cleanup
 
@@ -518,6 +525,12 @@ plus 5 minutes, when the provider ends it; the run sends `Event::Status` with te
 delete environment <id>: <kind>` before its end. A product sweeps such leftovers when it starts:
 `Provider::list` with the labels it gives its runs, then `delete` for each. The CoreWeave
 provider's `list` and `delete` commands do the same by hand.
+
+A `create` the provider answers with `no_response` may still have made an environment that eevee
+never learns the id of. A retry sends the same idempotency key, so a provider that made one hands
+it back and it is deleted with the run; but when no retry follows (the retries ran out, the run
+was cancelled, or its time was up), only the environment's lifetime and the product's sweep by
+its labels end it.
 
 ### Levels on a provider
 

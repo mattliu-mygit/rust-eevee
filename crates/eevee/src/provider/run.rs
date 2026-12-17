@@ -53,7 +53,8 @@
 //! delete, as one whose process died mid-run, leaves the environment to its lifetime, the run's
 //! timeout plus 5 minutes, after which the provider ends it; the run sends an [`Event::Status`]
 //! saying `couldn't delete environment <id>: <kind>`, and products sweep such environments by
-//! their labels with `list` and `delete`. A run whose timeout plus 5 minutes is over the
+//! their labels with `list` and `delete`. So do they one a `create` answered with `no_response`
+//! made, whose id eevee never learned, when no retry with its idempotency key followed. A run whose timeout plus 5 minutes is over the
 //! provider's longest lifetime is refused, as is one whose files are over the contract's 64 MiB
 //! for one `put`.
 
