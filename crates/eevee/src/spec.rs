@@ -29,7 +29,9 @@ pub struct RunSpec {
     pub answer_schema: Option<serde_json::Value>,
     /// The CLI's session id to continue.
     pub resume: Option<String>,
-    /// How long the run, or each session turn, may take. One too far off to add to the clock,
+    /// How long the run, or each session turn, may take; a run's includes its CLI's version
+    /// check (`<cli> --version`, when not cached), while a session's start, not a turn, has the
+    /// check's own limit ([`crate::version::TIMEOUT`]). One too far off to add to the clock,
     /// such as `Duration::MAX`, is no deadline; on a provider the environment must still be
     /// allowed to live this long plus 5 minutes.
     pub timeout: Duration,

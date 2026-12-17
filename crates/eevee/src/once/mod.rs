@@ -311,6 +311,8 @@ fn run_here(
     claude_line: Option<CommandLine>,
     validator: Option<jsonschema::Validator>,
 ) -> Result<Outcome, Error> {
+    // The run's timeout covers its version check too: what that takes, the CLI doesn't get.
+    let started = Instant::now();
     // Claude always runs in the user's home; Codex, Devin, and Cursor without the user's settings
     // in an isolated one, removed when the run ends, on every path. The user's home is the one
     // the parent environment names.
@@ -378,7 +380,7 @@ fn run_here(
         cli,
         stream,
         &transcript,
-        spec.timeout,
+        spec.timeout.saturating_sub(started.elapsed()),
         cancel,
         events.cloned(),
     );

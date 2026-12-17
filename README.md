@@ -186,7 +186,9 @@ command line or protocol per level.
 The CLIs eevee runs are installed by the user and update themselves, so eevee doesn't pin them.
 Before a run or a session starts a CLI on this machine, eevee runs `<cli> --version` (with the
 run's environment, from `/`, for at most 10 s or the run's timeout, whichever is shorter, and
-stopped by `run_once`'s cancel) and checks the version against two in `eevee::registry`:
+stopped by `run_once`'s cancel; a run's timeout covers the check, so the CLI gets what is left of
+it, while a session's start, not a turn, gives the check its 10 s) and checks the version against
+two in `eevee::registry`:
 
 - `Cli::minimum_version`: the oldest version known to work with eevee's command lines and
   protocols. An older CLI is refused with `Kind::CliVersion`, naming the version found and the

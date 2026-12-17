@@ -1332,6 +1332,7 @@ fn a_timeout_kills_the_process_group() {
     let setup = Setup::running("claude-timeout", SLEEPER);
     let mut spec = setup.spec();
     spec.timeout = Duration::from_millis(1500);
+    support::warm_version(&spec);
     let started = Instant::now();
     let error = run(&spec, "Go.").unwrap_err();
     assert_eq!(error.kind, Kind::Timeout, "{error}");
@@ -1556,4 +1557,27 @@ fn a_flag_shaped_or_blank_id_or_model_is_refused() {
     ] {
         assert!(argv.iter().any(|a| a == arg), "{arg} in {argv:?}");
     }
+}
+
+#[test]
+fn the_runs_timeout_covers_its_version_check() {
+    let setup = Setup::bare("claude-slow-version");
+    support::bare_stand_in(
+        &setup.folder.bin(),
+        "claude",
+        "[ \"$1\" = --version ] && { /bin/sleep 1.2; echo '2.1.314 (Claude Code)'; exit 0; }\n\
+         printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s\"}'\n\
+         exec /bin/sleep 30",
+    );
+    let mut spec = setup.spec();
+    spec.timeout = Duration::from_millis(1500);
+    let started = Instant::now();
+    let error = run(&spec, "Go.").unwrap_err();
+    let took = started.elapsed();
+    assert_eq!(error.kind, Kind::Timeout, "{error}");
+    assert!(error.message.contains("1.5s"), "{error}");
+    assert!(
+        took < Duration::from_millis(2500),
+        "a 1.5 s run took {took:?}"
+    );
 }

@@ -1336,6 +1336,7 @@ fn timeout_and_cancel_end_it_and_clean_its_session() {
     let setup = Setup::with_then("devin-timeout", SLEEPER);
     let mut spec = setup.spec();
     spec.timeout = Duration::from_millis(1500);
+    support::warm_version(&spec);
     let started = Instant::now();
     let error = run(&spec, "Go.").unwrap_err();
     assert_eq!(error.kind, Kind::Timeout, "{error}");

@@ -1202,6 +1202,7 @@ fn timeout_and_cancel_end_it_and_clean_its_session() {
     let setup = Setup::running("codex-timeout", SLEEPER);
     let mut spec = setup.spec();
     spec.timeout = Duration::from_millis(1500);
+    support::warm_version(&spec);
     let started = Instant::now();
     let error = run(&spec, "Go.").unwrap_err();
     assert_eq!(error.kind, Kind::Timeout, "{error}");
@@ -1293,6 +1294,7 @@ fn commands_it_detached_end_with_the_run() {
     let setup = detaching("codex-detached-timeout", false, hang);
     let mut spec = setup.spec();
     spec.timeout = Duration::from_millis(1500);
+    support::warm_version(&spec);
     assert_eq!(run(&spec, "Go.").unwrap_err().kind, Kind::Timeout);
     assert_ends_soon(
         sleeper_pid(&setup.path().join("sleeper.pid")),

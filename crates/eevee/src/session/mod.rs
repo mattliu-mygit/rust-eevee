@@ -809,12 +809,13 @@ impl Conn {
             _ => unreachable!("refused before"),
         };
         // A custom ACP command's version isn't checked: eevee doesn't know its versions.
+        // Starting a session isn't a turn, which `timeout` bounds: its version check has its own.
         let checked = match preset {
             Some(cli) => Some(crate::version::check_run(
                 cli,
                 &binary,
                 &env,
-                spec.timeout,
+                crate::version::TIMEOUT,
                 &AtomicBool::new(false),
             )?),
             None => None,
