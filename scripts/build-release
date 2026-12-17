@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Builds a provider's release archive from the lockfile:
+#   scripts/build-release <name>   e.g. scripts/build-release coreweave
+# writes release/<name>-provider-<version>.tar.gz, holding the folder <name>-provider/ with
+# provider.json, bin/, and dist/ (no node_modules), and prints its SHA-256. Only Node providers
+# built with `npm run build` exist so far; a provider in another language would add its build here.
+set -euo pipefail
+
+if [[ $# -ne 1 ]]; then
+  echo "usage: scripts/build-release <provider>   (a folder under providers/)" >&2
+  exit 2
+fi
+name=$1
+root=$(cd "$(dirname "$0")/.." && pwd)
+source_dir="$root/providers/$name"
+if [[ ! -f "$source_dir/provider.json" ]]; then
+  echo "build-release: no providers/$name/provider.json" >&2
+  exit 2
+fi
+
+version=$(node -p 'require(process.argv[1]).version' "$source_dir/provider.json")
+package_version=$(node -p 'require(process.argv[1]).version' "$source_dir/package.json")
+if [[ "$version" != "$package_version" ]]; then
+  echo "build-release: provider.json says $version but package.json says $package_version" >&2
+  exit 1
+fi
+
+(cd "$source_dir" && npm ci --no-audit --no-fund --loglevel=error && rm -rf dist && npm run --silent build) >&2
+
+folder="$name-provider"
+staging=$(mktemp -d)
+trap 'rm -rf "$staging"' EXIT
+mkdir "$staging/$folder"
+cp "$source_dir/provider.json" "$staging/$folder/"
+cp -R "$source_dir/bin" "$source_dir/dist" "$staging/$folder/"
+
+mkdir -p "$root/release"
+archive="$root/release/$folder-$version.tar.gz"
+# COPYFILE_DISABLE keeps macOS tar from adding ._ files for extended attributes.
+COPYFILE_DISABLE=1 tar -czf "$archive" -C "$staging" "$folder"
+echo "$archive"
+shasum -a 256 "$archive" | cut -d ' ' -f 1

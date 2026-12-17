@@ -1,0 +1,20 @@
+{
+  "manifest_version": 1,
+  "name": "coreweave",
+  "title": "CoreWeave Sandboxes",
+  "version": "0.1.0",
+  "contract_versions": [1],
+  "command": ["bin/coreweave-provider"],
+  "options": {
+    "type": "object",
+    "properties": {
+      "team": {
+        "title": "Forge team",
+        "description": "The Forge team whose sandboxes and secrets the provider uses. Unset, the API key's default team.",
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  },
+  "needs_key": true
+}

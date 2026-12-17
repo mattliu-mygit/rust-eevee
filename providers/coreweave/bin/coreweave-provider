@@ -1,0 +1,8 @@
+#!/usr/bin/env node
+// Runs the bundle, which needs Node 22 or later and nothing else.
+const major = Number(process.versions.node.split(".")[0]);
+if (major < 22) {
+  process.stderr.write(`coreweave-provider: needs Node 22 or later; this is Node ${process.versions.node}\n`);
+  process.exit(1);
+}
+import("../dist/coreweave-provider.mjs");

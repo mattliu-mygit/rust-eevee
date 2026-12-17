@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Execution provider manifest, version 1",
+  "description": "provider.json, at the top of a provider's folder: what a product needs to install, configure, and start the provider.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "manifest_version",
+    "name",
+    "title",
+    "version",
+    "contract_versions",
+    "command",
+    "options",
+    "needs_key"
+  ],
+  "properties": {
+    "manifest_version": {
+      "const": 1
+    },
+    "name": {
+      "description": "The provider's name in the config file's [providers.<name>] table.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*$"
+    },
+    "title": {
+      "description": "The name people see.",
+      "type": "string",
+      "minLength": 1
+    },
+    "version": {
+      "description": "The provider's own version, as MAJOR.MINOR.PATCH.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+    },
+    "contract_versions": {
+      "description": "The contract versions the provider speaks, as its initialize result lists them.",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "integer",
+        "minimum": 1
+      }
+    },
+    "command": {
+      "description": "The program and its leading arguments; a product appends `serve`. The program is a path relative to the provider's folder.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "prefixItems": [
+        {
+          "type": "string",
+          "not": {
+            "anyOf": [
+              { "pattern": "^/" },
+              { "pattern": "(^|/)\\.\\.(/|$)" }
+            ]
+          }
+        }
+      ]
+    },
+    "options": {
+      "description": "A JSON Schema of the options initialize reads, the provider's table in the config file without `command`.",
+      "$ref": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
+    },
+    "needs_key": {
+      "description": "Whether the provider needs an API key stored with `<command> set-key`, which reads it from stdin, unless its environment variable is set.",
+      "type": "boolean"
+    }
+  }
+}

@@ -1,29 +1,18 @@
-// `coreweave-provider serve`: the contract on stdin and stdout, the log on stderr.
+// The `coreweave-provider` program: `cli.ts` over the process's stdio, CoreWeave, and `security`.
 
-import { ContractError } from "./errors.js";
-import { Methods } from "./methods.js";
+import { cli } from "./cli.js";
+import { runCommand } from "./key.js";
 import { createSandboxes } from "./sdk.js";
-import { routeConsoleTo, serve } from "./serve.js";
+import { routeConsoleTo } from "./serve.js";
 
-async function main(args: string[]): Promise<number> {
-  // Before anything else runs: stdout carries only JSON-RPC lines.
-  routeConsoleTo(process.stderr);
-  if (args[0] !== "serve") {
-    process.stderr.write("usage: coreweave-provider serve\n");
-    return 2;
-  }
-  const methods = new Methods((options) => {
-    const key = process.env.WANDB_API_KEY;
-    if (key === undefined || key === "") {
-      throw new ContractError("auth", "no Forge API key: set WANDB_API_KEY");
-    }
-    return createSandboxes(key, options.team);
-  });
-  await serve(process.stdin, process.stdout, process.stderr, methods);
-  return 0;
-}
+// Before anything else runs: stdout carries only JSON-RPC lines or a command's answer.
+routeConsoleTo(process.stderr);
 
-main(process.argv.slice(2)).then(
+cli(
+  process.argv.slice(2),
+  { stdin: process.stdin, stdout: process.stdout, stderr: process.stderr, env: process.env },
+  { connect: createSandboxes, run: runCommand },
+).then(
   // The SDK's connections would keep Node running; exit once stdout has drained.
   (code) => process.stdout.write("", () => process.exit(code)),
   (error) => {
