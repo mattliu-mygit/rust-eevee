@@ -17,6 +17,15 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 ```
 
+For the CoreWeave provider, run these from `providers/coreweave` (its README says how it maps the
+contract onto CoreWeave's SDK):
+
+```bash
+npm ci
+npx vitest run
+npx tsc --noEmit
+```
+
 `crates/execution-provider/tests/schema.rs` checks that every `contract-example` in
 `docs/contract.md` decodes into its Rust type, encodes back unchanged, and fits the schema. Change
 the document, the schema, and the types together.
