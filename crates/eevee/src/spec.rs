@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::error::{Error, Kind};
+
 /// One run: which agent, how much it may do, where it runs, and what the product adds.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunSpec {
@@ -19,6 +21,19 @@ pub struct RunSpec {
     /// The CLI's session id to continue.
     pub resume: Option<String>,
     pub timeout: Duration,
+}
+
+impl RunSpec {
+    /// Refuses what the spec's placement doesn't allow: level `Full` runs only on a provider.
+    pub fn check(&self) -> Result<(), Error> {
+        match (self.profile.level, &self.placement) {
+            (Level::Full, Placement::Local) => Err(Error {
+                kind: Kind::Refused,
+                message: "full needs a provider placement".into(),
+            }),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// The agent CLI to run. `model` `None` means the CLI's default model.

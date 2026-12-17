@@ -8,10 +8,11 @@ two layers:
   loader that says which provider runs a job, and, behind feature `fake`, a fake provider whose
   environments are folders on the local machine, for tests.
 - `eevee` (`crates/eevee`): the agent layer, which runs a coding-agent CLI on top of
-  `eevee-sandbox`. So far it holds the run spec, its errors, and the events a running agent
-  reports (`events-v1`), which `schema/events-v1.json` documents and `page-types/events.ts` types
-  for products' pages; `EEVEE_WRITE_PAGE_TYPES=1 cargo test -p eevee --test events` regenerates
-  that file.
+  `eevee-sandbox`. So far it holds the run spec, its errors, the CLIs it knows (`registry`), a
+  run's home (the user's, or an isolated one linking only the CLI's stored login) and minimal
+  environment, and the events a running agent reports (`events-v1`), which
+  `schema/events-v1.json` documents and `page-types/events.ts` types for products' pages;
+  `EEVEE_WRITE_PAGE_TYPES=1 cargo test -p eevee --test events` regenerates that file.
 
 A provider is a program started as `<provider> serve` that speaks JSON-RPC 2.0 over its stdin and
 stdout to create environments (containers or sandboxes), run commands in them, and move files in

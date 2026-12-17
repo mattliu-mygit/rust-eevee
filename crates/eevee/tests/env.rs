@@ -1,0 +1,340 @@
+//! A run's environment, its home, and the CLI registry: the environment holds only the allowlist
+//! and the spec's additions, an isolated home links only the CLI's stored login, a missing CLI is
+//! `cli_missing`, and level `full` is refused on this machine.
+
+mod support;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use eevee::env::{run_env, run_env_from};
+use eevee::error::Kind;
+use eevee::home::RunHome;
+use eevee::registry::Cli;
+use eevee::spec::{Additions, Agent, Level, Login, Placement, Profile, RunSpec};
+use support::{Folder, Recorded, recording_stand_in};
+
+const ALL: [Cli; 4] = [Cli::Claude, Cli::Codex, Cli::Devin, Cli::Cursor];
+
+/// The parent's environment: platform essentials, every CLI's login variables, and secrets no
+/// run may see.
+fn parent(path: &str, home: &Path) -> BTreeMap<String, String> {
+    [
+        ("PATH", path),
+        ("HOME", &home.display().to_string()),
+        ("TMPDIR", "/tmp/parent-tmp/"),
+        ("LANG", "en_US.UTF-8"),
+        ("LC_ALL", "en_US.UTF-8"),
+        ("LC_CTYPE", "UTF-8"),
+        ("TERM", "xterm-256color"),
+        ("USER", "someone"),
+        ("SHELL", "/bin/zsh"),
+        ("GH_TOKEN", "gh-secret"),
+        ("GITHUB_TOKEN", "github-secret"),
+        ("OPENAI_API_KEY", "openai-secret"),
+        ("AWS_SECRET_ACCESS_KEY", "aws-secret"),
+        ("ANTHROPIC_API_KEY", "anthropic-secret"),
+        ("HTTPS_PROXY", "http://proxy.example:8080"),
+        ("CODEX_HOME", "/elsewhere/codex"),
+        ("CLAUDE_CONFIG_DIR", "/elsewhere/claude"),
+        ("CURSOR_API_KEY", "cursor-key"),
+        ("CURSOR_AUTH_TOKEN", "cursor-token"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
+}
+
+const SECRETS: [&str; 6] = [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "OPENAI_API_KEY",
+    "AWS_SECRET_ACCESS_KEY",
+    "ANTHROPIC_API_KEY",
+    "HTTPS_PROXY",
+];
+
+fn additions() -> Additions {
+    Additions {
+        env: BTreeMap::from([("MY_TOOL_MODE".to_string(), "quiet".to_string())]),
+        ..Additions::default()
+    }
+}
+
+fn keys(env: &BTreeMap<String, String>) -> BTreeSet<&str> {
+    env.keys().map(String::as_str).collect()
+}
+
+#[test]
+fn the_environment_holds_only_the_allowlist_and_additions() {
+    let folder = Folder::new("env");
+    let real = folder.path().join("real-home");
+    let workdir = folder.path().join("work");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::create_dir_all(&workdir).unwrap();
+    let parent_env = parent("/usr/bin:/bin", &real);
+    let essentials = [
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "MY_TOOL_MODE",
+    ];
+
+    for cli in ALL {
+        let isolated = RunHome::isolated_from(&real, cli, &workdir).unwrap();
+        let env = run_env_from(&isolated, cli, &additions(), &parent_env);
+        let mut expected: BTreeSet<&str> = essentials.into();
+        match cli {
+            Cli::Codex => {
+                expected.insert("CODEX_HOME");
+            }
+            Cli::Cursor => {
+                expected.extend(["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"]);
+            }
+            Cli::Claude | Cli::Devin => {}
+        }
+        assert_eq!(keys(&env), expected, "{cli:?} isolated");
+        assert_eq!(env["HOME"], isolated.path().display().to_string());
+        assert_eq!(env["PATH"], "/usr/bin:/bin");
+        assert_eq!(env["TMPDIR"], "/tmp/parent-tmp/");
+        assert_eq!(env["MY_TOOL_MODE"], "quiet");
+        if cli == Cli::Codex {
+            assert_eq!(
+                env["CODEX_HOME"],
+                isolated.path().join(".codex").display().to_string()
+            );
+        }
+
+        let user = RunHome::user_at(&real);
+        let env = run_env_from(&user, cli, &additions(), &parent_env);
+        let mut expected: BTreeSet<&str> = essentials.into();
+        match cli {
+            Cli::Codex => {
+                expected.insert("CODEX_HOME");
+            }
+            Cli::Claude => {
+                expected.insert("CLAUDE_CONFIG_DIR");
+            }
+            Cli::Cursor => {
+                expected.extend(["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"]);
+            }
+            Cli::Devin => {}
+        }
+        assert_eq!(keys(&env), expected, "{cli:?} user");
+        assert_eq!(env["HOME"], real.display().to_string());
+        if cli == Cli::Codex {
+            assert_eq!(env["CODEX_HOME"], "/elsewhere/codex");
+        }
+    }
+
+    // A parent with no PATH still gives the CLI the system's folders, and empty values aren't
+    // passed on.
+    let mut bare = parent_env.clone();
+    bare.remove("PATH");
+    bare.insert("LANG".into(), String::new());
+    let env = run_env_from(
+        &RunHome::user_at(&real),
+        Cli::Devin,
+        &Additions::default(),
+        &bare,
+    );
+    assert_eq!(env["PATH"], "/bin:/usr/bin");
+    assert!(!env.contains_key("LANG"));
+
+    // What a CLI started with that environment sees: none of the parent's secrets.
+    let bin = folder.bin();
+    let record = folder.path().join("record");
+    recording_stand_in(&bin, "codex", &record, "");
+    let isolated = RunHome::isolated_from(&real, Cli::Codex, &workdir).unwrap();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let env = run_env_from(&isolated, Cli::Codex, &additions(), &parent(&path, &real));
+    let status = Command::new(bin.join("codex"))
+        .arg("exec")
+        .env_clear()
+        .envs(&env)
+        .current_dir(&workdir)
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let seen = Recorded::read(&record);
+    assert_eq!(seen.argv, ["exec"]);
+    for secret in SECRETS {
+        assert!(!seen.env.contains_key(secret), "{secret} reached the CLI");
+        assert!(
+            !seen.env.values().any(|v| v.contains("secret")),
+            "a secret value reached the CLI: {:?}",
+            seen.env
+        );
+    }
+    assert_eq!(seen.env["MY_TOOL_MODE"], "quiet");
+    assert_eq!(seen.env["HOME"], isolated.path().display().to_string());
+
+    // `run_env` reads this process's environment; it still passes only the allowlist.
+    let env = run_env(&isolated, Cli::Codex, &Additions::default());
+    let allowed = |key: &str| {
+        ["PATH", "HOME", "TMPDIR", "LANG", "CODEX_HOME"].contains(&key) || key.starts_with("LC_")
+    };
+    assert!(env.keys().all(|k| allowed(k)), "{env:?}");
+}
+
+/// Each CLI's stored login under a home, as its isolated home links it.
+fn logins(cli: Cli) -> &'static [&'static str] {
+    match cli {
+        Cli::Claude => &[".claude/.credentials.json", "Library/Keychains"],
+        Cli::Codex => &[".codex/auth.json"],
+        Cli::Devin => &[".local/share/devin/credentials.toml"],
+        Cli::Cursor => &["Library/Keychains"],
+    }
+}
+
+/// Every file and link under `root`, relative to it; folders only when empty.
+fn entries(root: &Path) -> BTreeSet<PathBuf> {
+    let mut found = BTreeSet::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = path.symlink_metadata().unwrap();
+            if meta.is_dir() {
+                stack.push(path);
+            } else {
+                found.insert(path.strip_prefix(root).unwrap().to_path_buf());
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn an_isolated_home_links_only_the_clis_stored_login() {
+    let folder = Folder::new("home");
+    let real = folder.path().join("real-home");
+    let workdir = folder.path().join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let mut files: Vec<&str> = ALL.iter().flat_map(|cli| logins(*cli).to_vec()).collect();
+    // Decoys: each CLI's own settings, and the user's other secrets.
+    files.extend([
+        ".claude.json",
+        ".claude/settings.json",
+        ".claude/CLAUDE.md",
+        ".codex/config.toml",
+        ".codex/AGENTS.md",
+        ".config/devin/config.json",
+        ".local/share/devin/sessions.db",
+        ".cursor/cli-config.json",
+        ".cursor/mcp.json",
+        ".gitconfig",
+        ".ssh/id_ed25519",
+        ".config/gh/hosts.yml",
+    ]);
+    for file in &files {
+        let path = real.join(file);
+        if *file == "Library/Keychains" {
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("login.keychain-db"), "keychain").unwrap();
+        } else {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, *file).unwrap();
+        }
+    }
+
+    for cli in ALL {
+        let home = RunHome::isolated_from(&real, cli, &workdir).unwrap();
+        let root = home.path().to_path_buf();
+        assert!(
+            !root.starts_with(&workdir),
+            "the home sits outside the workdir"
+        );
+        let expected: BTreeSet<PathBuf> = logins(cli).iter().map(PathBuf::from).collect();
+        assert_eq!(entries(&root), expected, "{cli:?}");
+        for login in logins(cli) {
+            let link = root.join(login);
+            assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read_link(&link).unwrap(), real.join(login));
+        }
+
+        // A second run gets a home of its own; dropping a home removes it and leaves the
+        // user's login in place.
+        let other = RunHome::isolated_from(&real, cli, &workdir).unwrap();
+        assert_ne!(other.path(), root);
+        drop(home);
+        assert!(!root.exists());
+        for login in logins(cli) {
+            assert!(real.join(login).exists());
+        }
+    }
+
+    // A login the user doesn't have is skipped: the CLI reports it.
+    let empty = folder.path().join("empty-home");
+    std::fs::create_dir_all(&empty).unwrap();
+    for cli in ALL {
+        let home = RunHome::isolated_from(&empty, cli, &workdir).unwrap();
+        assert_eq!(entries(home.path()), BTreeSet::new(), "{cli:?}");
+    }
+
+    // A home inside the workdir would let the run read its login as workspace: refused.
+    let inside = RunHome::isolated_from(&real, Cli::Codex, Path::new("/")).unwrap_err();
+    assert_eq!(inside.kind, Kind::Refused);
+}
+
+#[test]
+fn a_missing_cli_is_cli_missing_naming_it() {
+    let folder = Folder::new("registry");
+    let bin = folder.bin();
+    let empty = folder.path().join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    // Not executable, so not a CLI.
+    std::fs::write(bin.join("devin"), "#!/bin/sh\n").unwrap();
+    support::stand_in(&bin, "agent", "exit 0");
+    let path = std::env::join_paths([empty.as_path(), bin.as_path()]).unwrap();
+
+    for cli in [Cli::Claude, Cli::Codex, Cli::Devin] {
+        let error = cli.check(&path).unwrap_err();
+        assert_eq!(error.kind, Kind::CliMissing, "{cli:?}");
+        assert!(
+            error.message.contains(&format!("`{}`", cli.binary())),
+            "{}",
+            error.message
+        );
+    }
+    assert_eq!(Cli::Cursor.check(&path).unwrap(), bin.join("agent"));
+    assert!(Cli::Cursor.check(OsStr::new("")).is_err());
+
+    let binaries: Vec<&str> = ALL.iter().map(|cli| cli.binary()).collect();
+    assert_eq!(binaries, ["claude", "codex", "devin", "agent"]);
+}
+
+fn spec(level: Level) -> RunSpec {
+    RunSpec {
+        agent: Agent::Claude { model: None },
+        profile: Profile {
+            level,
+            user_setup: false,
+            deny: Vec::new(),
+        },
+        workdir: PathBuf::from("/work"),
+        placement: Placement::Local,
+        login: Login::Stored,
+        additions: Additions::default(),
+        answer_schema: None,
+        resume: None,
+        timeout: Duration::from_secs(60),
+    }
+}
+
+#[test]
+fn full_locally_is_refused() {
+    let error = spec(Level::Full).check().unwrap_err();
+    assert_eq!(error.kind, Kind::Refused);
+    assert_eq!(error.message, "full needs a provider placement");
+    for level in [Level::None, Level::Ask, Level::Auto] {
+        assert_eq!(spec(level).check(), Ok(()), "{level:?}");
+    }
+}
