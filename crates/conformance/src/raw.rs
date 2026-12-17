@@ -1,0 +1,240 @@
+//! A provider spoken to in raw JSON-RPC lines, for the cases that check what the client hides:
+//! the versions `initialize` lists, `cancel`'s own answer, and every byte the provider writes.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use execution_provider::error::Error;
+use serde_json::{Value, json};
+
+/// How much of the provider's stderr an error message quotes.
+const STDERR_QUOTE: usize = 2048;
+/// How long a provider may take to exit after its stdin closes before it is killed.
+const EXIT_GRACE: Duration = Duration::from_secs(5);
+
+/// A provider process started as `<command> serve`, with everything it has written so far.
+pub(crate) struct Raw {
+    child: Child,
+    /// `None` once closed.
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    /// Every line the provider wrote to stdout, in order.
+    pub(crate) stdout: Vec<String>,
+    /// The lines that are JSON-RPC 2.0 messages, decoded.
+    messages: Vec<Value>,
+    /// The lines that aren't.
+    pub(crate) bad_lines: Vec<String>,
+    next_id: u64,
+}
+
+impl Raw {
+    pub(crate) fn spawn(command: &[String]) -> Result<Raw, String> {
+        let (program, args) = command
+            .split_first()
+            .ok_or("the provider's command is empty")?;
+        let mut child = Command::new(program)
+            .args(args)
+            .arg("serve")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("can't start {program}: {e}"))?;
+        let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
+        let (sender, lines) = channel();
+        std::thread::spawn(move || {
+            let mut line = Vec::new();
+            while let Ok(1..) = stdout.read_until(b'\n', &mut line) {
+                let text = String::from_utf8_lossy(&line).trim_end().to_string();
+                if sender.send(text).is_err() {
+                    return;
+                }
+                line.clear();
+            }
+        });
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let mut pipe = child.stderr.take().expect("stderr is piped");
+        std::thread::spawn({
+            let stderr = stderr.clone();
+            move || {
+                let mut buffer = [0; 8192];
+                while let Ok(n @ 1..) = pipe.read(&mut buffer) {
+                    stderr.lock().unwrap().extend_from_slice(&buffer[..n]);
+                }
+            }
+        });
+        Ok(Raw {
+            stdin: child.stdin.take(),
+            child,
+            lines,
+            stderr,
+            stdout: Vec::new(),
+            messages: Vec::new(),
+            bad_lines: Vec::new(),
+            next_id: 0,
+        })
+    }
+
+    /// Sends a request and returns its id.
+    pub(crate) fn send(&mut self, method: &str, params: Value) -> Result<u64, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or("the provider's stdin is closed")?;
+        let written = writeln!(stdin, "{message}").and_then(|()| stdin.flush());
+        written.map_err(|e| format!("can't write to the provider: {e}{}", self.stderr_tail()))?;
+        Ok(id)
+    }
+
+    /// Sends a request and waits up to `timeout` for its answer.
+    pub(crate) fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Result<Value, Error>, String> {
+        let id = self.send(method, params)?;
+        self.answer(id, timeout)
+    }
+
+    /// Waits up to `timeout` for request `id`'s answer: its result, or its error.
+    pub(crate) fn answer(
+        &mut self,
+        id: u64,
+        timeout: Duration,
+    ) -> Result<Result<Value, Error>, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(answer) = self.find_answer(id) {
+                return answer;
+            }
+            self.read(deadline, || {
+                format!(
+                    "no answer to request {id} within {} seconds",
+                    timeout.as_secs()
+                )
+            })?;
+        }
+    }
+
+    pub(crate) fn answered(&self, id: u64) -> bool {
+        self.find_answer(id).is_some()
+    }
+
+    /// Reads what the provider writes until `done` holds, for up to `timeout`.
+    pub(crate) fn wait_until(
+        &mut self,
+        timeout: Duration,
+        what: &str,
+        done: impl Fn(&Raw) -> bool,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        while !done(self) {
+            self.read(deadline, || {
+                format!("{what} didn't happen within {} seconds", timeout.as_secs())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// What an `exec` request's command wrote to `stream` (`stdout` or `stderr`) so far.
+    pub(crate) fn output(&self, request_id: u64, stream: &str) -> Vec<u8> {
+        self.messages
+            .iter()
+            .filter(|m| m["method"] == "exec/output")
+            .map(|m| &m["params"])
+            .filter(|p| p["request_id"] == request_id && p["stream"] == stream)
+            .filter_map(|p| BASE64.decode(p["data_base64"].as_str()?).ok())
+            .flatten()
+            .collect()
+    }
+
+    /// Every `exec/output` chunk so far, decoded.
+    pub(crate) fn all_output(&self) -> Vec<Vec<u8>> {
+        self.messages
+            .iter()
+            .filter(|m| m["method"] == "exec/output")
+            .filter_map(|m| BASE64.decode(m["params"]["data_base64"].as_str()?).ok())
+            .collect()
+    }
+
+    /// Everything the provider wrote to stderr so far.
+    pub(crate) fn stderr(&self) -> Vec<u8> {
+        self.stderr.lock().unwrap().clone()
+    }
+
+    fn find_answer(&self, id: u64) -> Option<Result<Result<Value, Error>, String>> {
+        let message = self
+            .messages
+            .iter()
+            .find(|m| m["id"] == id && m.get("method").is_none())?;
+        if let Some(result) = message.get("result") {
+            return Some(Ok(Ok(result.clone())));
+        }
+        let error = message.get("error").cloned().unwrap_or_default();
+        Some(serde_json::from_value(error.clone()).map(Err).map_err(|e| {
+            format!("the answer to request {id} isn't the contract's error object: {error}: {e}")
+        }))
+    }
+
+    /// Reads one line the provider wrote, waiting until `deadline`.
+    fn read(
+        &mut self,
+        deadline: Instant,
+        timed_out: impl FnOnce() -> String,
+    ) -> Result<(), String> {
+        match self
+            .lines
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(line) => {
+                match serde_json::from_str::<Value>(&line) {
+                    Ok(message) if message["jsonrpc"] == "2.0" => self.messages.push(message),
+                    _ => self.bad_lines.push(line.clone()),
+                }
+                self.stdout.push(line);
+                Ok(())
+            }
+            Err(RecvTimeoutError::Timeout) => Err(timed_out()),
+            Err(RecvTimeoutError::Disconnected) => Err(format!(
+                "the provider closed its stdout{}",
+                self.stderr_tail()
+            )),
+        }
+    }
+
+    fn stderr_tail(&self) -> String {
+        let stderr = self.stderr();
+        let tail = String::from_utf8_lossy(&stderr[stderr.len().saturating_sub(STDERR_QUOTE)..]);
+        match tail.trim() {
+            "" => String::new(),
+            tail => format!("; its stderr ends:\n{tail}"),
+        }
+    }
+}
+
+impl Drop for Raw {
+    /// Closes the provider's stdin, waits up to 5 seconds for it to exit, and kills it if it
+    /// hasn't.
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let deadline = Instant::now() + EXIT_GRACE;
+        while Instant::now() < deadline {
+            match self.child.try_wait() {
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Ok(Some(_)) | Err(_) => return,
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}

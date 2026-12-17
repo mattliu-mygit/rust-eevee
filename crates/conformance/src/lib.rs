@@ -1,1 +1,1403 @@
-//! The conformance suite every execution provider must pass. The cases come in a later change.
+//! The conformance suite every execution provider must pass: [`run`] calls a provider through the
+//! client the products use, and through raw JSON-RPC lines where the client hides what a case
+//! checks, and reports each case as passed, failed with a reason, or skipped with a reason.
+//!
+//! Each case starts a provider process of its own, so a case that crashes the provider fails
+//! alone. `a_lifetime_ends_the_environment` waits 90 seconds, so it runs on its own thread beside
+//! the others. Every environment the suite creates carries the label `conformance=<random>`; at
+//! the end, pass or fail, the suite deletes the snapshots it made and every environment with that
+//! label.
+//!
+//! The commands use `sh`, `cat`, `sleep`, `test`, `printf`, and `cksum`, which the image must
+//! have, and paths relative to their folder, so they mean the same on the fake provider, whose
+//! commands see the Mac's paths, and in a real sandbox.
+
+mod raw;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::hash::{BuildHasher, Hasher};
+use std::io::Read;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use execution_provider::client::Provider;
+use execution_provider::error::{Error, ErrorKind};
+use execution_provider::types::*;
+use serde_json::{Value, json};
+
+use raw::Raw;
+
+pub const USAGE: &str = "\
+usage: conformance [flags] [--] <provider command...>
+
+Runs the conformance suite against `<provider command...> serve` and exits 1 when any case fails.
+
+  --image IMAGE           the image environments run (default python:3.12-slim); it needs sh,
+                          cat, sleep, test, printf, and cksum, and python3 for the network case
+  --options JSON          the provider's options for initialize (default {})
+  --secret NAME[=VALUE]   a secret the provider can resolve; with VALUE, the suite also checks
+                          commands get that value and that it never appears in what the
+                          provider writes
+  --allowed-host HOST     a host the network case's allowlist names, which it must reach
+  --blocked-host HOST     a host outside that allowlist, which it must not reach
+  --skip CASE             skip a case, such as the slow a_lifetime_ends_the_environment; repeatable";
+
+const DEFAULT_IMAGE: &str = "python:3.12-slim";
+/// The lifetime of the environments the cases create, so one the suite fails to delete costs at
+/// most 10 minutes.
+const LIFETIME_SECONDS: u64 = 600;
+/// How long the suite waits for `initialize` and `create` on the raw connection, which an image
+/// pull can make slow.
+const CREATE_WAIT: Duration = Duration::from_secs(600);
+/// The timeout of the cases' short commands, and how long the raw connection waits for them.
+const COMMAND_TIMEOUT: u64 = 60;
+const COMMAND_WAIT: Duration = Duration::from_secs(120);
+/// The contract's limit on one message's decoded tar. The 64 MiB case puts a file this size,
+/// whose tar's headers take it over.
+const TAR_LIMIT: usize = 64 * 1024 * 1024;
+
+/// What to run the suite against, from the binary's flags.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    /// The provider's command, which the suite runs with `serve` appended.
+    pub command: Vec<String>,
+    /// The provider's options for `initialize`.
+    pub options: Value,
+    pub image: String,
+    /// A secret's name the provider can resolve, and its value when the suite may know it.
+    pub secret: Option<(String, Option<String>)>,
+    pub allowed_host: Option<String>,
+    pub blocked_host: Option<String>,
+    /// The names of cases to skip.
+    pub skip: Vec<String>,
+}
+
+impl Settings {
+    /// Reads the flags `USAGE` describes. Flags come first; the first other argument, or
+    /// everything after `--`, is the provider's command.
+    pub fn from_args(args: &[String]) -> Result<Settings, String> {
+        let mut settings = Settings {
+            command: Vec::new(),
+            options: json!({}),
+            image: DEFAULT_IMAGE.to_string(),
+            secret: None,
+            allowed_host: None,
+            blocked_host: None,
+            skip: Vec::new(),
+        };
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--image" => settings.image = value(&mut args, arg)?,
+                "--options" => {
+                    let text = value(&mut args, arg)?;
+                    settings.options = serde_json::from_str(&text)
+                        .ok()
+                        .filter(Value::is_object)
+                        .ok_or_else(|| format!("--options {text} isn't a JSON object"))?;
+                }
+                "--secret" => {
+                    let text = value(&mut args, arg)?;
+                    let (name, secret) = match text.split_once('=') {
+                        Some((name, secret)) => (name.to_string(), Some(secret.to_string())),
+                        None => (text, None),
+                    };
+                    let shell_name = name.starts_with(|c: char| !c.is_ascii_digit())
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                    if !shell_name {
+                        return Err(format!(
+                            "--secret {name}: a name has only letters, digits, and _"
+                        ));
+                    }
+                    settings.secret = Some((name, secret));
+                }
+                "--allowed-host" => settings.allowed_host = Some(value(&mut args, arg)?),
+                "--blocked-host" => settings.blocked_host = Some(value(&mut args, arg)?),
+                "--skip" => {
+                    let name = value(&mut args, arg)?;
+                    if !CASES.iter().any(|case| case.name == name) {
+                        let names: Vec<_> = CASES.iter().map(|case| case.name).collect();
+                        return Err(format!(
+                            "--skip {name}: no such case; the cases are {}",
+                            names.join(", ")
+                        ));
+                    }
+                    settings.skip.push(name);
+                }
+                "--" => {
+                    settings.command = args.cloned().collect();
+                    break;
+                }
+                flag if flag.starts_with("--") => return Err(format!("unknown flag {flag}")),
+                _ => {
+                    settings.command = std::iter::once(arg).chain(args).cloned().collect();
+                    break;
+                }
+            }
+        }
+        if settings.command.is_empty() {
+            return Err("name the provider's command, such as `conformance fake-provider`".into());
+        }
+        Ok(settings)
+    }
+}
+
+fn value<'a>(args: &mut impl Iterator<Item = &'a String>, flag: &str) -> Result<String, String> {
+    args.next()
+        .cloned()
+        .ok_or_else(|| format!("{flag} needs a value"))
+}
+
+/// Each case's outcome, in the suite's order, and what cleaning up failed to delete.
+#[derive(Debug)]
+pub struct Report {
+    pub cases: Vec<CaseReport>,
+    /// Each failure to delete what the suite created; empty when cleanup succeeded.
+    pub cleanup: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct CaseReport {
+    pub name: &'static str,
+    pub outcome: Outcome,
+    pub duration: Duration,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Passed,
+    Failed(String),
+    Skipped(String),
+}
+
+impl Report {
+    /// No case failed and cleanup deleted everything.
+    pub fn passed(&self) -> bool {
+        self.cleanup.is_empty()
+            && !self
+                .cases
+                .iter()
+                .any(|case| matches!(case.outcome, Outcome::Failed(_)))
+    }
+}
+
+impl fmt::Display for Report {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (mut passed, mut failed, mut skipped) = (0, 0, 0);
+        for case in &self.cases {
+            let seconds = case.duration.as_secs_f64();
+            match &case.outcome {
+                Outcome::Passed => {
+                    passed += 1;
+                    writeln!(f, "passed   {} ({seconds:.1} s)", case.name)?;
+                }
+                Outcome::Failed(reason) => {
+                    failed += 1;
+                    writeln!(f, "FAILED   {} ({seconds:.1} s): {reason}", case.name)?;
+                }
+                Outcome::Skipped(reason) => {
+                    skipped += 1;
+                    writeln!(f, "skipped  {}: {reason}", case.name)?;
+                }
+            }
+        }
+        for error in &self.cleanup {
+            writeln!(f, "CLEANUP  {error}")?;
+        }
+        write!(f, "{passed} passed, {failed} failed, {skipped} skipped")
+    }
+}
+
+/// Runs every case not skipped against the provider, then deletes what they created.
+pub fn run(settings: &Settings) -> Report {
+    let run = Run {
+        settings,
+        label: random_label(),
+        snapshots: Mutex::new(Vec::new()),
+        keys: AtomicU64::new(0),
+    };
+    let mut reports: Vec<Option<CaseReport>> = CASES.iter().map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let slow: Vec<_> = CASES
+            .iter()
+            .enumerate()
+            .filter(|(_, case)| case.slow)
+            .map(|(i, case)| (i, scope.spawn(|| run.case(case))))
+            .collect();
+        for (i, case) in CASES.iter().enumerate().filter(|(_, case)| !case.slow) {
+            reports[i] = Some(run.case(case));
+        }
+        for (i, thread) in slow {
+            reports[i] = Some(thread.join().expect("run.case catches a case's panic"));
+        }
+    });
+    Report {
+        cases: reports.into_iter().map(Option::unwrap).collect(),
+        cleanup: run.clean_up(),
+    }
+}
+
+/// What every case of one run shares.
+struct Run<'a> {
+    settings: &'a Settings,
+    /// The value of the label `conformance` on every environment this run creates.
+    label: String,
+    /// Every snapshot this run made, deleted at the end.
+    snapshots: Mutex<Vec<SnapshotId>>,
+    /// For idempotency keys no other create in this run uses.
+    keys: AtomicU64,
+}
+
+impl Run<'_> {
+    fn case(&self, case: &Case) -> CaseReport {
+        let started = Instant::now();
+        let outcome = if self.settings.skip.iter().any(|name| name == case.name) {
+            Outcome::Skipped("--skip".to_string())
+        } else {
+            eprintln!("conformance: {} ...", case.name);
+            let context = Context {
+                run: self,
+                name: case.name,
+            };
+            match catch_unwind(AssertUnwindSafe(|| (case.run)(&context))) {
+                Ok(Ok(())) => Outcome::Passed,
+                Ok(Err(Fail::Failed(reason))) => Outcome::Failed(reason),
+                Ok(Err(Fail::Skipped(reason))) => Outcome::Skipped(reason),
+                Err(panic) => {
+                    let message = panic
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| panic.downcast_ref::<&str>().copied())
+                        .unwrap_or("no message");
+                    Outcome::Failed(format!("the case panicked: {message}"))
+                }
+            }
+        };
+        let report = CaseReport {
+            name: case.name,
+            outcome,
+            duration: started.elapsed(),
+        };
+        let status = match &report.outcome {
+            Outcome::Passed => "passed".to_string(),
+            Outcome::Failed(reason) => format!("FAILED: {reason}"),
+            Outcome::Skipped(reason) => format!("skipped: {reason}"),
+        };
+        eprintln!("conformance: {}: {status}", report.name);
+        report
+    }
+
+    /// Deletes this run's snapshots and every environment with its label, and returns what
+    /// failed.
+    fn clean_up(&self) -> Vec<String> {
+        let settings = self.settings;
+        let provider = match Provider::spawn(&settings.command, &settings.options, &[]) {
+            Ok(provider) => provider,
+            Err(e) => {
+                return vec![format!(
+                    "can't start the provider to delete the environments labelled conformance={}: {e}",
+                    self.label
+                )];
+            }
+        };
+        let mut errors = Vec::new();
+        for snapshot in self.snapshots.lock().unwrap().iter() {
+            if let Err(e) = provider.delete_snapshot(snapshot) {
+                errors.push(format!("deleting snapshot {} failed: {e}", snapshot.0));
+            }
+        }
+        let labels = BTreeMap::from([("conformance".to_string(), self.label.clone())]);
+        match provider.list(&labels) {
+            Ok(environments) => {
+                for environment in environments {
+                    if let Err(e) = provider.delete(&environment.id) {
+                        errors.push(format!("deleting {} failed: {e}", environment.id.0));
+                    }
+                }
+            }
+            Err(e) => errors.push(format!("listing conformance={} failed: {e}", self.label)),
+        }
+        match provider.list(&labels) {
+            Ok(left) if !left.is_empty() => errors.push(format!(
+                "after deleting them, list still finds {:?}",
+                ids(&left)
+            )),
+            Ok(_) => {}
+            Err(e) => errors.push(format!("listing conformance={} failed: {e}", self.label)),
+        }
+        errors
+    }
+}
+
+/// A random hex string for this run's label, from the standard library's randomly seeded hasher.
+fn random_label() -> String {
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    hasher.write_u128(now.as_nanos());
+    hasher.write_u32(std::process::id());
+    format!("{:016x}", hasher.finish())
+}
+
+/// Why a case didn't pass.
+enum Fail {
+    Failed(String),
+    Skipped(String),
+}
+
+impl From<String> for Fail {
+    fn from(reason: String) -> Fail {
+        Fail::Failed(reason)
+    }
+}
+
+type CaseResult = Result<(), Fail>;
+
+/// Fails the case with the formatted reason unless `condition` holds.
+macro_rules! ensure {
+    ($condition:expr, $($reason:tt)+) => {
+        if !$condition {
+            return Err(Fail::Failed(format!($($reason)+)));
+        }
+    };
+}
+
+/// A call that must succeed; its error fails the case, saying what the call was.
+trait Must<T> {
+    fn must(self, what: &str) -> Result<T, Fail>;
+}
+
+impl<T> Must<T> for Result<T, Error> {
+    fn must(self, what: &str) -> Result<T, Fail> {
+        self.map_err(|e| Fail::Failed(format!("{what} failed: {e}")))
+    }
+}
+
+/// A call that must fail with `kind`; returns its error.
+fn must_fail<T: fmt::Debug>(
+    result: Result<T, Error>,
+    kind: ErrorKind,
+    what: &str,
+) -> Result<Error, Fail> {
+    match result {
+        Ok(value) => Err(Fail::Failed(format!(
+            "{what} succeeded with {value:?}; want {kind}"
+        ))),
+        Err(e) if e.kind != kind => {
+            Err(Fail::Failed(format!("{what} failed with {e}; want {kind}")))
+        }
+        Err(e) => Ok(e),
+    }
+}
+
+/// One case: its name, as in `--skip`, and its function.
+struct Case {
+    name: &'static str,
+    run: fn(&Context) -> CaseResult,
+    /// Runs on its own thread beside the others.
+    slow: bool,
+}
+
+macro_rules! case {
+    ($name:ident) => {
+        Case {
+            name: stringify!($name),
+            run: $name,
+            slow: false,
+        }
+    };
+    ($name:ident, slow) => {
+        Case {
+            name: stringify!($name),
+            run: $name,
+            slow: true,
+        }
+    };
+}
+
+const CASES: &[Case] = &[
+    case!(initialize_speaks_contract_1),
+    case!(check_succeeds),
+    case!(exec_returns_the_exit_code_and_both_streams),
+    case!(a_command_past_its_timeout_is_command_timeout),
+    case!(stdin_round_trips),
+    case!(cancel_stops_a_command),
+    case!(put_then_get_round_trips_modes),
+    case!(put_past_64_mib_is_invalid_naming_the_limit),
+    case!(a_snapshot_restores_only_the_workdir),
+    case!(list_finds_by_labels_and_forgets_after_delete),
+    case!(deleting_twice_or_a_never_created_id_succeeds),
+    case!(an_unknown_id_is_not_found),
+    case!(a_secret_reaches_commands_and_never_the_messages),
+    case!(an_unknown_secret_is_invalid_and_creates_nothing),
+    case!(the_same_idempotency_key_returns_the_same_environment),
+    case!(the_network_allowlist_reaches_only_allowed_hosts),
+    case!(a_lifetime_ends_the_environment, slow),
+];
+
+/// What a case runs with.
+struct Context<'a> {
+    run: &'a Run<'a>,
+    name: &'static str,
+}
+
+impl Context<'_> {
+    fn settings(&self) -> &Settings {
+        self.run.settings
+    }
+
+    /// Starts a provider process for this case.
+    fn provider(&self) -> Result<Provider, Fail> {
+        let settings = self.settings();
+        Provider::spawn(&settings.command, &settings.options, &[])
+            .map_err(|e| Fail::Failed(format!("can't start the provider: {e}")))
+    }
+
+    /// Starts a provider process for this case to speak raw JSON-RPC to, and initializes it.
+    fn raw(&self) -> Result<Raw, Fail> {
+        let mut raw = Raw::spawn(&self.settings().command)?;
+        let params = json!({"contract_versions": [1], "options": self.settings().options});
+        raw.call("initialize", params, CREATE_WAIT)?
+            .map_err(|e| format!("initialize failed: {e}"))?;
+        Ok(raw)
+    }
+
+    /// The labels of this case's environments.
+    fn labels(&self) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("conformance".to_string(), self.run.label.clone()),
+            ("case".to_string(), self.name.to_string()),
+        ])
+    }
+
+    /// A create for a plain environment: workdir `/workspace`, no network, no secrets, a 10-minute
+    /// lifetime, this case's labels, and a new idempotency key.
+    fn request(&self) -> CreateRequest {
+        let key = self.run.keys.fetch_add(1, Ordering::Relaxed);
+        CreateRequest {
+            definition: EnvironmentDefinition {
+                image: self.settings().image.clone(),
+                install: None,
+                workdir: "/workspace".to_string(),
+                resources: Resources {
+                    cpu: "1".to_string(),
+                    memory: "1Gi".to_string(),
+                },
+                lifetime_seconds: LIFETIME_SECONDS,
+                network: Network::Off,
+                secrets: Vec::new(),
+                services: None,
+            },
+            labels: self.labels(),
+            idempotency_key: format!("conformance-{}-{key}", self.run.label),
+            from_snapshot: None,
+        }
+    }
+
+    fn create(&self, provider: &Provider) -> Result<EnvironmentId, Fail> {
+        provider.create(&self.request()).must("create")
+    }
+
+    /// Creates an environment over the raw connection.
+    fn raw_create(&self, raw: &mut Raw, request: &CreateRequest) -> Result<EnvironmentId, Fail> {
+        let params = serde_json::to_value(request).expect("contract types encode to JSON");
+        let result = raw
+            .call("create", params, CREATE_WAIT)?
+            .map_err(|e| format!("create failed: {e}"))?;
+        let CreateResult { id } = serde_json::from_value(result)
+            .map_err(|e| format!("create's answer doesn't fit the contract: {e}"))?;
+        Ok(id)
+    }
+
+    /// Takes a snapshot, noting it for cleanup.
+    fn snapshot(&self, provider: &Provider, id: &EnvironmentId) -> Result<SnapshotId, Fail> {
+        let snapshot = provider.snapshot(id).must("snapshot")?;
+        self.run.snapshots.lock().unwrap().push(snapshot.clone());
+        Ok(snapshot)
+    }
+
+    /// An id this provider never made.
+    fn never_created(&self) -> String {
+        format!("conformance-never-created-{}", self.run.label)
+    }
+}
+
+/// What a command did.
+struct Ran {
+    exit_code: i32,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl fmt::Debug for Ran {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.describe())
+    }
+}
+
+impl Ran {
+    fn describe(&self) -> String {
+        format!(
+            "exit code {}, stdout {:?}, stderr {:?}",
+            self.exit_code,
+            String::from_utf8_lossy(&self.stdout),
+            String::from_utf8_lossy(&self.stderr)
+        )
+    }
+}
+
+/// Runs `argv` in the workdir, with `env`, and collects its output.
+fn exec(
+    provider: &Provider,
+    id: &EnvironmentId,
+    argv: &[&str],
+    env: &[(&str, &str)],
+    timeout_seconds: u64,
+) -> Result<Ran, Error> {
+    let request = ExecRequest {
+        argv: argv.iter().map(|arg| arg.to_string()).collect(),
+        cwd: None,
+        env: env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        timeout_seconds,
+        stdin: false,
+    };
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let exit_code = provider.exec(
+        id,
+        &request,
+        &mut |stream, data| match stream {
+            Stream::Stdout => stdout.extend_from_slice(data),
+            Stream::Stderr => stderr.extend_from_slice(data),
+        },
+        &|| false,
+    )?;
+    Ok(Ran {
+        exit_code,
+        stdout,
+        stderr,
+    })
+}
+
+/// Runs a shell script in the workdir, which must exit 0.
+fn sh(provider: &Provider, id: &EnvironmentId, script: &str, why: &str) -> CaseResult {
+    let ran = exec(provider, id, &["sh", "-c", script], &[], COMMAND_TIMEOUT)
+        .must(&format!("exec of sh -c {script:?}"))?;
+    ensure!(
+        ran.exit_code == 0,
+        "sh -c {script:?}: {why}: {}",
+        ran.describe()
+    );
+    Ok(())
+}
+
+/// The params of an `exec` in the workdir with no stdin.
+fn exec_params(id: &EnvironmentId, argv: &[&str], env: Value, timeout_seconds: u64) -> Value {
+    json!({
+        "id": id,
+        "argv": argv,
+        "cwd": null,
+        "env": env,
+        "timeout_seconds": timeout_seconds,
+        "stdin": false,
+    })
+}
+
+/// The exit code in an `exec` answer, or the case's failure.
+fn exit_code(answer: Result<Value, Error>, what: &str) -> Result<i64, Fail> {
+    let result = answer.must(what)?;
+    result["exit_code"].as_i64().ok_or_else(|| {
+        Fail::Failed(format!(
+            "{what}: the answer {result} has no integer exit_code"
+        ))
+    })
+}
+
+fn ids(environments: &[Listed]) -> Vec<&str> {
+    environments.iter().map(|e| e.id.0.as_str()).collect()
+}
+
+/// A tar of regular files: each name, mode, and contents.
+fn tar(files: &[(&str, u32, &[u8])]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, mode, data) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(*mode);
+        header.set_entry_type(tar::EntryType::Regular);
+        builder
+            .append_data(&mut header, name, *data)
+            .expect("a tar in memory can't fail to write");
+    }
+    builder
+        .into_inner()
+        .expect("a tar in memory can't fail to write")
+}
+
+/// The regular files in a tar, by name without a leading `./`: each one's permission bits and
+/// contents.
+fn untar(tar: &[u8]) -> Result<BTreeMap<String, (u32, Vec<u8>)>, Fail> {
+    let unreadable = |e: std::io::Error| Fail::Failed(format!("can't read get's tar: {e}"));
+    let mut files = BTreeMap::new();
+    let mut archive = tar::Archive::new(tar);
+    for entry in archive.entries().map_err(unreadable)? {
+        let mut entry = entry.map_err(unreadable)?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry.path().map_err(unreadable)?;
+        let name = path.to_string_lossy();
+        let name = name.strip_prefix("./").unwrap_or(&name).to_string();
+        let mode = entry.header().mode().map_err(unreadable)? & 0o777;
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).map_err(unreadable)?;
+        files.insert(name, (mode, data));
+    }
+    Ok(files)
+}
+
+/// The CRC and length POSIX `cksum` prints for `data`, so a command can compare a secret's value
+/// with the one the suite knows without either value appearing in a message.
+fn cksum(data: &[u8]) -> (u32, usize) {
+    fn feed(crc: &mut u32, byte: u8) {
+        *crc ^= u32::from(byte) << 24;
+        for _ in 0..8 {
+            *crc = if *crc & 0x8000_0000 != 0 {
+                (*crc << 1) ^ 0x04C1_1DB7
+            } else {
+                *crc << 1
+            };
+        }
+    }
+    let mut crc = 0;
+    for &byte in data {
+        feed(&mut crc, byte);
+    }
+    let mut length = data.len();
+    while length > 0 {
+        feed(&mut crc, (length & 0xff) as u8);
+        length >>= 8;
+    }
+    (!crc, data.len())
+}
+
+// The cases, in the suite's order.
+
+fn initialize_speaks_contract_1(context: &Context) -> CaseResult {
+    let mut raw = Raw::spawn(&context.settings().command)?;
+    let params = json!({"contract_versions": [1], "options": context.settings().options});
+    let result = raw
+        .call("initialize", params, CREATE_WAIT)?
+        .map_err(|e| format!("initialize failed: {e}"))?;
+    let result: InitializeResult = serde_json::from_value(result.clone())
+        .map_err(|e| format!("initialize's answer {result} doesn't fit the contract: {e}"))?;
+    ensure!(
+        result.contract_versions.contains(&1),
+        "initialize lists contract versions {:?}, without 1",
+        result.contract_versions
+    );
+    ensure!(
+        result.capabilities.max_lifetime_seconds >= 1,
+        "max_lifetime_seconds is 0"
+    );
+    ensure!(
+        raw.bad_lines.is_empty(),
+        "the provider wrote lines to stdout that aren't JSON-RPC 2.0 messages: {:?}",
+        raw.bad_lines
+    );
+    Ok(())
+}
+
+fn check_succeeds(context: &Context) -> CaseResult {
+    context.provider()?.check().must("check")
+}
+
+fn exec_returns_the_exit_code_and_both_streams(context: &Context) -> CaseResult {
+    let provider = context.provider()?;
+    let id = context.create(&provider)?;
+    let script = r#"echo "$CONFORMANCE_OUT"; echo err >&2; exit 3"#;
+    let ran = exec(
+        &provider,
+        &id,
+        &["sh", "-c", script],
+        &[("CONFORMANCE_OUT", "out")],
+        COMMAND_TIMEOUT,
+    )
+    .must("exec")?;
+    ensure!(
+        (ran.exit_code, &ran.stdout[..], &ran.stderr[..]) == (3, b"out\n", b"err\n"),
+        "sh -c {script:?} with CONFORMANCE_OUT=out gave {}; want exit code 3, stdout \"out\\n\", \
+         stderr \"err\\n\"",
+        ran.describe()
+    );
+    provider.delete(&id).must("delete")
+}
+
+fn a_command_past_its_timeout_is_command_timeout(context: &Context) -> CaseResult {
+    let provider = context.provider()?;
+    let id = context.create(&provider)?;
+    let started = Instant::now();
+    let script = "(sleep 3; echo late > late.txt) & sleep 30";
+    must_fail(
+        exec(&provider, &id, &["sh", "-c", script], &[], 1),
+        ErrorKind::CommandTimeout,
+        &format!("sh -c {script:?} with timeout_seconds 1"),
+    )?;
+    let took = started.elapsed();
+    ensure!(
+        took < Duration::from_secs(20),
+        "the timed-out command's answer took {took:?}"
+    );
+    std::thread::sleep(Duration::from_secs(5));
+    sh(
+        &provider,
+        &id,
+        "test ! -e late.txt",
+        "a process the timed-out command started kept running and wrote late.txt",
+    )?;
+    provider.delete(&id).must("delete")
+}
+
+fn stdin_round_trips(context: &Context) -> CaseResult {
+    let provider = context.provider()?;
+    if !provider.capabilities().stdin {
+        return Err(Fail::Skipped("the provider reports stdin: false".into()));
+    }
+    let id = context.create(&provider)?;
+    let request = ExecRequest {
+        argv: vec!["cat".to_string()],
+        cwd: None,
+        env: BTreeMap::new(),
+        timeout_seconds: COMMAND_TIMEOUT,
+        stdin: true,
+    };
+    let running = provider.start(&id, &request).must("exec of cat")?;
+    let every_byte: Vec<u8> = (0..=255).collect();
+    running.write(b"hello\n").must("exec/stdin")?;
+    running.write(&every_byte).must("exec/stdin")?;
+    running.close_stdin().must("exec/stdin with close")?;
+    let mut stdout = Vec::new();
+    while let Some((stream, data)) = running.next() {
+        if stream == Stream::Stdout {
+            stdout.extend(data);
+        }
+    }
+    let exit_code = running.wait().must("exec of cat")?;
+    let want = [&b"hello\n"[..], &every_byte].concat();
+    ensure!(
+        exit_code == 0 && stdout == want,
+        "cat answered exit code {exit_code} with stdout {stdout:?}; want exit code 0 and {want:?}"
+    );
+    provider.delete(&id).must("delete")
+}
+
+fn cancel_stops_a_command(context: &Context) -> CaseResult {
+    let mut raw = context.raw()?;
+    let id = context.raw_create(&mut raw, &context.request())?;
+    let script = "echo started; (sleep 3; echo late > late.txt) & sleep 30";
+    let exec = raw.send(
+        "exec",
+        exec_params(&id, &["sh", "-c", script], json!({}), COMMAND_TIMEOUT),
+    )?;
+    raw.wait_until(COMMAND_WAIT, "the command printing started", |raw| {
+        raw.output(exec, "stdout").starts_with(b"started") || raw.answered(exec)
+    })?;
+    ensure!(
+        !raw.answered(exec),
+        "sh -c {script:?} ended before it was cancelled: {:?}",
+        raw.answer(exec, COMMAND_WAIT)?
+    );
+    let started = Instant::now();
+    let cancel = raw.send("cancel", json!({"request_id": exec}))?;
+    match raw.answer(exec, COMMAND_WAIT)? {
+        Err(e) if e.kind == ErrorKind::Provider && e.message == "cancelled" => {}
+        answer => {
+            return Err(Fail::Failed(format!(
+                "the cancelled exec answered {answer:?}; want kind provider, message cancelled"
+            )));
+        }
+    }
+    let answer = raw.answer(cancel, COMMAND_WAIT)?;
+    ensure!(
+        answer == Ok(json!({})),
+        "cancel answered {answer:?}; want {{}}"
+    );
+    let took = started.elapsed();
+    ensure!(took < Duration::from_secs(20), "the cancel took {took:?}");
+
+    let answer = raw.call("cancel", json!({"request_id": 999_999_999}), COMMAND_WAIT)?;
+    ensure!(
+        answer == Ok(json!({})),
+        "cancel of a request id the provider doesn't know answered {answer:?}; want {{}}"
+    );
+
+    std::thread::sleep(Duration::from_secs(5));
+    let argv = ["sh", "-c", "test ! -e late.txt"];
+    let answer = raw.call(
+        "exec",
+        exec_params(&id, &argv, json!({}), COMMAND_TIMEOUT),
+        COMMAND_WAIT,
+    )?;
+    let code = exit_code(answer, "exec of test ! -e late.txt")?;
+    ensure!(
+        code == 0,
+        "a process the cancelled command started kept running and wrote late.txt"
+    );
+    raw.call("delete", json!({"id": id}), COMMAND_WAIT)?
+        .must("delete")?;
+    Ok(())
+}
+
+fn put_then_get_round_trips_modes(context: &Context) -> CaseResult {
+    let provider = context.provider()?;
+    let id = context.create(&provider)?;
+    let files: [(&str, u32, &[u8]); 3] = [
+        ("run.sh", 0o755, b"#!/bin/sh\necho ran\n"),
+        ("data.txt", 0o644, b"data\n"),
+        ("sub/private.txt", 0o600, b"private\n"),
+    ];
+    provider
+        .put(&id, "/workspace/in", &tar(&files))
+        .must("put into /workspace/in, which doesn't exist yet")?;
+
+    let got = untar(
+        &provider
+            .get(&id, "/workspace/in")
+            .must("get of /workspace/in")?,
+    )?;
+    let want: BTreeMap<String, (u32, Vec<u8>)> = files
+        .iter()
+        .map(|(name, mode, data)| (name.to_string(), (*mode, data.to_vec())))
+        .collect();
+    ensure!(
+        got == want,
+        "get of /workspace/in gave the files {got:?}; want {want:?}"
+    );
+
+    let got = untar(
+        &provider
+            .get(&id, "/workspace/in/data.txt")
+            .must("get of /workspace/in/data.txt")?,
+    )?;
+    let want = BTreeMap::from([("data.txt".to_string(), (0o644, b"data\n".to_vec()))]);
+    ensure!(
+        got == want,
+        "get of the file /workspace/in/data.txt gave {got:?}; want one entry {want:?}"
+    );
+
+    // The workdir is the default `cwd`, and `cwd` names a folder in the environment.
+    let ran = exec(
+        &provider,
+        &id,
+        &["sh", "-c", "cat in/data.txt"],
+        &[],
+        COMMAND_TIMEOUT,
+    )
+    .must("exec of cat in/data.txt")?;
+    ensure!(
+        ran.exit_code == 0 && ran.stdout == b"data\n",
+        "cat in/data.txt in the workdir gave {}",
+        ran.describe()
+    );
+    let request = ExecRequest {
+        argv: vec!["./run.sh".to_string()],
+        cwd: Some("/workspace/in".to_string()),
+        env: BTreeMap::new(),
+        timeout_seconds: COMMAND_TIMEOUT,
+        stdin: false,
+    };
+    let mut stdout = Vec::new();
+    let code = provider
+        .exec(
+            &id,
+            &request,
+            &mut |stream, data| {
+                if stream == Stream::Stdout {
+                    stdout.extend_from_slice(data);
+                }
+            },
+            &|| false,
+        )
+        .must("exec of ./run.sh in /workspace/in, put with mode 755")?;
+    ensure!(
+        code == 0 && stdout == b"ran\n",
+        "./run.sh in /workspace/in gave exit code {code} and stdout {:?}",
+        String::from_utf8_lossy(&stdout)
+    );
+
+    must_fail(
+        provider.get(&id, "/workspace/missing"),
+        ErrorKind::NotFound,
+        "get of /workspace/missing",
+    )?;
+    provider.delete(&id).must("delete")
+}
+
+fn put_past_64_mib_is_invalid_naming_the_limit(context: &Context) -> CaseResult {
+    let provider = context.provider()?;
+    let id = context.create(&provider)?;
+    let big = vec![0; TAR_LIMIT];
+    let tar = tar(&[("big.bin", 0o644, &big)]);
+    let error = must_fail(
+        provider.put(&id, "/workspace/big", &tar),
+        ErrorKind::Invalid,
+        &format!("put of a {}-byte tar", tar.len()),
+    )?;
+    let names_limit = ["64 MiB", "67108864", "67,108,864"]
+        .iter()
+        .any(|limit| error.message.contains(limit));
+    ensure!(
+        names_limit,
+        "the error doesn't name the limit as 64 MiB or 67108864 bytes: {error}"
+    );
+    provider.delete(&id).must("delete")
+}
+
+fn a_snapshot_restores_only_the_workdir(context: &Context) -> CaseResult {
+    let provider = context.provider()?;
+    if !provider.capabilities().snapshots {
+        return Err(Fail::Skipped(
+            "the provider reports snapshots: false".into(),
+        ));
+    }
+    let first = context.create(&provider)?;
+    provider
+        .put(
+            &first,
+            "/workspace",
+            &tar(&[("kept.txt", 0o644, b"kept\n")]),
+        )
+        .must("put into /workspace")?;
+    let outside = "/tmp/conformance-outside";
+    provider
+        .put(
+            &first,
+            outside,
+            &tar(&[("outside.txt", 0o644, b"outside\n")]),
+        )
+        .must(&format!("put into {outside}"))?;
+    let snapshot = context.snapshot(&provider, &first)?;
+    provider.delete(&first).must("delete")?;
+
+    // The snapshot outlives the environment it came from.
+    let mut request = context.request();
+    request.from_snapshot = Some(snapshot.clone());
+    let second = provider
+        .create(&request)
+        .must("create from the snapshot of a deleted environment")?;
+    let got = untar(
+        &provider
+            .get(&second, "/workspace/kept.txt")
+            .must("get of /workspace/kept.txt in the restored environment")?,
+    )?;
+    let want = BTreeMap::from([("kept.txt".to_string(), (0o644, b"kept\n".to_vec()))]);
+    ensure!(
+        got == want,
+        "the restored /workspace/kept.txt is {got:?}; want {want:?}"
+    );
+    must_fail(
+        provider.get(&second, outside),
+        ErrorKind::NotFound,
+        &format!("get of {outside}, outside the workdir, in the restored environment"),
+    )?;
+    provider.delete(&second).must("delete")?;
+
+    provider
+        .delete_snapshot(&snapshot)
+        .must("delete_snapshot")?;
+    provider
+        .delete_snapshot(&snapshot)
+        .must("delete_snapshot of a deleted snapshot")?;
+    let mut request = context.request();
+    request.from_snapshot = Some(snapshot);
+    must_fail(
+        provider.create(&request),
+        ErrorKind::NotFound,
+        "create from a deleted snapshot",
+    )?;
+    Ok(())
+}
+
+fn list_finds_by_labels_and_forgets_after_delete(context: &Context) -> CaseResult {
+    let provider = context.provider()?;
+    let labelled = |which: &str| {
+        let mut request = context.request();
+        request
+            .labels
+            .insert("which".to_string(), which.to_string());
+        request
+    };
+    let (request_a, request_b) = (labelled("a"), labelled("b"));
+    let a = provider.create(&request_a).must("create")?;
+    let b = provider.create(&request_b).must("create")?;
+    let list = |labels: &BTreeMap<String, String>| provider.list(labels).must("list");
+
+    let listed = list(&context.labels())?;
+    let found: BTreeSet<_> = listed.iter().map(|e| &e.id).collect();
+    ensure!(
+        found == BTreeSet::from([&a, &b]),
+        "list of this case's labels found {:?}; want {} and {}",
+        ids(&listed),
+        a.0,
+        b.0
+    );
+    for (environment, request) in [(&a, &request_a), (&b, &request_b)] {
+        let listed = listed.iter().find(|e| &e.id == environment).unwrap();
+        let carried = request
+            .labels
+            .iter()
+            .all(|(k, v)| listed.labels.get(k) == Some(v));
+        ensure!(
+            carried,
+            "list shows {} with labels {:?}; want at least {:?}",
+            environment.0,
+            listed.labels,
+            request.labels
+        );
+    }
+
+    let only_a = list(&request_a.labels)?;
+    ensure!(
+        ids(&only_a) == [a.0.as_str()],
+        "list of which=a found {:?}; want only {}",
+        ids(&only_a),
+        a.0
+    );
+
+    provider.delete(&a).must("delete")?;
+    let left = list(&context.labels())?;
+    ensure!(
+        ids(&left) == [b.0.as_str()],
+        "after deleting {}, list found {:?}; want only {}",
+        a.0,
+        ids(&left),
+        b.0
+    );
+    provider.delete(&b).must("delete")?;
+    let left = list(&context.labels())?;
+    ensure!(
+        left.is_empty(),
+        "after deleting both, list found {:?}",
+        ids(&left)
+    );
+    Ok(())
+}
+
+fn deleting_twice_or_a_never_created_id_succeeds(context: &Context) -> CaseResult {
+    let provider = context.provider()?;
+    let id = context.create(&provider)?;
+    provider.delete(&id).must("delete")?;
+    provider.delete(&id).must("a second delete")?;
+    let never = EnvironmentId(context.never_created());
+    provider
+        .delete(&never)
+        .must(&format!("delete of {}, which was never created", never.0))?;
+    if provider.capabilities().snapshots {
+        let never = SnapshotId(context.never_created());
+        provider
+            .delete_snapshot(&never)
+            .must(&format!("delete_snapshot of {}, never made", never.0))?;
+    }
+    Ok(())
+}
+
+fn an_unknown_id_is_not_found(context: &Context) -> CaseResult {
+    let provider = context.provider()?;
+    let never = EnvironmentId(context.never_created());
+    let what = |method: &str| format!("{method} in {}, which was never created", never.0);
+    must_fail(
+        exec(&provider, &never, &["true"], &[], COMMAND_TIMEOUT),
+        ErrorKind::NotFound,
+        &what("exec"),
+    )?;
+    let empty = tar(&[]);
+    must_fail(
+        provider.put(&never, "/workspace", &empty),
+        ErrorKind::NotFound,
+        &what("put"),
+    )?;
+    must_fail(
+        provider.get(&never, "/workspace"),
+        ErrorKind::NotFound,
+        &what("get"),
+    )?;
+    if provider.capabilities().snapshots {
+        must_fail(
+            provider.snapshot(&never),
+            ErrorKind::NotFound,
+            &what("snapshot"),
+        )?;
+        let mut request = context.request();
+        request.from_snapshot = Some(SnapshotId(context.never_created()));
+        must_fail(
+            provider.create(&request),
+            ErrorKind::NotFound,
+            "create from a snapshot never made",
+        )?;
+    }
+
+    let id = context.create(&provider)?;
+    provider.delete(&id).must("delete")?;
+    must_fail(
+        exec(&provider, &id, &["true"], &[], COMMAND_TIMEOUT),
+        ErrorKind::NotFound,
+        "exec in a deleted environment",
+    )?;
+    Ok(())
+}
+
+fn a_secret_reaches_commands_and_never_the_messages(context: &Context) -> CaseResult {
+    let Some((name, value)) = &context.settings().secret else {
+        return Err(Fail::Skipped(
+            "pass --secret NAME[=VALUE] naming a secret the provider can resolve".into(),
+        ));
+    };
+    let mut raw = context.raw()?;
+    let mut request = context.request();
+    request.definition.secrets = vec![name.clone()];
+    let id = context.raw_create(&mut raw, &request)?;
+
+    let run = |raw: &mut Raw, script: &str| -> Result<i64, Fail> {
+        let params = exec_params(&id, &["sh", "-c", script], json!({}), COMMAND_TIMEOUT);
+        let answer = raw.call("exec", params, COMMAND_WAIT)?;
+        exit_code(answer, &format!("exec of sh -c {script:?}"))
+    };
+    let code = run(&mut raw, &format!("test -n \"${name}\""))?;
+    ensure!(code == 0, "commands don't receive {name}");
+    if let Some(value) = value {
+        let (crc, length) = cksum(value.as_bytes());
+        let script =
+            format!("set -- $(printf %s \"${name}\" | cksum); test \"$1 $2\" = \"{crc} {length}\"");
+        let code = run(&mut raw, &script)?;
+        ensure!(
+            code == 0,
+            "commands receive {name}, but not the value --secret gave (compared by cksum)"
+        );
+    }
+
+    let params = exec_params(
+        &id,
+        &["true"],
+        json!({name: "conformance"}),
+        COMMAND_TIMEOUT,
+    );
+    let answer = raw.call("exec", params, COMMAND_WAIT)?;
+    let error = must_fail(
+        answer,
+        ErrorKind::Invalid,
+        &format!("exec with env setting {name}, a secret's name"),
+    )?;
+    ensure!(
+        error.message.contains(name.as_str()),
+        "the error doesn't name {name}: {error}"
+    );
+    raw.call("delete", json!({"id": id}), COMMAND_WAIT)?
+        .must("delete")?;
+
+    if let Some(value) = value.as_deref().filter(|value| !value.is_empty()) {
+        let value = value.as_bytes();
+        let contains = |data: &[u8]| data.windows(value.len()).any(|w| w == value);
+        ensure!(
+            !raw.stdout.iter().any(|line| contains(line.as_bytes())),
+            "the secret's value appears in a message on the provider's stdout"
+        );
+        ensure!(
+            !raw.all_output().iter().any(|data| contains(data)),
+            "the secret's value appears in a command's output, though no command printed it"
+        );
+        ensure!(
+            !contains(&raw.stderr()),
+            "the secret's value appears in the provider's stderr"
+        );
+    }
+    Ok(())
+}
+
+fn an_unknown_secret_is_invalid_and_creates_nothing(context: &Context) -> CaseResult {
+    let provider = context.provider()?;
+    let name = format!("CONFORMANCE_UNKNOWN_{}", context.run.label.to_uppercase());
+    let mut request = context.request();
+    request.definition.secrets = vec![name.clone()];
+    let error = must_fail(
+        provider.create(&request),
+        ErrorKind::Invalid,
+        &format!("create with the secret {name}, which the provider can't resolve"),
+    )?;
+    ensure!(
+        error.message.contains(&name),
+        "the error doesn't name {name}: {error}"
+    );
+    let left = provider.list(&context.labels()).must("list")?;
+    ensure!(
+        left.is_empty(),
+        "the refused create left environments {:?}",
+        ids(&left)
+    );
+    Ok(())
+}
+
+fn the_same_idempotency_key_returns_the_same_environment(context: &Context) -> CaseResult {
+    let provider = context.provider()?;
+    let first = context.request();
+    let id = provider.create(&first).must("create")?;
+
+    let mut changed = first.clone();
+    changed.definition.lifetime_seconds = LIFETIME_SECONDS / 2;
+    changed
+        .labels
+        .insert("attempt".to_string(), "second".to_string());
+    let again = provider
+        .create(&changed)
+        .must("a second create with the same key and another definition")?;
+    ensure!(
+        again == id,
+        "a second create with the same key answered {}; want {}",
+        again.0,
+        id.0
+    );
+
+    let mut refusable = first.clone();
+    refusable.definition.lifetime_seconds = 0;
+    let again = provider
+        .create(&refusable)
+        .must("a create with the same key and lifetime_seconds 0")?;
+    ensure!(
+        again == id,
+        "a create with the same key and lifetime_seconds 0 answered {}; want {}",
+        again.0,
+        id.0
+    );
+
+    let listed = provider.list(&context.labels()).must("list")?;
+    ensure!(
+        ids(&listed) == [id.0.as_str()],
+        "list found {:?}; want only {}",
+        ids(&listed),
+        id.0
+    );
+    provider.delete(&id).must("delete")
+}
+
+fn the_network_allowlist_reaches_only_allowed_hosts(context: &Context) -> CaseResult {
+    let settings = context.settings();
+    let (Some(allowed), Some(blocked)) = (&settings.allowed_host, &settings.blocked_host) else {
+        return Err(Fail::Skipped(
+            "pass --allowed-host and --blocked-host to run it".into(),
+        ));
+    };
+    let provider = context.provider()?;
+    if !provider.capabilities().network_allowlist {
+        return Err(Fail::Skipped(
+            "the provider reports network_allowlist: false".into(),
+        ));
+    }
+    let mut request = context.request();
+    request.definition.network = Network::Allow {
+        hosts: vec![allowed.clone()],
+    };
+    let id = provider.create(&request).must("create")?;
+    // An HTTP error status still means the host was reached.
+    let script = "import sys, urllib.request, urllib.error\n\
+        try:\n    urllib.request.urlopen('https://' + sys.argv[1], timeout=20)\n\
+        except urllib.error.HTTPError:\n    pass\n";
+    let reach = |host: &str| {
+        exec(
+            &provider,
+            &id,
+            &["python3", "-c", script, host],
+            &[],
+            COMMAND_TIMEOUT,
+        )
+        .must(&format!(
+            "exec of python3 -c <urllib fetch> {host} (the image must have python3)"
+        ))
+    };
+    let ran = reach(allowed)?;
+    ensure!(
+        ran.exit_code == 0,
+        "python3's urllib couldn't reach {allowed}, which the allowlist names (the image must \
+         have python3): {}",
+        ran.describe()
+    );
+    let ran = reach(blocked)?;
+    ensure!(
+        ran.exit_code != 0,
+        "python3's urllib reached {blocked}, which the allowlist doesn't name"
+    );
+    provider.delete(&id).must("delete")
+}
+
+fn a_lifetime_ends_the_environment(context: &Context) -> CaseResult {
+    let provider = context.provider()?;
+    let mut request = context.request();
+    request.definition.lifetime_seconds = 60;
+    let id = provider
+        .create(&request)
+        .must("create with lifetime_seconds 60")?;
+    let created = Instant::now();
+    let ran = exec(&provider, &id, &["true"], &[], COMMAND_TIMEOUT).must("exec of true")?;
+    ensure!(ran.exit_code == 0, "true gave {}", ran.describe());
+    std::thread::sleep(Duration::from_secs(90).saturating_sub(created.elapsed()));
+    must_fail(
+        exec(&provider, &id, &["true"], &[], COMMAND_TIMEOUT),
+        ErrorKind::NotFound,
+        "exec 90 seconds into a 60-second lifetime",
+    )?;
+    provider
+        .delete(&id)
+        .must("delete of an environment whose lifetime has ended")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn flags_come_before_the_command() {
+        let settings = Settings::from_args(&args(&[
+            "--secret",
+            "TOKEN=abc=d",
+            "--skip",
+            "a_lifetime_ends_the_environment",
+            "provider",
+            "--image",
+        ]))
+        .unwrap();
+        assert_eq!(settings.command, ["provider", "--image"]);
+        assert_eq!(
+            settings.secret,
+            Some(("TOKEN".to_string(), Some("abc=d".to_string())))
+        );
+        assert_eq!(settings.image, DEFAULT_IMAGE);
+        assert_eq!(settings.skip, ["a_lifetime_ends_the_environment"]);
+    }
+
+    #[test]
+    fn bad_flags_are_refused() {
+        for bad in [
+            &["--skip", "no_such_case", "p"][..],
+            &["--secret", "A B", "p"],
+            &["--options", "[]", "p"],
+            &["--bogus", "p"],
+            &["--image"],
+            &["--image", "x"],
+        ] {
+            assert!(Settings::from_args(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn cksum_matches_posix() {
+        // From `printf %s ... | cksum` on macOS and GNU coreutils.
+        assert_eq!(cksum(b""), (4_294_967_295, 0));
+        assert_eq!(cksum(b"s3cret"), (2_893_911_233, 6));
+    }
+}

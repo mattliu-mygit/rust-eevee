@@ -97,6 +97,7 @@ The environment definition holds:
   again. The client runs it, as an `exec` of `["sh", "-c", <install>]` in `workdir`, not the
   provider; a provider ignores this field.
 - `workdir`: the absolute folder commands start in, and the only folder `snapshot` captures.
+  The provider creates it when the image lacks it.
 - `resources`: `cpu` and `memory` as Kubernetes quantities, such as `"2"` and `"4Gi"`.
 - `lifetime_seconds`: how long the environment may live, at least 1. The provider ends the
   environment when that time has passed since `create`, even if the client has crashed, so a lost
@@ -267,7 +268,7 @@ file as one entry named by the file's name. Nothing at `path` is `not_found`.
 
 One message's decoded tar is at most 64 MiB (67,108,864 bytes), in `put` and in `get`. A larger
 `put`, or a `get` whose tar would be larger, fails with `invalid` and a message naming the
-limit. To move more, split it across several calls.
+limit, as `64 MiB` or as 67108864 bytes. To move more, split it across several calls.
 
 ### `snapshot`
 
@@ -358,6 +359,10 @@ The kinds, and when each applies:
 | `invalid` | The request is malformed or breaks a limit: an unknown secret name, a lifetime over the maximum, a tar over 64 MiB, a path outside the environment. |
 | `provider` | Anything else, and a cancelled `exec`. |
 
+An id the provider never returned, whatever its form, names an environment or snapshot that
+doesn't exist: `not_found`, except in `delete` and `delete_snapshot`, which succeed. A provider
+doesn't answer `invalid` for an id it can't parse.
+
 ## Secrets
 
 A job names secrets in its definition and never carries their values. The provider resolves each
@@ -367,6 +372,12 @@ naming the secret, and leaves no environment behind.
 
 A secret's value never appears in a command's arguments, in a message of this contract, in the
 provider's log, or in a file the environment's commands can read.
+
+## Conformance
+
+Every provider must pass the conformance suite in `crates/conformance`, run as
+`conformance [flags] <provider command...>`; `conformance --help` lists the flags. Its test runs
+it against the fake provider below; a provider on a cloud runs it by hand with a live account.
 
 ## The fake provider
 
