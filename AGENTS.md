@@ -97,6 +97,7 @@ Where each mapping came from, and what pins it:
 | `read_only` (`run_once`) | the review tool's code-reading runs and finding resolutions, and its polls on Codex and Devin | `tests/once_claude.rs`, `once_codex.rs`, `once_devin.rs` |
 | `auto` (`run_once`), Devin's `full`, structured answers outside the golden record (Codex's `-o` and `--output-schema`, Devin's answer file), and `resume` | the review tool's PR review jobs and its ask conversations, which continue one message at a time | the same `tests/once_*.rs` |
 | `full` on a provider (`run_once`), with read-only inputs | Devin: the experiment calls' tool-using steps on a provider (dangerous mode, output to files read back redacted, read-only folders by tar modes); Claude's and Codex's everything-allowed flags are the CLIs' own | `tests/provider_full.rs` |
+| `run_once` on a provider: secret logins, hosts, redaction, retries, and cleanup | the experiment calls' secret mode, login preambles, and in-environment redaction | `tests/provider_login.rs`, `tests/provider_run.rs`, and `src/provider/redact.rs`'s unit tests |
 | ACP sessions (Devin, Cursor, custom agents) | an experiment-planning chat's ACP client | `tests/session_acp.rs` with `tests/fixtures/acp-agent` |
 | Claude sessions | a desktop chat app's Claude adapter (stream-json control protocol) | `tests/session_claude.rs` with `tests/fixtures/claude-session` |
 | Codex sessions | the desktop chat app's `codex app-server` adapter | `tests/session_codex.rs` with `tests/fixtures/codex-app-server` and the recorded protocol in `tests/fixtures/codex-app/` |
@@ -142,6 +143,40 @@ Some rules look odd until you see what they close:
   failed turn, or a sub-agent still running once its turn has ended), Codex must confirm within
   1 s or the app-server is stopped and the session closed, since Codex would otherwise go on
   acting with no turn to bound it. A user's interrupt, a timeout, and a stop keep the 30 s grace.
+
+### A provider run keeps the login out of eevee
+
+A run on a provider signs in from a provider secret the agent can read, so these hold for every
+change to `src/provider/` (`README.md`'s "Running on a provider" says why for users):
+
+- **The login's value never reaches eevee.** Not in an exec's argv or `env`, not in a file eevee
+  puts, not in any provider message eevee sends or reads. The create request names the CLI's
+  secret (`Cli::secret`); a step that needs the value reads the variable by name inside the
+  environment, as the login scripts do (`printf`, an `sh` builtin, so it is in no process's
+  argv), and prints nothing. `additions.env` may not set the secret.
+- **Never `get` a file the agent could have touched.** Everything a run reads back comes only as
+  the redaction step's printed output (`REDACT_SCRIPT`), which opens each file once, without
+  following a link, and reads it once. A new output file goes in the command line's `outputs`,
+  which the redaction reads; never add a `get`.
+- **Above level `none`, the command's own output is dropped.** The CLI's stdout and stderr go to
+  files there, read back through the redaction; what the provider sends back on the CLI's command
+  is dropped unread, and only its size is noted. Don't read it, log it, or parse it. Only level
+  `none`, where the CLI has no tools, streams its output back.
+- **Redaction is all or nothing.** A file that isn't a plain file or missing makes the step print
+  nothing and the run fail, saying why and never what. Never fall back to partial output or to
+  reading a file another way, and never put a file's contents in an error message. A redaction
+  change keeps its known limits in `README.md` current: it misses a login written in another form
+  (base64, URL-encoded, split, or with `/` escaped) and values under 8 characters, and replaces
+  every token-like value in the login wherever it appears.
+- **Every environment is deleted on every path.** Each attempt holds its environment in a drop
+  guard; a new step runs inside it, so a timeout, a cancel, an error, or a panic still deletes it.
+- **Each environment reaches only its CLI's hosts and `additions.hosts`.** A host is added to a
+  CLI's list in `src/provider/login.rs` with the reason; Devin's login adds hosts only from the
+  keys `LOGIN_SERVER_KEYS` names, since the allowlist is where a run could send what it read.
+- **Tests never use a real provider, secret, or login.** Provider tests run
+  `eevee-fake-provider` behind `tests/fixtures/provider-proxy` (`tests/support/provider.rs`),
+  which records every message each way, and give the fake made-up secrets as
+  `FAKE_PROVIDER_SECRET_<NAME>`; they check that no secret value appears in any message.
 
 ### Tests never run a real CLI or login
 
@@ -225,6 +260,11 @@ version of a CLI, check on a real install, by hand and outside the tests:
    whether accept-edits writes only in its workdir; Cursor's ACP mode ids (`agent`, `plan`, `ask`),
    its `cursor/ask_question` and `cursor/create_plan` shapes, and whether its `-p --mode ask`
    denies web and MCP tools with the deny-all settings.
+6. On a provider, what only a live run there confirms: Claude's first run in a fresh home signed
+   in only by `CLAUDE_CODE_OAUTH_TOKEN`, and its `--dangerously-skip-permissions` refusing root
+   (the image's user); the keys Devin imports other tools' config by, which its config turns off
+   (`read_config_from`); and that the redaction still catches each CLI's login as the CLI writes
+   and refreshes it (Codex's `auth.json`, Devin's `credentials.toml`).
 
 Then update the stand-ins, fixtures, module docs, and tests in the same commit as any adapter
 change.

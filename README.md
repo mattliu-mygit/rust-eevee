@@ -18,7 +18,8 @@ stdout to create environments (containers or sandboxes), run commands in them, a
 and out. `docs/contract.md` describes the contract, and `schema/contract-v1.json` validates its
 messages. Products choose a provider per job in `~/.config/eevee/config.toml`, or in the file the
 variable `EEVEE_CONFIG` names. The agent layer's `run_once` runs on this machine or in a
-provider's environment (`Placement::Provider`); sessions run on this machine.
+provider's environment (`Placement::Provider`, see [Running on a provider](#running-on-a-provider));
+sessions run on this machine.
 
 ## Contents
 
@@ -249,6 +250,284 @@ custom ACP agent's spec names; the variables a CLI's own options set (such as Cl
 isolated home, `additions.env` may not set `HOME`, `CODEX_HOME`, `DEVIN_SESSIONS_DIR`,
 `XDG_CONFIG_HOME`, or `XDG_DATA_HOME`, which would point the CLI back at the user's files.
 
+## Running on a provider
+
+`run_once` can run in an environment a provider creates for the run (`Placement::Provider`)
+instead of on this machine: the same command line, in a container or cloud sandbox made from an
+image, with a home of its own, signed in from a provider secret, and deleted when the run ends.
+Sessions run only on this machine for now; a session with a provider placement is refused.
+
+### Choosing and starting a provider
+
+The config file, `~/.config/eevee/config.toml` or the file `$EEVEE_CONFIG` names, says which
+provider runs each of a product's jobs:
+
+```toml
+default = "local"
+
+[providers.coreweave]
+command = ["/path/to/coreweave-provider/bin/coreweave-provider"]
+team = "my-team"
+
+[example-product]
+fix = "coreweave"
+```
+
+A job's own setting wins, then its product's `default`, then the top-level `default`; `local`, or
+no setting, means the job runs on this machine. `Config::load()?.provider_for(product, job)` gives
+the provider's command and the rest of its table, and `Provider::spawn` starts `<command> serve`
+with them. The product starts a provider and may share it (`Arc<Provider>`) between runs; eevee
+never starts or stops one. `Config::setting(product, key)` reads other strings in a product's
+table, such as the image a job uses.
+
+```rust,no_run
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use eevee::once::run_once;
+use eevee::spec::{
+    Additions, Agent, CodexOptions, Level, Login, Placement, Profile, ProviderPlacement, RunSpec,
+    Settings,
+};
+use eevee_sandbox::client::Provider;
+use eevee_sandbox::config::Config;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // `None`: the job runs on this machine.
+    let Some(chosen) = Config::load()?.provider_for("example-product", "fix")? else {
+        return Ok(());
+    };
+    let provider = Arc::new(Provider::spawn(&chosen.command, &chosen.options, &[])?);
+    let spec = RunSpec {
+        agent: Agent::Codex {
+            model: None,
+            options: CodexOptions {
+                skip_git_repo_check: true,
+                ..CodexOptions::default()
+            },
+        },
+        profile: Profile {
+            level: Level::Full,
+            settings: Settings::None,
+            folders: Vec::new(),
+            network: true,
+            web: false,
+            effort: None,
+            keep_session: false,
+        },
+        // Its contents are put in the environment; the CLI starts there.
+        workdir: "/tmp/fix/work".into(),
+        placement: Placement::Provider(ProviderPlacement {
+            provider,
+            image: "registry.example.com/agents:1".into(),
+            labels: BTreeMap::from([
+                ("product".into(), "example-product".into()),
+                ("job".into(), "fix".into()),
+            ]),
+            cpu: "2".into(),
+            memory: "4Gi".into(),
+            // The tests the agent must make pass arrive read-only.
+            read_only: vec![PathBuf::from("tests")],
+        }),
+        login: Login::Secret,
+        additions: Additions {
+            hosts: vec!["pypi.org".into()],
+            ..Additions::default()
+        },
+        system_prompt: None,
+        answer_schema: None,
+        resume: None,
+        timeout: Duration::from_secs(1800),
+        transcript_dir: "/tmp/fix/transcripts".into(),
+        allow_full_locally: false,
+    };
+    let cancel = AtomicBool::new(false);
+    let outcome = run_once(&spec, "Make the tests in tests/ pass.", &cancel, None)?;
+    println!("{}", outcome.answer);
+    Ok(())
+}
+```
+
+### The placement
+
+`ProviderPlacement` says where and how the environment is made:
+
+- `provider`: the started provider.
+- `image`: a registry reference holding the CLI (see [Images](#images)).
+- `labels`: labels the environment carries, so the product can find its environments again. eevee
+  adds `job`, set to the CLI's name (`claude`, `codex`, `devin`, `cursor`), when the labels have
+  none. Every label must fit the contract's rule: key and value use only letters, digits, `_`,
+  and `-`, the value ends in a letter or digit, and the two together are at most 58 characters;
+  `RunSpec::check` refuses one that doesn't. Give every run a label a sweep can find, such as the
+  product's name (see [Cleanup](#cleanup)).
+- `cpu` and `memory`: Kubernetes quantities, such as `"2"` and `"4Gi"`.
+- `read_only`: paths in the workdir, relative to it, that arrive read-only (see
+  [Levels on a provider](#levels-on-a-provider)).
+
+The spec takes `login: Login::Secret` and `settings: none`. The environment lives the run's
+`timeout` plus 5 minutes, so one whose run lost track of it still ends soon after the run would
+have. Before anything is created, eevee refuses a run:
+
+- whose timeout plus 5 minutes is over the provider's longest lifetime
+  (`max_lifetime_seconds`);
+- on a provider without a network allowlist, or, for every CLI but Devin (which reads its prompt
+  from a file), one that can't give a command stdin;
+- whose files are over the contract's 64 MiB for one `put` as a tar, which in practice means the
+  workdir is too large;
+- that asks for `settings: user`, `keep_session`, `resume`, or `folders`: the user's settings
+  exist only on this machine, the environment and any session in it are deleted when the run
+  ends, and only the workdir is put;
+- whose `additions.env` sets the CLI's login secret;
+- of a custom ACP agent, which has no provider secret to sign in with.
+
+Each attempt then creates the environment from the image, reaching only the CLI's hosts and the
+spec's, with the CLI's login secret and the labels; writes Codex's or Devin's login from the
+secret; puts the run's files at `/tmp/eevee-run-<random>`: the local workdir's contents as
+`work/` (links kept as links, never followed), the run's folder (`run/`, holding the files the
+command line names, such as Devin's prompt and Codex's schema), and a fresh home (`home/`); runs
+the CLI in `work/`; reads its output back through the redaction step; and deletes the
+environment. The CLI's environment there is its home (and Codex's `CODEX_HOME`), the spec's
+`additions.env`, and what its command line sets; the image's `PATH` and locale apply, and nothing
+of this machine's environment is passed on.
+
+### Images
+
+Environments come only from registry images; build and push them by hand. An image for a CLI
+holds:
+
+- the CLI on the image's `PATH` under its binary name: `claude`, `codex`, `devin`, or `agent`
+  (Cursor);
+- a POSIX `sh` whose `printf` is a builtin, and `mkdir`: the login step writes Codex's and Devin's
+  login with them, so the secret never appears in a process's arguments;
+- `perl` with its core modules `Fcntl` and `Errno`: the redaction step is a Perl script, and a run
+  whose redaction can't run fails;
+- a writable `/tmp`, and whatever the provider itself needs (the CoreWeave provider unpacks puts
+  with `tar` and stops commands through `setsid -w`; its README says more).
+
+Run the image's commands as a user other than root: root ignores the modes that make read-only
+inputs read-only, and Claude Code refuses `--dangerously-skip-permissions` (level `full`) as root.
+
+### Logins
+
+On a provider each CLI signs in from a secret the provider holds. Add these to the provider's
+secret store (for the CoreWeave provider, team secrets of that name in the team it uses):
+
+| CLI | Secret | Its value | How the CLI gets it |
+| --- | --- | --- | --- |
+| Claude | `CLAUDE_CODE_OAUTH_TOKEN` | a long-lived token, such as `claude setup-token` prints | Claude reads the variable |
+| Codex | `CODEX_AUTH_JSON` | the text of Codex's `auth.json` | written to `$CODEX_HOME/auth.json` |
+| Devin | `DEVIN_CREDS` | the text of Devin's `credentials.toml` | written to `$HOME/.local/share/devin/credentials.toml` |
+| Cursor | `CURSOR_API_KEY` | a Cursor API key | Cursor reads the variable |
+
+The secret's value never reaches eevee: the create request names the secret, the provider resolves
+it and gives it to every command in the environment as the variable of the same name, and eevee's
+own commands only name it. The login step is a short `sh` script that reads the variable by name,
+writes the file readable only by its owner, prints nothing, and fails when the secret is unset or
+empty; the run then fails naming the secret. A login the CLI refreshes during the run is refreshed
+only in the environment and deleted with it; the provider's secret keeps the login it was given.
+
+### Hosts
+
+Each environment may reach only its CLI's hosts and the spec's `additions.hosts` (a run on this
+machine has no allowlist and ignores them):
+
+| CLI | Hosts |
+| --- | --- |
+| Claude | `api.anthropic.com` |
+| Codex | `api.openai.com`, `chatgpt.com` |
+| Devin | `api.devin.ai`, `app.devin.ai`, and the servers this machine's Devin login names |
+| Cursor | `api2.cursor.sh`, `api2direct.cursor.sh` |
+
+An enterprise account's Devin fails without the servers its login names, so eevee reads the Devin
+login stored on this machine (`~/.local/share/devin/credentials.toml`) and adds each plain host
+name its `api_server_url`, `devin_webapp_host`, or `devin_api_url` gives; no other key adds a
+host. Without that file it adds none, and one that exists but can't be read fails the run. Keep
+`DEVIN_CREDS` the same account's login as this machine's. The allowlist bounds every level, on top
+of what the level and `network` allow; the CoreWeave provider allows HTTPS only.
+
+### What comes back
+
+At level `none` the CLI has no tools, so its stdout and stderr stream back as it prints them, and
+its events go out as they come. At every other level its stdout and stderr go to files in the
+run's folder there, and come back only once it has ended; anything the provider sends back on the
+CLI's command itself is dropped unread (an agent with tools could write into the pipes of the
+program that runs commands there), and the stderr transcript notes only how many bytes.
+
+Every file the run reads back (that output, Codex's answer, Devin's answer file and session
+export) comes back only as the printed output of the redaction step, which eevee runs in the
+environment after the CLI ends. eevee never `get`s a file: a file the agent could have touched
+could be a link to the login, or be rewritten by something the agent left running. The redaction
+opens each file once without following a link, requires a plain file, reads it once, and replaces
+in memory, longest first, as written and as a JSON string escapes it, each of these that is at
+least 8 characters long with `[redacted]`:
+
+- the secret's whole value, and the whole text of the login file as it is when the CLI ends (in
+  case the CLI refreshed it);
+- the value of each `key = value` line in them whose key names a key, token, secret, or password;
+- each quoted string value in them (not a JSON key) made only of letters, digits, and `._~+/=-`,
+  which is how tokens look in Codex's JSON and Devin's TOML.
+
+It is all or nothing: a missing file is reported missing, but a link, a folder, or a file it can't
+read makes it print nothing, and the run fails saying why, never what. A cancelled run reads
+nothing back; a run that timed out keeps its timeout when the redaction fails too.
+
+Its limits: a login written in another form (base64, URL-encoded, split across lines, or JSON
+with `/` escaped as `\/`) and values under 8 characters pass through. Redaction keeps the login
+out of what eevee keeps when an agent prints it by accident; it can't stop an agent at a level
+with tools that sets out to disguise it. It also over-redacts: any token-like value in the login,
+such as an account id, is replaced wherever it appears in the output.
+
+### Retries
+
+A provider's `no_response` and `quota` errors are passing: the run tries again, up to 3 times, each
+time in a new environment, after 1, 2, then 4 seconds or the provider's `retry_after_seconds`,
+whichever is longer; a wait over 10 minutes fails the run instead. Before each retry the run sends
+`Event::Status` with text `retrying: <kind>: <cli> couldn't <step> on the provider; attempt <n> of
+4 in <s>s`. The failed attempt's events stay, in the events file and on the channel, and the new
+attempt's follow; the raw stream and stderr transcripts start again. Any other kind fails the run
+with `Kind::Sandbox(kind)`, except `command_timeout`, which is a timeout. A login step or a
+redaction that fails on its own, rather than through a provider error, fails the run at once.
+
+### Cleanup
+
+The environment is deleted when its run ends, on every path: an answer, an error, a timeout, a
+cancel, and a panic (a drop guard deletes it). A provider that can't answer the delete, such as
+one whose process died mid-run, leaves the environment until its lifetime ends, the run's timeout
+plus 5 minutes, when the provider ends it. A product sweeps such leftovers when it starts:
+`Provider::list` with the labels it gives its runs, then `delete` for each. The CoreWeave
+provider's `list` and `delete` commands do the same by hand.
+
+### Levels on a provider
+
+A provider's environment holds only what eevee puts, so it is where the levels with tools belong:
+
+- `none`, `read_only`, `auto`, and `full` all run there, with `settings: none`; `settings: user`
+  is refused, since the user's settings, rules, MCP servers, and plugins exist only on this
+  machine. `full` needs no `allow_full_locally` there: Claude's
+  `--dangerously-skip-permissions`, Codex's `--dangerously-bypass-approvals-and-sandbox` (with
+  `network: true`), and Devin's dangerous mode. Cursor runs only level `none` there, as here.
+- Two refusals that hold on this machine don't hold there, since the environment has none of the
+  user's files: Devin's `settings: none` above level `none`, and Claude's `auto` with
+  `settings: none`, which loads no MCP server (`--strict-mcp-config`).
+- The workdir checks read the local workdir, whose contents are what eevee puts: Devin's own
+  `.devin/` config and Claude's `.claude/settings.json` and `.claude/settings.local.json` are
+  still refused where they would load, and Devin's `none` and `read_only` still need an empty
+  workdir.
+- Devin imports other tools' config from its workdir by default (`.mcp.json`,
+  `.claude/settings.json`, `.cursor/mcp.json`, `opencode.json`, `.zed/settings.json`), which could
+  start MCP servers or hooks. On a provider its config turns those imports off
+  (`read_config_from`), with those tools' rules and skills; `AGENTS.md` and plain skill folders
+  still load.
+- Read-only inputs (`read_only`) arrive with their files' write bits off and their folders 0555,
+  by the modes in the put's tar. Each must be a plain relative path, through no link, to a file, a
+  folder, or a link in the workdir. Modes are a guard, not a wall: a command running as root
+  ignores them, and the files' owner, usually the agent's user, can `chmod` them back. A listed
+  file's folder stays writable, so the file can be removed or replaced; list the folder to keep
+  it. A listed link is locked only as a link: what it points to keeps its own mode.
+
 ## Events
 
 A running agent reports what it does as `events-v1` events, the same for every CLI and for both
@@ -309,7 +588,8 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 ```
 
-The tests run stand-in CLIs, never a real CLI or a real login. `cargo test --doc -p eevee` checks
+The tests run stand-in CLIs, never a real CLI or a real login, and provider runs on the fake
+provider, never a real provider or secret. `cargo test --doc -p eevee` checks
 the examples in the crate docs and in this README.
 
 From `providers/coreweave`:
