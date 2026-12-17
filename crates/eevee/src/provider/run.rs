@@ -6,9 +6,9 @@
 //!               hosts and the spec's, with the CLI's login secret and the caller's labels (and
 //!               `job`), living the run's timeout plus 5 minutes; write the login from the
 //!               secret; put the run's files at /tmp/eevee-run-<random>; run the CLI (Codex's
-//!               and Devin's with the secret's variable unset); read its
-//!               output files there through the redaction, which prints them without the
-//!               login; delete the environment, on every path, a panic included
+//!               and Devin's with the secret's variable unset); read its output files there
+//!               through the redaction, which prints them without the login; delete the
+//!               environment, on every path, a panic included
 //! ```
 //!
 //! The run's files sit in the environment as `work/` (the local workdir's contents, which the
@@ -22,21 +22,24 @@
 //! fake does, still keeps them inside the environment; only the CLI gets absolute paths.
 //!
 //! Codex and Devin read their login from the file the login step wrote, so their CLI runs with
-//! the secret's variable unset, at every level (`sh -c 'unset "$1" && shift && exec "$@"' sh
-//! <secret> <cli> …` at `none`; the wrapper below unsets it above), and nothing it runs can print
-//! the variable. Claude and Cursor read theirs, so they keep it.
+//! the secret's variable unset, at every level (Devin's `none` through `sh -c 'unset "$1" &&
+//! shift && exec "$@"' sh <secret> <cli> …`; the wrapper below unsets it otherwise), and the login
+//! isn't in its own environment. Claude and Cursor read theirs, so they keep it.
 //!
-//! At level `none` the CLI's stdout and stderr stream back as it prints them, and its events go
-//! out as they come, unredacted. That holds the login back only because no command the CLI runs
-//! there can print it: Claude has no tools (`--tools ""`), Cursor's permissions deny every tool,
-//! Devin's config denies every tool and its hook rejects any other call, and Codex, whose
-//! sandboxed shell tool is still on, runs without the variable and can't read its home.
+//! Claude's, Cursor's, and Devin's stdout and stderr at level `none` stream back as the CLI
+//! prints them, unredacted, and their events go out as they come. That is safe only because none
+//! of them can run a command there: Claude has no tools (`--tools ""`), Cursor's permissions deny
+//! every tool, and Devin's config denies every tool and its hook rejects any other call.
 //!
-//! At any other level its stdout and stderr go to files in the environment and come back only
-//! through the redaction, once it has ended; whatever the provider sends back on the command
-//! itself (an agent with tools could write into the pipes of a daemon that runs commands there)
-//! is dropped unread, and only its size noted in the stderr transcript. Every output file comes back only through the redaction; a redaction that fails
-//! fails the run, saying why and never what. eevee never `get`s anything.
+//! Codex's sandboxed shell tool still runs commands at `none`, and a command can find the login
+//! where unsetting the variable doesn't reach, such as `/proc/<pid>/environ` of the provider's
+//! process that started it. So Codex's output, at every level, and every CLI's at the levels with
+//! tools, goes to files in the environment and comes back only through the redaction, once the
+//! CLI has ended ([`through_files`]); a Codex run on a provider sends no events until then.
+//! Whatever the provider sends back on that command itself (an agent with tools could write into
+//! the pipes of a daemon that runs commands there) is dropped unread, and only its size noted in
+//! the stderr transcript. Every output file comes back only through the redaction; a redaction
+//! that fails fails the run, saying why and never what. eevee never `get`s anything.
 //!
 //! A provider's `no_response` and `quota` are retried, up to 3 times, each in a new environment,
 //! after 1, 2, then 4 seconds or the provider's `retry_after_seconds`, whichever is longer (a
@@ -46,17 +49,20 @@
 //! transcripts start again. Other kinds fail the run; `command_timeout` is a timeout. The run's
 //! timeout covers all its attempts but not the waits between them: each attempt's CLI gets what
 //! is left of it once create, login, put, and earlier attempts have run, and a run with none
-//! left ends as a timeout rather than retry. So the CLI's last command ends by the run's timeout
+//! left ends as a timeout rather than retry, its message naming the provider's error. So the CLI's last command ends by the run's timeout
 //! plus its waits; the redaction and the delete after it take their own time.
 //!
 //! An environment is deleted when its run ends, on every path. A provider that can't answer the
 //! delete, as one whose process died mid-run, leaves the environment to its lifetime, the run's
 //! timeout plus 5 minutes, after which the provider ends it; the run sends an [`Event::Status`]
 //! saying `couldn't delete environment <id>: <kind>`, and products sweep such environments by
-//! their labels with `list` and `delete`. So do they one a `create` answered with `no_response`
-//! made, whose id eevee never learned, when no retry with its idempotency key followed. A run whose timeout plus 5 minutes is over the
-//! provider's longest lifetime is refused, as is one whose files are over the contract's 64 MiB
-//! for one `put`.
+//! their labels with `list` and `delete`. A `create` the provider answered with `no_response` may
+//! still have made an environment, whose id eevee never learns; a retry, which sends the same
+//! idempotency key, gets it back and deletes it, but when no retry follows, only its lifetime and
+//! a product's sweep end it.
+//!
+//! A run whose timeout plus 5 minutes is over the provider's longest lifetime is refused, as is
+//! one whose files are over the contract's 64 MiB for one `put`.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -121,7 +127,7 @@ const UNSET: &str = "unset \"$1\" && shift && exec \"$@\"";
 /// The most one `put`'s tar may hold, as the contract says: 64 MiB.
 const PUT_LIMIT: usize = 64 * 1024 * 1024;
 
-/// The files the CLI's output goes to at a level with tools, in the run's folder.
+/// The files the CLI's output goes to ([`through_files`]), in the run's folder.
 const STDOUT_FILE: &str = "stdout.log";
 const STDERR_FILE: &str = "stderr.log";
 
@@ -245,9 +251,22 @@ pub(crate) fn run_once(
                         Error::new(Kind::Sandbox(error.kind), message).with_transcript(&transcript)
                     );
                 }
-                // No time is left for another attempt.
+                // No time is left for another attempt: a timeout, saying what it couldn't retry.
                 if Instant::now() >= deadline {
-                    break (job.ran(&shared, Ended::TimedOut), BTreeMap::new());
+                    let reason = format!(
+                        "timed out after {}s, with no time left to retry: {message}",
+                        spec.timeout.as_secs_f64()
+                    );
+                    lock(&shared).ended(EndReason::Interrupted, Some(reason.clone()));
+                    return Err(Error::new(
+                        Kind::Timeout,
+                        format!(
+                            "{} {reason} (transcript in {})",
+                            cli.binary(),
+                            folder.display()
+                        ),
+                    )
+                    .with_transcript(&transcript));
                 }
                 lock(&shared).send(Event::Status {
                     text: format!(
@@ -353,6 +372,14 @@ fn refuse(spec: &RunSpec, provider: &Provider, cli: Cli) -> Result<(), Error> {
 /// How long the run's environment may live: its timeout, in whole seconds, plus 5 minutes.
 fn lifetime_seconds(spec: &RunSpec) -> u64 {
     (spec.timeout.as_secs_f64().ceil() as u64).saturating_add(LIFETIME_GRACE_SECONDS)
+}
+
+/// Whether the CLI's stdout and stderr go to files there, read back only through the redaction:
+/// at every level with tools, and for Codex at `none` too, whose sandboxed shell tool still runs
+/// commands that could find the login outside its own environment. Claude, Cursor, and Devin
+/// have no working tools at `none`, so their output streams back.
+fn through_files(cli: Cli, level: Level) -> bool {
+    level != Level::None || cli == Cli::Codex
 }
 
 /// Whether the CLI reads its prompt on stdin; Devin's is a file.
@@ -668,16 +695,15 @@ impl Job<'_> {
             return ended(Ended::Cancelled);
         }
 
-        // The CLI, its output streamed back at level none, else written to files there. A CLI
-        // whose login is the file the login step wrote runs with the secret's variable unset, so
-        // no command it runs can print it, as Codex's shell tool could at level none, whose
-        // output comes back unredacted.
-        let tools = self.spec.profile.level != Level::None;
+        // The CLI, its output written to files there ([`through_files`]), else streamed back.
+        // A CLI whose login is the file the login step wrote runs with the secret's variable
+        // unset, so no command it runs finds the login in its own environment.
+        let to_files = through_files(self.cli, self.spec.profile.level);
         let unset = self.cli.login_script().is_some();
         let folder = self.layout.folder();
         let (stdout_path, stderr_path) = (folder.join(STDOUT_FILE), folder.join(STDERR_FILE));
         let shell = |script: &str| ["sh", "-c", script, "sh"].map(String::from).to_vec();
-        let mut argv: Vec<String> = match (tools, unset) {
+        let mut argv: Vec<String> = match (to_files, unset) {
             (false, false) => Vec::new(),
             (false, true) => [shell(UNSET), vec![self.cli.secret().into()]].concat(),
             (true, _) => {
@@ -695,7 +721,7 @@ impl Job<'_> {
         };
         argv.push(self.cli.binary().to_string());
         argv.extend(self.line.args.iter().cloned());
-        let cwd = match tools {
+        let cwd = match to_files {
             false => path_text(&self.layout.workdir()),
             true => "/".to_string(),
         };
@@ -722,9 +748,8 @@ impl Job<'_> {
             let sink = Arc::clone(&sink);
             self.command(id, &run, stdin.as_bytes(), move |stream, data| {
                 let mut sink = sink.lock().unwrap_or_else(|e| e.into_inner());
-                match (tools, stream) {
-                    // With tools the CLI's output goes to its files, read only through the
-                    // redaction: anything that comes back on the command itself, such as what an
+                match (to_files, stream) {
+                    // Then the CLI's output goes to its files, read only through the redaction: anything that comes back on the command itself, such as what an
                     // agent wrote into a daemon's pipes, is never read, only counted.
                     (true, _) => sink.dropped += data.len(),
                     (false, Stream::Stdout) => sink.stdout(&data),
@@ -746,7 +771,7 @@ impl Job<'_> {
 
         // Everything the CLI left comes back through the redaction, after any end but a cancel.
         let mut files: Vec<PathBuf> = Vec::new();
-        if tools {
+        if to_files {
             files.extend([stdout_path.clone(), stderr_path.clone()]);
         }
         files.extend(self.line.outputs.iter().cloned());
@@ -958,8 +983,7 @@ struct Sink {
     stderr_file: File,
     /// The last 64 KiB of stderr.
     stderr: Vec<u8>,
-    /// How many bytes came back on a command with tools, whose output goes to its files: dropped
-    /// unread.
+    /// How many bytes came back on a command whose output goes to its files: dropped unread.
     dropped: usize,
 }
 

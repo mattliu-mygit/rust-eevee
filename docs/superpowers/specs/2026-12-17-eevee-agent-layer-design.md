@@ -193,13 +193,16 @@ Cursor read the variable; only Codex's and Devin's logins are files, written int
 setup step inside the environment, and their CLI then runs with the variable unset. Secret values
 never reach eevee: redaction runs inside the environment, and results come back only as the
 redaction step's own output, never as files fetched afterwards, so nothing the agent leaves running
-can change them. The exception is level `none`, where the CLI's stream comes back directly as it
-prints it; that is safe because nothing the CLI runs there can print the login: Claude, Cursor, and
-Devin have no working tools there, and Codex (whose sandboxed shell tool stays on) and Devin run
-with the secret unset. Redaction protects against an agent printing the login by accident, not
-against an agent with tools that sets out to disguise it. Every environment is deleted when its run ends, on every path. A provider's passing
-errors (`no_response`, `quota`) are retried with backoff; others fail the run. This is the design
-Golem's provider work settled; it moves into eevee.
+can change them. The exception is Claude, Cursor, and Devin at level `none`, whose stream comes
+back directly as the CLI prints it; that is safe because none of them can run a command there:
+Claude has no tools, Cursor's permissions deny every tool, and Devin's config denies every tool and
+its hook rejects the rest. Codex's sandboxed shell tool still runs commands at `none`, and a command
+could read the login from a process that started it, which unsetting the variable doesn't reach, so
+Codex's output goes through the redaction at every level, and its events come back once it ends.
+Redaction protects against an agent printing the login by accident, not against an agent with tools
+that sets out to disguise it. Every environment is deleted when its run ends, on every path. A
+provider's passing errors (`no_response`, `quota`) are retried with backoff; others fail the run.
+This is the design Golem's provider work settled; it moves into eevee.
 
 ## Transcripts
 

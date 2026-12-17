@@ -158,13 +158,16 @@ change to `src/provider/` (`README.md`'s "Running on a provider" says why for us
   the redaction step's printed output (`REDACT_SCRIPT`), which opens each file once, without
   following a link, and reads it once. A new output file goes in the command line's `outputs`,
   which the redaction reads; never add a `get`.
-- **Above level `none`, the command's own output is dropped.** The CLI's stdout and stderr go to
-  files there, read back through the redaction; what the provider sends back on the CLI's command
-  is dropped unread, and only its size is noted. Don't read it, log it, or parse it. Only level
-  `none` streams its output back, unredacted, which is safe only while nothing the CLI runs there
-  can print the login: Claude has no tools (`--tools ""`), Cursor's permissions deny every tool,
-  Devin's config denies every tool and its hook rejects the rest, and Codex, whose sandboxed shell
-  tool stays on, runs without the login's variable.
+- **A CLI that can run a command never streams its output back.** At the levels with tools, and
+  for Codex at every level (`through_files`), the CLI's stdout and stderr go to files there, read
+  back through the redaction; what the provider sends back on the CLI's command is dropped
+  unread, and only its size is noted. Don't read it, log it, or parse it. Only Claude, Cursor,
+  and Devin at level `none` stream their output back, unredacted, which is safe only while they
+  can run no command there: Claude has no tools (`--tools ""`), Cursor's permissions deny every
+  tool, and Devin's config denies every tool and its hook rejects the rest. Codex's sandboxed
+  shell tool stays on at `none`, and a command could read the login from a process that started
+  it (`/proc/<pid>/environ`), which unsetting the variable doesn't reach, so its output always
+  goes through the redaction. A CLI whose `none` can still run a command does the same.
 - **A CLI whose login is a file runs without the secret's variable.** Codex and Devin read the
   file the login step wrote, so their CLI runs, at every level, under `unset "<secret>"`
   (`UNSET`, `WRAPPER_UNSET`); only eevee's own steps (the login and the redaction) keep it. A new

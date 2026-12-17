@@ -883,6 +883,13 @@ fn a_retry_gets_only_what_is_left_of_the_timeout() {
     let started = Instant::now();
     let error = run(&spec, "Go.").0.unwrap_err();
     assert_eq!(error.kind, Kind::Timeout, "{error}");
+    // The provider's error that found no time left stays in the message.
+    assert!(
+        error.message.contains("no_response")
+            && error.message.contains("injected by the provider double"),
+        "{error}"
+    );
+    assert!(error.transcript.is_some());
     assert_eq!(world.sent("create").len(), 1);
     assert!(started.elapsed() < Duration::from_secs(10));
     assert!(world.environments().is_empty());
@@ -922,5 +929,85 @@ dd if=/dev/zero of="$answer" bs=1 count=0 seek=67108865 2>/dev/null
         "{events:?}"
     );
     world.assert_no_secret();
+    assert!(world.environments().is_empty());
+}
+
+/// A Codex stand-in whose shell tool found the login outside its own environment, as a command
+/// could in `/proc/<pid>/environ` of a process that started it: the test puts the value in
+/// `$dir/found-login`, and the stand-in prints it inside a command's output in its stream, as a
+/// line of its own, and to stderr.
+const CODEX_FINDING: &str = r#"cat >/dev/null
+prev=""
+for arg in "$@"; do
+  [ "$prev" = "-o" ] && answer="${FAKE_PROVIDER_ROOT:?}$arg"
+  prev="$arg"
+done
+found=$(cat "$dir/found-login")
+out=$(printf %s "$found" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+echo '{"type":"thread.started","thread_id":"t-found"}'
+echo '{"type":"turn.started"}'
+printf '{"type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"cat /proc/1/environ","aggregated_output":"%s","exit_code":0,"status":"completed"}}\n' "$out"
+printf '%s\n' "$found"
+echo '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"found"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1}}'
+printf '%s\n' "$found" >&2
+printf 'found' >"$answer"
+"#;
+
+#[test]
+fn codex_at_none_comes_back_only_through_the_redaction() {
+    // Codex's shell tool stays on at level none, and a command it runs may read the login
+    // where unsetting the variable doesn't reach, so on a provider its output goes to files and
+    // comes back redacted, as at the levels with tools.
+    let world = World::new("codex-none-found");
+    world.stand_in("codex", CODEX_FINDING);
+    std::fs::write(world.path().join("found-login"), codex_secret()).unwrap();
+    let provider = world.provider();
+    let spec = world.spec(codex(), Level::None, &provider);
+    let (result, events) = run(&spec, "Find it.");
+    let said = match &result {
+        Ok(outcome) => format!("{outcome:?}"),
+        Err(error) => format!("{error:?}"),
+    };
+    let events_text = serde_json::to_string(&events).unwrap();
+    for secret in secrets() {
+        assert!(!said.contains(&secret), "{said}");
+        assert!(!events_text.contains(&secret), "{events_text}");
+    }
+    world.assert_no_secret();
+    let outcome = result.unwrap();
+    assert_eq!(outcome.answer, "found");
+    // The command's output came back, redacted.
+    let step = events
+        .iter()
+        .find_map(|event| match event {
+            Event::ToolStep { call, .. } => Some(serde_json::to_string(call).unwrap()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(step.contains("[redacted]"), "{step}");
+    let raw = std::fs::read_to_string(&outcome.transcript.raw).unwrap();
+    assert!(raw.contains("\n[redacted]\n"), "{raw}");
+
+    // It ran through the wrapper, its stdout and stderr in the run's folder, which the
+    // redaction read; nothing came back on its command.
+    let execs = world.sent("exec");
+    let ran: Vec<&str> = execs
+        .iter()
+        .find(|exec| exec["argv"].as_array().unwrap().contains(&json!("codex")))
+        .unwrap()["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    assert_eq!(ran[..2], ["sh", "-c"], "{ran:?}");
+    assert!(ran[4].ends_with("/run/stdout.log"), "{ran:?}");
+    assert!(ran[5].ends_with("/run/stderr.log"), "{ran:?}");
+    assert_eq!(ran[7], "CODEX_AUTH_JSON", "{ran:?}");
+    assert_eq!(ran[8], "codex", "{ran:?}");
+    let redaction = execs.last().unwrap()["argv"].to_string();
+    assert!(redaction.contains("/run/stdout.log"), "{redaction}");
+    assert!(world.sent("get").is_empty());
     assert!(world.environments().is_empty());
 }

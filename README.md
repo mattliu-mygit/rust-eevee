@@ -459,17 +459,24 @@ of what the level and `network` allow; the CoreWeave provider allows HTTPS only.
 
 ### What comes back
 
-At level `none` the CLI's stdout and stderr stream back as it prints them, unredacted, and its
-events go out as they come. That is safe only because nothing the CLI runs there can print the
-login: Claude has no tools (`--tools ""`), Cursor's permissions deny every tool, Devin's config
-denies every tool and its hook rejects any other call, and Codex, whose sandboxed shell tool is
-still on, can't read its home and runs without the secret's variable. Codex and Devin read their
-login from the file the login step wrote, so at every level eevee runs their CLI with the
-secret's variable unset (`sh -c 'unset "$1" && shift && exec "$@"' sh <secret> <cli> …`); Claude
-and Cursor read the variable itself, so they keep it. At every other level its stdout and stderr go to files in the
-run's folder there, and come back only once it has ended; anything the provider sends back on the
-CLI's command itself is dropped unread (an agent with tools could write into the pipes of the
-program that runs commands there), and the stderr transcript notes only how many bytes.
+Codex and Devin read their login from the file the login step wrote, so at every level eevee runs
+their CLI with the secret's variable unset (`sh -c 'unset "$1" && shift && exec "$@"' sh <secret>
+<cli> …`, or the same `unset` in the wrapper below); Claude and Cursor read the variable itself,
+so they keep it.
+
+At level `none`, Claude's, Cursor's, and Devin's stdout and stderr stream back as the CLI prints
+them, unredacted, and their events go out as they come. That is safe only because none of them
+can run a command there: Claude has no tools (`--tools ""`), Cursor's permissions deny every tool,
+and Devin's config denies every tool and its hook rejects any other call.
+
+Codex's sandboxed shell tool still runs commands at `none`, and a command could find the login
+where unsetting the variable doesn't reach, such as `/proc/<pid>/environ` of the process that
+started it, which holds the environment's secrets. So Codex at every level, and every CLI at the
+levels with tools, runs with its stdout and stderr in files in the run's folder there, which come
+back only once it has ended: a Codex run on a provider sends its events then, all at once, not as
+they come. Anything the provider sends back on the CLI's command itself is dropped unread (an
+agent with tools could write into the pipes of the program that runs commands there), and the
+stderr transcript notes only how many bytes.
 
 Every file the run reads back (that output, Codex's answer, Devin's answer file and session
 export) comes back only as the printed output of the redaction step, which eevee runs in the
