@@ -51,7 +51,6 @@ use serde_json::{Value, json};
 
 use super::{CommandLine, NO_TOOLS};
 use crate::error::{Error, Kind};
-use crate::home::RunHome;
 use crate::spec::{DevinOptions, Level, RunSpec, Settings};
 
 /// The prompt file, in the run's folder.
@@ -99,22 +98,24 @@ pub(crate) fn refuse(spec: &RunSpec) -> Result<(), Error> {
     }
 }
 
-/// Devin's command line for `spec`, writing its prompt file and config: the prompt in the run's
-/// `folder`, the config in `home` with `settings: none`, else in `folder` from the user's config
-/// under `user_home`.
+/// Devin's command line for `spec`, starting in `workdir`, with its prompt file and config to
+/// write: the prompt in the run's `folder`, the config in `home` with `settings: none`, else in
+/// `folder` from the user's config under `user_home`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn command_line(
     spec: &RunSpec,
     model: Option<&str>,
     options: &DevinOptions,
     prompt: &str,
     folder: &Path,
-    home: &RunHome,
+    home: &Path,
+    workdir: &Path,
     user_home: &Path,
 ) -> Result<CommandLine, Error> {
     refuse(spec)?;
     let profile = &spec.profile;
     let (config, text) = match profile.settings {
-        Settings::None => (home.path().join(NONE_CONFIG), json_text(&none_config())?),
+        Settings::None => (home.join(NONE_CONFIG), json_text(&none_config())?),
         Settings::User => {
             let config = user_config(&user_home.join(USER_CONFIG), spec, options)?;
             let mut text = serde_json::to_string_pretty(&config)
@@ -123,9 +124,11 @@ pub(crate) fn command_line(
             (folder.join(CONFIG_FILE), text)
         }
     };
-    write(&config, &text)?;
     let prompt_file = folder.join(PROMPT_FILE);
-    write(&prompt_file, &prompt_text(spec, prompt))?;
+    let files = vec![
+        (config.clone(), text.into_bytes()),
+        (prompt_file.clone(), prompt_text(spec, prompt).into_bytes()),
+    ];
 
     let mode = match profile.level {
         Level::None => "auto",
@@ -161,7 +164,8 @@ pub(crate) fn command_line(
     Ok(CommandLine {
         args,
         env,
-        answer_file: options.answer_file.as_ref().map(|f| spec.workdir.join(f)),
+        answer_file: options.answer_file.as_ref().map(|f| workdir.join(f)),
+        files,
     })
 }
 
@@ -326,14 +330,6 @@ pub(crate) fn quietly(
 /// The compact JSON of `value`, in its own key order.
 fn json_text(value: &Value) -> Result<String, Error> {
     serde_json::to_string(value).map_err(|e| failed(format!("can't write Devin's config: {e}")))
-}
-
-fn write(path: &Path, text: &str) -> Result<(), Error> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| failed(format!("can't create {}: {e}", parent.display())))?;
-    }
-    std::fs::write(path, text).map_err(|e| failed(format!("can't write {}: {e}", path.display())))
 }
 
 fn refused(message: String) -> Error {

@@ -534,7 +534,7 @@ pub(super) fn command_line(
     Ok(CommandLine {
         args,
         env,
-        answer_file: None,
+        ..CommandLine::default()
     })
 }
 

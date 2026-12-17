@@ -39,11 +39,29 @@ mod cursor;
 pub(crate) mod devin;
 
 /// A CLI's command line after the binary, the variables it sets on top of the run's
-/// environment, and the file it writes its answer to, when it writes one.
+/// environment, the file it writes its answer to, when it writes one, and the files it reads that
+/// the run writes before it starts. A builder only names the files, at the paths it was given,
+/// and the run writes them.
+#[derive(Default)]
 pub(crate) struct CommandLine {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub answer_file: Option<PathBuf>,
+    /// Each file the run writes before the CLI starts: its path and contents.
+    pub files: Vec<(PathBuf, Vec<u8>)>,
+}
+
+/// Writes `files` in place, with their folders.
+pub(crate) fn write_files(files: &[(PathBuf, Vec<u8>)]) -> Result<(), Error> {
+    for (path, contents) in files {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| failed(format!("can't create {}: {e}", parent.display())))?;
+        }
+        std::fs::write(path, contents)
+            .map_err(|e| failed(format!("can't write {}: {e}", path.display())))?;
+    }
+    Ok(())
 }
 
 /// The first line of a level `none` prompt, for a CLI whose tools are off only by its settings:
@@ -109,8 +127,7 @@ pub struct Usage {
 
 /// Runs `spec`'s agent once on `prompt`, until it ends, `spec.timeout` passes, or `cancel` is
 /// set. Events go to `events` as they are read. Checks the spec first ([`RunSpec::check`]), and
-/// refuses what this run can't do, a provider placement included until provider runs are
-/// built. A structured answer that doesn't fit `answer_schema` is `AnswerInvalid`. A run whose
+/// refuses what this run can't do. A structured answer that doesn't fit `answer_schema` is `AnswerInvalid`. A run whose
 /// CLI exits non-zero, or that completes with no answer, ends `Failed`, with the reason in
 /// [`Outcome::error`].
 pub fn run_once(
@@ -120,12 +137,6 @@ pub fn run_once(
     events: Option<&mpsc::Sender<Event>>,
 ) -> Result<Outcome, Error> {
     spec.check()?;
-    // Never run a provider placement on this machine instead.
-    if let Placement::Provider(_) = spec.placement {
-        return Err(refused(
-            "provider runs aren't built yet: run_once runs only on this machine for now".into(),
-        ));
-    }
     if !spec.additions.files.is_empty() || !spec.additions.mcp_servers.is_empty() {
         return Err(refused(
             "run_once doesn't write additions.files or start additions.mcp_servers yet".into(),
@@ -172,6 +183,25 @@ pub fn run_once(
         ));
     }
 
+    match &spec.placement {
+        Placement::Local => run_here(spec, prompt, cancel, events, cli, claude_line, validator),
+        Placement::Provider(_) => Err(refused(
+            "provider runs aren't built yet: run_once runs only on this machine for now".into(),
+        )),
+    }
+}
+
+/// [`run_once`] on this machine, once the spec is checked: `claude_line` is Claude's command
+/// line, built before anything else.
+fn run_here(
+    spec: &RunSpec,
+    prompt: &str,
+    cancel: &AtomicBool,
+    events: Option<&mpsc::Sender<Event>>,
+    cli: Cli,
+    claude_line: Option<CommandLine>,
+    validator: Option<jsonschema::Validator>,
+) -> Result<Outcome, Error> {
     // Claude always runs in the user's home; Codex, Devin, and Cursor without the user's settings
     // in an isolated one, removed when the run ends, on every path.
     let home = match (cli, spec.profile.settings) {
@@ -186,15 +216,7 @@ pub fn run_once(
     let line = match (&spec.agent, claude_line) {
         (_, Some(line)) => line,
         (Agent::Codex { model, options }, None) => {
-            let line = codex::command_line(spec, model.as_deref(), options, &folder)?;
-            if let Some(schema) = &spec.answer_schema {
-                let path = folder.join(codex::SCHEMA_FILE);
-                let text = serde_json::to_string(&codex::strict_schema(schema))
-                    .map_err(|e| refused(format!("answer_schema can't be written as JSON: {e}")))?;
-                std::fs::write(&path, text)
-                    .map_err(|e| failed(format!("can't write {}: {e}", path.display())))?;
-            }
-            line
+            codex::command_line(spec, model.as_deref(), options, &folder, &spec.workdir)?
         }
         (Agent::Devin { model, options }, None) => {
             // The user's config is the one in the home the run gets.
@@ -205,41 +227,24 @@ pub fn run_once(
                 options,
                 prompt,
                 &folder,
-                &home,
+                home.path(),
+                &spec.workdir,
                 &user_home,
             )?
         }
         // Its settings are the user's, from the home its login is linked from.
-        (Agent::Cursor { model, options }, None) => {
-            cursor::command_line(model.as_deref(), options, &home, &user_home())?
-        }
+        (Agent::Cursor { model, options }, None) => cursor::command_line(
+            model.as_deref(),
+            options,
+            home.path(),
+            &cursor::user_settings(&user_home()),
+        )?,
         _ => unreachable!("every other agent was refused above"),
     };
+    write_files(&line.files)?;
+    let (stdin, stream) = stream(spec, cli, prompt, &folder, &line);
     env.extend(line.env);
-    let (stdin, stream): (String, Box<dyn Stream>) = match cli {
-        Cli::Claude => (prompt.to_string(), Box::new(ClaudeStream::new())),
-        Cli::Codex => (codex::stdin(spec, prompt), Box::new(CodexStream::new())),
-        // Devin's prompt is a file; it prints only its answer, the answer unless the prompt
-        // names a file for it.
-        Cli::Devin => (
-            String::new(),
-            Box::new(DevinStream::new(
-                folder.join(devin::EXPORT_FILE),
-                line.answer_file.is_none(),
-            )),
-        ),
-        Cli::Cursor => (cursor::stdin(spec, prompt), Box::new(CursorStream::new())),
-    };
-    let transcript = Transcript {
-        raw: folder.join(if cli == Cli::Devin {
-            "stdout.log"
-        } else {
-            "stream.jsonl"
-        }),
-        events: folder.join("events.jsonl"),
-        stderr: folder.join("stderr.log"),
-        export: (cli == Cli::Devin).then(|| folder.join(devin::EXPORT_FILE)),
-    };
+    let transcript = transcript(cli, &folder);
     // Devin keeps every session: a run that doesn't keep its own deletes it once it ends, on
     // every path, while its home is still there.
     let forget = (cli == Cli::Devin && !spec.profile.keep_session).then(|| {
@@ -272,6 +277,37 @@ pub fn run_once(
             return Err(e);
         }
     };
+    let answer_file = line.answer_file;
+    finish(
+        spec,
+        cli,
+        &folder,
+        transcript,
+        validator.as_ref(),
+        ran,
+        &|| {
+            answer_file
+                .as_ref()
+                .and_then(|file| std::fs::read_to_string(file).ok())
+        },
+        forget,
+    )
+}
+
+/// Builds the run's [`Outcome`] once its CLI has ended, the same for every placement: the end of
+/// the stream once the CLI exited, `forget` (Devin's session deletion) next, then how the run
+/// ended, its answer (`answer` reads the CLI's answer file, when it has one), and its checks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish(
+    spec: &RunSpec,
+    cli: Cli,
+    folder: &Path,
+    transcript: Transcript,
+    validator: Option<&jsonschema::Validator>,
+    ran: Ran,
+    answer: &dyn Fn() -> Option<String>,
+    forget: Option<impl FnOnce()>,
+) -> Result<Outcome, Error> {
     let Ran {
         ended,
         shared,
@@ -325,12 +361,7 @@ pub fn run_once(
     }
     if finished.end == EndReason::Completed {
         // The answer file, when the CLI wrote one, is the answer.
-        if let Some(text) = line
-            .answer_file
-            .as_ref()
-            .and_then(|file| std::fs::read_to_string(file).ok())
-            .filter(|text| !text.trim().is_empty())
-        {
+        if let Some(text) = answer().filter(|text| !text.trim().is_empty()) {
             finished.answer = text;
         }
         // Codex's structured answer is its answer's JSON, less the nulls its strict schema let
@@ -357,7 +388,7 @@ pub fn run_once(
         finished.end = EndReason::Failed;
         finished.error = Some(format!("{name} gave no answer"));
     }
-    if let (Some(validator), EndReason::Completed) = (&validator, finished.end) {
+    if let (Some(validator), EndReason::Completed) = (validator, finished.end) {
         let Some(structured) = &finished.structured else {
             let message = format!("{name} gave no structured answer ({place})");
             shared.ended(EndReason::Failed, Some(message.clone()));
@@ -395,6 +426,45 @@ pub fn run_once(
     })
 }
 
+/// What the CLI reads on stdin, and the reader of its stream, for a run with its files in
+/// `folder` (on this machine).
+pub(crate) fn stream(
+    spec: &RunSpec,
+    cli: Cli,
+    prompt: &str,
+    folder: &Path,
+    line: &CommandLine,
+) -> (String, Box<dyn Stream>) {
+    match cli {
+        Cli::Claude => (prompt.to_string(), Box::new(ClaudeStream::new())),
+        Cli::Codex => (codex::stdin(spec, prompt), Box::new(CodexStream::new())),
+        // Devin's prompt is a file; it prints only its answer, the answer unless the prompt
+        // names a file for it.
+        Cli::Devin => (
+            String::new(),
+            Box::new(DevinStream::new(
+                folder.join(devin::EXPORT_FILE),
+                line.answer_file.is_none(),
+            )),
+        ),
+        Cli::Cursor => (cursor::stdin(spec, prompt), Box::new(CursorStream::new())),
+    }
+}
+
+/// The transcript files of a run whose folder is `folder`.
+pub(crate) fn transcript(cli: Cli, folder: &Path) -> Transcript {
+    Transcript {
+        raw: folder.join(if cli == Cli::Devin {
+            "stdout.log"
+        } else {
+            "stream.jsonl"
+        }),
+        events: folder.join("events.jsonl"),
+        stderr: folder.join("stderr.log"),
+        export: (cli == Cli::Devin).then(|| folder.join(devin::EXPORT_FILE)),
+    }
+}
+
 fn refused(message: String) -> Error {
     Error::new(Kind::Refused, message)
 }
@@ -412,20 +482,22 @@ struct Process {
     stdin: String,
 }
 
-enum Ended {
+/// How a run's CLI ended.
+pub(crate) enum Ended {
     Exited(ExitStatus),
     TimedOut,
     Cancelled,
 }
 
-struct Ran {
-    ended: Ended,
-    shared: Arc<Mutex<Shared>>,
-    stderr: Vec<u8>,
+/// A run whose CLI has ended: how, the stream's state and transcript, and the end of its stderr.
+pub(crate) struct Ran {
+    pub ended: Ended,
+    pub shared: Arc<Mutex<Shared>>,
+    pub stderr: Vec<u8>,
 }
 
 /// What the stream's reader and the runner share: the stream's state and the transcript files.
-struct Shared {
+pub(crate) struct Shared {
     stream: Box<dyn Stream>,
     raw: File,
     events: File,
@@ -435,7 +507,28 @@ struct Shared {
 }
 
 impl Shared {
-    fn line(&mut self, bytes: &[u8]) {
+    /// The run's shared state for `stream`, creating the raw and events transcript files; and
+    /// the stderr transcript file.
+    pub(crate) fn create(
+        stream: Box<dyn Stream>,
+        transcript: &Transcript,
+        sender: Option<mpsc::Sender<Event>>,
+    ) -> Result<(Arc<Mutex<Shared>>, File), Error> {
+        let create = |path: &Path| {
+            File::create(path).map_err(|e| failed(format!("can't write {}: {e}", path.display())))
+        };
+        let shared = Arc::new(Mutex::new(Shared {
+            stream,
+            raw: create(&transcript.raw)?,
+            events: create(&transcript.events)?,
+            sender,
+            ended: false,
+        }));
+        Ok((shared, create(&transcript.stderr)?))
+    }
+
+    /// One line of the CLI's stream, with its newline when it has one.
+    pub(crate) fn line(&mut self, bytes: &[u8]) {
         let _ = self.raw.write_all(bytes);
         let text = String::from_utf8_lossy(bytes);
         let text = text.strip_suffix('\n').unwrap_or(&text);
@@ -465,7 +558,7 @@ impl Shared {
     }
 
     /// Sends the run's last event, how it ended, once: what `run_once` returns, with its error.
-    fn ended(&mut self, reason: EndReason, error: Option<String>) {
+    pub(crate) fn ended(&mut self, reason: EndReason, error: Option<String>) {
         if !self.ended {
             self.ended = true;
             self.send(Event::TurnEnded { reason, error });
@@ -483,17 +576,7 @@ impl Process {
         cancel: &AtomicBool,
         sender: Option<mpsc::Sender<Event>>,
     ) -> Result<Ran, Error> {
-        let create = |path: &Path| {
-            File::create(path).map_err(|e| failed(format!("can't write {}: {e}", path.display())))
-        };
-        let shared = Arc::new(Mutex::new(Shared {
-            stream,
-            raw: create(&transcript.raw)?,
-            events: create(&transcript.events)?,
-            sender,
-            ended: false,
-        }));
-        let mut stderr_file = create(&transcript.stderr)?;
+        let (shared, mut stderr_file) = Shared::create(stream, transcript, sender)?;
         let name = cli.binary();
         let child = Command::new(&self.binary)
             .args(&self.args)

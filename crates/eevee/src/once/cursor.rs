@@ -22,7 +22,6 @@ use serde_json::{Map, Value, json};
 
 use super::{CommandLine, NO_TOOLS};
 use crate::error::{Error, Kind};
-use crate::home::RunHome;
 use crate::spec::{CursorOptions, Level, RunSpec};
 
 /// Cursor's settings, under a home.
@@ -59,28 +58,26 @@ pub(crate) fn refuse(spec: &RunSpec) -> Result<(), Error> {
     }
 }
 
-/// Cursor's command line for `spec`, writing level `none`'s settings into the run's isolated
-/// `home` from the user's own under `user_home`; settings that are missing or aren't JSON count
-/// as none.
+/// The user's own Cursor settings under `user_home`; settings that are missing or aren't JSON
+/// count as none (`null`).
+pub(crate) fn user_settings(user_home: &Path) -> Value {
+    std::fs::read_to_string(user_home.join(CONFIG))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or(Value::Null)
+}
+
+/// Cursor's command line for `spec`, with level `none`'s settings to write into the run's
+/// isolated `home`, from the user's own (`user`, as [`user_settings`] reads them).
 pub(crate) fn command_line(
     model: Option<&str>,
     options: &CursorOptions,
-    home: &RunHome,
-    user_home: &Path,
+    home: &Path,
+    user: &Value,
 ) -> Result<CommandLine, Error> {
-    let user = std::fs::read_to_string(user_home.join(CONFIG))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or(Value::Null);
-    let text = serde_json::to_string(&none_config(&user))
+    let text = serde_json::to_string(&none_config(user))
         .map_err(|e| failed(format!("can't write Cursor's settings: {e}")))?;
-    let path = home.path().join(CONFIG);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| failed(format!("can't create {}: {e}", parent.display())))?;
-    }
-    std::fs::write(&path, text)
-        .map_err(|e| failed(format!("can't write {}: {e}", path.display())))?;
+    let files = vec![(home.join(CONFIG), text.into_bytes())];
 
     let mut args: Vec<String> = vec!["-p".into(), "--output-format".into(), "stream-json".into()];
     if let Some(model) = model {
@@ -94,8 +91,8 @@ pub(crate) fn command_line(
     args.extend(options.extra_args_unchecked.iter().cloned());
     Ok(CommandLine {
         args,
-        env: Default::default(),
-        answer_file: None,
+        files,
+        ..CommandLine::default()
     })
 }
 

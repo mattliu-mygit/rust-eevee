@@ -87,12 +87,14 @@ pub(crate) fn refuse(spec: &RunSpec) -> Result<(), Error> {
     }
 }
 
-/// Codex's command line for `spec`, with its answer and schema files in the run's `folder`.
+/// Codex's command line for `spec`, starting in `workdir`, with its answer and schema files in
+/// the run's `folder`: the schema file to write, and the answer file to read.
 pub(crate) fn command_line(
     spec: &RunSpec,
     model: Option<&str>,
     options: &CodexOptions,
     folder: &Path,
+    workdir: &Path,
 ) -> Result<CommandLine, Error> {
     refuse(spec)?;
     let profile = &spec.profile;
@@ -173,23 +175,30 @@ pub(crate) fn command_line(
             (true, false) => {}
         }
     }
-    if spec.answer_schema.is_some() {
-        args.extend([
-            "--output-schema".into(),
-            folder.join(SCHEMA_FILE).display().to_string(),
-        ]);
+    let mut files = Vec::new();
+    if let Some(schema) = &spec.answer_schema {
+        let path = folder.join(SCHEMA_FILE);
+        let text = serde_json::to_string(&strict_schema(schema)).map_err(|e| {
+            Error::new(
+                Kind::Refused,
+                format!("answer_schema can't be written as JSON: {e}"),
+            )
+        })?;
+        args.extend(["--output-schema".into(), path.display().to_string()]);
+        files.push((path, text.into_bytes()));
     }
     let answer = folder.join(ANSWER_FILE);
     args.extend(["-o".into(), answer.display().to_string()]);
     args.extend(options.extra_args_unchecked.iter().cloned());
     match &spec.resume {
         Some(session) => args.extend([session.clone(), "-".into()]),
-        None => args.extend(["-C".into(), spec.workdir.display().to_string(), "-".into()]),
+        None => args.extend(["-C".into(), workdir.display().to_string(), "-".into()]),
     }
     Ok(CommandLine {
         args,
         env: BTreeMap::new(),
         answer_file: Some(answer),
+        files,
     })
 }
 
