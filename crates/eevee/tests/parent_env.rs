@@ -190,6 +190,7 @@ impl World {
             transcript_dir: self.folder.path().join("transcripts"),
             allow_full_locally: false,
             parent_env: Some(self.parent_env()),
+            before: Vec::new(),
         }
     }
 

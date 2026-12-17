@@ -167,6 +167,7 @@ impl World {
             transcript_dir: self.file("transcripts"),
             allow_full_locally: false,
             parent_env: Some(self.parent_env()),
+            before: Vec::new(),
         }
     }
 

@@ -438,6 +438,7 @@ fn spec(level: Level) -> RunSpec {
         transcript_dir: PathBuf::from("/transcripts"),
         allow_full_locally: false,
         parent_env: None,
+        before: Vec::new(),
     }
 }
 

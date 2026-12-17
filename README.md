@@ -91,6 +91,7 @@ fn main() -> Result<(), eevee::error::Error> {
         transcript_dir: "/tmp/rate/transcripts".into(),
         allow_full_locally: false,
         parent_env: None,
+        before: Vec::new(),
     };
     let cancel = AtomicBool::new(false);
     let outcome = run_once(&spec, "Rate this run: 12 passed.", &cancel, None)?;
@@ -148,6 +149,7 @@ fn main() -> Result<(), eevee::error::Error> {
         transcript_dir: "/tmp/transcripts".into(),
         allow_full_locally: false,
         parent_env: None,
+        before: Vec::new(),
     };
     let session = Session::start(&spec)?;
     let turn = session.turn("Make the failing test pass.")?;
@@ -434,6 +436,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             read_only: vec![PathBuf::from("tests")],
             mounts: Vec::new(),
             outputs: Vec::new(),
+            from_snapshot: None,
         }),
         login: Login::Secret,
         additions: Additions {
@@ -447,6 +450,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         transcript_dir: "/tmp/fix/transcripts".into(),
         allow_full_locally: false,
         parent_env: None,
+        before: Vec::new(),
     };
     let cancel = AtomicBool::new(false);
     let outcome = run_once(&spec, "Make the tests in tests/ pass.", &cancel, None)?;
@@ -484,6 +488,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   the run. `RunSpec::check` refuses a path that isn't plain and absolute, that is in a run's
   folder, that a mount puts, or that is a folder above a mount. Devin's `answer_file` may be absolute on a provider too, with the
   same rules, and comes back the same way, as the run's answer.
+- `from_snapshot`: a snapshot to create the environment from (see
+  [Runs from a snapshot](#runs-from-a-snapshot)), or `None`.
 
 The spec takes `login: Login::Secret` and `settings: none`. The environment lives the run's
 `timeout` plus 5 minutes, so one whose run lost track of it still ends soon after the run would
@@ -500,17 +506,88 @@ have. Before anything is created, eevee refuses a run:
   ends, and only the workdir is put;
 - whose `additions.env` sets the CLI's login secret, or whose `additions.hosts` holds anything but
   plain host names;
-- of a custom ACP agent, which has no provider secret to sign in with.
+- of a custom ACP agent, which has no provider secret to sign in with;
+- from a snapshot on a provider without snapshots, or with a socket bridge on one that can't give
+  a command stdin, or whose `additions.sockets` `RunSpec::check` refuses (see
+  [Socket bridges](#socket-bridges)).
 
 Each attempt then creates the environment from the image, reaching only the CLI's hosts and the
 spec's, with the CLI's login secret and the labels; writes Codex's or Devin's login from the
 secret; puts the run's files at `/tmp/eevee-run-<random>`: the local workdir's contents as
 `work/` (links kept as links, never followed), the run's folder (`run/`, holding the files the
-command line names, such as Devin's prompt and Codex's schema), and a fresh home (`home/`); runs
-the CLI in `work/`; reads its output back through the redaction step; and deletes the
-environment. The CLI's environment there is its home (and Codex's `CODEX_HOME`), the spec's
+command line names, such as Devin's prompt and Codex's schema), and a fresh home (`home/`);
+starts the socket bridges, if any; runs the before commands, if any; runs the CLI in `work/`;
+reads its output back through the redaction step; and deletes the environment. The CLI's environment there is its home (and Codex's `CODEX_HOME`), the spec's
 `additions.env`, and what its command line sets; the image's `PATH` and locale apply, and nothing
 of this machine's environment is passed on.
+
+### Runs from a snapshot
+
+A product whose runs need more than the workdir, such as a repository's checkouts with their
+dependencies installed, prepares it once in an environment of its own, made with `eevee-sandbox`
+with `/workspace` (`eevee::spec::SNAPSHOT_FOLDER`) as its workdir, takes its `snapshot`, and
+deletes it. Each run with `from_snapshot: Some(<snapshot id>)` is then created from it: the
+provider restores the snapshot into `/workspace`, the new environment's workdir, so its files,
+and every absolute path in them, are where the setup left them. A snapshot keeps only that
+folder, so caches the setup fills (`GOMODCACHE`, `npm_config_cache`) must be in it too. The
+product deletes the snapshot (`delete_snapshot`) when its runs are done.
+
+The CLI still starts in the run's own `work/`, holding the local workdir's contents, which is
+what eevee checks for project config that would loosen the run (see
+[Levels on a provider](#levels-on-a-provider)); its prompt names the snapshot's files by their
+paths under `/workspace`. eevee doesn't read the snapshot: project config in it loads only for a
+CLI started there, which eevee never does.
+
+### Before commands
+
+`RunSpec::before` holds shell commands a run on a provider runs before its CLI, such as one
+starting the database a repository's tests need. Each runs as `sh -c <command>` in the run's
+`work/`, in order, after the run's files are put and its socket bridges listen, with the CLI's
+environment (its home, `additions.env`, and what its command line sets) minus the login's
+variable. Whatever a command leaves running, such as that database, keeps running while the CLI
+does. Their stdout and stderr go to a file in the run's folder, never streamed back. One that
+exits non-zero fails the run with `Kind::Failed`, naming it, such as `before command 2 of 3
+exited 3`, and quoting the last 4 KiB of their output, read back through the redaction like
+every output; neither the commands after it nor the CLI run. They count against the run's
+timeout and honour its cancel, and a provider's `no_response` or `quota` on one is retried in a
+new environment, as on the other steps before the CLI starts (see [Retries](#retries)).
+
+On this machine, `RunSpec::check` refuses before commands: run them before `run_once` instead.
+
+### Socket bridges
+
+`Additions::sockets` lets the CLI reach Unix sockets of this machine from a provider's
+environment, such as a local service a product runs for its agent: each `SocketBridge { env_path,
+local_path }` makes `env_path` there a socket whose every connection becomes a new connection to
+`local_path` here, carrying bytes both ways as they come. eevee runs a relay there, a `perl`
+script using only core modules, as one long-running command whose stdin and stdout carry every
+connection, in frames of at most 64 KiB (the protocol is in `src/provider/bridge.rs`'s docs). The
+relay listens before the before commands and the CLI run; one that can't listen at an
+`env_path` fails the run, naming it.
+
+- Each connection may have at most 256 KiB in flight each way that the other end hasn't written
+  out yet, so one whose reader is slow holds up no other, and memory stays bounded. At most 32
+  connections are open at once; one more is closed as it comes.
+- A connection `local_path` refuses, as when nothing listens there, is closed at once in the
+  environment.
+- When the CLI ends, the run is cancelled, or it times out, every connection here closes and the
+  relay's command is cancelled; the environment's delete ends anything left.
+- This machine connects only to the `local_path` the spec names: the environment names a bridge
+  only by its place in `additions.sockets`.
+
+The relay runs without the login's variable, and nothing of its own carries the login. Its output
+isn't redacted, as every other output is, since it is a live byte stream to sockets rather than
+output eevee keeps, and none of it reaches an event, a transcript, or an error: a frame that
+breaks the protocol ends every bridge with an `Event::Status` saying only that. What an agent
+sends through a bridge arrives at `local_path` as it sent it, the login included if it sends
+it, as Claude and Cursor keep their login's variable: treat it as untrusted input, as anything
+else the agent may send to a host it can reach.
+
+On this machine a bridge does nothing: the product points the variable its tools read at
+`local_path` there, and at `env_path` on a provider. `RunSpec::check` refuses, on a provider, an
+`env_path` that isn't a plain absolute path, is over 108 bytes (Linux's limit for a socket's
+path), is or holds a run's folder (`/tmp/eevee-run-…`), or appears twice, and a `local_path`
+that isn't absolute.
 
 ### Images
 
@@ -636,8 +713,8 @@ is replaced then.
 ### Retries
 
 A provider's `no_response` and `quota` errors on the steps before the CLI's command starts
-(creating the environment, the login step, the puts, and a start of the CLI's command the provider
-took none of) are passing: the run tries again, up to
+(creating the environment, the login step, the puts, the socket bridges' relay, the before
+commands, and a start of the CLI's command the provider took none of) are passing: the run tries again, up to
 3 times, each time in a new environment, after 1, 2, then 4 seconds or the provider's
 `retry_after_seconds`, whichever is longer; a wait over 10 minutes fails the run instead. Before
 each retry the run sends `Event::Status` with text `retrying: <kind>: <cli> couldn't <step> on the
@@ -654,8 +731,8 @@ timeout. A login step or a redaction that fails on its own, rather than through 
 fails the run at once.
 
 The run's `timeout` covers all its attempts but not the waits between them: each attempt's CLI
-gets what is left of it once creating, signing in, putting, and earlier attempts have taken
-theirs, and a run with nothing left ends as a timeout instead of retrying. With a 5-minute
+gets what is left of it once creating, signing in, putting, the before commands, and earlier
+attempts have taken theirs, and a run with nothing left ends as a timeout instead of retrying. With a 5-minute
 timeout, a create that took 2 minutes before failing leaves its retry 3; the run's CLI is done by
 5 minutes plus the waits, and only the redaction and the delete follow. Creating the environment
 and each put stop at the run's timeout and at its cancel too, rather than at the provider's

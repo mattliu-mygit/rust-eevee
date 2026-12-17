@@ -142,6 +142,7 @@ fn placement(provider: &Arc<Provider>, labels: &[(&str, &str)]) -> Placement {
         read_only: Vec::new(),
         mounts: Vec::new(),
         outputs: Vec::new(),
+        from_snapshot: None,
     })
 }
 
@@ -174,6 +175,7 @@ fn spec(workdir: &Path, level: Level, placement: Placement, login: Login) -> Run
         transcript_dir: workdir.with_file_name("transcripts"),
         allow_full_locally: false,
         parent_env: None,
+        before: Vec::new(),
     }
 }
 

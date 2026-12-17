@@ -123,6 +123,7 @@ impl Setup {
             transcript_dir: self.folder.path().join("transcripts"),
             allow_full_locally: false,
             parent_env: None,
+            before: Vec::new(),
         }
     }
 

@@ -104,6 +104,7 @@ Where each mapping came from, and what pins it:
 | `auto` (`run_once`), Devin's `full`, structured answers outside the golden record (Codex's `-o` and `--output-schema`, Devin's answer file), and `resume` | the review tool's PR review jobs and its ask conversations, which continue one message at a time | the same `tests/once_*.rs` |
 | `full` on a provider (`run_once`), with read-only inputs | Devin: the experiment calls' tool-using steps on a provider (dangerous mode, output to files read back redacted, read-only folders by tar modes); Claude's and Codex's everything-allowed flags are the CLIs' own | `tests/provider_full.rs` |
 | `run_once` on a provider: secret logins, hosts, redaction, retries, and cleanup | the experiment calls' secret mode, login preambles, and in-environment redaction | `tests/provider_login.rs`, `tests/provider_run.rs`, and `src/provider/redact.rs`'s unit tests |
+| Runs from a snapshot, before commands, and socket bridges on a provider | new in eevee, for a review tool's agent steps on a provider | `tests/provider_snapshot.rs`, `tests/provider_bridge.rs` |
 | ACP sessions (Devin, Cursor, custom agents) | an experiment-planning chat's ACP client | `tests/session_acp.rs` with `tests/fixtures/acp-agent` |
 | Claude sessions | a desktop chat app's Claude adapter (stream-json control protocol) | `tests/session_claude.rs` with `tests/fixtures/claude-session` |
 | Codex sessions | the desktop chat app's `codex app-server` adapter | `tests/session_codex.rs` with `tests/fixtures/codex-app-server` and the recorded protocol in `tests/fixtures/codex-app/` |
@@ -183,6 +184,14 @@ change to `src/provider/` (`README.md`'s "Running on a provider" says why for us
   file the login step wrote, so their CLI runs, at every level, under `unset "<secret>"`
   (`UNSET`, `WRAPPER_UNSET`); only eevee's own steps (the login and the redaction) keep it. A new
   CLI that reads its login from a file does the same.
+- **Before commands and the bridges' relay run without the login's variable.** A before command
+  (`RunSpec::before`) runs under `unset "<secret>"` (`BEFORE`), its output to a file read back
+  only through the redaction, and only to quote a failure. The socket bridges' relay
+  (`src/provider/bridge.rs`) runs under `UNSET`, and its stdout is the only output eevee reads
+  unredacted: a live frame stream to sockets, never kept. Keep it so: no frame's contents in an
+  event, a transcript, a log, or an error (a broken frame ends the bridges, saying only that),
+  and this machine connects only to the `local_path` the spec names, never to a path the
+  environment sends.
 - **Redaction is all or nothing.** A file that isn't a plain file or missing makes the step print
   nothing and the run fail, saying why and never what. Never fall back to partial output or to
   reading a file another way, and never put a file's contents in an error message. A redaction

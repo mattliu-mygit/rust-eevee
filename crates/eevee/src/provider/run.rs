@@ -6,8 +6,10 @@
 //!               hosts and the spec's, with the CLI's login secret and the caller's labels (and
 //!               `job`), living the run's timeout plus 5 minutes; write the login from the
 //!               secret; put the run's files at /tmp/eevee-run-<random>, then the
-//!               placement's mounts at their absolute paths; run the CLI (Codex's and
-//!               Devin's with the secret's variable unset); read its output files there
+//!               placement's mounts at their absolute paths; start the socket bridges'
+//!               relay and wait until it listens; run the before commands, in order; run
+//!               the CLI (Codex's and Devin's with the secret's variable unset), then stop
+//!               the bridges; read its output files there
 //!               through the redaction, which prints them without the login; delete the
 //!               environment, on every path, a panic included
 //! ```
@@ -19,6 +21,15 @@
 //! machine). Nothing of this machine's home is put: `settings: user` is refused. The
 //! placement's mounts go in a second put, at `/`, each at its absolute path, and its `outputs`
 //! are read back with the command line's, through the redaction, into `Outcome::outputs`.
+//!
+//! A run from a snapshot (`ProviderPlacement::from_snapshot`) creates its environment with the
+//! snapshot's folder, [`SNAPSHOT_FOLDER`], as its workdir, which the provider restores the
+//! snapshot into; the run's own files, and the CLI's start, stay where they are.
+//!
+//! The before commands (`RunSpec::before`) run as the CLI does, without the secret's variable,
+//! each in the run's workdir with the CLI's environment ([`BEFORE`]); their stdout and stderr go
+//! to `before.log` in the run's folder, read back only through the redaction, and only when one
+//! fails, whose error quotes its last 4 KiB. The socket bridges are `super::bridge`'s.
 //!
 //! eevee's own steps (the login, the CLI's wrapper, the redaction) run from `/` with paths
 //! relative to it, so a provider that runs commands outside the environment's own `/`, as the
@@ -47,7 +58,7 @@
 //! that fails fails the run, saying why and never what. eevee never `get`s anything.
 //!
 //! A provider's `no_response` and `quota` on a step before the CLI's command starts (create,
-//! the login step, put) are retried, up to 3 times, each in a new environment, after 1, 2, then 4
+//! the login step, put, the bridges' relay, a before command) are retried, up to 3 times, each in a new environment, after 1, 2, then 4
 //! seconds or the provider's `retry_after_seconds`, whichever is longer (a wait over 10 minutes
 //! fails the run instead). Before each retry the run sends a [`Event::Status`] saying
 //! `retrying: <kind>: …, before it started; …`; the events the failed attempt sent stay, in the
@@ -59,11 +70,13 @@
 //! the redaction. Other kinds fail the run; `command_timeout` is a timeout.
 //!
 //! The run's timeout covers all its attempts but not the waits between them: each attempt's CLI
-//! gets what is left of it once create, login, put, and earlier attempts have run, and a run with
+//! gets what is left of it once create, login, put, the bridges' relay, the before commands, and
+//! earlier attempts have run, and a run with
 //! none left ends as a timeout rather than retry, its message naming the provider's error. So
 //! the CLI's last command ends by the run's timeout plus its waits; the redaction and the delete
 //! after it take their own time, the redaction at most its minute. Create, the login step (at
-//! most its minute), and each put stop at the run's timeout and its cancel, not the client's
+//! most its minute), each put, the wait for the bridges' relay to listen (at most its minute),
+//! and each before command stop at the run's timeout and its cancel, not the client's
 //! 10-minute deadlines: a create given up on goes on in a thread of its own, which deletes the
 //! environment once its id comes ([`Job::create`]). The CLI's stdin is written on a thread of
 //! its own, so a provider that stops reading it holds off neither the timeout nor the cancel
@@ -96,9 +109,11 @@ use std::time::{Duration, Instant};
 use eevee_sandbox::client::{Provider, StdinBehind};
 use eevee_sandbox::error::{Error as SandboxError, ErrorKind};
 use eevee_sandbox::types::{
-    CreateRequest, EnvironmentDefinition, EnvironmentId, ExecRequest, Network, Resources, Stream,
+    CreateRequest, EnvironmentDefinition, EnvironmentId, ExecRequest, Network, Resources,
+    SnapshotId, Stream,
 };
 
+use super::bridge::{self, Bridges, Unstarted};
 use super::redact::{REDACT_LIMIT, redact_command, redacted_files, too_large};
 use super::{full, login};
 use crate::env::parent_of;
@@ -110,7 +125,7 @@ use crate::once::{
 };
 use crate::process::{run_folder, tail};
 use crate::registry::Cli;
-use crate::spec::{Agent, Level, ProviderPlacement, RunSpec, Settings};
+use crate::spec::{Agent, Level, Placement, ProviderPlacement, RunSpec, SNAPSHOT_FOLDER, Settings};
 
 /// Where each run's files go in its environment, followed by a random name.
 pub(crate) const ROOT_PREFIX: &str = "/tmp/eevee-run-";
@@ -148,10 +163,18 @@ const WRAPPER_UNSET: &str =
     "unset \"$4\" && exec >\"$1\" 2>\"$2\" && cd \"$3\" && shift 4 && exec \"$@\"";
 /// Runs the command `$2` on with the variable `$1`, the login's secret, unset: a CLI whose login
 /// is a file, at level `none`.
-const UNSET: &str = "unset \"$1\" && shift && exec \"$@\"";
+pub(crate) const UNSET: &str = "unset \"$1\" && shift && exec \"$@\"";
 
 /// The most one `put`'s tar may hold, as the contract says: 64 MiB.
 const PUT_LIMIT: usize = 64 * 1024 * 1024;
+
+/// Runs a before command (`$4`) in the folder `$3` with the login's variable `$1` unset, its
+/// stdout and stderr added to the file `$2`, all relative to `/`, where it starts.
+const BEFORE: &str = "unset \"$1\" && exec >>\"$2\" 2>&1 && cd \"$3\" && exec sh -c \"$4\"";
+/// How much of the before commands' output a failing one's error quotes.
+const BEFORE_TAIL: usize = 4 * 1024;
+/// The file the before commands' output goes to, in the run's folder.
+const BEFORE_FILE: &str = "before.log";
 
 /// The files the CLI's output goes to ([`through_files`]), in the run's folder.
 const STDOUT_FILE: &str = "stdout.log";
@@ -459,6 +482,20 @@ fn refuse(spec: &RunSpec, provider: &Provider, cli: Cli) -> Result<(), Error> {
             "the provider can't give a command stdin, where {name} reads its prompt"
         )));
     }
+    if !spec.additions.sockets.is_empty() && !capabilities.stdin {
+        return Err(refused(
+            "the provider can't give a command stdin, which a socket bridge's relay reads".into(),
+        ));
+    }
+    if let Placement::Provider(placement) = &spec.placement
+        && placement.from_snapshot.is_some()
+        && !capabilities.snapshots
+    {
+        return Err(refused(
+            "the provider has no snapshots, so it can't create the run's environment from one"
+                .into(),
+        ));
+    }
     Ok(())
 }
 
@@ -518,11 +555,17 @@ fn create_request(
         .entry("job".into())
         .or_insert_with(|| job_name(cli).into());
     let lifetime = lifetime_seconds(spec);
+    // A snapshot is restored into the environment's workdir, so its files keep the paths they
+    // had in the setup environment; the CLI still starts in the run's own.
+    let workdir = match placement.from_snapshot {
+        Some(_) => SNAPSHOT_FOLDER.to_string(),
+        None => path_text(&layout.workdir()),
+    };
     Ok(CreateRequest {
         definition: EnvironmentDefinition {
             image: placement.image.clone(),
             install: None,
-            workdir: path_text(&layout.workdir()),
+            workdir,
             resources: Resources {
                 cpu: placement.cpu.clone(),
                 memory: placement.memory.clone(),
@@ -534,7 +577,7 @@ fn create_request(
         },
         labels,
         idempotency_key: idempotency_key(),
-        from_snapshot: None,
+        from_snapshot: placement.from_snapshot.clone().map(SnapshotId),
     })
 }
 
@@ -903,6 +946,19 @@ impl Job<'_> {
         if self.cancelled() {
             return ended(Ended::Cancelled);
         }
+        // The socket bridges listen before the before commands and the CLI run, and stop
+        // when the CLI ends, or when this returns, before the environment is deleted.
+        let bridges = match self.bridges(id, deadline) {
+            Ok(bridges) => bridges,
+            Err(Ok(how)) => return ended(how),
+            Err(Err(failure)) => return Err(failure),
+        };
+        if let Err(stop) = self.before(id, deadline) {
+            return match stop {
+                Ok(how) => ended(how),
+                Err(failure) => Err(failure),
+            };
+        }
 
         // The CLI, its output written to files there ([`through_files`]), else streamed back.
         // A CLI whose login is the file the login step wrote runs with the secret's variable
@@ -981,6 +1037,17 @@ impl Job<'_> {
                 },
             )
         };
+        if let Some(bridges) = bridges
+            && let Some(why) = bridges.stop()
+        {
+            lock(shared).send(Event::Status {
+                text: format!(
+                    "the socket bridges ended before {} did: {why}; connections through them \
+                     failed from then on",
+                    self.cli.binary()
+                ),
+            });
+        }
         let ended = match command {
             Ok(Command::Exited(code)) => Ended::Exited(exit_status(code)),
             Ok(Command::TimedOut) => Ended::TimedOut,
@@ -1082,6 +1149,142 @@ impl Job<'_> {
             },
             outputs,
         ))
+    }
+
+    /// Starts the spec's socket bridges in environment `id`, waiting until their relay listens:
+    /// `None` without any. `Err(Ok(..))` is how the run ended meanwhile.
+    fn bridges(
+        &self,
+        id: &EnvironmentId,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Bridges>, Result<Ended, Failure>> {
+        let sockets = &self.spec.additions.sockets;
+        if sockets.is_empty() {
+            return Ok(None);
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(Ok(Ended::TimedOut));
+        }
+        let left = deadline.map_or(Duration::MAX, |d| {
+            d.saturating_duration_since(Instant::now())
+        });
+        let started = bridge::start(
+            self.provider,
+            id,
+            self.cli.secret(),
+            sockets,
+            (left.as_secs_f64().ceil() as u64).clamp(1, lifetime_seconds(self.spec)),
+            deadline,
+            Instant::now() + Duration::from_secs(STEP_TIMEOUT_SECONDS),
+            &|| self.cancelled(),
+        );
+        let failed = |why: String| {
+            Err(Err(Failure::Final(Error::new(
+                Kind::Failed,
+                format!(
+                    "{}'s socket bridges couldn't start: {why}",
+                    self.cli.binary()
+                ),
+            ))))
+        };
+        match started {
+            Ok(bridges) => Ok(Some(bridges)),
+            Err(Unstarted::Cancelled) => Err(Ok(Ended::Cancelled)),
+            Err(Unstarted::TimedOut) => Err(Ok(Ended::TimedOut)),
+            Err(Unstarted::Slow) => failed(format!(
+                "the relay didn't listen within {STEP_TIMEOUT_SECONDS} seconds"
+            )),
+            Err(Unstarted::Ended(Some(code)))
+                if code >= 10 && ((code - 10) as usize) < sockets.len() =>
+            {
+                failed(format!(
+                    "the relay couldn't listen at {}",
+                    sockets[(code - 10) as usize].env_path
+                ))
+            }
+            Err(Unstarted::Ended(code)) => failed(match code {
+                Some(code) => format!("the relay exited {code} before it listened"),
+                None => "the relay ended before it listened".into(),
+            }),
+            Err(Unstarted::Provider(step, error)) => Err(Err(Failure::Provider {
+                doing: format!("{step} the socket bridges' relay"),
+                error,
+                exited: None,
+                cli_started: false,
+            })),
+        }
+    }
+
+    /// Runs the spec's before commands in environment `id`, in order, until the run's deadline.
+    /// `Err(Ok(..))` is how the run ended meanwhile; one that exits non-zero fails the run with
+    /// the end of their output, read through the redaction.
+    fn before(
+        &self,
+        id: &EnvironmentId,
+        deadline: Option<Instant>,
+    ) -> Result<(), Result<Ended, Failure>> {
+        let log = self.layout.folder().join(BEFORE_FILE);
+        let total = self.spec.before.len();
+        for (index, command) in self.spec.before.iter().enumerate() {
+            if self.cancelled() {
+                return Err(Ok(Ended::Cancelled));
+            }
+            let left = match deadline {
+                Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+                None => Duration::MAX,
+            };
+            if left.is_zero() {
+                return Err(Ok(Ended::TimedOut));
+            }
+            let mut argv = ["sh", "-c", BEFORE, "sh"].map(String::from).to_vec();
+            argv.extend([
+                self.cli.secret().to_string(),
+                relative(&log),
+                relative(&self.layout.workdir()),
+                command.clone(),
+            ]);
+            let request = ExecRequest {
+                argv,
+                cwd: Some("/".into()),
+                env: self.env.clone(),
+                timeout_seconds: (left.as_secs_f64().ceil() as u64)
+                    .clamp(1, lifetime_seconds(self.spec)),
+                stdin: false,
+            };
+            // Their output is in the file; whatever comes back on the command is dropped unread.
+            match self.command(id, &request, Vec::new(), deadline, &mut None, |_, _| {}) {
+                Ok(Command::Exited(0)) => {}
+                Ok(Command::Exited(code)) => {
+                    let read = self.redact(id, std::slice::from_ref(&log)).map_err(Err)?;
+                    let output = read.into_iter().next().flatten().unwrap_or_default();
+                    let mut start = output.len().saturating_sub(BEFORE_TAIL);
+                    while start < output.len() && (output[start] & 0xc0) == 0x80 {
+                        start += 1;
+                    }
+                    let output = String::from_utf8_lossy(&output[start..]);
+                    return Err(Err(Failure::Final(Error::new(
+                        Kind::Failed,
+                        format!(
+                            "before command {} of {total} exited {code}; the end of the before \
+                             commands' output, redacted:\n{}",
+                            index + 1,
+                            output.trim_end()
+                        ),
+                    ))));
+                }
+                Ok(Command::TimedOut) => return Err(Ok(Ended::TimedOut)),
+                Ok(Command::Cancelled) => return Err(Ok(Ended::Cancelled)),
+                Err((step, error)) => {
+                    return Err(Err(Failure::Provider {
+                        doing: format!("{step} before command {}", index + 1),
+                        error,
+                        exited: None,
+                        cli_started: false,
+                    }));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Reads `files` in environment `id` through the redaction, which prints them without the

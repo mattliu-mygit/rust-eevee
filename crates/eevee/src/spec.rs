@@ -51,6 +51,18 @@ pub struct RunSpec {
     /// names `/`, as for this process. eevee's own temporary folders, such as isolated homes,
     /// still go in this process's temporary folder.
     pub parent_env: Option<BTreeMap<String, String>>,
+    /// Shell commands run in a provider's environment, in order, before the CLI, such as one
+    /// starting a database the agent's tests need: each as `sh -c <command>` in the run's
+    /// workdir there, with the run's environment (its home, `additions.env`, and what the CLI's
+    /// command line sets) minus the login's variable. They run after the run's files are put
+    /// and its socket bridges listen, and count against the run's timeout and honour its
+    /// cancel. Their output goes to a file there, never streamed back; one that exits non-zero
+    /// fails the run with [`Kind::Failed`], quoting the last 4 KiB of their output as the
+    /// redaction prints it. A provider's `no_response` or `quota` on one is retried in a new
+    /// environment, as for the other steps before the CLI starts; whatever a command left
+    /// running there, such as a database, keeps running while the CLI does. On this machine
+    /// they are refused: run them before `run_once` instead.
+    pub before: Vec<String>,
 }
 
 impl RunSpec {
@@ -232,6 +244,11 @@ fn check_rules(cli: &str, field: &str, rules: &[String]) -> Result<(), Error> {
 /// a provider's labels fit the contract's rule, and its `additions.hosts` are plain host names.
 fn check_placement(spec: &RunSpec) -> Result<(), Error> {
     match (&spec.placement, &spec.login) {
+        (Placement::Local, _) if !spec.before.is_empty() => Err(refused(
+            "before commands run only in a provider's environment; on this machine, run them \
+             before the run"
+                .into(),
+        )),
         (Placement::Local, Login::Secret) => Err(refused(
             "a secret login needs a provider placement: the provider holds the secret, and this \
              machine has none to give the CLI"
@@ -264,8 +281,12 @@ fn check_placement(spec: &RunSpec) -> Result<(), Error> {
                      the provider's allowlist takes it"
                 )));
             }
+            if placement.from_snapshot.as_deref() == Some("") {
+                return Err(refused("placement.from_snapshot is empty".into()));
+            }
             check_read_only(&spec.workdir, &placement.read_only)?;
-            check_mounts(placement)
+            check_mounts(placement)?;
+            check_sockets(&spec.additions.sockets)
         }
         _ => Ok(()),
     }
@@ -367,6 +388,52 @@ pub(crate) fn mount_putting<'a>(
             Ok(rest) => mount.local.join(rest).symlink_metadata().is_ok(),
             Err(_) => false,
         })
+}
+
+/// Each socket bridge's `env_path` is a plain absolute path of at most 108 bytes, outside the
+/// run's folder and no other bridge's, and its `local_path` absolute.
+fn check_sockets(sockets: &[SocketBridge]) -> Result<(), Error> {
+    for (index, socket) in sockets.iter().enumerate() {
+        let env_path = Path::new(&socket.env_path);
+        if !plain_absolute(env_path) || socket.env_path.chars().any(char::is_control) {
+            return Err(refused(format!(
+                "additions.sockets: {:?} must be a plain absolute path, without `..` or control \
+                 characters",
+                socket.env_path
+            )));
+        }
+        if socket.env_path.len() > crate::provider::bridge::MAX_ENV_PATH {
+            return Err(refused(format!(
+                "additions.sockets: {} is too long for a socket's path: over {} bytes",
+                socket.env_path,
+                crate::provider::bridge::MAX_ENV_PATH
+            )));
+        }
+        if holds_or_in_run_folder(env_path) {
+            return Err(refused(format!(
+                "additions.sockets: {} is, holds, or is in the run's folder ({}…), whose files \
+                 are eevee's own",
+                socket.env_path,
+                crate::provider::run::ROOT_PREFIX
+            )));
+        }
+        if sockets[..index]
+            .iter()
+            .any(|other| other.env_path == socket.env_path)
+        {
+            return Err(refused(format!(
+                "additions.sockets: {} is given twice",
+                socket.env_path
+            )));
+        }
+        if !socket.local_path.is_absolute() {
+            return Err(refused(format!(
+                "additions.sockets: the local path {} must be absolute",
+                socket.local_path.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Each mount's `at` is a plain absolute path outside the run's folder and no other mount's, and
@@ -1597,7 +1664,21 @@ pub struct ProviderPlacement {
     /// `..`, is in the run's folder (`/tmp/eevee-run-…`), that a mount puts, or that is a folder
     /// above a mount.
     pub outputs: Vec<PathBuf>,
+    /// A snapshot (`eevee_sandbox`'s `snapshot`) the environment is created from: the provider
+    /// restores its files into [`SNAPSHOT_FOLDER`], the environment's workdir, so the snapshot
+    /// of a setup environment whose workdir was that folder finds each file, and each absolute
+    /// path in them, where the setup left it. The CLI still starts in the run's own workdir,
+    /// which holds the local workdir's contents, so the workdir checks still cover what it
+    /// starts in; a prompt names the snapshot's files by their paths there. A provider without
+    /// snapshots refuses it before anything is created.
+    pub from_snapshot: Option<String>,
 }
+
+/// Where a run from a snapshot ([`ProviderPlacement::from_snapshot`]) finds the snapshot's
+/// files: the environment's workdir, which the provider restores the snapshot into. A setup
+/// environment whose snapshot a run starts from uses it as its workdir, and keeps everything a
+/// run needs, caches included, in it: a snapshot holds only its environment's workdir.
+pub const SNAPSHOT_FOLDER: &str = "/workspace";
 
 /// A file or folder of this machine (`local`) put at the absolute path `at` in a provider's
 /// environment, with the run's other files, before the CLI starts. A folder's contents go as
@@ -1629,6 +1710,7 @@ impl PartialEq for ProviderPlacement {
             && self.read_only == other.read_only
             && self.mounts == other.mounts
             && self.outputs == other.outputs
+            && self.from_snapshot == other.from_snapshot
     }
 }
 
@@ -1646,6 +1728,7 @@ impl fmt::Debug for ProviderPlacement {
             .field("read_only", &self.read_only)
             .field("mounts", &self.mounts)
             .field("outputs", &self.outputs)
+            .field("from_snapshot", &self.from_snapshot)
             .finish()
     }
 }
@@ -1680,6 +1763,38 @@ pub struct Additions {
     /// no allowlist, so it ignores them, which is never weaker: a product keeps one `Additions`
     /// for both placements.
     pub hosts: Vec<String>,
+    /// Unix sockets of this machine the CLI reaches in a provider's environment, such as a
+    /// local service the product runs for the agent. See [`SocketBridge`]. On this machine a
+    /// bridge does nothing: the product points its own variable at `local_path` there, and at
+    /// `env_path` on a provider.
+    pub sockets: Vec<SocketBridge>,
+}
+
+/// A Unix socket at `env_path` in a provider's environment that carries each connection made
+/// to it to a new connection to the socket `local_path` on this machine, and back.
+///
+/// eevee runs a relay there (a `perl` script using only core modules,
+/// `crate::provider::bridge`'s `RELAY_SCRIPT`) as one long-running command, without the
+/// login's variable, which listens at `env_path` and multiplexes every connection over that
+/// command's stdin and stdout; on this machine eevee connects to `local_path`, and only to it,
+/// for each. Bytes go both ways as they come, in frames of at most 64 KiB, with at most 256
+/// KiB unacknowledged per connection each way, so one slow connection holds up no other; at
+/// most 32 connections are open at once, and one more is closed as it comes. A connection
+/// `local_path` refuses is closed. Every connection here closes, and the relay ends, when the
+/// CLI ends, the run is cancelled, or it times out.
+///
+/// What the agent sends through a bridge reaches `local_path` as it sent it: it is the
+/// agent's, as anything it sends to a host it may reach, and may hold the login, which a CLI
+/// that reads its login from its variable has; a product treats it as untrusted input. eevee
+/// keeps none of it: not in an event, a transcript, or an error.
+///
+/// [`RunSpec::check`] refuses, on a provider, an `env_path` that isn't a plain absolute path,
+/// is over 108 bytes (Linux's limit for a socket's path), is or holds the run's folder
+/// (`/tmp/eevee-run-…`), or appears twice, and a `local_path` that isn't absolute.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SocketBridge {
+    pub env_path: String,
+    pub local_path: PathBuf,
 }
 
 /// An MCP server the agent may use: its name, command line, and variables.

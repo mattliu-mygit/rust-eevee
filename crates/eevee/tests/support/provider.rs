@@ -185,6 +185,7 @@ impl World {
                 read_only: Vec::new(),
                 mounts: Vec::new(),
                 outputs: Vec::new(),
+                from_snapshot: None,
             }),
             login: Login::Secret,
             additions: Additions::default(),
@@ -195,6 +196,7 @@ impl World {
             transcript_dir: self.path().join("transcripts"),
             allow_full_locally: false,
             parent_env: None,
+            before: Vec::new(),
         }
     }
 
