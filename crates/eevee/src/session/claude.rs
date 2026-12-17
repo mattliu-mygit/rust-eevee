@@ -1,4 +1,4 @@
-//! Claude Code's interactive print mode as a session speaks it: one `claude` process per session,
+//! Claude Code's interactive print mode as a session speaks it: one `claude` process per turn,
 //! JSON objects one per line on its stdin and stdout, as the session it is ported from runs it
 //! (→ client to Claude, ← Claude to client):
 //!

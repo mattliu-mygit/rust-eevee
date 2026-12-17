@@ -1,12 +1,14 @@
 # eevee
 
 eevee is a shared Rust library that runs coding-agent CLIs locally or in cloud sandboxes. This
-repository holds its provider contract (`docs/contract.md`, validated by
-`schema/contract-v1.json`), the Rust crate `eevee-sandbox` (lib `eevee_sandbox`) that Golem,
-Whooper, and Prompting Time use to call providers, the conformance suite every provider must pass
-(`crates/conformance`), and the providers themselves. A provider is a program the products start as `<provider> serve` and
-speak JSON-RPC 2.0 to over its stdin and stdout, so a job can run in a container or a cloud sandbox
-instead of on the Mac.
+repository holds the agent layer (`crates/eevee`), which runs Claude Code, Codex, Devin, Cursor's
+`agent`, and ACP agents; the sandbox layer (`crates/eevee-sandbox`, lib `eevee_sandbox`), which
+products use to call providers; the provider contract (`docs/contract.md`, validated by
+`schema/contract-v1.json`); the conformance suite every provider must pass
+(`crates/conformance`); and the providers themselves. A provider is a program the products start
+as `<provider> serve` and speak JSON-RPC 2.0 to over its stdin and stdout, so a job can run in a
+container or a cloud sandbox instead of on the user's machine. `README.md` says how to use both
+layers.
 
 ## Verification
 
@@ -17,6 +19,9 @@ cargo fmt --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 ```
+
+`cargo test --doc -p eevee` checks the crate docs' examples and `README.md`'s Rust examples
+(included as doc tests in `crates/eevee/src/lib.rs`); the full run above includes it.
 
 For the CoreWeave provider, run these from `providers/coreweave` (its README says how it maps the
 contract onto CoreWeave's SDK):
@@ -56,7 +61,167 @@ the document, the schema, and the types together.
 - Config file: `~/.config/eevee/config.toml`, or the file `$EEVEE_CONFIG` names; `default` and any
   job set to `local` mean the product's own code path, not a provider.
 - Nothing is pushed or published without the owner's say-so.
+- The repository holds no internal or work details, in files or in history: no product names in
+  eevee's code, tests, or docs (outside the design records in `docs/superpowers/`), no personal
+  paths, organizations, repositories, hostnames, people, or tokens. Example names are neutral
+  (`example-org/example-repo`, `/home/user`).
 - An environment definition takes a registry `image` only. Building from a Dockerfile waits until a
   product needs it; until then images are built and pushed to a registry by hand.
 - Every dependency, Rust or npm, is at a version published at least 7 days before it is added or
   updated, and `Cargo.lock` and `package-lock.json` are committed.
+- Blocking interface: no async runtime in `eevee` or `eevee-sandbox`. Products bridge into theirs.
+
+## The agent layer's conventions
+
+### Port behavior, keep command lines
+
+Every adapter is ported from a product that already runs that CLI that way, and keeps its exact
+command line, environment, and protocol, so moving a product onto eevee changes nothing the CLI
+sees. Port the behavior, not the product's concepts: eevee's names are levels, settings, and
+options, never a product's jobs. When a source's command line has a flag the profile's three
+layers don't express, it becomes a typed option of that CLI (and its test), not an
+`extra_args_unchecked` entry. The differences eevee makes on purpose are few and written down
+where they are tested: every `run_once` streams (`claude -p --output-format stream-json
+--verbose`, `codex exec --json`, Cursor's `--output-format stream-json`), and every prompt goes on
+stdin (Devin's in a file), never on the command line, where it could pass the argument limit and
+show in `ps`.
+
+Where each mapping came from, and what pins it:
+
+| Behavior | Ported from | Pinned by |
+| --- | --- | --- |
+| Level `none` on Claude, Codex, Devin, and Cursor (`run_once`) | tool-disabled experiment calls that draft and judge answers | `tests/fixtures/cli-golden.json` through `tests/golden.rs`; `tests/once_*.rs` |
+| Claude `none` with `settings: user` | a PR review tool's polls | `tests/once_claude.rs` |
+| `read_only` (`run_once`) | the review tool's code-reading runs and finding resolutions, and its polls on Codex and Devin | `tests/once_claude.rs`, `once_codex.rs`, `once_devin.rs` |
+| `auto` (`run_once`), Devin's `full`, structured answers outside the golden record (Codex's `-o` and `--output-schema`, Devin's answer file), and `resume` | the review tool's PR review jobs and its ask conversations, which continue one message at a time | the same `tests/once_*.rs` |
+| ACP sessions (Devin, Cursor, custom agents) | an experiment-planning chat's ACP client | `tests/session_acp.rs` with `tests/fixtures/acp-agent` |
+| Claude sessions | a desktop chat app's Claude adapter (stream-json control protocol) | `tests/session_claude.rs` with `tests/fixtures/claude-session` |
+| Codex sessions | the desktop chat app's `codex app-server` adapter | `tests/session_codex.rs` with `tests/fixtures/codex-app-server` and the recorded protocol in `tests/fixtures/codex-app/` |
+| Streams read into events | each CLI's recorded streams in `tests/fixtures/{claude,codex,cursor,devin}/` | `tests/once_*.rs`, `tests/session_claude.rs` |
+| ATIF from events | the experiment calls' per-CLI ATIF converters | the ATIF goldens (below), in `src/atif.rs`'s unit tests |
+| The minimal environment and isolated homes | the experiment calls' environment allowlist and per-CLI login homes | `tests/env.rs`, and the golden record's environment and home trees |
+
+Each module's docs (`src/once/*.rs`, `src/session/*.rs`, `src/streams/*.rs`) give the exact
+command line or protocol per level; keep them current with the code.
+
+### Fail closed
+
+When a CLI can't enforce what a spec asks for, eevee refuses the run (`Kind::Refused`, naming the
+CLI and the setting) rather than running it with a weaker restriction. `RunSpec::check` holds the
+rules that depend only on the spec and the workdir; `run_once` and `Session` refuse what their
+mode can't do. A new form a product needs is added with its test, not allowed by default. The
+same goes elsewhere: a structured answer that doesn't fit its schema is `answer_invalid`; a
+user's config eevee must edit and can't read is refused, not dropped; an approval request left
+unanswered, cancelled, or cut off by a turn's end is denied, never approved; an event an adapter
+doesn't recognize is kept as `Event::Raw`.
+
+Some rules look odd until you see what they close:
+
+- **Empty workdirs.** Devin and Cursor can't turn their reading tools off, so level `none` on
+  them runs in an empty workdir; Devin's `read_only` edits its workdir (accept-edits, so it can
+  write its answer file), so it too needs an empty one. A project's own config would load
+  regardless of the run's settings, so a workdir holding one is refused where it would loosen the
+  run: Claude's `.claude/settings*.json` for `run_once` forms that load project settings, Codex's
+  `.codex/config.toml` with `settings: none`, Devin's `.devin/`, and Cursor's and Claude's
+  project config between the workdir and its repository's root. Devin's prompt file and Cursor's
+  run folder must not sit inside the workdir, and an answer file that already exists is refused,
+  since an earlier run's answer could become this one's.
+- **Isolated homes.** Codex's login lives in a home of Codex's own (`CODEX_HOME`) with the run's
+  `HOME` an empty folder inside it, so a command that reads `$HOME` can't reach the login. Claude
+  never gets an isolated home: it always runs in the user's home with its settings turned off by
+  flags. A home removed when the run ends can't keep a session, so `settings: none` with
+  `keep_session` or `resume` is refused on Codex, Devin, and Cursor.
+- **One Claude process per turn.** A Claude session starts Claude for each turn (`--session-id`
+  until a message is sent, then `--resume`) and stops it once the turn and its background
+  sub-agents have ended, so nothing Claude does on its own between turns reaches any turn, and
+  each turn can change model and effort. A Claude session therefore needs `keep_session: true`.
+- **Codex confirms eevee's interrupts within 1 s.** When eevee interrupts a turn on its own (a
+  failed turn, or a sub-agent still running once its turn has ended), Codex must confirm within
+  1 s or the app-server is stopped and the session closed, since Codex would otherwise go on
+  acting with no turn to bound it. A user's interrupt, a timeout, and a stop keep the 30 s grace.
+
+### Tests never run a real CLI or login
+
+Every adapter test runs a stand-in on a temporary `PATH`: shell scripts written by
+`tests/support/mod.rs` that record their argv, environment, working folder, and stdin and replay
+a recorded stream; `tests/fixtures/fake-cli` for the golden record; and the Python stand-ins
+`acp-agent`, `claude-session`, and `codex-app-server`, which speak each session protocol and log
+what they read. A stand-in never reads a login: an isolated home only links the login's path.
+Cursor's tests, whose isolated home copies the user's own Cursor settings, run in a child test
+process whose `HOME` is a temporary folder (`hermetic` in `tests/once_cursor.rs`); do the same
+for any new test that would read the user's files. Never run a real login command, which can
+replace the user's stored login, or a paid model call.
+
+### The golden record
+
+`tests/fixtures/cli-golden.json` records what each CLI received at level `none` when the command
+lines eevee's are ported from ran against the stand-in `tests/fixtures/fake-cli`, with a parent
+environment holding secrets and proxies: argv, environment, working folder, stdin, the files its
+flags name, and the home's tree and links. `tests/golden.rs` runs eevee on the same scenarios, each
+in a child test process whose whole environment is the record's, and compares entry for entry
+after mapping the differences eevee makes on purpose, which its module docs list. Cursor's
+scenarios were recorded from the Rust command line eevee's is ported from.
+
+The record is not regenerated from eevee: it is the source's behavior. Change an entry only when
+the behavior is meant to change, and say so in the commit. To add a scenario, run the source's
+command line against `fake-cli` installed under the CLI's name, scrub the output (below), add it
+to the file, and list any new deliberate difference in `golden.rs`'s docs with its mapping.
+
+### The ATIF goldens
+
+`tests/fixtures/atif/{claude,codex,cursor}/*.json` are the trajectories the per-CLI converters
+`atif::from_events` replaces gave for the recorded streams `claude/tool-and-subagent.jsonl`,
+`codex/echo.jsonl`, and `cursor/read.jsonl`, generated once by running those converters (the
+generator isn't kept). `src/atif.rs`'s unit tests read each stream into events with the crate's
+own reader and require `to_string_pretty` of the trajectory plus a newline to equal the golden
+byte for byte. Devin's trajectory is its export, kept as written (`tests/once_devin.rs`). Change a
+golden only when the trajectory is meant to change: the failing assertion prints the new
+trajectory, which, once reviewed, replaces the file.
+
+### Fixtures are scrubbed
+
+Anything copied in from a product or a real run (records, streams, exports, protocol logs) is
+scrubbed before it is committed: no `/Users/<name>` or other personal paths, organization or
+repository names, hostnames, people's names, session tokens, or keys. Use neutral replacements
+(`/home/user`, `example-org/example-repo`) and scan the diff before committing.
+
+### Changing events-v1
+
+`events-v1` is the wire format products' pages read, and its schema is strict
+(`additionalProperties: false`). A change lands in one commit with all three of: the Rust types in
+`crates/eevee/src/events.rs`, `schema/events-v1.json`, and `page-types/events.ts` regenerated with
+
+```bash
+EEVEE_WRITE_PAGE_TYPES=1 cargo test -p eevee --test events
+```
+
+`tests/events.rs` fails when any event doesn't fit the schema or round-trip, when the schema
+accepts what isn't an event, or when `page-types/events.ts` is stale.
+
+### Bumping a CLI
+
+eevee doesn't check a CLI's version yet (`Kind::CliVersion` exists for when it does); its
+adapters match the CLI versions their stand-ins and recordings came from. When adopting a new
+version of a CLI, check on a real install, by hand and outside the tests:
+
+1. Its `--help` (and `codex app-server`'s, `devin acp`'s, `agent acp`'s protocol) still takes
+   every flag, config key, mode id, and method eevee sends: each module's docs list them.
+2. Its print-mode stream and session protocol still parse: record a short run of each form a
+   product uses, scrub it, and replay it through the stream reader or stand-in; add it as a
+   fixture when its shape changed, and keep the old one while products may run the old version.
+3. Where it keeps its login, settings, project config, and sessions: the isolated homes
+   (`src/home.rs`), the login variables (`src/env.rs`), and the refusals that look for project
+   config (`src/spec.rs`) depend on them.
+4. Version-specific rules, such as Codex's `context_budget`, which only the Codex version named
+   in `src/session/codex.rs` takes.
+5. The behaviors the stand-ins assume and only a live run confirms: Claude sessions'
+   `--permission-mode default` at `ask` and `bypassPermissions` with
+   `--allow-dangerously-skip-permissions` at `full`; Codex's app-server asking before workspace
+   edits under `untrusted` with the workspace-write sandbox, honoring `-c` sandbox and web search
+   settings, and ephemeral threads; Devin's `accept-edits`, `smart`, and `bypass` mode ids and
+   whether accept-edits writes only in its workdir; Cursor's ACP mode ids (`agent`, `plan`, `ask`),
+   its `cursor/ask_question` and `cursor/create_plan` shapes, and whether its `-p --mode ask`
+   denies web and MCP tools with the deny-all settings.
+
+Then update the stand-ins, fixtures, module docs, and tests in the same commit as any adapter
+change.

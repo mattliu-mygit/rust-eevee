@@ -658,7 +658,9 @@ pub enum Level {
     /// Reading tools, plus what the CLI's own options allow by name; everything else is refused
     /// without asking.
     ReadOnly,
-    /// Every action waits for an approval.
+    /// A person approves what the agent's default mode doesn't run on its own: commands and
+    /// anything outside the workspace always, and on Claude and Codex workspace edits too (Devin's
+    /// and Cursor's default modes edit the workspace without asking). Sessions only.
     Ask,
     /// The CLI's own safe mode; anything it doesn't allow becomes an approval request, or is
     /// refused when nobody can answer.
