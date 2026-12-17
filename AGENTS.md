@@ -255,9 +255,10 @@ accepts what isn't an event, or when `page-types/events.ts` is stale.
 
 ### Bumping a CLI
 
-eevee doesn't check a CLI's version yet (`Kind::CliVersion` exists for when it does); its
-adapters match the CLI versions their stand-ins and recordings came from. When adopting a new
-version of a CLI, check on a real install, by hand and outside the tests:
+eevee reads each CLI's version before running it (`src/version.rs`) and checks it against the
+CLI's `minimum_version` and `last_tested_version` in `src/registry.rs` (`README.md`'s "CLI
+versions"); its adapters match the CLI versions their stand-ins and recordings came from. When
+adopting a new version of a CLI, check on a real install, by hand and outside the tests:
 
 1. Its `--help` (and `codex app-server`'s, `devin acp`'s, `agent acp`'s protocol) still takes
    every flag, config key, mode id, and method eevee sends: each module's docs list them.
@@ -288,4 +289,9 @@ version of a CLI, check on a real install, by hand and outside the tests:
    its tools there.
 
 Then update the stand-ins, fixtures, module docs, and tests in the same commit as any adapter
-change.
+change, and raise the CLI's `last_tested_version` to the version checked, with README's versions
+table. Raise its `minimum_version` only when eevee starts relying on a flag, config key, or
+protocol message an older version lacks, in the commit that starts relying on it. A stand-in
+named after a CLI answers `--version` at the last tested version (`version_line` in
+`tests/support/mod.rs`, and `tests/fixtures/fake-cli`, which records nothing for it); update
+both when `last_tested_version` changes.

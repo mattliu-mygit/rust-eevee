@@ -43,8 +43,35 @@ impl Drop for Folder {
     }
 }
 
-/// Writes an executable `/bin/sh` script named `name` into `bin`, running `body`.
+/// What each CLI's stand-in prints for `--version`: the CLI's own format, at the version eevee
+/// was last tested with, so a run neither refuses nor warns.
+pub fn version_line(name: &str) -> Option<&'static str> {
+    match name {
+        "claude" => Some("2.1.314 (Claude Code)"),
+        "codex" => Some("codex-cli 0.162.1"),
+        "devin" => Some("devin 3000.11.234 (0123456789ab)"),
+        "agent" => Some("2026.12.04-3564be9"),
+        _ => None,
+    }
+}
+
+/// Writes an executable `/bin/sh` script named `name` into `bin`, running `body`. A stand-in
+/// named after a CLI eevee checks the version of first answers `--version` as that CLI does
+/// ([`version_line`]), recording nothing, since eevee reads the version before every run.
 pub fn stand_in(bin: &Path, name: &str, body: &str) -> PathBuf {
+    match version_line(name) {
+        Some(line) => bare_stand_in(
+            bin,
+            name,
+            &format!("[ \"$1\" = --version ] && {{ echo '{line}'; exit 0; }}\n{body}"),
+        ),
+        None => bare_stand_in(bin, name, body),
+    }
+}
+
+/// Writes an executable `/bin/sh` script named `name` into `bin`, running `body`, which also
+/// answers `--version` itself.
+pub fn bare_stand_in(bin: &Path, name: &str, body: &str) -> PathBuf {
     std::fs::create_dir_all(bin).unwrap();
     let path = bin.join(name);
     std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();

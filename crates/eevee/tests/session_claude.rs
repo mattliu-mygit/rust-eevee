@@ -183,6 +183,10 @@ fn qo(label: &str) -> QuestionOption {
     }
 }
 
+/// Claude's version as eevee read it from `claude --version` before the turn, which a turn's
+/// `TurnStarted` carries until Claude's stream says its own.
+const READ: &str = "2.1.314";
+
 fn started(turn_id: &str, session_id: &str, version: Option<&str>) -> Event {
     Event::TurnStarted {
         turn_id: turn_id.into(),
@@ -336,7 +340,7 @@ fn a_turn_streams_messages_and_tool_steps() {
     assert_eq!(
         events,
         [
-            started("turn-1", &id, None),
+            started("turn-1", &id, Some(READ)),
             delta("msg_1", "Let me read "),
             delta("msg_1", "the diff."),
             raw(
@@ -455,7 +459,7 @@ fn an_approval_waits_for_respond() {
     assert_eq!(
         until(&turn, |e| matches!(e, Event::ApprovalRequested { .. })),
         [
-            started("turn-1", &id, None),
+            started("turn-1", &id, Some(READ)),
             info("msg-approve"),
             write(StepStatus::Running, None),
             asked.clone(),
@@ -538,7 +542,7 @@ fn a_question_waits_for_respond_text() {
     assert_eq!(
         until(&turn, |e| matches!(e, Event::QuestionAsked { .. })),
         [
-            started("turn-1", &id, None),
+            started("turn-1", &id, Some(READ)),
             Event::QuestionAsked {
                 request_id: "request-2".into(),
                 questions: vec![Question {
@@ -622,7 +626,7 @@ fn steer_cancels_and_sends_next() {
     let session = Session::start(&setup.spec()).unwrap();
     let id = session.id().to_string();
     let turn = session.turn("Take it slow").unwrap();
-    assert_eq!(next(&turn), started("turn-1", &id, None));
+    assert_eq!(next(&turn), started("turn-1", &id, Some(READ)));
     setup.wait_read(|m| m["type"] == "user");
     turn.steer("Hello again").unwrap();
     assert_eq!(
@@ -631,7 +635,7 @@ fn steer_cancels_and_sends_next() {
         "the steered turn ends interrupted"
     );
     let events = until(&turn, ended);
-    assert_eq!(events[0], started("turn-2", &id, None));
+    assert_eq!(events[0], started("turn-2", &id, Some(READ)));
     assert_eq!(events.last(), Some(&end(EndReason::Completed, None)));
     assert_eq!(turn.wait(), Ok(EndReason::Completed));
     // The interrupt went first; the steered message started the next turn's Claude, which
@@ -749,7 +753,7 @@ fn resume_loads_the_session() {
     assert_eq!(session.id(), "old-session");
     let turn = session.turn("Hello?").unwrap();
     let events = until(&turn, ended);
-    assert_eq!(events[0], started("turn-1", "old-session", None));
+    assert_eq!(events[0], started("turn-1", "old-session", Some(READ)));
     // The turn's Claude resumes it from the first turn on.
     let mut argv = source_argv("--resume=old-session");
     argv.extend(["--model".into(), "sonnet".into()]);
@@ -790,7 +794,7 @@ fn claude_compaction_becomes_compacted() {
     assert_eq!(
         until(&turn, ended),
         [
-            started("turn-1", &id, None),
+            started("turn-1", &id, Some(READ)),
             system(json!({"subtype": "status", "status": "compacting", "uuid": "status-1"})),
             Event::Compacted { summary: None },
             system(
@@ -900,7 +904,7 @@ fn a_turn_past_its_timeout_ends_interrupted() {
     let session = Session::start(&spec).unwrap();
     let id = session.id().to_string();
     let turn = session.turn("Take it slow, stop slowly").unwrap();
-    assert_eq!(next(&turn), started("turn-1", &id, None));
+    assert_eq!(next(&turn), started("turn-1", &id, Some(READ)));
     setup.wait_read(|m| m["request"]["subtype"] == "interrupt");
     let error = turn.steer("Hello again").unwrap_err();
     assert_eq!(error.kind, Kind::Refused, "{error}");
@@ -1197,7 +1201,7 @@ fn a_result_waits_for_the_sub_agents_the_turn_started() {
     assert_eq!(
         events,
         [
-            started("turn-1", &id, None),
+            started("turn-1", &id, Some(READ)),
             info("msg-background"),
             agent(StepStatus::Running, None),
             task(json!({"subtype": "task_started", "description": "Look around"})),
@@ -1219,7 +1223,7 @@ fn a_result_waits_for_the_sub_agents_the_turn_started() {
     assert_eq!(
         until(&turn, ended),
         [
-            started("turn-2", &id, None),
+            started("turn-2", &id, Some(READ)),
             info("msg-hello"),
             message("msg-hello", "Hello."),
             Event::Usage {
@@ -1406,7 +1410,10 @@ fn each_turn_runs_its_own_claude_and_none_runs_between_turns() {
         .collect();
     assert_eq!(
         turns,
-        [&started("turn-1", &id, None), &started("turn-2", &id, None)]
+        [
+            &started("turn-1", &id, Some(READ)),
+            &started("turn-2", &id, Some(READ))
+        ]
     );
 
     // Until a message has been sent, the session isn't saved: a turn whose Claude didn't start
@@ -1420,7 +1427,7 @@ fn each_turn_runs_its_own_claude_and_none_runs_between_turns() {
     let error = session.turn("Hello?").map(|_| ()).unwrap_err();
     assert_eq!(error.kind, Kind::Failed, "{error}");
     let turn = session.turn("Hello?").unwrap();
-    assert_eq!(next(&turn), started("turn-1", &id, None));
+    assert_eq!(next(&turn), started("turn-1", &id, Some(READ)));
     assert_eq!(
         until(&turn, ended).last(),
         Some(&end(EndReason::Completed, None))
@@ -1467,7 +1474,7 @@ fn an_interrupt_during_a_steered_start_holds() {
     assert_eq!(setup.argvs().len(), 1);
     turn.interrupt().unwrap();
     let events = until(&turn, ended);
-    assert_eq!(events[0], started("turn-2", &id, None));
+    assert_eq!(events[0], started("turn-2", &id, Some(READ)));
     assert_eq!(events.last(), Some(&end(EndReason::Interrupted, None)));
     assert_eq!(turn.wait(), Ok(EndReason::Interrupted));
     // The steered message went out, then the interrupt.
@@ -1501,7 +1508,7 @@ fn a_stop_during_a_steered_start_starts_no_claude() {
     assert_eq!(
         events,
         [
-            started("turn-2", &id, None),
+            started("turn-2", &id, Some(READ)),
             end(EndReason::Interrupted, Some("the session stopped")),
         ]
     );

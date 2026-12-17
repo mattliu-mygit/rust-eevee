@@ -12,9 +12,11 @@
 //! gets an error, and [`Turn::steer`] is Codex's own `turn/steer`, which adds to the running turn
 //! rather than cancelling it.
 //!
-//! [`Session::start`] checks the spec ([`RunSpec::check`]), starts the agent in its workdir, in
-//! a process group of its own, with the run's minimal environment ([`crate::env`]), and opens a
-//! session: `initialize`, then `session/new` (or `session/load` to resume), after
+//! [`Session::start`] checks the spec ([`RunSpec::check`]) and, for a preset, the CLI's version
+//! (`README.md`'s "CLI versions": older than the minimum is refused, newer than last tested
+//! warns in the first turn; a custom ACP command isn't checked), starts the agent in its
+//! workdir, in a process group of its own, with the run's minimal environment ([`crate::env`]),
+//! and opens a session: `initialize`, then `session/new` (or `session/load` to resume), after
 //! `authenticate` when Cursor asks for its login, waiting up to 180 s for each answer
 //! (`SETUP_TIMEOUT`). Then it sets the mode the spec's level needs:
 //!
@@ -684,6 +686,12 @@ struct State {
     swept: bool,
     /// What a new session's first prompt opens with.
     preamble: Vec<Value>,
+    /// The CLI's version as eevee read it before starting it, for the turns' `agent` when the
+    /// CLI doesn't say its own; `None` for a custom ACP command.
+    cli_version: Option<String>,
+    /// The warning that the CLI is newer than eevee last tested, sent in the session's first
+    /// turn.
+    version_warning: Option<String>,
 }
 
 /// The turn running now.
@@ -702,6 +710,16 @@ struct Active {
 }
 
 impl State {
+    /// The CLI running the session, with the version eevee read when the CLI didn't say its
+    /// own.
+    fn agent_info(&self) -> AgentInfo {
+        let mut agent = self.agent.clone();
+        if agent.version.is_none() {
+            agent.version.clone_from(&self.cli_version);
+        }
+        agent
+    }
+
     /// Writes `event` to the events file.
     fn write(&mut self, event: &Event) {
         if let Ok(mut json) = serde_json::to_vec(event) {
@@ -767,6 +785,11 @@ impl Conn {
             }
             (_, Some(cli)) => (cli.check(path.as_ref())?, cli.binary().to_string()),
             _ => unreachable!("refused before"),
+        };
+        // A custom ACP command's version isn't checked: eevee doesn't know its versions.
+        let checked = match preset {
+            Some(cli) => Some(crate::version::check(cli, &binary, &env)?),
+            None => None,
         };
         let folder = match resumed.and_then(|t| t.raw.parent()) {
             Some(folder) => folder.to_path_buf(),
@@ -905,6 +928,8 @@ impl Conn {
                 stopped: false,
                 swept: false,
                 preamble: Vec::new(),
+                cli_version: checked.as_ref().map(|checked| checked.version.clone()),
+                version_warning: checked.and_then(|checked| checked.warning),
             }),
             outgoing: Mutex::new(Some(outgoing)),
             raw: Mutex::new(raw),
@@ -1066,9 +1091,15 @@ impl Conn {
         let started = Event::TurnStarted {
             turn_id: format!("turn-{}", state.turns),
             session_id: Some(state.session_id.clone()),
-            agent: Some(state.agent.clone()),
+            agent: Some(state.agent_info()),
         };
         state.emit(started);
+        // The session's first turn says when its CLI is newer than eevee last tested.
+        if state.turns == 1
+            && let Some(warning) = state.version_warning.take()
+        {
+            state.emit(Event::Status { text: warning });
+        }
         state.dispatched = true;
         let message = match self.wire {
             Wire::Acp => json!({"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt",

@@ -115,7 +115,10 @@ pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Erro
     let parent = parent_of(spec);
     let home = RunHome::user_at(&user_home_in(&parent));
     let env = run_env_from(&home, Cli::Claude, &spec.additions, &parent);
-    Cli::Claude.check(env.get("PATH").map(String::as_str).unwrap_or("").as_ref())?;
+    let binary = Cli::Claude.check(env.get("PATH").map(String::as_str).unwrap_or("").as_ref())?;
+    // Refused now rather than at the first turn; each turn's Claude is checked again, from the
+    // cache unless Claude was updated.
+    crate::version::check(Cli::Claude, &binary, &env)?;
     let id = match resume {
         Some(id) => id.to_string(),
         None => new_session_id()?,
@@ -369,7 +372,7 @@ impl Host {
         let started = Event::TurnStarted {
             turn_id: format!("turn-{}", state.turns),
             session_id: Some(state.session_id.clone()),
-            agent: Some(state.agent.clone()),
+            agent: Some(state.agent_info()),
         };
         let _ = sender.send(started.clone());
         state.write(&started);

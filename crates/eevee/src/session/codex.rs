@@ -1275,7 +1275,7 @@ impl Conn {
                 return;
             }
             child.turn = Some((id.to_string(), false));
-            let agent = state.agent.clone();
+            let agent = state.agent_info();
             state.emit(sub(
                 thread,
                 Event::TurnStarted {

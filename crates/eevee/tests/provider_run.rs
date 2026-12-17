@@ -1140,3 +1140,40 @@ fn devins_hosts_come_from_the_parent_envs_home() {
     assert!(!messages.contains("the-users-own-key-never-sent"));
     assert!(world.environments().is_empty());
 }
+
+#[test]
+fn a_provider_run_doesnt_check_the_clis_version() {
+    // The CLI in a provider's image is the product's to pin: eevee doesn't ask its version there,
+    // so even one older than the minimum runs, and its events carry only what its stream says.
+    let world = World::new("provider-version");
+    let stream = fixture("claude/text-blocks.jsonl");
+    support::bare_stand_in(
+        &world.bin(),
+        "claude",
+        &format!(
+            "dir='{}'\n\
+             if [ \"$1\" = --version ]; then\n\
+               touch \"$dir/version-asked\"; echo '1.0.0 (Claude Code)'; exit 0\n\
+             fi\n\
+             {}",
+            world.path().display(),
+            CLAUDE_REPLAYING.replace("$STREAM", &stream.display().to_string())
+        ),
+    );
+    let provider = world.provider();
+    let spec = world.spec(claude(), Level::None, &provider);
+    let (result, events) = run(&spec, "Go.");
+    result.unwrap();
+    assert!(!world.path().join("version-asked").exists());
+    let version = events.iter().find_map(|event| match event {
+        Event::TurnStarted { agent, .. } => Some(agent.clone().and_then(|a| a.version)),
+        _ => None,
+    });
+    assert_eq!(version, Some(None), "{events:?}");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::Status { text } if text.contains("newer"))),
+        "{events:?}"
+    );
+}

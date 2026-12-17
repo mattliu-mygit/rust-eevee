@@ -51,7 +51,8 @@ eevee owns:
 - Adapters: native Claude (stream-json), native Codex (its own protocol), and generic ACP (Agent
   Client Protocol over stdio) with presets for Devin (`devin acp`) and Cursor (`agent acp`), and any
   custom ACP command.
-- Each CLI's pinned version and the check that it is installed.
+- Each CLI's version policy (a minimum it refuses below and a last tested version it warns
+  above) and the check that it is installed.
 - Logins: the CLI's stored login on the Mac, or a provider secret in a sandbox.
 - Isolation profiles (below) and how each maps to each CLI's own settings.
 - Where a run happens: a local process or a provider environment.
@@ -214,11 +215,16 @@ replacing Golem's per-CLI converters; Golem's golden tests move into eevee to pi
 eevee's errors carry the provider contract's kinds when a provider caused them, plus: `cli_missing`
 (the CLI isn't installed), `protocol` (the CLI said something its adapter can't read), `refused` (a
 profile the placement or the CLI can't enforce, such as `full` locally), `answer_invalid` (the
-structured answer doesn't fit its schema), `timeout`, `cancelled`, and `failed`. `cli_version` and
-`login_missing` are reserved and never returned yet: eevee doesn't check CLI versions (whether to
-refuse a CLI that isn't the pinned version or only record its version is still open), and a missing
-login shows as `failed` with the CLI's stderr until provider logins rework it. A failed run's error
-names its transcript once the transcript's files exist.
+structured answer doesn't fit its schema), `timeout`, `cancelled`, `failed`, and `cli_version`
+(the installed CLI is older than the minimum eevee runs, or its `--version` can't be read). The
+CLIs update themselves, so eevee pins none: each has a minimum version, below which it is refused
+since it may ignore a flag eevee relies on, and a last tested version, above which it runs with a
+`status` warning naming both. eevee reads the version once per binary (path and modification
+time) and records it in `turn_started`'s agent when the CLI doesn't say its own. Custom ACP
+commands and runs on a provider aren't checked; products pin what they install, such as the
+`npx` ACP adapters, and their images. `login_missing` is reserved and never returned yet: a
+missing login shows as `failed` with the CLI's stderr until provider logins rework it. A failed
+run's error names its transcript once the transcript's files exist.
 
 ## Order of work
 

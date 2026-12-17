@@ -180,6 +180,45 @@ fn main() -> Result<(), eevee::error::Error> {
 `cargo doc -p eevee --open` documents every type; each adapter's module docs give its exact
 command line or protocol per level.
 
+## CLI versions
+
+The CLIs eevee runs are installed by the user and update themselves, so eevee doesn't pin them.
+Before a run or a session starts a CLI on this machine, eevee runs `<cli> --version` (with the
+run's environment, from `/`, for at most 10 s) and checks the version against two in
+`eevee::registry`:
+
+- `Cli::minimum_version`: the oldest version eevee runs. An older CLI is refused with
+  `Kind::CliVersion`, naming the version found and the minimum, since it may ignore a flag eevee
+  relies on to keep a run safe. A version eevee can't read from `--version`'s output, or a
+  `--version` that fails, is refused the same way, saying what it read.
+- `Cli::last_tested_version`: the newest version eevee's command lines and protocols were checked
+  against. A newer CLI runs, with one `Event::Status` warning naming both versions (in a session,
+  in its first turn); it is never refused.
+
+| CLI | `--version` prints | Minimum | Last tested |
+| --- | --- | --- | --- |
+| Claude Code (`claude`) | `2.1.314 (Claude Code)` | 2.1.314 | 2.1.314 |
+| Codex (`codex`) | `codex-cli 0.162.1` | 0.162.1 | 0.162.1 |
+| Devin (`devin`) | `devin 3000.11.234 (<hash>)` | 3000.11.234 | 3000.11.234 |
+| Cursor (`agent`) | `2026.12.04-<hash>` | 2026.12.04 | 2026.12.04 |
+
+The version is the first word of the output's first lines made of 2 to 4 numbers joined by dots;
+a `-` or `+` suffix (Cursor's build hash) is kept in what eevee records but ignored when comparing.
+Versions compare number by number, so Cursor's date compares as a date. eevee reads each binary's
+version once per process, keyed by its resolved path and modification time, so an update is read
+again. `TurnStarted.agent.version` carries the version read when the CLI's own stream or protocol
+doesn't say it.
+
+Not checked: a custom ACP command (eevee doesn't know its versions), and a run on a provider,
+where the CLI is the image's and the image is the product's to pin; there
+`TurnStarted.agent.version` is only what the CLI says itself. eevee installs nothing, so it pins
+nothing exactly: the ACP adapters a product starts through `npx` are product commands, and
+products pin their versions.
+
+To adopt a new CLI version, run the checks in `AGENTS.md`'s "Bumping a CLI" on it, then raise
+`last_tested_version` to it. Raise `minimum_version` only when eevee starts relying on a flag or
+protocol an older version lacks.
+
 ## Profiles
 
 How a run is restricted is described in three layers, from most used to least. A setting means

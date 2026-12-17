@@ -626,8 +626,9 @@ fn turn_started(session: &str) -> Event {
         turn_id: "turn-1".into(),
         session_id: Some(session.into()),
         agent: Some(AgentInfo {
+            // The version eevee read from `--version`, which the stream doesn't say.
             name: "cursor-agent".into(),
-            version: None,
+            version: Some("2026.12.04-3564be9".into()),
         }),
     }
 }

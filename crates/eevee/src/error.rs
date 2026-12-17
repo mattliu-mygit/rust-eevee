@@ -61,8 +61,9 @@ impl Error {
 pub enum Kind {
     /// The CLI isn't installed.
     CliMissing,
-    /// Reserved, never returned yet: the installed CLI isn't a version eevee supports. eevee
-    /// doesn't check versions yet.
+    /// The installed CLI is older than [`crate::registry::Cli::minimum_version`], or eevee
+    /// couldn't read its version from `--version`; the message names the version found and the
+    /// minimum, or says what it read. Returned before the CLI runs, on this machine only.
     CliVersion,
     /// Reserved, never returned yet: the CLI has no stored login. Today a missing login shows as
     /// `Failed`, with the CLI's own stderr.

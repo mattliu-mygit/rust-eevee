@@ -1,6 +1,9 @@
 //! One print-mode run of an agent CLI: [`run_once`].
 //!
-//! On this machine the CLI runs as a process, in a process group of its own, with the run's
+//! On this machine eevee first reads the CLI's version (`--version`), refusing one older than
+//! [`Cli::minimum_version`] and warning about one newer than [`Cli::last_tested_version`]
+//! (`README.md`'s "CLI versions"); a run on a provider doesn't check it. The CLI then runs as a
+//! process, in a process group of its own, with the run's
 //! minimal environment ([`crate::env`]) and its prompt on stdin (Devin's in a file). Codex,
 //! Devin, and Cursor without the user's settings run in an isolated home ([`RunHome`]), removed
 //! when the run ends, on every path. Its stream is read as it comes: each line goes to the run's
@@ -31,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use crate::env::{parent_of, run_env_from};
 use crate::error::{Error, Kind};
-use crate::events::{EndReason, Event};
+use crate::events::{AgentInfo, EndReason, Event};
 use crate::home::{RunHome, user_home_in};
 use crate::process::{GRACE, POLL, exited, run_folder, signal_group, stop, tail};
 use crate::registry::Cli;
@@ -41,6 +44,7 @@ use crate::streams::claude::ClaudeStream;
 use crate::streams::codex::CodexStream;
 use crate::streams::cursor::CursorStream;
 use crate::streams::devin::DevinStream;
+use crate::version::Checked;
 
 pub(crate) mod claude;
 pub(crate) mod codex;
@@ -276,6 +280,7 @@ fn run_here(
     };
     let mut env = run_env_from(&home, cli, &spec.additions, &parent);
     let binary = cli.check(env.get("PATH").map(String::as_str).unwrap_or("").as_ref())?;
+    let checked = crate::version::check(cli, &binary, &env)?;
     let folder = run_folder(spec, cli.binary())?;
     let line = match (&spec.agent, claude_line) {
         (_, Some(line)) => line,
@@ -323,6 +328,7 @@ fn run_here(
         env,
         cwd: spec.workdir.clone(),
         stdin,
+        checked,
     };
     let ran = process.run(
         cli,
@@ -556,6 +562,8 @@ struct Process {
     env: BTreeMap<String, String>,
     cwd: PathBuf,
     stdin: String,
+    /// The CLI's version, as eevee read it before the run.
+    checked: Checked,
 }
 
 /// How a run's CLI ended.
@@ -580,6 +588,9 @@ pub(crate) struct Shared {
     sender: Option<mpsc::Sender<Event>>,
     /// Whether the run's last event, its [`Event::TurnEnded`], went out.
     ended: bool,
+    /// The CLI's name and its version as eevee read it, for a [`Event::TurnStarted`] whose CLI
+    /// doesn't say its own.
+    checked: Option<AgentInfo>,
 }
 
 impl Shared {
@@ -599,6 +610,7 @@ impl Shared {
             events: create(&transcript.events)?,
             sender,
             ended: false,
+            checked: None,
         }));
         Ok((shared, create(&transcript.stderr)?))
     }
@@ -641,10 +653,33 @@ impl Shared {
         }
     }
 
-    /// Sends `event`, to the events file and the channel; nothing once the run has ended.
-    pub(crate) fn send(&mut self, event: Event) {
+    /// Records the CLI's version as eevee read it, and sends its warning when it has one.
+    pub(crate) fn checked(&mut self, cli: Cli, checked: &Checked) {
+        self.checked = Some(AgentInfo {
+            name: cli.binary().into(),
+            version: Some(checked.version.clone()),
+        });
+        if let Some(warning) = &checked.warning {
+            self.send(Event::Status {
+                text: warning.clone(),
+            });
+        }
+    }
+
+    /// Sends `event`, to the events file and the channel; nothing once the run has ended. A
+    /// [`Event::TurnStarted`] whose CLI didn't say its version gets the one eevee read.
+    pub(crate) fn send(&mut self, mut event: Event) {
         if self.ended {
             return;
+        }
+        if let (Event::TurnStarted { agent, .. }, Some(checked)) = (&mut event, &self.checked) {
+            match agent {
+                Some(agent) if agent.version.is_none() => {
+                    agent.version.clone_from(&checked.version)
+                }
+                Some(_) => {}
+                None => *agent = Some(checked.clone()),
+            }
         }
         if let Ok(mut json) = serde_json::to_vec(&event) {
             json.push(b'\n');
@@ -675,6 +710,10 @@ impl Process {
         sender: Option<mpsc::Sender<Event>>,
     ) -> Result<Ran, Error> {
         let (shared, mut stderr_file) = Shared::create(stream, transcript, sender)?;
+        shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .checked(cli, &self.checked);
         let name = cli.binary();
         let child = Command::new(&self.binary)
             .args(&self.args)

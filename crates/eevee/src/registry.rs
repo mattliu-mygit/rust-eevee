@@ -40,6 +40,32 @@ impl Cli {
         })
     }
 
+    /// The oldest version of the CLI eevee runs: one older is refused with
+    /// [`Kind::CliVersion`], naming the version found and this one, since an older CLI may
+    /// ignore a flag eevee relies on to keep a run safe. Raised when eevee starts relying on a
+    /// newer CLI's flag or protocol.
+    pub fn minimum_version(self) -> &'static str {
+        match self {
+            Cli::Claude => "2.1.314",
+            Cli::Codex => "0.162.1",
+            Cli::Devin => "3000.11.234",
+            Cli::Cursor => "2026.12.04",
+        }
+    }
+
+    /// The newest version of the CLI eevee's command lines and protocols were checked against.
+    /// A newer CLI still runs, with one [`crate::events::Event::Status`] warning naming its
+    /// version and this one; it is never refused, since these CLIs update themselves. Bumped
+    /// after the checks in `AGENTS.md`'s "Bumping a CLI" pass on the new version.
+    pub fn last_tested_version(self) -> &'static str {
+        match self {
+            Cli::Claude => "2.1.314",
+            Cli::Codex => "0.162.1",
+            Cli::Devin => "3000.11.234",
+            Cli::Cursor => "2026.12.04",
+        }
+    }
+
     /// The provider secret holding the CLI's login on a provider ([`crate::spec::Login::Secret`]):
     /// Claude's `CLAUDE_CODE_OAUTH_TOKEN`, Codex's `CODEX_AUTH_JSON` (the text of its
     /// `auth.json`), Devin's `DEVIN_CREDS` (the text of its `credentials.toml`), and Cursor's

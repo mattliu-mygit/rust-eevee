@@ -1079,7 +1079,7 @@ fn a_messages_text_blocks_join_with_a_blank_line_as_it_streams() {
     assert_eq!(
         events,
         vec![
-            turn_started("s-blocks", None),
+            turn_started("s-blocks", Some("2.1.314")),
             delta("First "),
             delta("part."),
             message("First part."),
@@ -1179,7 +1179,7 @@ fn cancel_stops_it() {
         scope.spawn(|| {
             // Cancel once the CLI has started and said something.
             let first = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
-            assert_eq!(first, turn_started("s-slow", None));
+            assert_eq!(first, turn_started("s-slow", Some("2.1.314")));
             cancel.store(true, Ordering::SeqCst);
             receiver
         });
@@ -1270,13 +1270,14 @@ fn the_events_file_ends_with_the_runs_real_end() {
     let stderr = std::fs::read_to_string(&error.transcript.unwrap().stderr).unwrap();
     assert_eq!(stderr, "cannot reach the model\n");
 
-    // A CLI that can't start: its interpreter is missing.
+    // A CLI that can't start: its interpreter is missing, once it has told eevee its version.
     let setup = Setup::running("claude-end-unstarted", "exit 0");
-    std::fs::write(
-        setup.folder.bin().join("claude"),
-        "#!/nonexistent/interpreter\n",
-    )
-    .unwrap();
+    support::bare_stand_in(
+        &setup.folder.bin(),
+        "claude",
+        "[ \"$1\" = --version ] && echo '2.1.314 (Claude Code)'\n\
+         printf '#!/nonexistent/interpreter\\n' > \"$0.new\" && /bin/mv \"$0.new\" \"$0\"",
+    );
     let (result, sent, written) = run_with_events(&setup.spec(), "Go.");
     let error = result.unwrap_err();
     assert_eq!(error.kind, Kind::Failed, "{error}");
