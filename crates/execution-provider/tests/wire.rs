@@ -240,11 +240,14 @@ fn secrets_reach_commands_and_nothing_else_does() {
     with_secret["secrets"] = json!(["TOKEN"]);
     let env = session.create(with_secret);
 
-    let (code, stdout) = session.sh(&env, r#"printf %s "$TOKEN"; env | grep FAKE_PROVIDER_"#);
+    let (code, stdout) = session.sh(
+        &env,
+        r#"printf %s "$TOKEN"; env | grep FAKE_PROVIDER_ | grep -v '^FAKE_PROVIDER_ROOT='"#,
+    );
     assert_eq!(
         (code, stdout.as_str()),
         (1, "s3cret"),
-        "only the named secret, by its name"
+        "only the named secret, by its name, and the environment's root"
     );
 
     let mut params = exec_params(&env, &["true"]);
@@ -347,6 +350,44 @@ fn put_and_get_move_files_and_keep_paths_inside_the_environment() {
     let mut params = exec_params(&env, &["true"]);
     params["cwd"] = json!("/..");
     assert_eq!(kind(&session.error("exec", params)), "invalid");
+}
+
+#[test]
+fn commands_find_the_environments_root_in_fake_provider_root() {
+    use base64::Engine;
+    let mut session = Session::start();
+    let env = session.create(definition());
+
+    // A stand-in for a command that writes an absolute path in the environment.
+    let mut params = exec_params(
+        &env,
+        &[
+            "sh",
+            "-c",
+            r#"mkdir -p "$FAKE_PROVIDER_ROOT/out" && printf hi > "$FAKE_PROVIDER_ROOT/out/answer""#,
+        ],
+    );
+    params["env"] = json!({"FAKE_PROVIDER_ROOT": "/elsewhere"});
+    let id = session.send("exec", params);
+    let (response, _) = session.response(id);
+    assert_eq!(response["result"], json!({"exit_code": 0}), "{response}");
+
+    let file = session.call("get", json!({"id": env, "path": "/out/answer"}));
+    let tar = base64::engine::general_purpose::STANDARD
+        .decode(file["tar_base64"].as_str().unwrap())
+        .unwrap();
+    let mut archive = tar::Archive::new(tar.as_slice());
+    let mut entry = archive.entries().unwrap().next().unwrap().unwrap();
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut entry, &mut text).unwrap();
+    assert_eq!(text, "hi");
+
+    let (code, stdout) = session.sh(&env, r#"printf %s "$FAKE_PROVIDER_ROOT""#);
+    assert_eq!(code, 0);
+    assert_eq!(
+        std::fs::canonicalize(&stdout).unwrap(),
+        std::fs::canonicalize(session.state.join("envs").join(&env).join("root")).unwrap()
+    );
 }
 
 #[test]

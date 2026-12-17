@@ -231,6 +231,8 @@ fn execute(
             command.env_remove(key);
         }
     }
+    // Commands see the Mac's paths, so a test's stand-in finds the environment's `/` here.
+    command.env("FAKE_PROVIDER_ROOT", environment.root());
 
     let mut child = {
         let mut state = running.state.lock().unwrap();

@@ -415,11 +415,14 @@ binary from `execution_provider::fake::serve`.
   or expired environment's folder moves to `trash/` and is removed from there.
 - Commands run on the Mac as the provider's user, in `root/` plus `cwd`, each in a process group
   of its own that `cancel`, a timeout, `delete`, and the end of the lifetime kill. Commands see
-  the Mac's paths, not the environment's, so they should use paths relative to their folder.
+  the Mac's paths, not the environment's, so they should use paths relative to their folder; a
+  test's stand-in that needs an absolute path finds the environment's `root/` in
+  `$FAKE_PROVIDER_ROOT`, which every command gets and a request's `env` can't change.
 - It doesn't run `image` or `services`, enforce `network` or `resources`, or confine commands to
   `root/`. It checks a path's `..` parts, but a symlink in the environment can point out of it.
 - Secret `NAME` comes from `FAKE_PROVIDER_SECRET_NAME` in the provider's environment, read again
-  for each command and never written to a file. No `FAKE_PROVIDER_` variable reaches a command.
+  for each command and never written to a file. No other `FAKE_PROVIDER_` variable reaches a
+  command.
 - `initialize` reports contract versions `[1]`, every capability `true`, `max_lifetime_seconds`
   2592000, and no CPU or memory limit. `FAKE_PROVIDER_CONTRACT_VERSIONS`, a JSON list, and
   `FAKE_PROVIDER_CAPABILITIES`, a JSON object of the fields to change, override them, and a

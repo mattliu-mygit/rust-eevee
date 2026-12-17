@@ -54,6 +54,8 @@ pub(super) struct Environment {
 
 impl Store {
     pub(super) fn open(state: &Path) -> io::Result<Store> {
+        // Absolute, so `$FAKE_PROVIDER_ROOT` names the same folder from a command's own folder.
+        let state = std::path::absolute(state)?;
         let store = Store {
             envs: state.join("envs"),
             snapshots: state.join("snapshots"),
@@ -263,6 +265,11 @@ impl Environment {
     /// Whether the environment's folder is still there, which a `delete` ends.
     pub(super) fn exists(&self) -> bool {
         self.root.is_dir()
+    }
+
+    /// The folder on the Mac that stands for the environment's `/`.
+    pub(super) fn root(&self) -> &Path {
+        &self.root
     }
 
     pub(super) fn workdir(&self) -> &str {
