@@ -11,7 +11,8 @@ mod support;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant, SystemTime};
 
 use eevee::error::Kind;
 use eevee::events::{AgentInfo, Event};
@@ -219,16 +220,130 @@ fn started_version(events: &[Event]) -> Option<String> {
 
 #[test]
 fn each_cli_has_a_minimum_and_a_last_tested_version() {
+    // The minimum is the oldest version known to work: Codex's the one the session protocol was
+    // ported from, the others' their last tested until a live check lowers them.
     let expected = [
-        (Cli::Claude, "2.1.314"),
-        (Cli::Codex, "0.162.1"),
-        (Cli::Devin, "3000.11.234"),
-        (Cli::Cursor, "2026.12.04"),
+        (Cli::Claude, "2.1.314", "2.1.314"),
+        (Cli::Codex, "0.153.4", "0.162.1"),
+        (Cli::Devin, "3000.11.234", "3000.11.234"),
+        (Cli::Cursor, "2026.12.04", "2026.12.04"),
     ];
-    for (cli, version) in expected {
-        assert_eq!(cli.minimum_version(), version, "{cli:?}");
-        assert_eq!(cli.last_tested_version(), version, "{cli:?}");
+    for (cli, minimum, tested) in expected {
+        assert_eq!(cli.minimum_version(), minimum, "{cli:?}");
+        assert_eq!(cli.last_tested_version(), tested, "{cli:?}");
     }
+}
+
+#[test]
+fn a_cli_at_its_minimum_runs_without_a_warning() {
+    let world = World::new("version-minimum");
+    world.stand_in(Cli::Codex, &version_line(Cli::Codex, "0.153.4"));
+    let (result, sent, _) = run_with_events(&world.once(Cli::Codex), "Go.");
+    result.unwrap();
+    assert_eq!(warnings(&sent), Vec::<String>::new());
+    assert_eq!(started_version(&sent).as_deref(), Some("0.153.4"));
+}
+
+#[test]
+fn a_pre_release_sorts_before_its_release() {
+    // Devin's minimum is 3000.11.234: its pre-release is older, so refused.
+    let world = World::new("version-pre-release");
+    world.stand_in(Cli::Devin, "devin 3000.11.234-rc.1 (92c83011d113)");
+    let error = run(&world.once(Cli::Devin)).unwrap_err();
+    assert_eq!(error.kind, Kind::CliVersion, "{error}");
+    assert!(error.message.contains("3000.11.234-rc.1"), "{error}");
+    assert!(!world.ran(Cli::Devin));
+    // Cursor's `-<hash>` is its build, not a pre-release.
+    let world = World::new("version-cursor-build");
+    world.stand_in(Cli::Cursor, "2026.12.04-0000000");
+    if let Err(error) = run(&world.once(Cli::Cursor)) {
+        assert_ne!(error.kind, Kind::CliVersion, "{error}");
+    }
+    assert!(world.ran(Cli::Cursor));
+}
+
+#[test]
+fn clis_behind_one_shared_shim_each_get_their_own_version() {
+    // A version manager's shim: one script that every CLI's name links to, which runs the CLI
+    // its name says. Its modification time doesn't change when a CLI behind it updates, so
+    // eevee asks it every time, and never gives one CLI's version to another.
+    let world = World::new("version-shim");
+    let shims = world.file("shims");
+    std::fs::create_dir_all(&shims).unwrap();
+    bare_stand_in(
+        &shims,
+        "shim",
+        &format!(
+            "name=$(basename \"$0\")\n\
+             if [ \"$1\" = --version ]; then\n\
+               echo x >> '{asked}'\n\
+               case \"$name\" in\n\
+                 codex) echo 'codex-cli 0.162.1' ;;\n\
+                 devin) echo 'devin 3000.11.234 (92c83011d113)' ;;\n\
+               esac\n\
+               exit 0\n\
+             fi\n\
+             touch '{root}/'\"$name\".ran\n\
+             /bin/cat >/dev/null\n\
+             [ \"$name\" = codex ] && /bin/cat '{stream}'\n\
+             exit 0",
+            asked = world.file("shim.asked").display(),
+            root = world.folder.path().display(),
+            stream = fixture("codex/echo.jsonl").display(),
+        ),
+    );
+    for cli in [Cli::Codex, Cli::Devin] {
+        std::os::unix::fs::symlink(shims.join("shim"), world.folder.bin().join(cli.binary()))
+            .unwrap();
+    }
+    run(&world.once(Cli::Codex)).unwrap();
+    if let Err(error) = run(&world.once(Cli::Devin)) {
+        assert_ne!(error.kind, Kind::CliVersion, "{error}");
+    }
+    assert!(world.ran(Cli::Devin), "devin didn't run");
+    run(&world.once(Cli::Codex)).unwrap();
+    let asked = std::fs::read_to_string(world.file("shim.asked")).unwrap();
+    assert_eq!(asked.lines().count(), 3, "a shim is asked every time");
+}
+
+#[test]
+fn reading_the_version_keeps_to_the_runs_timeout_and_its_cancel() {
+    let world = World::new("version-slow");
+    bare_stand_in(
+        &world.folder.bin(),
+        "codex",
+        "[ \"$1\" = --version ] && { sleep 20; echo 'codex-cli 0.162.1'; exit 0; }\ntouch ran",
+    );
+    // A run's timeout shorter than the check's own 10 s bounds it: a timeout.
+    let mut spec = world.once(Cli::Codex);
+    spec.timeout = Duration::from_secs(1);
+    let started = Instant::now();
+    let error = run(&spec).unwrap_err();
+    assert_eq!(error.kind, Kind::Timeout, "{error}");
+    assert!(error.message.contains("--version"), "{error}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+
+    // A cancel stops it.
+    let spec = world.once(Cli::Codex);
+    let cancel = AtomicBool::new(false);
+    let started = Instant::now();
+    let error = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            cancel.store(true, Ordering::SeqCst);
+        });
+        run_once(&spec, "Go.", &cancel, None).unwrap_err()
+    });
+    assert_eq!(error.kind, Kind::Cancelled, "{error}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[test]
@@ -397,10 +512,109 @@ fn a_session_warns_once_about_a_newer_cli() {
         turn.wait().unwrap();
     }
     session.stop().unwrap();
-    let warned = warnings(&all);
-    assert_eq!(warned.len(), 1, "{all:?}");
-    assert!(warned[0].contains("3001.0.0"), "{}", warned[0]);
-    assert!(warned[0].contains("3000.11.234"), "{}", warned[0]);
+    assert_warned_first(&all, "3001.0.0", "3000.11.234");
+}
+
+/// Asserts `events`, a session's turns', hold one version warning naming `found` and `tested`,
+/// sent first, before the first turn's `TurnStarted`.
+#[track_caller]
+fn assert_warned_first(events: &[Event], found: &str, tested: &str) {
+    let warned = warnings(events);
+    assert_eq!(warned.len(), 1, "{events:?}");
+    assert!(warned[0].contains(found), "{}", warned[0]);
+    assert!(warned[0].contains(tested), "{}", warned[0]);
+    assert!(
+        matches!(&events[0], Event::Status { text } if *text == warned[0]),
+        "{events:?}"
+    );
+    assert!(matches!(events[1], Event::TurnStarted { .. }), "{events:?}");
+}
+
+/// A Python stand-in `fixture` as `cli`, whose `--version` prints `printed`.
+fn python_stand_in(world: &World, cli: Cli, fixture_name: &str, printed: &str) {
+    let python = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|folder| folder.join("python3"))
+        .find(|candidate| candidate.is_file())
+        .expect("python3 on PATH");
+    bare_stand_in(
+        &world.folder.bin(),
+        cli.binary(),
+        &format!(
+            "if [ \"$1\" = --version ]; then printf '%s\\n' '{printed}'; exit 0; fi\n\
+             exec '{}' '{}' \"$@\"",
+            python.display(),
+            fixture(fixture_name).display()
+        ),
+    );
+}
+
+/// A Claude session at level `ask`, as its stand-in runs it.
+fn claude_session(world: &World) -> RunSpec {
+    world.spec(
+        Agent::Claude {
+            model: None,
+            options: ClaudeOptions::default(),
+        },
+        Level::Ask,
+        Settings::None,
+    )
+}
+
+/// A Codex session at level `auto` with the user's settings, as its stand-in runs it.
+fn codex_session(world: &World) -> RunSpec {
+    world.spec(
+        Agent::Codex {
+            model: None,
+            options: CodexOptions::default(),
+        },
+        Level::Auto,
+        Settings::User,
+    )
+}
+
+/// Runs two turns of `session` and returns their events, in order.
+fn two_turns(session: Session) -> Vec<Event> {
+    let mut all = Vec::new();
+    for _ in 0..2 {
+        let turn = session.turn("Hello.").unwrap();
+        all.extend(turn.events().iter());
+        turn.wait().unwrap();
+    }
+    session.stop().unwrap();
+    all
+}
+
+#[test]
+fn a_claude_session_checks_claudes_version() {
+    let world = World::new("version-session-claude-older");
+    python_stand_in(&world, Cli::Claude, "claude-session", "2.1.1 (Claude Code)");
+    let error = Session::start(&claude_session(&world))
+        .err()
+        .expect("refused");
+    assert_eq!(error.kind, Kind::CliVersion, "{error}");
+    assert!(error.message.contains("2.1.1"), "{error}");
+
+    let world = World::new("version-session-claude-newer");
+    python_stand_in(&world, Cli::Claude, "claude-session", "3.0.0 (Claude Code)");
+    let all = two_turns(Session::start(&claude_session(&world)).unwrap());
+    assert_warned_first(&all, "3.0.0", "2.1.314");
+}
+
+#[test]
+fn a_codex_session_checks_codexs_version() {
+    let world = World::new("version-session-codex-older");
+    python_stand_in(&world, Cli::Codex, "codex-app-server", "codex-cli 0.150.0");
+    let error = Session::start(&codex_session(&world))
+        .err()
+        .expect("refused");
+    assert_eq!(error.kind, Kind::CliVersion, "{error}");
+    assert!(error.message.contains("0.150.0"), "{error}");
+    assert!(error.message.contains("0.153.4"), "{error}");
+
+    let world = World::new("version-session-codex-newer");
+    python_stand_in(&world, Cli::Codex, "codex-app-server", "codex-cli 0.170.0");
+    let all = two_turns(Session::start(&codex_session(&world)).unwrap());
+    assert_warned_first(&all, "0.170.0", "0.162.1");
 }
 
 #[test]

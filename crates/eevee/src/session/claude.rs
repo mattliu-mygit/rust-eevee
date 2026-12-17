@@ -118,7 +118,13 @@ pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Erro
     let binary = Cli::Claude.check(env.get("PATH").map(String::as_str).unwrap_or("").as_ref())?;
     // Refused now rather than at the first turn; each turn's Claude is checked again, from the
     // cache unless Claude was updated.
-    crate::version::check(Cli::Claude, &binary, &env)?;
+    crate::version::check(
+        Cli::Claude,
+        &binary,
+        &env,
+        spec.timeout,
+        &AtomicBool::new(false),
+    )?;
     let id = match resume {
         Some(id) => id.to_string(),
         None => new_session_id()?,

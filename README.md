@@ -185,30 +185,43 @@ command line or protocol per level.
 
 The CLIs eevee runs are installed by the user and update themselves, so eevee doesn't pin them.
 Before a run or a session starts a CLI on this machine, eevee runs `<cli> --version` (with the
-run's environment, from `/`, for at most 10 s) and checks the version against two in
-`eevee::registry`:
+run's environment, from `/`, for at most 10 s or the run's timeout, whichever is shorter, and
+stopped by `run_once`'s cancel) and checks the version against two in `eevee::registry`:
 
-- `Cli::minimum_version`: the oldest version eevee runs. An older CLI is refused with
-  `Kind::CliVersion`, naming the version found and the minimum, since it may ignore a flag eevee
-  relies on to keep a run safe. A version eevee can't read from `--version`'s output, or a
-  `--version` that fails, is refused the same way, saying what it read.
+- `Cli::minimum_version`: the oldest version known to work with eevee's command lines and
+  protocols. An older CLI is refused with `Kind::CliVersion`, naming the version found and the
+  minimum, since it may ignore a flag eevee relies on to keep a run safe. A version eevee can't
+  read from `--version`'s output, or a `--version` that fails or runs past 10 s, is refused the
+  same way, saying what it read; one that runs past a shorter run timeout is `Kind::Timeout`, and
+  a cancel `Kind::Cancelled`.
 - `Cli::last_tested_version`: the newest version eevee's command lines and protocols were checked
-  against. A newer CLI runs, with one `Event::Status` warning naming both versions (in a session,
-  in its first turn); it is never refused.
+  against. A newer CLI runs, with one `Event::Status` warning naming both versions, sent before
+  the run's `TurnStarted` (in a session, before its first turn's); it is never refused.
 
 | CLI | `--version` prints | Minimum | Last tested |
 | --- | --- | --- | --- |
 | Claude Code (`claude`) | `2.1.314 (Claude Code)` | 2.1.314 | 2.1.314 |
-| Codex (`codex`) | `codex-cli 0.162.1` | 0.162.1 | 0.162.1 |
+| Codex (`codex`) | `codex-cli 0.162.1` | 0.153.4 | 0.162.1 |
 | Devin (`devin`) | `devin 3000.11.234 (<hash>)` | 3000.11.234 | 3000.11.234 |
 | Cursor (`agent`) | `2026.12.04-<hash>` | 2026.12.04 | 2026.12.04 |
 
-The version is the first word of the output's first lines made of 2 to 4 numbers joined by dots;
-a `-` or `+` suffix (Cursor's build hash) is kept in what eevee records but ignored when comparing.
-Versions compare number by number, so Cursor's date compares as a date. eevee reads each binary's
-version once per process, keyed by its resolved path and modification time, so an update is read
-again. `TurnStarted.agent.version` carries the version read when the CLI's own stream or protocol
-doesn't say it.
+Codex's minimum is the version the session protocol eevee's is ported from ran on; the others'
+equal their last tested until a live check on an older version lowers them.
+
+The version is the first word of the output's first lines made of 2 to 4 numbers joined by dots,
+with any suffix kept in what eevee records. A `+` suffix is build metadata, ignored when
+comparing, as is Cursor's `-<hash>`; any other `-` suffix is a pre-release, which sorts before
+its release (`0.162.1-alpha.1` is older than `0.162.1`), as in semantic versioning. Versions
+compare number by number, so Cursor's date compares as a date.
+
+eevee reads a binary's version once per process, keyed by the CLI, the binary's path as found on
+`PATH`, the file it resolves to, and that file's modification time, so an update is read again
+and no CLI's version is taken for another's. A binary that resolves to a file that isn't the
+CLI's own, such as a version manager's shim (Volta's `volta-shim`, mise) that several CLIs link
+to and whose modification time doesn't change when a package behind it updates, is asked every
+time. A CLI's own file is one named after its binary (`codex.js` included), Cursor's
+`cursor-agent`, or Claude's `claude/versions/<version>`. `TurnStarted.agent.version` carries the
+version read when the CLI's own stream or protocol doesn't say it.
 
 Not checked: a custom ACP command (eevee doesn't know its versions), and a run on a provider,
 where the CLI is the image's and the image is the product's to pin; there
@@ -217,8 +230,8 @@ nothing exactly: the ACP adapters a product starts through `npx` are product com
 products pin their versions.
 
 To adopt a new CLI version, run the checks in `AGENTS.md`'s "Bumping a CLI" on it, then raise
-`last_tested_version` to it. Raise `minimum_version` only when eevee starts relying on a flag or
-protocol an older version lacks.
+`last_tested_version` to it. Lower `minimum_version` only after those checks pass on the older
+version, and raise it when eevee starts relying on a flag or protocol an older version lacks.
 
 ## Profiles
 

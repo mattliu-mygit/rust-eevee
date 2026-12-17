@@ -788,7 +788,13 @@ impl Conn {
         };
         // A custom ACP command's version isn't checked: eevee doesn't know its versions.
         let checked = match preset {
-            Some(cli) => Some(crate::version::check(cli, &binary, &env)?),
+            Some(cli) => Some(crate::version::check(
+                cli,
+                &binary,
+                &env,
+                spec.timeout,
+                &AtomicBool::new(false),
+            )?),
             None => None,
         };
         let folder = match resumed.and_then(|t| t.raw.parent()) {
@@ -1088,18 +1094,19 @@ impl Conn {
             deadline: Instant::now().checked_add(self.timeout),
             timed_out: false,
         });
+        // The session's first turn says first when its CLI is newer than eevee last tested, as
+        // `run_once` does.
+        if state.turns == 1
+            && let Some(warning) = state.version_warning.take()
+        {
+            state.emit(Event::Status { text: warning });
+        }
         let started = Event::TurnStarted {
             turn_id: format!("turn-{}", state.turns),
             session_id: Some(state.session_id.clone()),
             agent: Some(state.agent_info()),
         };
         state.emit(started);
-        // The session's first turn says when its CLI is newer than eevee last tested.
-        if state.turns == 1
-            && let Some(warning) = state.version_warning.take()
-        {
-            state.emit(Event::Status { text: warning });
-        }
         state.dispatched = true;
         let message = match self.wire {
             Wire::Acp => json!({"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt",

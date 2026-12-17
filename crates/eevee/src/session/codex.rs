@@ -45,8 +45,10 @@
 //! rules of the user's. `keep_session: false` starts an `ephemeral` thread. Effort goes with each
 //! `turn/start`, as the source sends it; a new thread's first prompt opens with the system
 //! prompt, as `run_once` gives Codex one. [`CodexOptions::context_budget`] goes in the thread's
-//! config (`model_auto_compact_token_limit`), refused, as the source refuses it, on any Codex
-//! but 0.153.4.
+//! config (`model_auto_compact_token_limit`) on Codex 0.153.4, as the source sets it, through
+//! Codex's last tested version, whose config schema still has the key; it is refused on any
+//! other version, as the source refuses it, since a Codex whose config lacks the key could
+//! ignore it.
 //!
 //! A turn's notifications for the session's thread and the turn Codex named (`turn/started`, or
 //! `turn/start`'s result, which [`super::Session::turn`] waits for) become events; those of other
@@ -121,8 +123,11 @@ const AGENT: &str = "codex";
 const SOURCE: &str = "codex";
 const ACCEPT: &str = "accept";
 const DECLINE: &str = "decline";
-/// The one Codex version the source sets a context budget on.
-const BUDGET_VERSION: &str = "0.153.4";
+/// The oldest Codex version a context budget is set on, the one the source sets it on; it is set
+/// on every version from this one through Codex's last tested one, whose config still has
+/// `model_auto_compact_token_limit` and whose `thread/start` and `thread/resume` still take a
+/// `config` of overrides (checked in Codex 0.162.1's `app-server generate-json-schema`).
+const BUDGET_FROM: &str = "0.153.4";
 /// How long Codex has to confirm an interrupt eevee sends on its own (a failed turn's, a
 /// sub-agent's once its turn has ended) before the app-server is stopped, as the source stops it.
 const CONFIRM: Duration = Duration::from_secs(1);
@@ -295,9 +300,15 @@ fn open_thread(
     conn.send(json!({"method": "initialized", "params": {}}));
     let user_agent = initialized["userAgent"].as_str().unwrap_or_default();
     let version = version(user_agent);
-    if options.context_budget.is_some() && version.as_deref() != Some(BUDGET_VERSION) {
+    let tested = Cli::Codex.last_tested_version();
+    if options.context_budget.is_some()
+        && !version
+            .as_deref()
+            .is_some_and(|version| crate::version::within(Cli::Codex, version, BUDGET_FROM, tested))
+    {
         return Err(refused(format!(
-            "codex: context_budget needs Codex {BUDGET_VERSION}, the one version it is set on; \
+            "codex: context_budget is set only on Codex {BUDGET_FROM} through {tested}, the \
+             versions known to take it; \
              this is {}",
             if user_agent.is_empty() {
                 "a Codex that doesn't say its version"

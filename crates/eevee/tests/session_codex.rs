@@ -24,7 +24,7 @@ use eevee::spec::{
     Settings,
 };
 use serde_json::{Value, json};
-use support::{Folder, stand_in};
+use support::{Folder, bare_stand_in};
 
 /// How long a test waits for an event before it fails.
 const WAIT: Duration = Duration::from_secs(15);
@@ -57,11 +57,17 @@ impl Setup {
         let folder = Folder::new(name);
         let setup = Setup { folder };
         std::fs::create_dir_all(setup.workdir()).unwrap();
-        stand_in(
+        // Its `--version` says the version its `userAgent` does.
+        bare_stand_in(
             &setup.folder.bin(),
             "codex",
             &format!(
-                "exec '{}' '{}' \"$@\"",
+                "if [ \"$1\" = --version ]; then\n\
+                   agent=\"${{STAND_IN_USER_AGENT:-codex-cli/0.162.1}}\"\n\
+                   echo \"codex-cli ${{agent#*/}}\"\n\
+                   exit 0\n\
+                 fi\n\
+                 exec '{}' '{}' \"$@\"",
                 python().display(),
                 fixture().display()
             ),
@@ -205,7 +211,7 @@ fn asked(event: &Event) -> bool {
 fn agent() -> Option<AgentInfo> {
     Some(AgentInfo {
         name: "codex".into(),
-        version: Some("0.144.1".into()),
+        version: Some("0.162.1".into()),
     })
 }
 
@@ -1512,32 +1518,45 @@ fn each_level_and_setting_maps_to_the_app_server_and_its_thread() {
         .collect();
     assert_eq!(texts, [&json!("Be brief.\n\nHello?"), &json!("Again?")]);
 
-    // A context budget goes into the thread's config on the one Codex version the source
-    // supports it on.
+    // A context budget goes into the thread's config from the Codex version the source sets it
+    // on through the last tested one, whose config schema still has the key. Each version is a
+    // Codex of its own, whose `--version` and `userAgent` agree.
     let budget = |version: &str| {
-        with(&|s| {
-            s.agent = Agent::Codex {
-                model: None,
-                options: CodexOptions {
-                    context_budget: Some(200_000),
-                    ..CodexOptions::default()
-                },
-            };
-            s.additions
-                .env
-                .insert("STAND_IN_USER_AGENT".into(), version.into());
-        })
+        let setup = Setup::new(&format!("codex-session-budget-{version}"));
+        let mut spec = setup.spec();
+        spec.agent = Agent::Codex {
+            model: None,
+            options: CodexOptions {
+                context_budget: Some(200_000),
+                ..CodexOptions::default()
+            },
+        };
+        spec.additions
+            .env
+            .insert("STAND_IN_USER_AGENT".into(), format!("codex-cli/{version}"));
+        let started = Session::start(&spec).map(|session| {
+            until(&session.turn("Hello?").unwrap(), ended);
+            session.stop().unwrap();
+            setup.last_run().1[2]["params"].clone()
+        });
+        (setup, started)
     };
-    let (_, _, start, _) = started_with(&budget("codex-cli/0.153.4"));
-    assert_eq!(
-        start["config"],
-        json!({"model_auto_compact_token_limit": 200000})
-    );
-    let error = Session::start(&budget("codex-cli/0.144.1"))
-        .map(|_| ())
-        .unwrap_err();
+    for version in ["0.153.4", "0.162.1"] {
+        let (_setup, start) = budget(version);
+        assert_eq!(
+            start.unwrap()["config"],
+            json!({"model_auto_compact_token_limit": 200000}),
+            "{version}"
+        );
+    }
+    // A Codex newer than last tested runs, but not with a budget it may not take.
+    let error = budget("0.163.0").1.unwrap_err();
     assert_eq!(error.kind, Kind::Refused, "{error}");
     assert!(error.message.contains("context_budget"), "{error}");
+    assert!(error.message.contains("0.153.4 through 0.162.1"), "{error}");
+    // One older than the minimum doesn't start at all.
+    let error = budget("0.144.1").1.unwrap_err();
+    assert_eq!(error.kind, Kind::CliVersion, "{error}");
 }
 
 #[test]

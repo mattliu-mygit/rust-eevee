@@ -40,14 +40,16 @@ impl Cli {
         })
     }
 
-    /// The oldest version of the CLI eevee runs: one older is refused with
-    /// [`Kind::CliVersion`], naming the version found and this one, since an older CLI may
-    /// ignore a flag eevee relies on to keep a run safe. Raised when eevee starts relying on a
-    /// newer CLI's flag or protocol.
+    /// The oldest version of the CLI eevee runs, the oldest known to work with eevee's command
+    /// lines and protocols: one older is refused with [`Kind::CliVersion`], naming the version
+    /// found and this one, since an older CLI may ignore a flag eevee relies on to keep a run
+    /// safe. Codex's is 0.153.4, which the session protocol eevee's is ported from ran on; the
+    /// others' are their last tested versions until a live check on an older one lowers them.
+    /// Raised when eevee starts relying on a newer CLI's flag or protocol.
     pub fn minimum_version(self) -> &'static str {
         match self {
             Cli::Claude => "2.1.314",
-            Cli::Codex => "0.162.1",
+            Cli::Codex => "0.153.4",
             Cli::Devin => "3000.11.234",
             Cli::Cursor => "2026.12.04",
         }

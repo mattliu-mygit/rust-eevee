@@ -309,7 +309,7 @@ fn run_here(
     };
     let mut env = run_env_from(&home, cli, &spec.additions, &parent);
     let binary = cli.check(env.get("PATH").map(String::as_str).unwrap_or("").as_ref())?;
-    let checked = crate::version::check(cli, &binary, &env)?;
+    let checked = crate::version::check(cli, &binary, &env, spec.timeout, cancel)?;
     let folder = run_folder(spec, cli.binary())?;
     let line = match (&spec.agent, claude_line) {
         (_, Some(line)) => line,

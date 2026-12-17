@@ -421,7 +421,7 @@ def main():
         if "id" not in message_in or method is None:
             continue
         if method == "initialize":
-            agent = os.environ.get("STAND_IN_USER_AGENT", "codex-cli/0.144.1")
+            agent = os.environ.get("STAND_IN_USER_AGENT", "codex-cli/0.162.1")
             answer(message_in, {"userAgent": agent, "platformFamily": "unix",
                                 "platformOs": "macos", "codexHome": "/invented/codex-home"})
         elif method == "thread/start":

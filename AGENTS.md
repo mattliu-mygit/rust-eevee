@@ -268,8 +268,11 @@ adopting a new version of a CLI, check on a real install, by hand and outside th
 3. Where it keeps its login, settings, project config, and sessions: the isolated homes
    (`src/home.rs`), the login variables (`src/env.rs`), and the refusals that look for project
    config (`src/spec.rs`) depend on them.
-4. Version-specific rules, such as Codex's `context_budget`, which only the Codex version named
-   in `src/session/codex.rs` takes.
+4. Version-specific rules, such as Codex's `context_budget`, which `src/session/codex.rs` sets
+   from 0.153.4 through Codex's last tested version: check that the new version's config still
+   has `model_auto_compact_token_limit` and that `thread/start` and `thread/resume` still take a
+   `config` (`codex app-server generate-json-schema --out <folder>`, no model call), since
+   raising `last_tested_version` extends the range.
 5. The behaviors the stand-ins assume and only a live run confirms: Claude sessions'
    `--permission-mode default` at `ask` and `bypassPermissions` with
    `--allow-dangerously-skip-permissions` at `full`; Codex's app-server asking before workspace
@@ -290,8 +293,9 @@ adopting a new version of a CLI, check on a real install, by hand and outside th
 
 Then update the stand-ins, fixtures, module docs, and tests in the same commit as any adapter
 change, and raise the CLI's `last_tested_version` to the version checked, with README's versions
-table. Raise its `minimum_version` only when eevee starts relying on a flag, config key, or
-protocol message an older version lacks, in the commit that starts relying on it. A stand-in
+table. `minimum_version` is the oldest version known to work: lower it only after the same
+checks pass on that older version, and raise it when eevee starts relying on a flag, config key,
+or protocol message an older version lacks, in the commit that starts relying on it. A stand-in
 named after a CLI answers `--version` at the last tested version (`version_line` in
 `tests/support/mod.rs`, and `tests/fixtures/fake-cli`, which records nothing for it); update
 both when `last_tested_version` changes.

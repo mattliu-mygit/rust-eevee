@@ -217,9 +217,11 @@ eevee's errors carry the provider contract's kinds when a provider caused them, 
 profile the placement or the CLI can't enforce, such as `full` locally), `answer_invalid` (the
 structured answer doesn't fit its schema), `timeout`, `cancelled`, `failed`, and `cli_version`
 (the installed CLI is older than the minimum eevee runs, or its `--version` can't be read). The
-CLIs update themselves, so eevee pins none: each has a minimum version, below which it is refused
-since it may ignore a flag eevee relies on, and a last tested version, above which it runs with a
-`status` warning naming both. eevee reads the version once per binary (path and modification
+CLIs update themselves, so eevee pins none: each has a minimum version, the oldest known to work,
+below which it is refused since it may ignore a flag eevee relies on (pre-releases sort before
+their release), and a last tested version, above which it runs with a `status` warning naming
+both, sent before the first `turn_started`. eevee reads the version once per CLI and binary (its
+path, the file it resolves to, and its modification time; a version manager's shim is read every
 time) and records it in `turn_started`'s agent when the CLI doesn't say its own. Custom ACP
 commands and runs on a provider aren't checked; products pin what they install, such as the
 `npx` ACP adapters, and their images. `login_missing` is reserved and never returned yet: a
