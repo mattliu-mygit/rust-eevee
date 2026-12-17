@@ -1048,6 +1048,45 @@ fn the_stream_becomes_events() {
     assert_eq!(outcome.usage, None);
 }
 
+#[test]
+fn a_messages_text_blocks_join_with_a_blank_line_as_it_streams() {
+    let (outcome, events) = events_of("text-blocks.jsonl");
+    let delta = |text: &str| Event::MessageDelta {
+        message_id: "msg_1".into(),
+        text: text.into(),
+    };
+    let message = |text: &str| Event::Message {
+        message_id: "msg_1".into(),
+        text: text.into(),
+    };
+    assert_eq!(
+        events,
+        vec![
+            turn_started("s-blocks", None),
+            delta("First "),
+            delta("part."),
+            message("First part."),
+            // The second block's text starts after a blank line, as the finished message has it.
+            delta("\n\nSecond "),
+            delta("part."),
+            message("First part.\n\nSecond part."),
+            Event::TurnEnded {
+                reason: EndReason::Completed,
+                error: None
+            },
+        ]
+    );
+    let streamed: String = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::MessageDelta { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(streamed, "First part.\n\nSecond part.");
+    assert_eq!(outcome.answer, "First part.\n\nSecond part.");
+}
+
 /// Whether a process `pid` still runs (a zombie counts as gone).
 fn alive(pid: i32) -> bool {
     let out = std::process::Command::new("/bin/ps")

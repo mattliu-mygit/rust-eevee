@@ -242,8 +242,6 @@ fn raw(value: Value) -> Event {
     }
 }
 
-/// A shell command as the run wrote it, without the shell Codex runs it in: `cat calc.py` for
-/// `/bin/zsh -lc 'cat calc.py'`.
 /// An item's call: its type, its fields but those of the result, and, once `completed`, its
 /// output and outcome.
 fn call(item: &Value, completed: bool) -> ToolCall {
@@ -270,6 +268,8 @@ fn call(item: &Value, completed: bool) -> ToolCall {
     }
 }
 
+/// A shell command as the run wrote it, without the shell Codex runs it in: `cat calc.py` for
+/// `/bin/zsh -lc 'cat calc.py'`.
 fn unwrapped(command: &str) -> String {
     let Some((_, inner)) = command.split_once(" -lc ") else {
         return command.to_string();

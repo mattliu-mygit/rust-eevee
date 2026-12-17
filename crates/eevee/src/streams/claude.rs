@@ -8,7 +8,8 @@
 //!   thinking, or a tool call. A `Task` or `Agent` call is a subagent. The message's model and
 //!   usage, which each line repeats, are an [`Event::MessageInfo`].
 //! - `user` lines hold tool results, which complete or fail the call's step with its output.
-//! - `stream_event` lines, with partial messages, carry a message's text as it is written.
+//! - `stream_event` lines, with partial messages, carry a message's text as it is written, a
+//!   blank line before each text block after the first, as the finished message has.
 //! - `result` is the run's answer, structured answer, usage, and end.
 //!
 //! A line with a `parent_tool_use_id` belongs to the subagent that call launched: its
@@ -34,6 +35,9 @@ pub(crate) struct ClaudeStream {
     session_id: Option<String>,
     /// The message partial messages are streaming now.
     streaming: Option<String>,
+    /// The content block the streaming message's last text came in, once one has: a new text
+    /// block's text streams after a blank line, as the finished message joins its blocks.
+    streamed_block: Option<Option<u64>>,
     /// Messages that came without an id, numbered.
     unnamed: u32,
     /// Each message's text so far, by id.
@@ -156,6 +160,7 @@ impl ClaudeStream {
                     None => self.next_unnamed(),
                 };
                 self.streaming = Some(id);
+                self.streamed_block = None;
                 Vec::new()
             }
             Some("content_block_delta") if event["delta"]["type"] == "text_delta" => {
@@ -164,15 +169,19 @@ impl ClaudeStream {
                     None => {
                         let id = self.next_unnamed();
                         self.streaming = Some(id.clone());
+                        self.streamed_block = None;
                         id
                     }
                 };
+                let block = event["index"].as_u64();
+                let mut text = match self.streamed_block.replace(block) {
+                    Some(last) if last != block => "\n\n".to_string(),
+                    _ => String::new(),
+                };
+                text.push_str(event["delta"]["text"].as_str().unwrap_or_default());
                 vec![Event::MessageDelta {
                     message_id: id,
-                    text: event["delta"]["text"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string(),
+                    text,
                 }]
             }
             _ => vec![raw(line.clone())],
@@ -258,6 +267,7 @@ impl Stream for ClaudeStream {
                 })
                 .collect();
         }
+        // A parent that isn't a call id can't name a subagent: the line is kept as it is.
         if !line["parent_tool_use_id"].is_null() {
             return vec![raw(line)];
         }
