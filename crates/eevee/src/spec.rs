@@ -16,40 +16,112 @@ pub struct RunSpec {
     pub placement: Placement,
     pub login: Login,
     pub additions: Additions,
+    /// The system prompt, replacing the CLI's own (Claude's `--system-prompt`).
+    pub system_prompt: Option<String>,
     /// A JSON Schema the run's answer must fit.
     pub answer_schema: Option<serde_json::Value>,
     /// The CLI's session id to continue.
     pub resume: Option<String>,
     pub timeout: Duration,
+    /// Where a run's transcript goes: each run gets a folder of its own inside it. Empty means
+    /// the workdir's parent.
+    pub transcript_dir: PathBuf,
 }
 
 impl RunSpec {
-    /// Refuses what the spec's placement doesn't allow: level `Full` runs only on a provider.
+    /// Refuses what the spec's placement doesn't allow (level `Full` runs only on a provider),
+    /// and any setting the chosen CLI can't enforce, naming the CLI and the setting, rather than
+    /// running with a weaker restriction than the spec asks for.
     pub fn check(&self) -> Result<(), Error> {
-        match (self.profile.level, &self.placement) {
-            (Level::Full, Placement::Local) => Err(Error {
-                kind: Kind::Refused,
-                message: "full needs a provider placement".into(),
-            }),
+        if let (Level::Full, Placement::Local) = (self.profile.level, &self.placement) {
+            return Err(refused("full needs a provider placement".into()));
+        }
+        match &self.agent {
+            Agent::Claude { options, .. } => check_claude(&self.profile, options),
             _ => Ok(()),
         }
     }
 }
 
-/// The agent CLI to run. `model` `None` means the CLI's default model.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Claude's built-in tools that run commands.
+const CLAUDE_COMMAND_TOOLS: [&str; 2] = ["Bash", "PowerShell"];
+/// Claude's web search and fetch tools.
+pub(crate) const CLAUDE_WEB_TOOLS: [&str; 2] = ["WebFetch", "WebSearch"];
+
+fn check_claude(profile: &Profile, options: &ClaudeOptions) -> Result<(), Error> {
+    let tools = options.tools.as_deref();
+    let names = |set: &[&str]| -> Vec<String> {
+        tools
+            .unwrap_or_default()
+            .iter()
+            .filter(|tool| set.contains(&tool.as_str()))
+            .cloned()
+            .collect()
+    };
+    if profile.level == Level::None && tools.is_some() {
+        return Err(refused(
+            "claude: level none has no tools, but options.tools names some".into(),
+        ));
+    }
+    if profile.level == Level::ReadOnly && profile.settings == Settings::User {
+        return Err(refused(
+            "claude can't keep read_only with settings: user: the user's allow rules would \
+             approve more than reads"
+                .into(),
+        ));
+    }
+    // Without a list of its own, every level but none and read_only has Claude's default
+    // tools, the shell included.
+    let commands = match profile.level {
+        Level::None => false,
+        Level::ReadOnly => !names(&CLAUDE_COMMAND_TOOLS).is_empty(),
+        Level::Ask | Level::Auto | Level::Full => {
+            tools.is_none() || !names(&CLAUDE_COMMAND_TOOLS).is_empty()
+        }
+    };
+    if commands && !profile.network {
+        return Err(refused(format!(
+            "claude can't enforce network: false at level {}: its commands can reach the \
+             network",
+            profile.level.name()
+        )));
+    }
+    let web = names(&CLAUDE_WEB_TOOLS);
+    if !profile.web && !web.is_empty() {
+        return Err(refused(format!(
+            "claude: web: false, but options.tools names {}",
+            web.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+fn refused(message: String) -> Error {
+    Error {
+        kind: Kind::Refused,
+        message,
+    }
+}
+
+/// The agent CLI to run, with that CLI's own options. `model` `None` means the CLI's default
+/// model.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Agent {
     Claude {
         model: Option<String>,
+        options: ClaudeOptions,
     },
     Codex {
         model: Option<String>,
+        options: CodexOptions,
     },
     Devin {
         model: Option<String>,
+        options: DevinOptions,
     },
     Cursor {
         model: Option<String>,
+        options: CursorOptions,
     },
     /// Any agent that speaks ACP (Agent Client Protocol) over stdio: its command line and the
     /// variables it needs.
@@ -59,27 +131,119 @@ pub enum Agent {
     },
 }
 
-/// What the agent may do.
+/// What the agent may do: a level, and the settings every CLI honors in some form.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Profile {
     pub level: Level,
-    /// Load the user's own settings, MCP servers, and plugins; otherwise the run gets an isolated
-    /// home holding only the stored login.
-    pub user_setup: bool,
-    /// Extra denials on top of the level's, in the CLI's own rule syntax.
-    pub deny: Vec<String>,
+    pub settings: Settings,
+    /// Folders the run may use besides its workdir.
+    pub folders: Vec<PathBuf>,
+    /// Whether the agent's commands may reach the network.
+    pub network: bool,
+    /// Whether its web search and fetch tools are on.
+    pub web: bool,
+    /// The model's reasoning effort; `None` is the CLI's default.
+    pub effort: Option<Effort>,
+    /// Whether the CLI keeps the session, so a later run can resume it.
+    pub keep_session: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
     /// No tools at all.
     None,
+    /// Reading tools, plus what the CLI's own options allow by name; everything else is refused
+    /// without asking.
+    ReadOnly,
     /// Every action waits for an approval.
     Ask,
-    /// The CLI's own safe mode; anything it doesn't allow becomes an approval request.
+    /// The CLI's own safe mode; anything it doesn't allow becomes an approval request, or is
+    /// refused when nobody can answer.
     Auto,
     /// Everything allowed; refused unless the run is on a provider.
     Full,
+}
+
+impl Level {
+    /// The level's name as the spec writes it, such as `read_only`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Level::None => "none",
+            Level::ReadOnly => "read_only",
+            Level::Ask => "ask",
+            Level::Auto => "auto",
+            Level::Full => "full",
+        }
+    }
+}
+
+/// Whose settings load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settings {
+    /// The user's own settings, rules, MCP servers, and plugins.
+    User,
+    /// None of them: Codex, Devin, and Cursor get an isolated home holding only the stored
+    /// login; Claude, which always runs in the user's home, turns them off by flags.
+    None,
+}
+
+/// The model's reasoning effort.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+/// Claude Code's own options. The default adds nothing to the command line or the environment.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClaudeOptions {
+    /// The built-in tools the run has (`--tools`), replacing the level's list.
+    pub tools: Option<Vec<String>>,
+    /// Tool rules allowed without asking (`--allowedTools`), such as `Bash(my-tool read *)`.
+    pub allowed_tools: Vec<String>,
+    /// Tool rules denied (`--disallowedTools`), such as `mcp__chat__*`.
+    pub disallowed_tools: Vec<String>,
+    /// The run's spending limit in US dollars (`--max-budget-usd`).
+    pub budget_usd: Option<f64>,
+    /// Turns auto memory off (`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`).
+    pub disable_auto_memory: bool,
+    /// Turns the project instructions, `CLAUDE.md`, off (`CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`).
+    pub disable_project_instructions: bool,
+    /// Streams each message as it is written (`--include-partial-messages`).
+    pub partial_messages: bool,
+    /// Appended to the command line as given, for a flag eevee doesn't support yet.
+    pub extra_args_unchecked: Vec<String>,
+}
+
+/// Codex's own options. The default adds nothing to the command line or the environment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CodexOptions {
+    /// MCP servers to turn off, by name.
+    pub disabled_mcp_servers: Vec<String>,
+    /// Appended to the command line as given, for a flag eevee doesn't support yet.
+    pub extra_args_unchecked: Vec<String>,
+}
+
+/// Devin's own options. The default adds nothing to the command line or the environment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DevinOptions {
+    /// Permission rules allowed, in Devin's syntax.
+    pub allow: Vec<String>,
+    /// Permission rules denied, in Devin's syntax.
+    pub deny: Vec<String>,
+    /// Appended to the command line as given, for a flag eevee doesn't support yet.
+    pub extra_args_unchecked: Vec<String>,
+}
+
+/// Cursor's `agent`'s own options. The default adds nothing to the command line or the
+/// environment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CursorOptions {
+    /// Appended to the command line as given, for a flag eevee doesn't support yet.
+    pub extra_args_unchecked: Vec<String>,
 }
 
 /// Where the run happens.

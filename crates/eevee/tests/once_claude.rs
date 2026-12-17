@@ -1,0 +1,956 @@
+//! `run_once` for Claude Code: each (level, settings, options) keeps the command line the run it
+//! is ported from uses, what Claude can't enforce is refused, the stream becomes events and an
+//! outcome, a schema answer is checked, and a timeout or a cancel ends the whole process group.
+//! The `claude` here is a stand-in on a temporary `PATH` that records how it was started and
+//! replays a recorded stream.
+
+mod support;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use eevee::error::Kind;
+use eevee::events::{EndReason, Event, StepStatus, ToolKind};
+use eevee::once::{Outcome, Usage, run_once};
+use eevee::spec::{
+    Additions, Agent, ClaudeOptions, Effort, Level, Login, Placement, Profile, RunSpec, Settings,
+};
+use serde_json::{Value, json};
+use support::{Folder, Recorded, assert_same_command_line, recording_stand_in, stand_in};
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/claude")
+        .join(name)
+}
+
+/// A temporary folder with a stand-in `claude` on its `bin/`, a workdir, and a record folder.
+struct Setup {
+    folder: Folder,
+}
+
+impl Setup {
+    /// A stand-in that records how it was started, then prints the fixture `stream`.
+    fn replaying(name: &str, stream: &str) -> Setup {
+        let setup = Setup::bare(name);
+        let fixture = fixture(stream);
+        recording_stand_in(
+            &setup.folder.bin(),
+            "claude",
+            &setup.record(),
+            &format!("/bin/cat '{}'", fixture.display()),
+        );
+        setup
+    }
+
+    /// A stand-in running `body`.
+    fn running(name: &str, body: &str) -> Setup {
+        let setup = Setup::bare(name);
+        stand_in(&setup.folder.bin(), "claude", body);
+        setup
+    }
+
+    fn bare(name: &str) -> Setup {
+        let folder = Folder::new(name);
+        std::fs::create_dir_all(folder.path().join("work")).unwrap();
+        Setup { folder }
+    }
+
+    fn path(&self) -> &Path {
+        self.folder.path()
+    }
+
+    fn record(&self) -> PathBuf {
+        self.path().join("record")
+    }
+
+    fn recorded(&self) -> Recorded {
+        Recorded::read(&self.record())
+    }
+
+    fn ran(&self) -> bool {
+        self.record().join("argv").exists()
+    }
+
+    /// Claude at level `none` with `settings: none`, on this setup's `PATH`.
+    fn spec(&self) -> RunSpec {
+        let path = format!("{}:/usr/bin:/bin", self.folder.bin().display());
+        RunSpec {
+            agent: Agent::Claude {
+                model: Some("claude-model".into()),
+                options: ClaudeOptions::default(),
+            },
+            profile: Profile {
+                level: Level::None,
+                settings: Settings::None,
+                folders: Vec::new(),
+                network: false,
+                web: false,
+                effort: None,
+                keep_session: false,
+            },
+            workdir: self.path().join("work"),
+            placement: Placement::Local,
+            login: Login::Stored,
+            additions: Additions {
+                env: BTreeMap::from([("PATH".to_string(), path)]),
+                ..Additions::default()
+            },
+            system_prompt: None,
+            answer_schema: None,
+            resume: None,
+            timeout: Duration::from_secs(30),
+            transcript_dir: self.path().join("transcripts"),
+        }
+    }
+}
+
+fn options(spec: &mut RunSpec) -> &mut ClaudeOptions {
+    match &mut spec.agent {
+        Agent::Claude { options, .. } => options,
+        _ => unreachable!(),
+    }
+}
+
+fn set_model(spec: &mut RunSpec, name: &str) {
+    if let Agent::Claude { model, .. } = &mut spec.agent {
+        *model = Some(name.into());
+    }
+}
+
+fn run(spec: &RunSpec, prompt: &str) -> Result<Outcome, eevee::error::Error> {
+    run_once(spec, prompt, &AtomicBool::new(false), None)
+}
+
+/// The variables the run's command line sets for Claude itself.
+fn claude_vars(recorded: &Recorded) -> BTreeMap<String, String> {
+    recorded
+        .env
+        .iter()
+        .filter(|(key, _)| key.starts_with("CLAUDE_CODE_"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+fn vars(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+fn schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "score": {"type": "number"},
+            "tags": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+        },
+        "required": ["score"],
+        "additionalProperties": false,
+    })
+}
+
+#[test]
+fn none_profile_runs_the_tool_disabled_command_line() {
+    let setup = Setup::replaying("claude-none", "tool-and-subagent.jsonl");
+    let mut spec = setup.spec();
+    spec.system_prompt = Some("You rate agent sessions.\nBe strict.".into());
+    spec.answer_schema = Some(schema());
+    // The structured answer isn't in this stream; only the command line matters here.
+    let _ = run(&spec, "Rate this turn:\n$ cargo test\n12 passed");
+
+    let seen = setup.recorded();
+    // The tool-disabled print-mode command line, in its streaming form, entry for entry.
+    assert_same_command_line(
+        &seen.argv,
+        &[
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--model",
+            "claude-model",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+            "--safe-mode",
+            "--disable-slash-commands",
+            "--no-chrome",
+            "--verbose",
+            "--json-schema",
+            &serde_json::to_string(&schema()).unwrap(),
+            "--system-prompt",
+            "You rate agent sessions.\nBe strict.",
+        ],
+    );
+    assert_eq!(seen.stdin, "Rate this turn:\n$ cargo test\n12 passed");
+    assert_eq!(claude_vars(&seen), BTreeMap::new());
+    assert_eq!(seen.env["HOME"], std::env::var("HOME").unwrap());
+    assert_eq!(seen.cwd, spec.workdir.canonicalize().unwrap());
+
+    // Each effort is the value Claude's `--effort` takes.
+    for (effort, value) in [
+        (Effort::Low, "low"),
+        (Effort::Medium, "medium"),
+        (Effort::High, "high"),
+        (Effort::XHigh, "xhigh"),
+        (Effort::Max, "max"),
+    ] {
+        spec.profile.effort = Some(effort);
+        let _ = run(&spec, "Rate it.");
+        let line = support::CommandLine::read(&setup.recorded().argv);
+        assert_eq!(line.flags["--effort"], [value], "{effort:?}");
+    }
+}
+
+/// One source form: the spec that expresses it and the command line and variables it runs with.
+struct Form {
+    name: &'static str,
+    spec: RunSpec,
+    argv: Vec<String>,
+    vars: BTreeMap<String, String>,
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
+/// Each form ported, with neutral paths and tool names. The source passes the prompt as `-p`'s
+/// argument; here it goes on stdin (`-p` takes no value), and a schema is compact JSON.
+fn forms(setup: &Setup) -> Vec<Form> {
+    let base = setup.spec();
+    let compact = serde_json::to_string(&schema()).unwrap();
+    let chat = "mcp__chat__*";
+
+    // A poll: no tools, the user's settings only, no memory and no project instructions.
+    let mut poll = base.clone();
+    set_model(&mut poll, "poll-model");
+    poll.profile.settings = Settings::User;
+    poll.profile.effort = Some(Effort::High);
+    poll.answer_schema = Some(schema());
+    options(&mut poll).disable_auto_memory = true;
+    options(&mut poll).disable_project_instructions = true;
+    let poll_argv = strings(&[
+        "--effort",
+        "high",
+        "-p",
+        "--model",
+        "poll-model",
+        "--setting-sources",
+        "user",
+        "--strict-mcp-config",
+        "--tools",
+        "",
+        "--disable-slash-commands",
+        "--no-session-persistence",
+        "--json-schema",
+        &compact,
+        "--output-format",
+        "stream-json",
+        "--verbose",
+    ]);
+
+    // A review: auto mode in the user's setup, with extra folders, a helper allowed by name, a
+    // connector denied, a spending limit, and a structured answer.
+    let mut review = base.clone();
+    set_model(&mut review, "review-model");
+    review.profile = Profile {
+        level: Level::Auto,
+        settings: Settings::User,
+        folders: vec![
+            "/runs/r1".into(),
+            "/checkouts/base".into(),
+            "/trees".into(),
+            "/skills/cache".into(),
+        ],
+        network: true,
+        web: true,
+        effort: Some(Effort::Medium),
+        keep_session: false,
+    };
+    review.answer_schema = Some(schema());
+    *options(&mut review) = ClaudeOptions {
+        allowed_tools: strings(&[
+            "Bash(my-tool read *)",
+            "Bash(/opt/my-tool/bin/my-tool read *)",
+        ]),
+        disallowed_tools: strings(&[chat]),
+        budget_usd: Some(5.0),
+        disable_auto_memory: true,
+        ..ClaudeOptions::default()
+    };
+    let review_argv = strings(&[
+        "--effort",
+        "medium",
+        "-p",
+        "--model",
+        "review-model",
+        "--permission-mode",
+        "auto",
+        "--permission-prompts",
+        "none",
+        "--max-budget-usd",
+        "5",
+        "--add-dir",
+        "/runs/r1",
+        "--add-dir",
+        "/checkouts/base",
+        "--add-dir",
+        "/trees",
+        "--add-dir",
+        "/skills/cache",
+        "--allowedTools",
+        "Bash(my-tool read *)",
+        "Bash(/opt/my-tool/bin/my-tool read *)",
+        "--disallowedTools",
+        chat,
+        "--json-schema",
+        &compact,
+        "--no-session-persistence",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+    ]);
+
+    // An ask: auto mode in the user's setup, the session kept and resumed, partial messages.
+    let mut ask = base.clone();
+    set_model(&mut ask, "ask-model");
+    ask.workdir = setup.path().join("work");
+    ask.profile = Profile {
+        level: Level::Auto,
+        settings: Settings::User,
+        folders: vec![
+            "/runs/r1".into(),
+            "/asks/empty".into(),
+            "/trees".into(),
+            "/asks/workspace".into(),
+        ],
+        network: true,
+        web: true,
+        effort: Some(Effort::High),
+        keep_session: true,
+    };
+    ask.resume = Some("s-prev".into());
+    *options(&mut ask) = ClaudeOptions {
+        partial_messages: true,
+        disable_auto_memory: true,
+        ..ClaudeOptions::default()
+    };
+    let ask_argv = strings(&[
+        "--effort",
+        "high",
+        "-p",
+        "--model",
+        "ask-model",
+        "--permission-mode",
+        "auto",
+        "--permission-prompts",
+        "none",
+        "--add-dir",
+        "/runs/r1",
+        "/asks/empty",
+        "/trees",
+        "/asks/workspace",
+        "--resume",
+        "s-prev",
+        "--output-format",
+        "stream-json",
+        "--include-partial-messages",
+        "--verbose",
+    ]);
+
+    // A read: read-only with only the workdir's project settings, its own tool list, reads
+    // allowed by name, git and a connector denied, web tools on, partial messages.
+    let mut read = base.clone();
+    set_model(&mut read, "read-model");
+    read.profile = Profile {
+        level: Level::ReadOnly,
+        settings: Settings::None,
+        folders: vec![
+            "/runs/r1".into(),
+            "/home/user/.claude/skills".into(),
+            "/trees".into(),
+        ],
+        network: true,
+        web: true,
+        effort: Some(Effort::High),
+        keep_session: false,
+    };
+    let reads = [
+        "Bash(my-tool view *)",
+        "Bash(my-tool diff *)",
+        "Bash(my-tool list *)",
+        "Bash(my-tool checks *)",
+        "Bash(helper read *)",
+        "Bash(/opt/helper/bin/helper read *)",
+    ];
+    *options(&mut read) = ClaudeOptions {
+        tools: Some(strings(&[
+            "Read",
+            "Grep",
+            "Glob",
+            "Skill",
+            "Bash",
+            "WebFetch",
+            "WebSearch",
+        ])),
+        allowed_tools: strings(&reads),
+        disallowed_tools: strings(&["Bash(git *)", chat]),
+        partial_messages: true,
+        disable_auto_memory: true,
+        ..ClaudeOptions::default()
+    };
+    let mut read_argv = strings(&[
+        "--effort",
+        "high",
+        "-p",
+        "--model",
+        "read-model",
+        "--setting-sources",
+        "project",
+        "--strict-mcp-config",
+        "--tools",
+        "Read,Grep,Glob,Skill,Bash,WebFetch,WebSearch",
+        "--allowedTools",
+    ]);
+    read_argv.extend(strings(&reads));
+    read_argv.extend(strings(&[
+        "WebFetch",
+        "WebSearch",
+        "--disallowedTools",
+        "Bash(git *)",
+        chat,
+        "--permission-mode",
+        "dontAsk",
+        "--add-dir",
+        "/runs/r1",
+        "/home/user/.claude/skills",
+        "/trees",
+        "--no-session-persistence",
+        "--output-format",
+        "stream-json",
+        "--include-partial-messages",
+        "--verbose",
+    ]));
+
+    // A resolution: read-only with only the shell, which runs the reads allowed by name.
+    let mut resolution = base.clone();
+    set_model(&mut resolution, "review-model");
+    resolution.profile = Profile {
+        level: Level::ReadOnly,
+        settings: Settings::None,
+        folders: Vec::new(),
+        network: true,
+        web: false,
+        effort: Some(Effort::High),
+        keep_session: false,
+    };
+    let resolution_reads = [
+        "Bash(my-tool list:*)",
+        "Bash(my-tool view:*)",
+        "Bash(my-tool search:*)",
+    ];
+    *options(&mut resolution) = ClaudeOptions {
+        tools: Some(strings(&["Bash"])),
+        allowed_tools: strings(&resolution_reads),
+        disallowed_tools: strings(&[chat]),
+        disable_auto_memory: true,
+        ..ClaudeOptions::default()
+    };
+    let mut resolution_argv = strings(&[
+        "--effort",
+        "high",
+        "-p",
+        "--model",
+        "review-model",
+        "--setting-sources",
+        "project",
+        "--strict-mcp-config",
+        "--tools",
+        "Bash",
+        "--allowedTools",
+    ]);
+    resolution_argv.extend(strings(&resolution_reads));
+    resolution_argv.extend(strings(&[
+        "--permission-mode",
+        "dontAsk",
+        "--disallowedTools",
+        chat,
+        "--no-session-persistence",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+    ]));
+
+    let memory_off = vars(&[("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")]);
+    vec![
+        Form {
+            name: "poll",
+            spec: poll,
+            argv: poll_argv,
+            vars: vars(&[
+                ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
+                ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
+            ]),
+        },
+        Form {
+            name: "review",
+            spec: review,
+            argv: review_argv,
+            vars: memory_off.clone(),
+        },
+        Form {
+            name: "ask",
+            spec: ask,
+            argv: ask_argv,
+            vars: memory_off.clone(),
+        },
+        Form {
+            name: "read",
+            spec: read,
+            argv: read_argv,
+            vars: memory_off.clone(),
+        },
+        Form {
+            name: "resolution",
+            spec: resolution,
+            argv: resolution_argv,
+            vars: memory_off,
+        },
+    ]
+}
+
+#[test]
+fn each_source_form_keeps_its_command_line() {
+    let setup = Setup::replaying("claude-forms", "resumed.jsonl");
+    for form in forms(&setup) {
+        std::fs::remove_dir_all(setup.record()).unwrap();
+        std::fs::create_dir_all(setup.record()).unwrap();
+        let _ = run(&form.spec, "What changed?");
+        let seen = setup.recorded();
+        println!("form {}", form.name);
+        assert_same_command_line(&seen.argv, &form.argv);
+        assert_eq!(claude_vars(&seen), form.vars, "{}", form.name);
+        assert_eq!(seen.stdin, "What changed?", "{}", form.name);
+    }
+}
+
+#[test]
+fn a_setting_claude_cant_enforce_is_refused() {
+    let setup = Setup::replaying("claude-refused", "resumed.jsonl");
+    let base = setup.spec();
+    let with = |change: &dyn Fn(&mut RunSpec)| {
+        let mut spec = base.clone();
+        change(&mut spec);
+        spec
+    };
+    let cases: Vec<(RunSpec, &[&str])> = vec![
+        // Claude's commands can always reach the network.
+        (
+            with(&|s| s.profile.level = Level::Auto),
+            &["claude", "network: false"],
+        ),
+        (
+            with(&|s| {
+                s.profile.level = Level::ReadOnly;
+                options(s).tools = Some(strings(&["Read", "Bash"]));
+            }),
+            &["claude", "network: false"],
+        ),
+        // The user's allow rules would approve more than reads.
+        (
+            with(&|s| {
+                s.profile.level = Level::ReadOnly;
+                s.profile.settings = Settings::User;
+            }),
+            &["claude", "read_only", "settings: user"],
+        ),
+        // Web tools named while web is off.
+        (
+            with(&|s| {
+                s.profile.level = Level::ReadOnly;
+                options(s).tools = Some(strings(&["Read", "WebFetch"]));
+            }),
+            &["claude", "web: false", "WebFetch"],
+        ),
+        // Level none has no tools.
+        (
+            with(&|s| options(s).tools = Some(strings(&["Read"]))),
+            &["claude", "none", "tools"],
+        ),
+        // Nobody answers an approval in a one-shot run.
+        (
+            with(&|s| {
+                s.profile.level = Level::Ask;
+                s.profile.network = true;
+            }),
+            &["claude", "ask"],
+        ),
+        // Everything allowed needs a provider.
+        (
+            with(&|s| {
+                s.profile.level = Level::Full;
+                s.profile.network = true;
+            }),
+            &["full"],
+        ),
+    ];
+    for (spec, words) in cases {
+        let error = run(&spec, "Go.").unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+        for word in words {
+            assert!(
+                error.message.contains(word),
+                "{word:?} in {:?}",
+                error.message
+            );
+        }
+        assert!(!setup.ran(), "a refused run started claude: {error}");
+    }
+
+    // The same settings where Claude can enforce them run.
+    let mut fine = base.clone();
+    fine.profile.level = Level::ReadOnly;
+    assert!(fine.check().is_ok());
+    fine.profile.level = Level::Auto;
+    fine.profile.network = true;
+    assert!(fine.check().is_ok());
+    let error = with(&|s| s.profile.level = Level::Auto)
+        .check()
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Refused);
+}
+
+#[test]
+fn a_schema_answer_is_returned_and_checked() {
+    let setup = Setup::replaying("claude-schema", "structured.jsonl");
+    let mut spec = setup.spec();
+    spec.answer_schema = Some(schema());
+    let outcome = run(&spec, "Rate it.").unwrap();
+    assert_eq!(
+        outcome.structured,
+        Some(json!({"score": 0.75, "tags": ["ok"]}))
+    );
+    assert_eq!(outcome.end, EndReason::Completed);
+    assert_eq!(outcome.session_id.as_deref(), Some("s-schema"));
+    assert_eq!(
+        outcome.usage,
+        Some(Usage {
+            input_tokens: 300,
+            output_tokens: 25,
+            cache_read_tokens: 10,
+            cache_write_tokens: 40,
+            cost_usd: Some(0.02),
+        })
+    );
+
+    for stream in ["structured-unfit.jsonl", "structured-missing.jsonl"] {
+        let setup = Setup::replaying("claude-schema-bad", stream);
+        let mut spec = setup.spec();
+        spec.answer_schema = Some(schema());
+        let error = run(&spec, "Rate it.").unwrap_err();
+        assert_eq!(error.kind, Kind::AnswerInvalid, "{stream}: {error}");
+    }
+
+    // Claude giving up on the schema is a failed run, not an answer to check.
+    let setup = Setup::replaying("claude-schema-gave-up", "retries-exhausted.jsonl");
+    let mut spec = setup.spec();
+    spec.answer_schema = Some(schema());
+    let outcome = run(&spec, "Rate it.").unwrap();
+    assert_eq!(outcome.end, EndReason::Failed);
+    assert_eq!(outcome.structured, None);
+
+    // A schema that isn't one is refused before Claude starts.
+    let setup = Setup::replaying("claude-schema-broken", "structured.jsonl");
+    let mut spec = setup.spec();
+    spec.answer_schema = Some(json!({"type": 12}));
+    assert_eq!(run(&spec, "Rate it.").unwrap_err().kind, Kind::Refused);
+    assert!(!setup.ran());
+}
+
+#[test]
+fn resume_passes_the_session_and_returns_its_id() {
+    let setup = Setup::replaying("claude-resume", "resumed.jsonl");
+    let mut spec = setup.spec();
+    spec.profile.keep_session = true;
+    spec.resume = Some("s-prev".into());
+    let outcome = run(&spec, "Does it still pass?").unwrap();
+    let line = support::CommandLine::read(&setup.recorded().argv);
+    assert_eq!(line.flags["--resume"], ["s-prev"]);
+    assert!(!line.flags.contains_key("--no-session-persistence"));
+    assert_eq!(outcome.session_id.as_deref(), Some("s-prev"));
+    assert_eq!(outcome.answer, "It still passes.");
+    assert_eq!(outcome.structured, None);
+    assert_eq!(outcome.end, EndReason::Completed);
+}
+
+fn step(id: &str, kind: ToolKind, title: &str, status: StepStatus) -> Event {
+    Event::ToolStep {
+        step_id: id.into(),
+        kind,
+        title: title.into(),
+        status,
+        detail: None,
+        files_changed: Vec::new(),
+    }
+}
+
+fn raw(line: &str) -> Event {
+    Event::Raw {
+        source: "claude".into(),
+        value: serde_json::from_str(line).unwrap_or_else(|_| Value::String(line.into())),
+    }
+}
+
+/// Runs the fixture `stream`, returning what the channel got, after checking the transcript
+/// files hold the same: the stream as Claude printed it, and the events as JSON lines.
+fn events_of(stream: &str) -> (Outcome, Vec<Event>) {
+    let setup = Setup::replaying("claude-events", stream);
+    let (sender, receiver) = mpsc::channel();
+    let outcome = run_once(&setup.spec(), "Go.", &AtomicBool::new(false), Some(&sender)).unwrap();
+    drop(sender);
+    let sent: Vec<Event> = receiver.iter().collect();
+    assert_eq!(
+        std::fs::read(&outcome.transcript.raw).unwrap(),
+        std::fs::read(fixture(stream)).unwrap()
+    );
+    let written: Vec<Event> = std::fs::read_to_string(&outcome.transcript.events)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(written, sent);
+    assert!(
+        outcome
+            .transcript
+            .raw
+            .starts_with(setup.path().join("transcripts"))
+    );
+    (outcome, sent)
+}
+
+#[test]
+fn the_stream_becomes_events() {
+    let lines: Vec<String> = std::fs::read_to_string(fixture("tool-and-subagent.jsonl"))
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let (outcome, events) = events_of("tool-and-subagent.jsonl");
+    assert_eq!(
+        events,
+        vec![
+            raw(&lines[0]),
+            Event::TurnStarted {
+                turn_id: "turn-1".into()
+            },
+            Event::Thinking {
+                text: "I should run echo first.".into()
+            },
+            step(
+                "toolu_echo",
+                ToolKind::Execute,
+                "echo hi",
+                StepStatus::Running
+            ),
+            step(
+                "toolu_echo",
+                ToolKind::Execute,
+                "echo hi",
+                StepStatus::Completed
+            ),
+            Event::SubAgent {
+                agent_id: "toolu_task".into(),
+                title: "Say hi".into(),
+                status: StepStatus::Running
+            },
+            // The subagent's own lines.
+            raw(&lines[6]),
+            raw(&lines[7]),
+            Event::SubAgent {
+                agent_id: "toolu_task".into(),
+                title: "Say hi".into(),
+                status: StepStatus::Completed
+            },
+            Event::Message {
+                message_id: "msg_3".into(),
+                text: "{\"reply\": \"hi\"}".into()
+            },
+            Event::Usage {
+                input_tokens: 470,
+                output_tokens: 49,
+                cache_read_tokens: 80,
+                cache_write_tokens: 0,
+                cost_usd: Some(0.01)
+            },
+            Event::TurnEnded {
+                reason: EndReason::Completed,
+                error: None
+            },
+        ]
+    );
+    assert_eq!(outcome.answer, "{\"reply\": \"hi\"}");
+    assert_eq!(outcome.session_id.as_deref(), Some("c1"));
+    assert_eq!(outcome.end, EndReason::Completed);
+
+    // Partial messages: deltas as they come, then each message whole.
+    let lines: Vec<String> = std::fs::read_to_string(fixture("partial-messages.jsonl"))
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let (outcome, events) = events_of("partial-messages.jsonl");
+    let delta = |id: &str, text: &str| Event::MessageDelta {
+        message_id: id.into(),
+        text: text.into(),
+    };
+    assert_eq!(
+        events,
+        vec![
+            Event::TurnStarted {
+                turn_id: "turn-1".into()
+            },
+            delta("msg_1", "Let me read "),
+            delta("msg_1", "the diff."),
+            raw(&lines[4]),
+            Event::Message {
+                message_id: "msg_1".into(),
+                text: "Let me read the diff.".into()
+            },
+            step(
+                "toolu_1",
+                ToolKind::Read,
+                "Read /work/diff.patch",
+                StepStatus::Running
+            ),
+            step(
+                "toolu_1",
+                ToolKind::Read,
+                "Read /work/diff.patch",
+                StepStatus::Failed
+            ),
+            // A message whose start names no id gets one of its own.
+            delta("message-1", "Nothing "),
+            delta("message-1", "broke."),
+            Event::Message {
+                message_id: "message-1".into(),
+                text: "Nothing broke.".into()
+            },
+            Event::Compacted { summary: None },
+            raw("not json"),
+            Event::TurnEnded {
+                reason: EndReason::Completed,
+                error: None
+            },
+        ]
+    );
+    assert_eq!(outcome.answer, "Nothing broke.");
+    assert_eq!(outcome.usage, None);
+}
+
+/// Whether a process `pid` still runs (a zombie counts as gone).
+fn alive(pid: i32) -> bool {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&out.stdout);
+    !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+}
+
+fn gone_soon(pid: i32) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        if !alive(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+/// A stand-in that starts a child, writes both process ids, and waits.
+const SLEEPER: &str = "here=\"${0%/*}/..\"\n\
+     /bin/sleep 30 &\n\
+     echo $! > \"$here/child.pid\"\n\
+     echo $$ > \"$here/leader.pid\"\n\
+     printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-slow\"}'\n\
+     wait";
+
+fn pids(setup: &Setup) -> (i32, i32) {
+    let read = |name: &str| -> i32 {
+        std::fs::read_to_string(setup.path().join(name))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    (read("leader.pid"), read("child.pid"))
+}
+
+#[test]
+fn a_timeout_kills_the_process_group() {
+    let setup = Setup::running("claude-timeout", SLEEPER);
+    let mut spec = setup.spec();
+    spec.timeout = Duration::from_millis(1500);
+    let started = Instant::now();
+    let error = run(&spec, "Go.").unwrap_err();
+    assert_eq!(error.kind, Kind::Timeout, "{error}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let (leader, child) = pids(&setup);
+    assert!(gone_soon(leader), "the CLI outlived its timeout");
+    assert!(gone_soon(child), "the CLI's child outlived its timeout");
+}
+
+#[test]
+fn cancel_stops_it() {
+    let setup = Setup::running("claude-cancel", SLEEPER);
+    let spec = setup.spec();
+    let cancel = AtomicBool::new(false);
+    let (sender, receiver) = mpsc::channel();
+    let error = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // Cancel once the CLI has started and said something.
+            let first = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(
+                first,
+                Event::TurnStarted {
+                    turn_id: "turn-1".into()
+                }
+            );
+            cancel.store(true, Ordering::SeqCst);
+            receiver
+        });
+        run_once(&spec, "Go.", &cancel, Some(&sender)).unwrap_err()
+    });
+    assert_eq!(error.kind, Kind::Cancelled, "{error}");
+    let (leader, child) = pids(&setup);
+    assert!(gone_soon(leader), "the CLI outlived its cancel");
+    assert!(gone_soon(child), "the CLI's child outlived its cancel");
+
+    // The events file says how the turn ended.
+    let runs: Vec<PathBuf> = std::fs::read_dir(setup.path().join("transcripts"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(runs.len(), 1);
+    let events = std::fs::read_to_string(runs[0].join("events.jsonl")).unwrap();
+    let last: Event = serde_json::from_str(events.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        last,
+        Event::TurnEnded {
+            reason: EndReason::Interrupted,
+            error: Some("cancelled".into())
+        }
+    );
+
+    // A run cancelled before it starts never starts the CLI.
+    let setup = Setup::replaying("claude-cancelled-early", "resumed.jsonl");
+    let error = run_once(&setup.spec(), "Go.", &AtomicBool::new(true), None).unwrap_err();
+    assert_eq!(error.kind, Kind::Cancelled);
+    assert!(!setup.ran());
+}

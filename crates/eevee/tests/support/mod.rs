@@ -52,7 +52,8 @@ pub fn stand_in(bin: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
-/// Writes a stand-in named `name` into `bin` that records its argv, environment, and stdin into
+/// Writes a stand-in named `name` into `bin` that records its argv, environment, working folder
+/// (with links resolved), and stdin into
 /// `record` (a folder), then runs `then` (shell, may be empty).
 pub fn recording_stand_in(bin: &Path, name: &str, record: &Path, then: &str) -> PathBuf {
     std::fs::create_dir_all(record).unwrap();
@@ -63,6 +64,7 @@ pub fn recording_stand_in(bin: &Path, name: &str, record: &Path, then: &str) -> 
         &format!(
             "printf '%s\\0' \"$@\" > {record}/argv\n\
              /usr/bin/env > {record}/env\n\
+             /bin/pwd -P > {record}/cwd\n\
              /bin/cat > {record}/stdin\n\
              {then}"
         ),
@@ -75,6 +77,7 @@ pub struct Recorded {
     pub argv: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub stdin: String,
+    pub cwd: PathBuf,
 }
 
 impl Recorded {
@@ -102,10 +105,59 @@ impl Recorded {
             argv: argv.split_terminator('\0').map(str::to_string).collect(),
             env,
             stdin: std::fs::read_to_string(record.join("stdin")).unwrap(),
+            cwd: PathBuf::from(
+                std::fs::read_to_string(record.join("cwd"))
+                    .unwrap()
+                    .trim_end_matches('\n'),
+            ),
         }
     }
 }
 
 fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// A command line read by flag: the arguments before the first flag, by position, and each flag
+/// with its values, the arguments after it up to the next flag. A repeated flag's values join in
+/// order, so `--add-dir a --add-dir b` and `--add-dir a b` read the same, as the CLIs take them.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CommandLine {
+    pub positional: Vec<String>,
+    pub flags: BTreeMap<String, Vec<String>>,
+}
+
+impl CommandLine {
+    pub fn read<S: AsRef<str>>(argv: &[S]) -> CommandLine {
+        let mut positional = Vec::new();
+        let mut flags: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut current: Option<String> = None;
+        for arg in argv.iter().map(AsRef::as_ref) {
+            if arg.len() > 1 && arg.starts_with('-') {
+                flags.entry(arg.to_string()).or_default();
+                current = Some(arg.to_string());
+            } else if let Some(flag) = &current {
+                flags.get_mut(flag).unwrap().push(arg.to_string());
+            } else {
+                positional.push(arg.to_string());
+            }
+        }
+        CommandLine { positional, flags }
+    }
+}
+
+/// Asserts `actual` and `expected` are the same command line by flag and value
+/// ([`CommandLine`]), whatever order the flags come in.
+#[track_caller]
+pub fn assert_same_command_line<A: AsRef<str>, E: AsRef<str>>(actual: &[A], expected: &[E]) {
+    let (actual, expected) = (CommandLine::read(actual), CommandLine::read(expected));
+    assert_eq!(
+        actual.positional, expected.positional,
+        "positional arguments"
+    );
+    let flags = |line: &CommandLine| line.flags.keys().cloned().collect::<Vec<_>>();
+    assert_eq!(flags(&actual), flags(&expected), "flags");
+    for (flag, values) in &expected.flags {
+        assert_eq!(&actual.flags[flag], values, "the values of {flag}");
+    }
 }

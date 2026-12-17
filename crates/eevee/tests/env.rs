@@ -14,7 +14,9 @@ use eevee::env::{run_env, run_env_from};
 use eevee::error::Kind;
 use eevee::home::RunHome;
 use eevee::registry::Cli;
-use eevee::spec::{Additions, Agent, Level, Login, Placement, Profile, RunSpec};
+use eevee::spec::{
+    Additions, Agent, ClaudeOptions, Level, Login, Placement, Profile, RunSpec, Settings,
+};
 use support::{Folder, Recorded, recording_stand_in};
 
 const ALL: [Cli; 4] = [Cli::Claude, Cli::Codex, Cli::Devin, Cli::Cursor];
@@ -381,19 +383,28 @@ fn a_missing_cli_is_cli_missing_naming_it() {
 
 fn spec(level: Level) -> RunSpec {
     RunSpec {
-        agent: Agent::Claude { model: None },
+        agent: Agent::Claude {
+            model: None,
+            options: ClaudeOptions::default(),
+        },
         profile: Profile {
             level,
-            user_setup: false,
-            deny: Vec::new(),
+            settings: Settings::None,
+            folders: Vec::new(),
+            network: true,
+            web: false,
+            effort: None,
+            keep_session: false,
         },
         workdir: PathBuf::from("/work"),
         placement: Placement::Local,
         login: Login::Stored,
         additions: Additions::default(),
+        system_prompt: None,
         answer_schema: None,
         resume: None,
         timeout: Duration::from_secs(60),
+        transcript_dir: PathBuf::from("/transcripts"),
     }
 }
 
@@ -402,7 +413,7 @@ fn full_locally_is_refused() {
     let error = spec(Level::Full).check().unwrap_err();
     assert_eq!(error.kind, Kind::Refused);
     assert_eq!(error.message, "full needs a provider placement");
-    for level in [Level::None, Level::Ask, Level::Auto] {
+    for level in [Level::None, Level::ReadOnly, Level::Ask, Level::Auto] {
         assert_eq!(spec(level).check(), Ok(()), "{level:?}");
     }
 }

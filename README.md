@@ -12,7 +12,9 @@ two layers:
   run's home (the user's, or an isolated one linking only the CLI's stored login) and minimal
   environment, and the events a running agent reports (`events-v1`), which
   `schema/events-v1.json` documents and `page-types/events.ts` types for products' pages;
-  `EEVEE_WRITE_PAGE_TYPES=1 cargo test -p eevee --test events` regenerates that file.
+  `EEVEE_WRITE_PAGE_TYPES=1 cargo test -p eevee --test events` regenerates that file. Its
+  `run_once` runs Claude Code once in print mode (the other CLIs follow), from a profile in three
+  layers: a level, settings every CLI honors, and each CLI's own options.
 
 A provider is a program started as `<provider> serve` that speaks JSON-RPC 2.0 over its stdin and
 stdout to create environments (containers or sandboxes), run commands in them, and move files in
