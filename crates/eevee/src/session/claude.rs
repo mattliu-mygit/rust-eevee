@@ -33,32 +33,46 @@
 //! `settings: none` is the source's form: no setting sources (`--setting-sources=`) and only
 //! the spec's MCP servers (`--strict-mcp-config --mcp-config <json>`), so it loads no settings
 //! files, a workdir's own `.claude/settings.json` included, and starts in any workdir (unlike
-//! `run_once`'s `--setting-sources project`); `settings: user` loads the
-//! user's settings, with the spec's MCP servers added. Effort goes in `CLAUDE_CODE_EFFORT_LEVEL`,
-//! as the source sets it (`--effort` can persist as the user's preference); the other shared
-//! settings and [`ClaudeOptions`] map as in `run_once`.
+//! `run_once`'s `--setting-sources project`); `settings: user` loads the user's settings, with
+//! the spec's MCP servers added. Effort goes in `CLAUDE_CODE_EFFORT_LEVEL`, as the source sets
+//! it (`--effort` can persist as the user's preference), and [`ClaudeOptions::context_budget`]
+//! in `--settings` and the environment, as the source sets them; the other shared settings and
+//! [`ClaudeOptions`] map as in `run_once`.
 //!
 //! Each `can_use_tool` prompt becomes an [`Event::ApprovalRequested`] offering `allow` (allowing
 //! the call's input as it was) and `deny`; `AskUserQuestion`'s becomes an
 //! [`Event::QuestionAsked`], whose text answers go in the tool's input (`answers`, by question)
-//! as an allowing answer. A multi-select question, which one answer per question can't answer,
-//! is denied at once, as the source does. Anything that isn't an allowing answer, a cancel, a
-//! turn's end, or an interrupt included, denies. Other control requests get an error. The turn's
-//! lines become events as `run_once` reads them ([`ClaudeStream`]); its `result` ends it,
-//! interrupted when Claude says it aborted.
+//! as an allowing answer. Questions eevee can't read, or a multi-select one, which one answer
+//! per question can't answer, are denied at once, as the source refuses them. Anything that
+//! isn't an allowing answer, a cancel, a turn's end, or an interrupt included, denies. Other
+//! control requests get an error. As in the source, Claude withdrawing a prompt that still
+//! waits (`control_cancel_request`), or reusing a request id within a turn, fails the turn
+//! (`Protocol`) and stops Claude.
+//!
+//! The turn's lines become events as `run_once` reads them ([`ClaudeStream`]). Its `result`
+//! ends it, interrupted when Claude says it aborted; a completed one first waits, as the source
+//! does, for every sub-agent the turn started (`task_started`) to finish
+//! (`task_notification`), since a sub-agent running in the background can finish after the
+//! result. A message an interrupt cut off gets its final [`Event::Message`] at the turn's end.
+//!
+//! Claude saves a new session only once its first message is sent. A Claude that has exited
+//! between turns (or was stopped for breaking its protocol) is started again for the next turn,
+//! as the source starts one per turn: `--resume` once a message was sent, else `--session-id`
+//! with the same id ([`restart`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
 
 use super::{Answer, Conn, Pending as Waiting, Reader as AnyReader, Session, State, failed};
 use crate::error::{Error, Kind};
 use crate::events::{AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, Question};
-use crate::once::CommandLine;
 use crate::once::claude::effort_value;
+use crate::once::{CommandLine, Transcript};
+use crate::process::signal_group;
 use crate::registry::Cli;
 use crate::spec::{CLAUDE_WEB_TOOLS, ClaudeOptions, Level, RunSpec, Settings};
 use crate::streams::Stream;
@@ -66,6 +80,9 @@ use crate::streams::claude::{AGENT, ClaudeStream, raw, tool_title};
 
 /// What answers a denied permission prompt, as the source words it.
 const DENIED: &str = "User denied; do not retry";
+/// What answers AskUserQuestion's questions when eevee can't read them.
+const UNREADABLE: &str = "eevee couldn't read these questions. Ask 1 to 8 questions, each with \
+                          its question text, multiSelect, and options with labels, if any.";
 /// What answers a question eevee's answers can't hold.
 const UNANSWERABLE: &str =
     "eevee supports single-select questions and free text. Please ask single-select questions.";
@@ -92,12 +109,13 @@ pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Erro
         Some(id) => Opening::Resume(id.to_string()),
         None => Opening::New(new_session_id()?),
     };
-    let (conn, transcript) = Conn::spawn(spec, Some(Cli::Claude), Some(&opening))?;
+    let (conn, transcript) = Conn::spawn(spec, Some(Cli::Claude), Some(&opening), None)?;
     // From here on, dropping the session stops Claude.
     let session = Session {
-        conn: Arc::clone(&conn),
+        conn: Mutex::new(Arc::clone(&conn)),
         id: opening.id().to_string(),
         transcript,
+        restart: Some(Box::new(spec.clone())),
     };
     {
         let mut state = conn.lock();
@@ -106,21 +124,79 @@ pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Erro
             name: AGENT.into(),
             version: None,
         };
+        // A resumed session is saved: any restart resumes it.
+        state.dispatched = resume.is_some();
     }
+    initialize(&conn, &opening)?;
+    Ok(session)
+}
+
+/// Starts Claude again on `spec` in place of `old`, which has exited between turns, as the
+/// source starts one per turn: resuming the session (`--resume`) once a message was sent to it,
+/// else opening it anew with its id (`--session-id`), which Claude hasn't saved yet. The turns
+/// keep their count, the transcript goes on in the same files, and Claude's version stays known.
+pub(super) fn restart(
+    spec: &RunSpec,
+    old: &Conn,
+    transcript: &Transcript,
+) -> Result<Arc<Conn>, Error> {
+    let (session_id, dispatched, turns, agent, why) = {
+        let state = old.lock();
+        (
+            state.session_id.clone(),
+            state.dispatched,
+            state.turns,
+            state.agent.clone(),
+            state
+                .closed
+                .clone()
+                .unwrap_or_else(|| "claude exited".into()),
+        )
+    };
+    if dispatched && !spec.profile.keep_session {
+        return Err(failed(format!(
+            "{why}; its session isn't kept (keep_session: false), so it can't be resumed"
+        )));
+    }
+    let opening = if dispatched {
+        Opening::Resume(session_id.clone())
+    } else {
+        Opening::New(session_id.clone())
+    };
+    let (conn, _) = Conn::spawn(spec, Some(Cli::Claude), Some(&opening), Some(transcript))?;
+    {
+        let mut state = conn.lock();
+        state.session_id = session_id;
+        state.dispatched = dispatched;
+        state.turns = turns;
+        state.agent = agent;
+    }
+    if let Err(e) = initialize(&conn, &opening) {
+        conn.shutdown();
+        return Err(Error {
+            kind: e.kind,
+            message: format!("{why}, and starting it again failed: {}", e.message),
+        });
+    }
+    Ok(conn)
+}
+
+/// Initializes Claude, as the source does before its first message.
+fn initialize(conn: &Conn, opening: &Opening) -> Result<(), Error> {
     conn.request("initialize", |id| {
         control_request(
             format!("initialize-{id}"),
             json!({"subtype": "initialize", "hooks": null, "forwardSubagentText": true}),
         )
     })
-    .map_err(|e| match &opening {
+    .map(|_| ())
+    .map_err(|e| match opening {
         Opening::Resume(id) => Error {
             kind: e.kind,
             message: format!("claude couldn't resume the session {id}: {}", e.message),
         },
         Opening::New(_) => e,
-    })?;
-    Ok(session)
+    })
 }
 
 /// Claude's command line and the variables it adds for `spec`, opening `opening`.
@@ -185,6 +261,16 @@ pub(super) fn command_line(
     if let Some(model) = model {
         args.extend(["--model".into(), model.to_string()]);
     }
+    // As the source writes them (its JSON's keys sorted), and mirrored in the environment,
+    // which Claude's startup can apply again.
+    if let Some(tokens) = options.context_budget {
+        args.extend([
+            "--settings".into(),
+            format!(
+                r#"{{"autoCompactEnabled":true,"autoCompactWindow":{tokens},"env":{{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"","DISABLE_AUTO_COMPACT":"0","DISABLE_COMPACT":"0"}}}}"#
+            ),
+        ]);
+    }
     let mut disallowed = options.disallowed_tools.clone();
     match &options.tools {
         Some(tools) => args.extend(["--tools".into(), tools.join(",")]),
@@ -216,6 +302,15 @@ pub(super) fn command_line(
     args.extend(options.extra_args_unchecked.iter().cloned());
 
     let mut env = BTreeMap::new();
+    if options.context_budget.is_some() {
+        for (key, value) in [
+            ("DISABLE_COMPACT", "0"),
+            ("DISABLE_AUTO_COMPACT", "0"),
+            ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", ""),
+        ] {
+            env.insert(key.to_string(), value.to_string());
+        }
+    }
     if let Some(effort) = profile.effort {
         env.insert(
             "CLAUDE_CODE_EFFORT_LEVEL".into(),
@@ -303,10 +398,96 @@ fn success(request_id: &str, response: Value) -> Value {
            "response": {"subtype": "success", "request_id": request_id, "response": response}})
 }
 
-/// Reads a session's lines into events, as `run_once` reads them.
+/// Reads a session's lines into events, as `run_once` reads them, and keeps what the running
+/// turn needs to know to end.
 #[derive(Default)]
 pub(crate) struct Reader {
     stream: ClaudeStream,
+    /// The control requests Claude made this turn, by id: reusing one is a protocol error.
+    asked: HashSet<String>,
+    /// The turn's sub-agents (tasks), by task id, and whether each has said it finished.
+    tasks: BTreeMap<String, bool>,
+    /// The turn's result, once it came while sub-agents still run: its end, error, and usage.
+    held: Option<(EndReason, Option<String>, Option<Event>)>,
+    /// Each message streamed this turn, in order, with the text its deltas made so far.
+    streamed: Vec<(String, String)>,
+    /// The text each message's last [`Event::Message`] said.
+    shown: HashMap<String, String>,
+}
+
+impl Reader {
+    /// Notes what `events` stream and show of the turn's messages.
+    fn note(&mut self, events: &[Event]) {
+        for event in events {
+            match event {
+                Event::MessageDelta { message_id, text } => {
+                    match self.streamed.iter_mut().find(|(id, _)| id == message_id) {
+                        Some((_, streamed)) => streamed.push_str(text),
+                        None => self.streamed.push((message_id.clone(), text.clone())),
+                    }
+                }
+                Event::Message { message_id, text } => {
+                    self.shown.insert(message_id.clone(), text.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Notes a sub-agent's start or finish (`task_started`, `task_notification`).
+    fn task(&mut self, line: &Value) {
+        let Some(id) = line["task_id"].as_str() else {
+            return;
+        };
+        match line["subtype"].as_str() {
+            Some("task_started") => {
+                self.tasks.entry(id.to_string()).or_insert(false);
+            }
+            Some("task_notification")
+                if matches!(
+                    line["status"].as_str(),
+                    Some("completed" | "failed" | "stopped")
+                ) =>
+            {
+                self.tasks.insert(id.to_string(), true);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether a sub-agent the turn started still runs.
+    fn waiting(&self) -> bool {
+        self.tasks.values().any(|finished| !finished)
+    }
+
+    /// The events the turn's end closes, as an ACP session's end closes its message: each
+    /// message streamed further than its last [`Event::Message`] (one an interrupt cut off) gets
+    /// its final one. Forgets the turn.
+    pub(super) fn finish(&mut self) -> Vec<Event> {
+        let events = std::mem::take(&mut self.streamed)
+            .into_iter()
+            .filter(|(id, text)| {
+                !text.is_empty()
+                    && self
+                        .shown
+                        .get(id)
+                        .is_none_or(|shown| shown.len() < text.len())
+            })
+            .map(|(message_id, text)| Event::Message { message_id, text })
+            .collect();
+        self.shown.clear();
+        self.asked.clear();
+        self.tasks.clear();
+        self.held = None;
+        events
+    }
+}
+
+/// The running turn's held result's usage, taking it, when the turn waits only for its
+/// sub-agents; `None` when it doesn't.
+pub(super) fn take_held(state: &mut State) -> Option<Option<Event>> {
+    state.turn.as_ref()?;
+    reader(state).held.take().map(|(_, _, usage)| usage)
 }
 
 /// A permission prompt waiting for the user's answer: Claude's request id, the call's input, and
@@ -382,9 +563,13 @@ fn asked(request_id: &str, request: &Value) -> Result<(Event, Pending), Value> {
         Value::Object(input) => Value::Object(input.clone()),
         _ => Value::Object(Map::new()),
     };
-    if tool == "AskUserQuestion"
-        && let Some(questions) = questions(&input)
-    {
+    if tool == "AskUserQuestion" {
+        let Some(questions) = questions(&input) else {
+            return Err(success(
+                request_id,
+                json!({"behavior": "deny", "message": UNREADABLE}),
+            ));
+        };
         let texts: Vec<String> = questions.iter().map(|q| q.question.clone()).collect();
         let distinct = texts.iter().collect::<BTreeSet<_>>().len() == texts.len();
         if !distinct || questions.iter().any(|q| q.multiple) {
@@ -433,31 +618,48 @@ fn asked(request_id: &str, request: &Value) -> Result<(Event, Pending), Value> {
     ))
 }
 
-/// AskUserQuestion's questions, when its input holds a list of them, each with its text.
+/// AskUserQuestion's questions, read as the source reads them: 1 to 8, each with its text and
+/// `multiSelect`, and its options, when it has any, a list of up to 32 with distinct labels.
+/// `None` when they can't be read.
 fn questions(input: &Value) -> Option<Vec<Question>> {
     let list = input["questions"]
         .as_array()
-        .filter(|list| !list.is_empty())?;
+        .filter(|list| (1..=8).contains(&list.len()))?;
     list.iter()
         .map(|item| {
             let question = item["question"].as_str().filter(|q| !q.trim().is_empty())?;
+            let multiple = item["multiSelect"].as_bool()?;
+            let options = match item.get("options") {
+                None => Vec::new(),
+                Some(options) => {
+                    let options = options.as_array().filter(|o| (1..=32).contains(&o.len()))?;
+                    let labels: Vec<String> = options
+                        .iter()
+                        .map(|o| {
+                            o["label"]
+                                .as_str()
+                                .filter(|l| !l.trim().is_empty())
+                                .map(str::to_string)
+                        })
+                        .collect::<Option<_>>()?;
+                    if labels.iter().collect::<BTreeSet<_>>().len() != labels.len() {
+                        return None;
+                    }
+                    labels
+                }
+            };
             Some(Question {
                 question: question.to_string(),
-                options: item["options"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|option| option["label"].as_str().map(str::to_string))
-                    .collect(),
-                multiple: item["multiSelect"] == true,
+                options,
+                multiple,
             })
         })
         .collect()
 }
 
-fn reader(state: &mut State) -> &mut ClaudeStream {
+fn reader(state: &mut State) -> &mut Reader {
     match &mut state.reader {
-        AnyReader::Claude(reader) => &mut reader.stream,
+        AnyReader::Claude(reader) => reader,
         AnyReader::Acp(_) => unreachable!("a Claude line on an ACP session"),
     }
 }
@@ -472,16 +674,7 @@ impl Conn {
         match line["type"].as_str() {
             Some("control_response") => self.claude_response(state, line),
             Some("control_request") => self.claude_request(state, line),
-            // Claude withdrew a prompt: it can't be answered any more.
-            Some("control_cancel_request") => {
-                if let (Some(id), Some(active)) = (line["request_id"].as_str(), state.turn.as_mut())
-                {
-                    active.pending.remove(id);
-                }
-                if state.turn.is_some() {
-                    state.emit(raw(line));
-                }
-            }
+            Some("control_cancel_request") => self.claude_withdrawn(state, line),
             Some("result") => self.claude_result(state, text, &line),
             _ => {
                 if line["type"] == "system"
@@ -490,7 +683,18 @@ impl Conn {
                 {
                     state.agent.version = Some(version.to_string());
                 }
+                let task = line["type"] == "system"
+                    && matches!(
+                        line["subtype"].as_str(),
+                        Some("task_started" | "task_notification")
+                    );
+                if task && state.turn.is_some() {
+                    reader(state).task(&line);
+                }
                 self.claude_events(state, text);
+                if task {
+                    self.claude_done(state);
+                }
             }
         }
     }
@@ -501,12 +705,26 @@ impl Conn {
         if state.turn.is_none() {
             return;
         }
-        let events: Vec<Event> = reader(state)
+        let reader = reader(state);
+        let events: Vec<Event> = reader
+            .stream
             .line(text)
             .into_iter()
             .filter(|e| !matches!(e, Event::TurnStarted { .. } | Event::TurnEnded { .. }))
             .collect();
+        reader.note(&events);
         state.emit_all(events);
+    }
+
+    /// The turn ends once its result came and none of its sub-agents still runs, as the source
+    /// ends it: a result can come before a sub-agent running in the background finishes.
+    fn claude_done(&self, state: &mut State) {
+        if state.turn.is_none() || reader(state).waiting() {
+            return;
+        }
+        if let Some((reason, error, usage)) = reader(state).held.take() {
+            self.turn_over(state, reason, error, usage);
+        }
     }
 
     /// The answer to one of the client's control requests: a call's result, or an interrupt's
@@ -535,7 +753,8 @@ impl Conn {
     }
 
     /// A control request of Claude's: a permission prompt waits for [`super::Turn::respond`],
-    /// or is denied when no turn can take it; any other gets an error.
+    /// or is denied when no turn can take it; any other gets an error. A request id the turn
+    /// already had is a protocol error, as in the source.
     fn claude_request(&self, state: &mut State, line: Value) {
         let Some(id) = line["request_id"].as_str().map(str::to_string) else {
             if state.turn.is_some() {
@@ -543,6 +762,13 @@ impl Conn {
             }
             return;
         };
+        if state.turn.is_some() && !reader(state).asked.insert(id.clone()) {
+            self.claude_failed(
+                state,
+                format!("claude reused the request id {id} in one turn"),
+            );
+            return;
+        }
         let request = &line["request"];
         if request["subtype"] != "can_use_tool" {
             self.send(json!({"type": "control_response",
@@ -577,15 +803,50 @@ impl Conn {
         }
     }
 
+    /// Claude withdrew one of its requests (`control_cancel_request`). One still waiting for
+    /// the user fails the turn, as in the source, so no approval is left that nobody can answer.
+    fn claude_withdrawn(&self, state: &mut State, line: Value) {
+        let Some(active) = state.turn.as_mut() else {
+            return;
+        };
+        let id = line["request_id"].as_str().unwrap_or_default().to_string();
+        if active.pending.remove(&id).is_some() {
+            self.claude_failed(
+                state,
+                format!("claude withdrew its request {id} while it waited for an answer"),
+            );
+        } else {
+            state.emit(raw(line));
+        }
+    }
+
+    /// Claude broke its protocol: the turn fails, and Claude is stopped, as the source stops
+    /// it; the next turn starts it again ([`restart`]).
+    fn claude_failed(&self, state: &mut State, why: String) {
+        state.closed = Some(why.clone());
+        state.calls.clear();
+        signal_group(self.pid, libc::SIGKILL);
+        self.end_turn(
+            state,
+            EndReason::Failed,
+            Some(why.clone()),
+            None,
+            Err(Error {
+                kind: Kind::Protocol,
+                message: why,
+            }),
+        );
+    }
+
     /// The turn's result: the turn is over, interrupted when Claude says it aborted, or when it
-    /// was cancelled and didn't complete.
+    /// was cancelled and didn't complete. A completed one waits for the sub-agents it started.
     fn claude_result(&self, state: &mut State, text: &str, line: &Value) {
         if state.turn.is_none() {
             return;
         }
         let mut usage = None;
         let (mut reason, mut error) = (EndReason::Completed, None);
-        for event in reader(state).line(text) {
+        for event in reader(state).stream.line(text) {
             match event {
                 Event::Usage { .. } => usage = Some(event),
                 Event::TurnEnded {
@@ -620,6 +881,10 @@ impl Conn {
         } else {
             (reason, error)
         };
+        if reason == EndReason::Completed && !cancelled && reader(state).waiting() {
+            reader(state).held = Some((reason, error, usage));
+            return;
+        }
         self.turn_over(state, reason, error, usage);
     }
 }

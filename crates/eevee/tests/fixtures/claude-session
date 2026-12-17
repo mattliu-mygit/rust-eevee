@@ -20,6 +20,15 @@ on its text:
 - "question": AskUserQuestion's permission prompt (request-2) asking one single-select
   question; the answer's `updatedInput.answers` go into the reply. "multiple question" asks a
   multi-select one, which the client denies at once.
+- "unreadable question": AskUserQuestion's prompt (request-2) with a question eevee can't read
+  (no multiSelect), which the client denies at once.
+- "background": starts a sub-agent in the background (task-1), ends its result, then, 0.3 s
+  later, the sub-agent says something and finishes (task_notification).
+- "withdraw": a permission prompt (request-3), then withdraws it (control_cancel_request), and
+  waits.
+- "reuse": a permission prompt (request-4), then another with the same id, and waits.
+- "trickle": streams "Work" and "ing" of a message, then holds its turn until interrupted.
+- "exit after": a short reply, then exits once its result is out.
 - "compact": compacts the conversation (status compacting, a compact boundary, status null),
   then answers.
 - "slow": starts a message and holds its turn until interrupted; with "stop slowly", ends it
@@ -30,6 +39,9 @@ on its text:
   SIGKILL stops it.
 - "fail": ends the turn with an error result.
 - anything else: a short reply, and a result with its usage and cost.
+
+With STAND_IN_EXIT_ONCE set, it exits right after initialize the first time it runs in a
+folder (marking the folder with exited-once).
 
 It appends what it saw to agent-log.jsonl in its working folder: its start (argv, the folder,
 the environment, its pid), and every message it read.
@@ -166,6 +178,53 @@ def turn(words):
             json.dump({"agent": os.getpid(), "child": child.pid}, out)
         while True:
             time.sleep(60)
+    if "background" in words:
+        data = {"description": "Look around", "prompt": "Look around.",
+                "run_in_background": True}
+        assistant([{"type": "tool_use", "id": "toolu-agent", "name": "Agent", "input": data}],
+                  "msg-background")
+        emit({"type": "system", "subtype": "task_started", "session_id": SESSION,
+              "task_id": "task-1", "tool_use_id": "toolu-agent",
+              "description": "Look around"})
+        tool_result("toolu-agent", "Started in the background")
+        text("Started it.", "msg-started")
+        result(result="Started it.")
+        time.sleep(0.3)
+        emit({"type": "assistant", "parent_tool_use_id": "toolu-agent", "session_id": SESSION,
+              "message": {"id": "msg-sub", "role": "assistant", "model": "claude-stand-in",
+                          "content": [{"type": "text", "text": "Found it."}]}})
+        emit({"type": "system", "subtype": "task_notification", "session_id": SESSION,
+              "task_id": "task-1", "tool_use_id": "toolu-agent", "status": "completed",
+              "summary": "Found it."})
+        return
+    if "withdraw" in words:
+        permission("request-3", "Bash", {"command": "make build"}, "toolu-make")
+        emit({"type": "control_cancel_request", "request_id": "request-3"})
+        while True:
+            receive()
+    if "reuse" in words:
+        permission("request-4", "Bash", {"command": "make build"}, "toolu-make")
+        permission("request-4", "Bash", {"command": "make test"}, "toolu-test")
+        while True:
+            receive()
+    if "trickle" in words:
+        emit({"type": "stream_event", "parent_tool_use_id": None, "session_id": SESSION,
+              "event": {"type": "message_start", "message": {"id": "msg-trickle"}}})
+        for part in ["Work", "ing"]:
+            emit({"type": "stream_event", "parent_tool_use_id": None, "session_id": SESSION,
+                  "event": {"type": "content_block_delta", "index": 0,
+                            "delta": {"type": "text_delta", "text": part}}})
+        while True:
+            message = receive()
+            if message.get("type") == "control_request" and \
+                    message["request"].get("subtype") == "interrupt":
+                acknowledge(message)
+                interrupted("aborted_streaming")
+                return
+    if "exit after" in words:
+        text("Bye.", "msg-bye")
+        result(result="Bye.")
+        sys.exit(0)
     if "slow" in words:
         emit({"type": "stream_event", "parent_tool_use_id": None, "session_id": SESSION,
               "event": {"type": "message_start", "message": {"id": "msg-slow"}}})
@@ -201,6 +260,8 @@ def turn(words):
                                "multiSelect": multiple,
                                "options": [{"label": "BLUE", "description": "Blue"},
                                            {"label": "GREEN", "description": "Green"}]}]}
+        if "unreadable" in words:
+            del data["questions"][0]["multiSelect"]
         permission("request-2", "AskUserQuestion", data, "toolu-ask")
         answer = wait_answer("request-2")
         if answer is None:
@@ -210,7 +271,8 @@ def turn(words):
             chosen = answer["updatedInput"]["answers"]["Which color?"]
             text("Chose " + chosen + ".", "msg-answered")
         else:
-            text("Asked nothing.", "msg-asked-nothing")
+            text("Asked nothing.",
+                 "msg-unreadable" if "unreadable" in words else "msg-asked-nothing")
         result(result="done")
         return
     if "compact" in words:
@@ -243,6 +305,9 @@ while True:
                 "subtype": "success", "request_id": message["request_id"], "response": {
                     "commands": [], "models": [{"value": "default",
                                                 "resolvedModel": "claude-stand-in"}]}}})
+            if os.environ.get("STAND_IN_EXIT_ONCE") and not os.path.exists("exited-once"):
+                open("exited-once", "w").close()
+                sys.exit(0)
         elif subtype == "interrupt":
             acknowledge(message)
         else:

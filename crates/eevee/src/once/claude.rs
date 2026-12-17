@@ -39,6 +39,12 @@ pub(crate) fn command_line(
     options: &ClaudeOptions,
 ) -> Result<CommandLine, Error> {
     let profile = &spec.profile;
+    if options.context_budget.is_some() {
+        return Err(refused(
+            "claude: run_once takes no context_budget; a session's auto-compaction window \
+             needs a session",
+        ));
+    }
     let mut args: Vec<String> = ["-p", "--output-format", "stream-json", "--verbose"]
         .map(String::from)
         .to_vec();

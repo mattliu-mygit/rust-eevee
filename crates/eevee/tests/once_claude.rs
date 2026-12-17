@@ -1233,3 +1233,21 @@ fn the_events_file_ends_with_the_runs_real_end() {
     let error = result.unwrap_err();
     assert_ends(&sent, &written, EndReason::Failed, Some(&error.message));
 }
+
+#[test]
+fn a_context_budget_is_refused() {
+    // Only a session's auto-compaction takes one; no print-mode run does.
+    let setup = Setup::replaying("claude-context-budget", "resumed.jsonl");
+    let mut spec = setup.spec();
+    spec.agent = Agent::Claude {
+        model: None,
+        options: ClaudeOptions {
+            context_budget: Some(200_000),
+            ..ClaudeOptions::default()
+        },
+    };
+    let error = run(&spec, "Go.").unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("context_budget"), "{error}");
+    assert!(!setup.ran(), "a refused run started claude");
+}

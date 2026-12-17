@@ -92,9 +92,13 @@ pub enum Answer {
 
 /// A running agent and its session. Dropping it stops the agent ([`Session::stop`]).
 pub struct Session {
-    conn: Arc<Conn>,
+    /// The agent's process now: a Claude session replaces it when Claude exits between turns.
+    conn: Mutex<Arc<Conn>>,
     id: String,
     transcript: Transcript,
+    /// What a Claude session starts Claude again from; `None` for ACP, whose agent isn't
+    /// restarted.
+    restart: Option<Box<RunSpec>>,
 }
 
 /// One turn of a session, from [`Session::turn`] until the agent ends it, through any turns
@@ -120,7 +124,10 @@ impl Session {
         Session::open(spec, Some(session_id))
     }
 
-    /// The agent's session id, which [`Session::resume`] takes.
+    /// The agent's session id, which [`Session::resume`] takes. A new Claude session's id is
+    /// one eevee chose (`--session-id`): Claude saves the session only once its first turn's
+    /// message is sent, and never with `keep_session: false`, so until then the id names nothing
+    /// [`Session::resume`] can load.
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -132,9 +139,11 @@ impl Session {
 
     /// Sends `input` as the next turn's prompt. A new session's first prompt opens with the
     /// spec's system prompt. Refused while another turn runs or after the session stopped;
-    /// `Failed` once the agent has exited.
+    /// `Failed` once an ACP agent has exited. A Claude that has exited since the last turn is
+    /// started again first, resuming the session once a message was sent to it (`--resume`),
+    /// as its source does; `Failed` when that fails.
     pub fn turn(&self, input: &str) -> Result<Turn, Error> {
-        let conn = &self.conn;
+        let conn = &self.current()?;
         let mut state = conn.lock();
         if state.stopped {
             return Err(refused("the session has stopped".into()));
@@ -162,8 +171,33 @@ impl Session {
 
     /// Stops the agent and everything it started, ending a running turn interrupted.
     pub fn stop(self) -> Result<(), Error> {
-        self.conn.shutdown();
+        self.conn().shutdown();
         Ok(())
+    }
+
+    fn conn(&self) -> Arc<Conn> {
+        Arc::clone(&self.conn.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// The agent's process for the next turn: a Claude that has exited between turns is
+    /// started again ([`claude::restart`]).
+    fn current(&self) -> Result<Arc<Conn>, Error> {
+        let mut slot = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(spec) = &self.restart else {
+            return Ok(Arc::clone(&slot));
+        };
+        let gone = {
+            let state = slot.lock();
+            !state.stopped && state.turn.is_none() && (state.closed.is_some() || exited(slot.pid))
+        };
+        if gone {
+            // The old process is reaped and what it left running stopped before the new one
+            // starts.
+            let old = Arc::clone(&slot);
+            old.shutdown();
+            *slot = claude::restart(spec, &old, &self.transcript)?;
+        }
+        Ok(Arc::clone(&slot))
     }
 
     fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Error> {
@@ -173,14 +207,14 @@ impl Session {
             return claude::open(spec, resume);
         }
         let workdir = spec.workdir.display().to_string();
-        let (conn, transcript) = Conn::spawn(spec, preset, None)?;
+        let (conn, transcript) = Conn::spawn(spec, preset, None, None)?;
         // From here on, dropping the session stops the agent.
         let mut session = Session {
-            conn,
+            conn: Mutex::new(Arc::clone(&conn)),
             id: String::new(),
             transcript,
+            restart: None,
         };
-        let conn = Arc::clone(&session.conn);
         let name = conn.name.clone();
         let hello = json!({
             "protocolVersion": acp::PROTOCOL_VERSION,
@@ -263,7 +297,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.conn.shutdown();
+        self.conn().shutdown();
     }
 }
 
@@ -429,7 +463,7 @@ impl Reader {
     fn finish(&mut self) -> Vec<Event> {
         match self {
             Reader::Acp(updates) => updates.finish(),
-            Reader::Claude(_) => Vec::new(),
+            Reader::Claude(reader) => reader.finish(),
         }
     }
 }
@@ -472,6 +506,8 @@ struct State {
     session_id: String,
     agent: AgentInfo,
     reader: Reader,
+    /// Whether a message has gone to the session, so Claude has saved it.
+    dispatched: bool,
     events: File,
     turns: u32,
     turn: Option<Active>,
@@ -522,11 +558,13 @@ impl State {
 
 impl Conn {
     /// Starts the agent `spec` names (`preset`, else its ACP command) and the threads that talk
-    /// to it; Claude opening the session `claude`.
+    /// to it; Claude opening the session `claude`. Its transcript goes in a new folder, or is
+    /// appended to `resumed`, the transcript of the process it replaces.
     fn spawn(
         spec: &RunSpec,
         preset: Option<Cli>,
         claude: Option<&claude::Opening>,
+        resumed: Option<&Transcript>,
     ) -> Result<(Arc<Conn>, Transcript), Error> {
         // Claude always runs in the user's home, its settings turned off by flags.
         let home = match (preset, spec.profile.settings) {
@@ -559,7 +597,10 @@ impl Conn {
             (_, Some(cli)) => (cli.check(path.as_ref())?, cli.binary().to_string()),
             _ => unreachable!("refused before"),
         };
-        let folder = process::run_folder(spec, if preset.is_some() { &name } else { "acp" })?;
+        let folder = match resumed.and_then(|t| t.raw.parent()) {
+            Some(folder) => folder.to_path_buf(),
+            None => process::run_folder(spec, if preset.is_some() { &name } else { "acp" })?,
+        };
         let mut args: Vec<String> = Vec::new();
         let mut cleanup = None;
         match &spec.agent {
@@ -616,7 +657,13 @@ impl Conn {
             export: None,
         };
         let create = |path: &Path| {
-            File::create(path).map_err(|e| failed(format!("can't write {}: {e}", path.display())))
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .append(resumed.is_some())
+                .truncate(resumed.is_none())
+                .open(path)
+                .map_err(|e| failed(format!("can't write {}: {e}", path.display())))
         };
         let raw = create(&transcript.raw)?;
         let events = create(&transcript.events)?;
@@ -674,6 +721,7 @@ impl Conn {
                     name: name.clone(),
                     version: None,
                 },
+                dispatched: false,
                 reader: match preset {
                     Some(Cli::Claude) => Reader::Claude(Box::default()),
                     _ => Reader::Acp(acp::Updates::default()),
@@ -847,6 +895,7 @@ impl Conn {
             agent: Some(state.agent.clone()),
         };
         state.emit(started);
+        state.dispatched = true;
         let message = match self.wire {
             Wire::Acp => json!({"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt",
                                 "params": {"sessionId": state.session_id, "prompt": blocks}}),
@@ -877,6 +926,12 @@ impl Conn {
         }
         for (_, asked) in pending {
             self.send(asked.cancelled());
+        }
+        // A Claude turn whose result came, waiting only for its sub-agents, ends now.
+        if self.wire == Wire::Claude
+            && let Some(usage) = claude::take_held(state)
+        {
+            self.turn_over(state, EndReason::Interrupted, None, usage);
         }
     }
 

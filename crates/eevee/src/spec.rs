@@ -93,6 +93,9 @@ fn check_acp(profile: &Profile) -> Result<(), Error> {
 
 /// Claude's built-in tools that run commands.
 const CLAUDE_COMMAND_TOOLS: [&str; 2] = ["Bash", "PowerShell"];
+/// The context windows, in tokens, a Claude session's auto-compaction can keep it within.
+const CLAUDE_CONTEXT_BUDGETS: [u32; 4] = [200_000, 300_000, 400_000, 500_000];
+
 /// Claude's web search and fetch tools.
 pub(crate) const CLAUDE_WEB_TOOLS: [&str; 2] = ["WebFetch", "WebSearch"];
 
@@ -130,6 +133,13 @@ fn check_claude(profile: &Profile, options: &ClaudeOptions) -> Result<(), Error>
     // A workdir's own project settings matter only to the forms that load them, run_once's
     // `--setting-sources project`, which refuses them there (`once::claude`); a session with
     // settings off loads no settings files at all (`--setting-sources=`).
+    if let Some(tokens) = options.context_budget
+        && !CLAUDE_CONTEXT_BUDGETS.contains(&tokens)
+    {
+        return Err(refused(format!(
+            "claude: context_budget must be 200000, 300000, 400000, or 500000 tokens, not {tokens}"
+        )));
+    }
     if let Some(budget) = options.budget_usd
         && !(budget.is_finite() && budget >= 0.0)
     {
@@ -714,6 +724,11 @@ pub struct ClaudeOptions {
     pub disable_project_instructions: bool,
     /// Streams each message as it is written (`--include-partial-messages`).
     pub partial_messages: bool,
+    /// The context window auto-compaction keeps a session within, in tokens: 200 000, 300 000,
+    /// 400 000, or 500 000, as the source offers (`--settings` turning auto-compaction on with
+    /// that window, and the variables that would turn it off cleared). Sessions only; `run_once`
+    /// refuses it, since no print-mode run uses it.
+    pub context_budget: Option<u32>,
     /// Appended to the command line as given, for a flag eevee doesn't support yet.
     pub extra_args_unchecked: Vec<String>,
 }
