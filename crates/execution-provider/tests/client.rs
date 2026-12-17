@@ -317,15 +317,19 @@ fn sh_provider(script: &str) -> Provider {
 }
 
 #[test]
-fn a_provider_breaking_the_transport_fails_calls_without_hanging() {
-    // The ways a provider built on a JSON-RPC library, or printing to stdout by mistake, could.
+fn stray_stdout_lines_are_ignored_and_calls_in_flight_go_on() {
+    // A provider built on a JSON-RPC library answers with its own error codes, and one whose
+    // dependency logs to stdout writes lines that aren't the contract's in the middle of an exec.
     let provider = sh_provider(
         r#"
 read -r line
 echo '{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}'
 echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}'
 read -r line
-echo 'debug: not json'
+echo '{"jsonrpc":"2.0","method":"exec/output","params":{"request_id":2,"stream":"stdout","data_base64":"b3V0Cg=="}}'
+echo '(node:42) DeprecationWarning: debug: not json'
+echo '{"note":"a JSON line with no id or method"}'
+echo '{"jsonrpc":"2.0","id":2,"result":{"exit_code":7}}'
 read -r line
 echo 'leaving' >&2
 "#,
@@ -336,17 +340,46 @@ echo 'leaving' >&2
     assert!(error.message.contains("-32601"), "{error}");
     assert!(error.message.contains("Method not found"), "{error}");
 
-    let error = provider.check().unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Provider, "{error}");
-    assert!(error.message.contains("debug: not json"), "{error}");
+    let id = EnvironmentId("env-1".to_string());
+    let (code, stdout, _) = run(&provider, &id, &command(&["true"])).unwrap();
+    assert_eq!(
+        (code, stdout.as_slice()),
+        (7, &b"out\n"[..]),
+        "the exec's real answer"
+    );
 
     let error = provider.check().unwrap_err();
     assert_eq!(error.kind, ErrorKind::NoResponse, "{error}");
     assert!(error.message.contains("leaving"), "{error}");
-    assert!(
-        error.message.contains("Parse error"),
-        "the null-id answer is noted: {error}"
+    for noted in ["Parse error", "debug: not json", "no id or method"] {
+        assert!(error.message.contains(noted), "{noted} is noted: {error}");
+    }
+}
+
+#[test]
+fn an_answer_with_an_unusable_id_fails_waiting_and_later_calls_with_no_response() {
+    // It answers the exec, request 1, with a string id, then keeps running until stdin closes.
+    let provider = sh_provider(
+        r#"
+read -r line
+echo '{"jsonrpc":"2.0","id":"1","result":{"exit_code":0}}'
+while read -r line; do :; done
+"#,
     );
+    let id = EnvironmentId("env-1".to_string());
+    let running = provider.start(&id, &command(&["true"])).unwrap();
+    let (send, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || send.send(running.wait()));
+    let error = answer
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the exec should fail within 5 seconds")
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NoResponse, "{error}");
+    assert!(error.message.contains(r#"\"id\":\"1\""#), "{error}");
+
+    let error = provider.check().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NoResponse, "{error}");
+    assert!(error.message.contains("names no request"), "{error}");
 }
 
 #[test]

@@ -4,8 +4,10 @@
 //! One [`Provider`] serves calls from many threads over one provider process. Each call registers
 //! a channel under its request id; one reader thread routes each response, and each `exec/output`
 //! notification, to its call's channel. When the provider's stdout closes or its process exits,
-//! every waiting call and every later one fails with `no_response`, quoting the end of the
-//! provider's stderr.
+//! or it answers with an id the client can't match to a call, every waiting call and every later
+//! one fails with `no_response`, quoting the end of the provider's stderr. Other stdout lines that
+//! aren't the contract's, such as a stray log line, are noted with its stderr and otherwise
+//! ignored, so the calls in flight go on.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -30,7 +32,7 @@ const CONTRACT_VERSIONS: [u32; 1] = [1];
 const STDERR_RING: usize = 64 * 1024;
 /// How much of a failed install script's output its error quotes.
 const INSTALL_OUTPUT: usize = 4 * 1024;
-/// How much of a stdout line that isn't JSON-RPC an error quotes.
+/// How much of a stdout line that isn't the contract's a note or error quotes.
 const BAD_LINE_QUOTE: usize = 1024;
 /// How often `exec` asks its caller whether to cancel.
 const CANCEL_POLL: Duration = Duration::from_millis(200);
@@ -373,7 +375,8 @@ fn watch(connection: &Connection, child: &Mutex<Child>) {
         }
     }
     std::thread::sleep(STDOUT_GRACE);
-    connection.close();
+    connection.stderr.wait_for_end(STDERR_GRACE);
+    connection.close(EXITED.to_string());
 }
 
 /// A command started with [`Provider::start`].
@@ -506,8 +509,8 @@ struct Connection {
 struct Calls {
     /// Each request not yet answered, by id.
     waiting: HashMap<u64, Sender<Event>>,
-    /// The provider's stdout has closed, so no answer will come.
-    closed: bool,
+    /// Why no answer will come any more, once that is so.
+    closed: Option<String>,
 }
 
 /// What the reader routes to a call: its output, for an `exec`, then its answer.
@@ -533,12 +536,15 @@ impl Connection {
     fn send(&self, method: &str, params: impl Serialize) -> Result<(u64, Receiver<Event>), Error> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, events) = channel();
-        {
+        let closed = {
             let mut calls = self.calls.lock().unwrap();
-            if calls.closed {
-                return Err(self.no_response());
+            if calls.closed.is_none() {
+                calls.waiting.insert(id, sender);
             }
-            calls.waiting.insert(id, sender);
+            calls.closed.is_some()
+        };
+        if closed {
+            return Err(self.no_response());
         }
         let sent = self.write(&json!({
             "jsonrpc": "2.0",
@@ -579,23 +585,26 @@ impl Connection {
                 Ok(_) => self.route(&line),
             }
         }
-        self.close();
+        self.stderr.wait_for_end(STDERR_GRACE);
+        self.close(EXITED.to_string());
     }
 
-    /// Fails every waiting call, and every later one, with `no_response`.
-    fn close(&self) {
-        if self.calls.lock().unwrap().closed {
-            return;
-        }
-        self.stderr.wait_for_end(STDERR_GRACE);
+    /// Fails every waiting call, and every later one, with `no_response` saying `reason`, and
+    /// closes the provider's stdin, which tells it to stop its commands. Only the first close
+    /// counts.
+    fn close(&self, reason: String) {
         let waiting = {
             let mut calls = self.calls.lock().unwrap();
-            calls.closed = true;
+            if calls.closed.is_some() {
+                return;
+            }
+            calls.closed = Some(reason);
             std::mem::take(&mut calls.waiting)
         };
         for sender in waiting.into_values() {
             let _ = sender.send(Event::Answer(Err(self.no_response())));
         }
+        drop(self.stdin.lock().unwrap().take());
     }
 
     fn route(&self, line: &[u8]) {
@@ -603,7 +612,10 @@ impl Connection {
             return;
         }
         let Ok(Value::Object(mut message)) = serde_json::from_slice::<Value>(line) else {
-            return self.fail_waiting(line);
+            return self.stderr.note(&format!(
+                "ignored a stdout line that isn't JSON-RPC: {}",
+                quote_line(line)
+            ));
         };
         if let Some(method) = message.get("method").and_then(Value::as_str) {
             if method == "exec/output" && !message.contains_key("id") {
@@ -614,22 +626,37 @@ impl Connection {
             }
             return;
         }
-        let id = match message.get("id") {
-            Some(Value::Null) => {
-                let reason = message
-                    .get("error")
-                    .and_then(|error| error.get("message"))
+        let is_answer = message.contains_key("result") || message.contains_key("error");
+        let id = message.get("id");
+        let id = match (id.and_then(Value::as_u64), id) {
+            (Some(id), _) => id,
+            // The contract's answer to a line the provider couldn't read, which no call awaits.
+            (None, Some(Value::Null))
+                if message.contains_key("error") && !message.contains_key("result") =>
+            {
+                let reason = message["error"]
+                    .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or("no message");
                 return self.stderr.note(&format!(
                     "the provider couldn't read a message from the client: {reason}"
                 ));
             }
-            Some(id) => match id.as_u64() {
-                Some(id) => id,
-                None => return self.fail_waiting(line),
-            },
-            None => return self.fail_waiting(line),
+            // An answer whose call can't be told, which leaves that call waiting for ever and
+            // every later answer in doubt.
+            _ if is_answer => {
+                return self.close(format!(
+                    "the provider answered with an id that names no request, so the client can't \
+                     tell which call it answers: {}",
+                    quote_line(line)
+                ));
+            }
+            _ => {
+                return self.stderr.note(&format!(
+                    "ignored a stdout line that isn't JSON-RPC: {}",
+                    quote_line(line)
+                ));
+            }
         };
         let answer = match (message.remove("result"), message.remove("error")) {
             (_, Some(object)) => Err(contract_error(object)),
@@ -673,29 +700,10 @@ impl Connection {
         }
     }
 
-    /// Fails every waiting call for a stdout line no call can be told from: one that isn't a
-    /// JSON-RPC message, or names no usable id. Such a line breaks the contract, and a call it
-    /// was meant to answer would otherwise wait for ever.
-    fn fail_waiting(&self, line: &[u8]) {
-        let quoted = &line[..line.len().min(BAD_LINE_QUOTE)];
-        let message = format!(
-            "the provider wrote a line to stdout that isn't a JSON-RPC message for this client: \
-             {:?}{}",
-            String::from_utf8_lossy(quoted).trim_end(),
-            self.stderr.quote()
-        );
-        let waiting = std::mem::take(&mut self.calls.lock().unwrap().waiting);
-        for sender in waiting.into_values() {
-            let _ = sender.send(Event::Answer(Err(error(
-                ErrorKind::Provider,
-                message.clone(),
-            ))));
-        }
-    }
-
-    /// The error of every call made or waiting after the provider's stdout has closed.
+    /// The error of every call made or waiting once the connection has closed.
     fn no_response(&self) -> Error {
-        self.lost("the provider exited or closed its stdout")
+        let reason = self.calls.lock().unwrap().closed.clone();
+        self.lost(reason.as_deref().unwrap_or(EXITED))
     }
 
     fn lost(&self, what: &str) -> Error {
@@ -759,6 +767,15 @@ impl Stderr {
             format!("; the provider's stderr ends:\n{text}")
         }
     }
+}
+
+/// Why calls fail once the provider has gone.
+const EXITED: &str = "the provider exited or closed its stdout";
+
+/// Up to 1 KiB of a stdout line, quoted, for a note or an error.
+fn quote_line(line: &[u8]) -> String {
+    let quoted = &line[..line.len().min(BAD_LINE_QUOTE)];
+    format!("{:?}", String::from_utf8_lossy(quoted).trim_end())
 }
 
 /// Appends `data` to `ring`, keeping only its last `limit` bytes.
