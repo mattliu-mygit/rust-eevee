@@ -135,6 +135,7 @@ pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Erro
         link: Link::Claude(host),
         id,
         transcript,
+        last_turn: Mutex::default(),
     })
 }
 

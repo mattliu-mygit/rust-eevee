@@ -65,6 +65,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
@@ -102,12 +103,14 @@ pub struct Session {
     link: Link,
     id: String,
     transcript: Transcript,
+    /// How the last turn handed out ends, so the next turn can wait for a dropped one.
+    last_turn: Mutex<Option<Arc<Done>>>,
 }
 
 /// One turn of a session, from [`Session::turn`] until the agent ends it, through any turns
 /// [`Turn::steer`] starts after it. Dropping it before then interrupts it ([`Turn::interrupt`],
-/// dropping a steer not yet sent) and waits for it to end, which an agent that ignores the
-/// cancel holds up for at most its 30 s grace, so the session's next turn can start at once.
+/// dropping a steer not yet sent) and returns at once; the session's next [`Session::turn`]
+/// waits for the dropped turn to end.
 pub struct Turn {
     link: Link,
     events: mpsc::Receiver<Event>,
@@ -171,9 +174,25 @@ impl Session {
     /// resuming the session once a message was sent to it (`--resume`), as its source does;
     /// `Failed` when Claude can't start or open the session. A Codex turn returns once Codex has
     /// named it (`turn/start`'s result), as its source waits; a turn Codex refuses ends failed.
+    ///
+    /// When the last turn was dropped before it ended, this first waits for it to end, at most
+    /// the cancel's 30 s grace (after which the agent is stopped) and a little more, without
+    /// holding the session's state; a turn still running then is refused as any running turn is.
     pub fn turn(&self, input: &str) -> Result<Turn, Error> {
-        self.start_turn(input)
-            .map_err(|error| error.with_transcript(&self.transcript))
+        let abandoned = self
+            .last_turn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|done| done.abandoned.load(Ordering::SeqCst));
+        if let Some(done) = abandoned {
+            done.wait_for(CANCEL_GRACE + 2 * GRACE);
+        }
+        let turn = self
+            .start_turn(input)
+            .map_err(|error| error.with_transcript(&self.transcript))?;
+        *self.last_turn.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&turn.done));
+        Ok(turn)
     }
 
     fn start_turn(&self, input: &str) -> Result<Turn, Error> {
@@ -252,6 +271,7 @@ impl Session {
             link: Link::Agent(Arc::clone(&conn)),
             id: String::new(),
             transcript,
+            last_turn: Mutex::default(),
         };
         match session.open_acp(spec, preset, &conn) {
             Ok(()) => Ok(session),
@@ -476,9 +496,9 @@ impl Drop for Turn {
                 active.steer = None;
             }
         }
+        // The next turn waits for this one to end; the drop itself doesn't wait.
+        self.done.abandoned.store(true, Ordering::SeqCst);
         let _ = self.interrupt();
-        // The agent ends the turn, or is stopped once the cancel's grace has passed.
-        self.done.wait_for(CANCEL_GRACE + 2 * GRACE);
     }
 }
 
@@ -487,6 +507,8 @@ impl Drop for Turn {
 struct Done {
     result: Mutex<Option<Result<EndReason, Error>>>,
     ready: Condvar,
+    /// Set when its [`Turn`] was dropped before the turn ended.
+    abandoned: AtomicBool,
 }
 
 impl Done {

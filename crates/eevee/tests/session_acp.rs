@@ -596,6 +596,50 @@ fn dropping_a_turn_interrupts_it() {
 }
 
 #[test]
+fn dropping_a_turn_returns_at_once_and_the_next_turn_waits() {
+    // An agent that ignores the cancel: the drop doesn't wait for it.
+    let setup = Setup::new("session-drop-deaf");
+    let session = Session::start(&setup.devin()).unwrap();
+    let turn = session.turn("Take it slow, deaf").unwrap();
+    assert_eq!(next(&turn), started("turn-1", "session-1", "devin"));
+    setup.wait_logged("prompt", |_| true);
+    let since = Instant::now();
+    drop(turn);
+    assert!(
+        since.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        since.elapsed()
+    );
+    setup.wait_logged("cancel", |_| true);
+    session.stop().unwrap();
+
+    // An agent that ends its turn 1 s after the cancel: the drop returns at once, and the next
+    // turn waits for the dropped one to end, then runs.
+    let setup = Setup::new("session-drop-slow");
+    let session = Session::start(&setup.devin()).unwrap();
+    let turn = session.turn("Take it slow, stop slowly").unwrap();
+    assert_eq!(next(&turn), started("turn-1", "session-1", "devin"));
+    setup.wait_logged("prompt", |_| true);
+    let since = Instant::now();
+    drop(turn);
+    assert!(
+        since.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        since.elapsed()
+    );
+    let turn = session.turn("Hello?").unwrap();
+    assert!(
+        since.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        since.elapsed()
+    );
+    assert_eq!(
+        until(&turn, ended).last(),
+        Some(&end(EndReason::Completed, None))
+    );
+}
+
+#[test]
 fn resume_loads_the_session() {
     let setup = Setup::new("session-resume");
     let mut spec = setup.devin();

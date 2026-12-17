@@ -96,7 +96,7 @@
 //! turn ended.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -274,6 +274,7 @@ pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Erro
         link: Link::Agent(Arc::clone(&conn)),
         id: String::new(),
         transcript,
+        last_turn: Mutex::default(),
     };
     match open_thread(&mut session, spec, resume, &conn) {
         Ok(()) => Ok(session),

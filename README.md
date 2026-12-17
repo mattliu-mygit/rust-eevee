@@ -99,10 +99,10 @@ Devin (`devin acp`), Cursor (`agent acp`), and any custom ACP command. `session.
 returns a `Turn` whose channel streams the turn's events. While it runs, `respond(id, answer)`
 answers an approval or a question, `interrupt()` cancels it, and `steer(text)` redirects it
 (Codex adds the text to the running turn; the others cancel it and send the text as the next
-turn). `wait()` says how it ended. Dropping a `Turn` before it ends interrupts it and waits for it
-to end, so the next turn can start. `stop()`, or dropping the session, stops the agent and
-everything it started. A job whose approvals a person should see and answer runs as a session at
-level `ask`.
+turn). `wait()` says how it ended. Dropping a `Turn` before it ends interrupts it and returns at
+once; the session's next `turn` waits for the dropped one to end. `stop()`, or dropping the
+session, stops the agent and everything it started. A job whose approvals a person should see and
+answer runs as a session at level `ask`.
 
 ```rust,no_run
 use std::time::Duration;
@@ -256,9 +256,9 @@ sub-agent's task (`user_message`; the run's own prompt isn't repeated); message 
 messages; thinking; model and token information per message; tool steps (kind, title, status,
 details, files changed, and the call as the CLI made it); approval requests and questions for the
 user; status; usage and cost; compaction; sub-agents and their events; and turn ended (completed,
-interrupted, or failed, with the error). Approvals and questions are always top-level events, a sub-agent's included, so a page
-that ignores sub-agents can still answer them. Anything an adapter doesn't recognize is kept as a
-`raw` event rather than dropped.
+interrupted, or failed, with the error). Approvals and questions are always top-level events, a
+sub-agent's included, so a page that ignores sub-agents can still answer them. Anything an adapter
+doesn't recognize is kept as a `raw` event rather than dropped.
 
 On the wire an event is a JSON object whose `type` names it in snake_case. The Rust types are in
 `crates/eevee/src/events.rs`, the JSON Schema in `schema/events-v1.json`, and the TypeScript types

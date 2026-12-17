@@ -9,7 +9,8 @@ its last block's text:
 
 - "approve": asks permission (request 101) to run a command; an answer selecting an option adds
   a chunk naming it and ends the turn; a cancelled answer ends it cancelled.
-- "slow": holds its turn until session/cancel; with "stop slowly", ends it 1 s after the cancel.
+- "slow": holds its turn until session/cancel; with "stop slowly", ends it 1 s after the cancel;
+  with "deaf", never ends it.
 - "crash": writes "crashed on purpose" to stderr and exits 3 mid-turn.
 - "children": starts a child that sleeps, writes its own and the child's ids to pids.json, and
   holds its turn, reading nothing more; the agent ignores SIGTERM and its stdin closing, so only
@@ -92,6 +93,7 @@ log({"event": "started", "argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(o
      "pid": os.getpid()})
 prompt_id = None
 stop_slowly = False
+deaf = False
 for line in sys.stdin:
     message = json.loads(line)
     method = message.get("method")
@@ -142,6 +144,7 @@ for line in sys.stdin:
         log({"event": "prompt", "prompt": blocks, "mode": mode, "model": model})
         text = blocks[-1]["text"]
         stop_slowly = "stop slowly" in text
+        deaf = "deaf" in text
         if "crash" in text:
             sys.stderr.write("crashed on purpose\n")
             sys.stderr.flush()
@@ -199,6 +202,8 @@ for line in sys.stdin:
         prompt_id = None
     elif method == "session/cancel":
         log({"event": "cancel", "params": message.get("params")})
+        if deaf:
+            continue
         if stop_slowly:
             time.sleep(1)
         if prompt_id is not None:
