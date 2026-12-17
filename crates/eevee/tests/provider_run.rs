@@ -1079,6 +1079,32 @@ fn the_clis_exit_code_comes_back() {
         let error = run(&spec, "Go.").0.unwrap_err();
         assert_eq!(error.kind, Kind::Failed, "{level:?}: {error}");
         assert_eq!(error.exit_code, Some(3), "{level:?}");
+        assert_eq!(error.signal, None, "{level:?}");
+
+        // A CLI a signal ended: the provider reports 128 + N, which is the signal, and no exit
+        // code.
+        let world = World::new("exit-code-killed");
+        world.stand_in("claude", "cat >/dev/null\nkill -9 $$");
+        let provider = world.provider();
+        let spec = world.spec(claude(), level, &provider);
+        let error = run(&spec, "Go.").0.unwrap_err();
+        assert_eq!(error.kind, Kind::Failed, "{level:?}: {error}");
+        assert_eq!(error.exit_code, None, "{level:?}");
+        assert_eq!(error.signal, Some(9), "{level:?}");
+        let world = World::new("exit-code-terminated");
+        world.stand_in(
+            "claude",
+            &format!(
+                "cat >/dev/null\ncat '{}'\nkill -TERM $$",
+                fixture("claude/text-blocks.jsonl").display()
+            ),
+        );
+        let provider = world.provider();
+        let spec = world.spec(claude(), level, &provider);
+        let outcome = run(&spec, "Go.").0.unwrap();
+        assert_eq!(outcome.exit_code, None, "{level:?}");
+        assert_eq!(outcome.signal, Some(15), "{level:?}");
+        assert_eq!(outcome.end, eevee::events::EndReason::Failed, "{level:?}");
     }
 
     // A timeout has none.

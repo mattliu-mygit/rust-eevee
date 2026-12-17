@@ -25,7 +25,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -145,10 +145,14 @@ pub struct Outcome {
     /// stderr; `None` when it didn't fail.
     pub error: Option<String>,
     /// The CLI's exit status: on this machine its process's, on a provider the status the
-    /// provider reported for its command, the CLI's own. A signal ends the two differently: on
-    /// this machine a CLI a signal ended has `None`; on a provider it has `Some(128 + N)` for
-    /// signal `N`, since the contract reports only that, as a shell does.
+    /// provider reported for its command, the CLI's own. `None` when a signal ended the CLI
+    /// ([`Outcome::signal`]).
     pub exit_code: Option<i32>,
+    /// The signal that ended the CLI, when one did: on this machine from its process's status;
+    /// on a provider from the status `128 + N` the provider reported for its command (`N` from 1
+    /// to 64), as a shell reports a signal, since the contract reports only that. So on a
+    /// provider a CLI that itself exits with 129 to 192 reads as a signal too.
+    pub signal: Option<i32>,
     /// On a provider, each of [`crate::spec::ProviderPlacement::outputs`] the CLI left, by its
     /// path there: its contents as the redaction printed them, the login replaced. A file the
     /// CLI didn't write is absent. Empty on this machine.
@@ -393,8 +397,8 @@ pub(crate) fn finish(
     }
     let name = cli.binary();
     let place = format!("transcript in {}", folder.display());
-    let exit_code = match &ended {
-        Ended::Exited(status) => status.code(),
+    let exited = match &ended {
+        Ended::Exited(status) => Some(*status),
         Ended::TimedOut | Ended::Cancelled => None,
     };
     let status = match ended {
@@ -424,7 +428,7 @@ pub(crate) fn finish(
         shared.ended(EndReason::Failed, Some(message.clone()));
         return Err(Error::new(Kind::Failed, message)
             .with_transcript(&transcript)
-            .with_exit_code(exit_code));
+            .with_status(exited.as_ref()));
     };
     // A non-zero exit fails a run even after its stream said the turn completed.
     if finished.end == EndReason::Completed && !status.success() {
@@ -470,7 +474,7 @@ pub(crate) fn finish(
             shared.ended(EndReason::Failed, Some(message.clone()));
             return Err(Error::new(Kind::AnswerInvalid, message)
                 .with_transcript(&transcript)
-                .with_exit_code(exit_code));
+                .with_status(exited.as_ref()));
         };
         let problems: Vec<String> = validator
             .iter_errors(structured)
@@ -485,7 +489,7 @@ pub(crate) fn finish(
             shared.ended(EndReason::Failed, Some(message.clone()));
             return Err(Error::new(Kind::AnswerInvalid, message)
                 .with_transcript(&transcript)
-                .with_exit_code(exit_code));
+                .with_status(exited.as_ref()));
         }
     }
     let error = match finished.end {
@@ -503,7 +507,8 @@ pub(crate) fn finish(
         transcript,
         usage: finished.usage,
         end: finished.end,
-        exit_code,
+        exit_code: status.code(),
+        signal: status.signal(),
         outputs: BTreeMap::new(),
     })
 }

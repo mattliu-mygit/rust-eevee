@@ -255,7 +255,7 @@ pub(crate) fn run_once(
             Failure::Provider {
                 doing,
                 error,
-                exit_code,
+                exited,
             } => {
                 let wait = BACKOFF * 2u32.pow(attempt);
                 let wait = wait.max(Duration::from_secs(error.retry_after_seconds.unwrap_or(0)));
@@ -265,7 +265,7 @@ pub(crate) fn run_once(
                     lock(&shared).ended(EndReason::Failed, Some(message.clone()));
                     return Err(Error::new(Kind::Sandbox(error.kind), message)
                         .with_transcript(&transcript)
-                        .with_exit_code(exit_code));
+                        .with_status(exited.as_ref()));
                 }
                 // No time is left for another attempt: a timeout, saying what it couldn't retry.
                 if Instant::now() >= deadline {
@@ -656,11 +656,11 @@ struct Job<'a> {
 /// Why an attempt has no outcome.
 enum Failure {
     /// A provider's error, which may be retried; `doing` says what eevee couldn't do, and
-    /// `exit_code` is the CLI's exit status when it had exited by then.
+    /// `exited` is the CLI's exit status when it had exited by then.
     Provider {
         doing: String,
         error: SandboxError,
-        exit_code: Option<i32>,
+        exited: Option<ExitStatus>,
     },
     /// A failure no retry helps, such as a redaction that fails.
     Final(Error),
@@ -707,7 +707,7 @@ impl Job<'_> {
             move |error| Failure::Provider {
                 doing,
                 error,
-                exit_code: None,
+                exited: None,
             }
         };
         let ended = |ended| Ok((self.ran(shared, ended), BTreeMap::new()));
@@ -756,7 +756,7 @@ impl Job<'_> {
                     return Err(Failure::Provider {
                         doing: format!("{step} the login step"),
                         error,
-                        exit_code: None,
+                        exited: None,
                     });
                 }
             }
@@ -849,7 +849,7 @@ impl Job<'_> {
                 return Err(Failure::Provider {
                     doing: format!("{step} the CLI"),
                     error,
-                    exit_code: None,
+                    exited: None,
                 });
             }
         };
@@ -862,8 +862,8 @@ impl Job<'_> {
         files.extend(self.line.outputs.iter().cloned());
         files.extend(self.outputs.iter().cloned());
         let mut outputs = BTreeMap::new();
-        let exit_code = match &ended {
-            Ended::Exited(status) => status.code(),
+        let exited = match &ended {
+            Ended::Exited(status) => Some(*status),
             Ended::TimedOut | Ended::Cancelled => None,
         };
         if !files.is_empty() && !matches!(ended, Ended::Cancelled) {
@@ -882,13 +882,13 @@ impl Job<'_> {
                         error.message =
                             format!("{} exited ({status}); {}", self.cli.binary(), error.message);
                     }
-                    return Err(Failure::Final(error.with_exit_code(exit_code)));
+                    return Err(Failure::Final(error.with_status(exited.as_ref())));
                 }
                 Err(Failure::Provider { doing, error, .. }) => {
                     return Err(Failure::Provider {
                         doing,
                         error,
-                        exit_code,
+                        exited,
                     });
                 }
             }
@@ -993,7 +993,7 @@ impl Job<'_> {
                 return Err(Failure::Provider {
                     doing: format!("{step} the redaction"),
                     error,
-                    exit_code: None,
+                    exited: None,
                 });
             }
         }
@@ -1184,10 +1184,15 @@ fn run_command(
     }
 }
 
-/// An exit code as the exit status a process on this machine would have had, so a run's
-/// messages read the same in both places.
+/// A provider's exit code as the exit status a process on this machine would have had, so a
+/// run's messages and its `exit_code` and `signal` read the same in both places: `128 + N` for
+/// `N` from 1 to 64 is how a shell, and the contract, report a process signal `N` ended, so it
+/// becomes that signal; any other code is an exit with it.
 fn exit_status(code: i32) -> ExitStatus {
-    ExitStatus::from_raw((code & 0xff) << 8)
+    match code - 128 {
+        signal @ 1..=64 => ExitStatus::from_raw(signal),
+        _ => ExitStatus::from_raw((code & 0xff) << 8),
+    }
 }
 
 /// What a provider's error says, for the run's error.

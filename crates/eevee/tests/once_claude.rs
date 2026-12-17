@@ -735,6 +735,7 @@ fn a_failed_run_returns_its_error_and_keeps_its_stderr() {
     assert_eq!(outcome.end, EndReason::Completed);
     assert_eq!(outcome.error, None);
     assert_eq!(outcome.exit_code, Some(0));
+    assert_eq!(outcome.signal, None);
     assert_eq!(
         std::fs::read_to_string(&outcome.transcript.stderr).unwrap(),
         ""
@@ -769,11 +770,26 @@ fn a_failed_run_returns_its_error_and_keeps_its_stderr() {
     assert!(error.message.contains("cannot reach the model"), "{error}");
     assert_eq!(error.exit_code, Some(3));
 
-    // A CLI a signal ended has no exit code.
+    assert_eq!(error.signal, None);
+
+    // A CLI a signal ended has no exit code, but the signal.
     let setup = Setup::running("claude-killed", "kill -9 $$");
     let error = run(&setup.spec(), "Go.").unwrap_err();
     assert_eq!(error.kind, Kind::Failed, "{error}");
     assert_eq!(error.exit_code, None);
+    assert_eq!(error.signal, Some(9));
+    // One a signal ended after its result fails the run, with the signal.
+    let setup = Setup::running(
+        "claude-terminated",
+        &format!(
+            "/bin/cat '{}'\nkill -TERM $$",
+            fixture("resumed.jsonl").display()
+        ),
+    );
+    let outcome = run(&setup.spec(), "Go.").unwrap();
+    assert_eq!(outcome.end, EndReason::Failed);
+    assert_eq!(outcome.exit_code, None);
+    assert_eq!(outcome.signal, Some(15));
     // Nor has a refusal.
     let mut spec = setup.spec();
     spec.profile.level = Level::Ask;

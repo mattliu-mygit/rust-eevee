@@ -22,12 +22,15 @@ pub struct Error {
     /// The CLI's exit status, when the CLI exited before the run failed: a `run_once` that
     /// ended without a result, with an answer that doesn't fit `answer_schema`, or, on a
     /// provider, whose output couldn't be read back (`Unreadable`). On a provider it is the
-    /// status the provider reported for the CLI's command, the CLI's own. A signal ends the two
-    /// differently: on this machine a CLI a signal ended has `None`; on a provider it has
-    /// `Some(128 + N)` for signal `N`, since the contract reports only that, as a shell does.
-    /// `None` too for a timeout, a cancel, a refusal, a provider's error before the CLI exited,
-    /// and every session error.
+    /// status the provider reported for the CLI's command, the CLI's own. `None` when a signal
+    /// ended the CLI ([`Error::signal`]), and for a timeout, a cancel, a refusal, a provider's
+    /// error before the CLI exited, and every session error.
     pub exit_code: Option<i32>,
+    /// The signal that ended the CLI, in the same cases as [`Error::exit_code`]: on this machine
+    /// from its process's status; on a provider from the status `128 + N` the provider reported
+    /// for its command, as a shell reports a signal `N` (1 to 64), since the contract reports only
+    /// that. So on a provider a CLI that itself exits with 129 to 192 reads as a signal too.
+    pub signal: Option<i32>,
 }
 
 impl Error {
@@ -38,7 +41,22 @@ impl Error {
             message,
             transcript: None,
             exit_code: None,
+            signal: None,
         }
+    }
+
+    /// This error with the signal `signal` that ended the CLI.
+    pub fn with_signal(mut self, signal: Option<i32>) -> Error {
+        self.signal = signal;
+        self
+    }
+
+    /// This error with the CLI's exit status `status`, when it had exited: its exit code, or the
+    /// signal that ended it.
+    pub(crate) fn with_status(self, status: Option<&std::process::ExitStatus>) -> Error {
+        use std::os::unix::process::ExitStatusExt;
+        self.with_exit_code(status.and_then(|status| status.code()))
+            .with_signal(status.and_then(|status| status.signal()))
     }
 
     /// This error with the CLI's exit status `exit_code`.
