@@ -93,6 +93,8 @@ Sessions:
   `respond(id, answer)` for an approval or a question, and `interrupt()`. `wait()` returns how the
   turn ended.
 - `session.stop()` always removes the process or the environment.
+- A job whose approvals a person should see and answer (in a product's page) runs as a session at
+  level `ask`, not with `run_once`, which has nobody to answer and refuses `ask`.
 - `run_once(spec, prompt) -> Outcome`: one print-mode run (below), optionally resuming a CLI session.
   The outcome holds the answer, the structured answer when a schema was given, the CLI's session id,
   the transcript, usage, and how the run ended.
@@ -134,7 +136,7 @@ restriction.
 | `read_only` | Reading tools, plus anything the CLI's own options allow by name; everything else is refused without asking (Claude's `dontAsk`, Codex's read-only sandbox, Devin's deny rules) | Whooper's Read runs and resolutions |
 | `ask` | Every action waits for an approval | Prompting Time chats |
 | `auto` | The CLI's own safe mode: Claude's auto mode, Devin's smart mode, Codex's workspace-write sandbox; anything the mode doesn't allow becomes an approval request, or is refused when nobody can answer (`run_once`) | Whooper's reviews and asks, Golem's chat |
-| `full` | Everything allowed; refused unless the run is on a provider | Golem's tool-using calls |
+| `full` | Everything allowed; refused on the Mac unless the spec sets `allow_full_locally`, which a product sets only from an explicit user setting | Golem's tool-using calls on a provider |
 
 **Shared settings**, which every CLI supports in some form:
 
