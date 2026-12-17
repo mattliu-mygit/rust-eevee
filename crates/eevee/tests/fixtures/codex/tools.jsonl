@@ -1,0 +1,18 @@
+{"type":"thread.started","thread_id":"00000000-0000-4000-8000-00000000c0de"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"reasoning","text":"**Checking the tests**"}}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"I'll run the tests first."}}
+{"type":"item.started","item":{"id":"item_2","type":"command_execution","command":"/bin/zsh -lc 'cargo test'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"/bin/zsh -lc 'cargo test'","aggregated_output":"12 passed\n","exit_code":0,"status":"completed"}}
+{"type":"item.started","item":{"id":"item_3","type":"command_execution","command":"/bin/bash -lc \"grep -n 'fn main' src/main.rs\"","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_3","type":"command_execution","command":"/bin/bash -lc \"grep -n 'fn main' src/main.rs\"","aggregated_output":"","exit_code":1,"status":"failed"}}
+{"type":"item.started","item":{"id":"item_4","type":"file_change","changes":[{"path":"/work/notes.txt","kind":"add"},{"path":"/work/src/main.rs","kind":"update"}],"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_4","type":"file_change","changes":[{"path":"/work/notes.txt","kind":"add"},{"path":"/work/src/main.rs","kind":"update"}],"status":"completed"}}
+{"type":"item.started","item":{"id":"item_5","type":"mcp_tool_call","server":"docs","tool":"search","arguments":{"query":"retry"},"result":null,"error":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_5","type":"mcp_tool_call","server":"docs","tool":"search","arguments":{"query":"retry"},"result":null,"error":{"message":"not found"},"status":"failed"}}
+{"type":"item.started","item":{"id":"ws_1","type":"web_search","query":"","action":{"type":"other"}}}
+{"type":"item.completed","item":{"id":"ws_1","type":"web_search","query":"latest stable Rust release","action":{"type":"search","query":"latest stable Rust release"}}}
+{"type":"item.started","item":{"id":"item_6","type":"todo_list","items":[{"text":"Run the tests","completed":true}]}}
+not json
+{"type":"item.completed","item":{"id":"item_7","type":"agent_message","text":"{\"reply\":\"hi\"}"}}
+{"type":"turn.completed","usage":{"input_tokens":47891,"cached_input_tokens":32000,"cache_write_input_tokens":12,"output_tokens":53,"reasoning_output_tokens":8}}

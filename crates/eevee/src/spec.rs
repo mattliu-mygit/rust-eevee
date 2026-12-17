@@ -38,6 +38,9 @@ impl RunSpec {
         }
         match &self.agent {
             Agent::Claude { options, .. } => check_claude(&self.profile, options, &self.workdir),
+            Agent::Codex { options, .. } => {
+                check_codex(&self.profile, options, self.resume.is_some())
+            }
             _ => Ok(()),
         }
     }
@@ -125,6 +128,61 @@ fn check_claude(profile: &Profile, options: &ClaudeOptions, workdir: &Path) -> R
             "claude: web: false, but options.tools names {}",
             web.join(", ")
         )));
+    }
+    Ok(())
+}
+
+fn check_codex(profile: &Profile, options: &CodexOptions, resume: bool) -> Result<(), Error> {
+    let settings_user = profile.settings == Settings::User;
+    // MCP tools run outside Codex's sandbox, and the user's config would load the user's.
+    if settings_user && matches!(profile.level, Level::None | Level::ReadOnly) {
+        return Err(refused(format!(
+            "codex can't keep {} with settings: user: the user's MCP servers would load, and \
+             their tools run outside its sandbox",
+            profile.level.name()
+        )));
+    }
+    if profile.level == Level::ReadOnly && profile.network {
+        return Err(refused(
+            "codex can't give network: true at read_only: its read-only sandbox has no network"
+                .into(),
+        ));
+    }
+    // An isolated home, where Codex keeps its sessions, is removed when the run ends.
+    if !settings_user && profile.keep_session {
+        return Err(refused(
+            "codex can't keep_session with settings: none: its isolated home, where it keeps \
+             sessions, is removed when the run ends"
+                .into(),
+        ));
+    }
+    if !settings_user && resume {
+        return Err(refused(
+            "codex can't resume with settings: none: its isolated home holds no session".into(),
+        ));
+    }
+    if !options.disabled_mcp_servers.is_empty() && !settings_user {
+        return Err(refused(
+            "codex: disabled_mcp_servers names servers, but settings: none loads none".into(),
+        ));
+    }
+    // Codex reads `-c mcp_servers."x".enabled` as another server, named with the quotes, so a
+    // name a dotted path can't hold unquoted would stay on.
+    if let Some(name) = options.disabled_mcp_servers.iter().find(|name| {
+        name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    }) {
+        return Err(refused(format!(
+            "codex can't turn off the MCP server {name:?}: only names of letters, digits, - and _ \
+             can be turned off"
+        )));
+    }
+    if profile.effort == Some(Effort::Max) {
+        return Err(refused(
+            "codex takes no effort max; its highest is xhigh".into(),
+        ));
     }
     Ok(())
 }
@@ -219,7 +277,9 @@ pub enum Settings {
     /// login; Claude, which always runs in the user's home, turns them off by flags. At a level
     /// with tools Claude still reads the workdir's own project settings, so a Claude run with
     /// tools needs a workdir without `.claude/settings.json` or `.claude/settings.local.json`
-    /// (refused otherwise), and Claude refuses `settings: none` at `auto`.
+    /// (refused otherwise), and Claude refuses `settings: none` at `auto`. Codex's isolated home,
+    /// where it keeps its sessions, goes when the run ends, so Codex refuses `settings: none`
+    /// with `keep_session` or `resume`.
     None,
 }
 
@@ -257,8 +317,12 @@ pub struct ClaudeOptions {
 /// Codex's own options. The default adds nothing to the command line or the environment.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CodexOptions {
-    /// MCP servers to turn off, by name.
+    /// MCP servers of the user's config to turn off, by name (`-c mcp_servers.<name>.enabled=false`).
+    /// Only with `settings: user`, and only names of letters, digits, `-`, and `_`, which Codex
+    /// reads as one server; anything else is refused.
     pub disabled_mcp_servers: Vec<String>,
+    /// Lets Codex run outside a Git repository (`--skip-git-repo-check`), as in an empty workdir.
+    pub skip_git_repo_check: bool,
     /// Appended to the command line as given, for a flag eevee doesn't support yet.
     pub extra_args_unchecked: Vec<String>,
 }

@@ -27,15 +27,9 @@
 
 use std::collections::BTreeMap;
 
+use super::CommandLine;
 use crate::error::{Error, Kind};
 use crate::spec::{CLAUDE_WEB_TOOLS, ClaudeOptions, Effort, Level, RunSpec, Settings};
-
-/// Claude's command line after the binary, and the variables it sets on top of the run's
-/// environment.
-pub(crate) struct CommandLine {
-    pub args: Vec<String>,
-    pub env: BTreeMap<String, String>,
-}
 
 pub(crate) fn command_line(
     spec: &RunSpec,
@@ -161,7 +155,11 @@ pub(crate) fn command_line(
     if options.disable_project_instructions {
         env.insert("CLAUDE_CODE_DISABLE_CLAUDE_MDS".into(), "1".into());
     }
-    Ok(CommandLine { args, env })
+    Ok(CommandLine {
+        args,
+        env,
+        answer_file: None,
+    })
 }
 
 /// The value Claude's `--effort` takes for `effort`; Claude Code 2.1.314 takes all five.

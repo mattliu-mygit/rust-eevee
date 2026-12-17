@@ -155,7 +155,7 @@ spelling and tests it:
 - Claude: allowed and denied tool rules (such as `Bash(gh pr view *)`, `mcp__slack__*`), a spending
   limit, turning off auto memory or project instructions (`CLAUDE.md`), and partial messages in the
   stream.
-- Codex: MCP servers to turn off by name.
+- Codex: MCP servers to turn off by name, and running outside a Git repository.
 - Devin: allow and deny permission rules.
 - Cursor: none yet.
 

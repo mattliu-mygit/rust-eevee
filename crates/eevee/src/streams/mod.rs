@@ -4,6 +4,7 @@ use crate::events::{EndReason, Event};
 use crate::once::Usage;
 
 pub(crate) mod claude;
+pub(crate) mod codex;
 
 /// A CLI's stream, read one line at a time.
 pub(crate) trait Stream: Send {

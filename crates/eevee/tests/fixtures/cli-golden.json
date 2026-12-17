@@ -1,0 +1,784 @@
+{
+  "schema": {
+    "type": "object",
+    "properties": {
+      "score": {
+        "type": "number"
+      },
+      "tags": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "uniqueItems": true
+      },
+      "note": {
+        "type": "string",
+        "description": "ünïcode — 日本"
+      }
+    },
+    "required": [
+      "score"
+    ],
+    "additionalProperties": false
+  },
+  "scenarios": [
+    {
+      "name": "claude schema envelope",
+      "provider": "claude",
+      "model": "claude-opus-5",
+      "schema": true,
+      "system_prompt": "You rate agent sessions.\nBe strict. 😀\n\nREQUIRED_JSON_SCHEMA:\n{\"additionalProperties\":false,\"properties\":{\"note\":{\"description\":\"ünïcode — 日本\",\"type\":\"string\"},\"score\":{\"type\":\"number\"},\"tags\":{\"items\":{\"type\":\"string\"},\"type\":\"array\",\"uniqueItems\":true}},\"required\":[\"score\"],\"type\":\"object\"}\nCANONICAL_JSON_EXAMPLE_1:\n{\"note\":\"é\",\"score\":0.5,\"tags\":[\"a\"]}",
+      "prompt": "Rate this turn:\n$ pytest -q\n12 passed",
+      "answers": [
+        {
+          "out": "{\"structured_output\": {\"score\": 0.75, \"tags\": [\"ok\"]}}",
+          "err": "",
+          "code": 0
+        }
+      ],
+      "calls": [
+        {
+          "name": "claude\n",
+          "argv": [
+            "-p",
+            "--output-format",
+            "json",
+            "--model",
+            "claude-opus-5",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+            "--safe-mode",
+            "--disable-slash-commands",
+            "--no-chrome",
+            "--json-schema",
+            "{\"type\":\"object\",\"properties\":{\"score\":{\"type\":\"number\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"uniqueItems\":true},\"note\":{\"type\":\"string\",\"description\":\"\\u00fcn\\u00efcode \\u2014 \\u65e5\\u672c\"}},\"required\":[\"score\"],\"additionalProperties\":false}",
+            "--system-prompt",
+            "You rate agent sessions.\nBe strict. 😀\n\nREQUIRED_JSON_SCHEMA:\n{\"additionalProperties\":false,\"properties\":{\"note\":{\"description\":\"ünïcode — 日本\",\"type\":\"string\"},\"score\":{\"type\":\"number\"},\"tags\":{\"items\":{\"type\":\"string\"},\"type\":\"array\",\"uniqueItems\":true}},\"required\":[\"score\"],\"type\":\"object\"}\nCANONICAL_JSON_EXAMPLE_1:\n{\"note\":\"é\",\"score\":0.5,\"tags\":[\"a\"]}"
+          ],
+          "env": [
+            "CLAUDE_CONFIG_DIR=<TMP>/home/claude-config",
+            "HOME=<TMP>/home",
+            "LANG=en_US.UTF-8",
+            "PATH=<TMP>/bin:/usr/bin:/bin",
+            "SHELL=/bin/zsh",
+            "TMPDIR=<TMP>",
+            "USER=judge"
+          ],
+          "cwd": "<TMP>/home/.codex-judge/sandbox\n",
+          "stdin": "Rate this turn:\n$ pytest -q\n12 passed",
+          "home": ".\n./.codex\n./.codex-judge\n./.codex-judge/sandbox\n./.codex/auth.json\n./.local\n./.local/share\n./.local/share/devin\n./.local/share/devin/credentials.toml\n",
+          "links": ""
+        }
+      ]
+    },
+    {
+      "name": "claude plain result text",
+      "provider": "claude",
+      "model": "claude-sonnet-5",
+      "schema": false,
+      "system_prompt": "",
+      "prompt": "Rate this turn:\n$ pytest -q\n12 passed\n\nsecond",
+      "answers": [
+        {
+          "out": "{\"result\": \"Here: {\\\"x\\\": 1} then {\\\"score\\\": 2}\"}",
+          "err": "",
+          "code": 0
+        }
+      ],
+      "calls": [
+        {
+          "name": "claude\n",
+          "argv": [
+            "-p",
+            "--output-format",
+            "json",
+            "--model",
+            "claude-sonnet-5",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+            "--safe-mode",
+            "--disable-slash-commands",
+            "--no-chrome"
+          ],
+          "env": [
+            "CLAUDE_CONFIG_DIR=<TMP>/home/claude-config",
+            "HOME=<TMP>/home",
+            "LANG=en_US.UTF-8",
+            "PATH=<TMP>/bin:/usr/bin:/bin",
+            "SHELL=/bin/zsh",
+            "TMPDIR=<TMP>",
+            "USER=judge"
+          ],
+          "cwd": "<TMP>/home/.codex-judge/sandbox\n",
+          "stdin": "Rate this turn:\n$ pytest -q\n12 passed\n\nsecond",
+          "home": ".\n./.codex\n./.codex-judge\n./.codex-judge/sandbox\n./.codex/auth.json\n./.local\n./.local/share\n./.local/share/devin\n./.local/share/devin/credentials.toml\n",
+          "links": ""
+        }
+      ]
+    },
+    {
+      "name": "claude schema missing structured output",
+      "provider": "claude",
+      "model": "claude-opus-5",
+      "schema": true,
+      "system_prompt": "You rate agent sessions.\nBe strict. 😀\n\nREQUIRED_JSON_SCHEMA:\n{\"additionalProperties\":false,\"properties\":{\"note\":{\"description\":\"ünïcode — 日本\",\"type\":\"string\"},\"score\":{\"type\":\"number\"},\"tags\":{\"items\":{\"type\":\"string\"},\"type\":\"array\",\"uniqueItems\":true}},\"required\":[\"score\"],\"type\":\"object\"}\nCANONICAL_JSON_EXAMPLE_1:\n{\"note\":\"é\",\"score\":0.5,\"tags\":[\"a\"]}",
+      "prompt": "Rate this turn:\n$ pytest -q\n12 passed",
+      "answers": [
+        {
+          "out": "{\"result\": \"no structure\"}",
+          "err": "",
+          "code": 0
+        }
+      ],
+      "calls": [
+        {
+          "name": "claude\n",
+          "argv": [
+            "-p",
+            "--output-format",
+            "json",
+            "--model",
+            "claude-opus-5",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+            "--safe-mode",
+            "--disable-slash-commands",
+            "--no-chrome",
+            "--json-schema",
+            "{\"type\":\"object\",\"properties\":{\"score\":{\"type\":\"number\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"uniqueItems\":true},\"note\":{\"type\":\"string\",\"description\":\"\\u00fcn\\u00efcode \\u2014 \\u65e5\\u672c\"}},\"required\":[\"score\"],\"additionalProperties\":false}",
+            "--system-prompt",
+            "You rate agent sessions.\nBe strict. 😀\n\nREQUIRED_JSON_SCHEMA:\n{\"additionalProperties\":false,\"properties\":{\"note\":{\"description\":\"ünïcode — 日本\",\"type\":\"string\"},\"score\":{\"type\":\"number\"},\"tags\":{\"items\":{\"type\":\"string\"},\"type\":\"array\",\"uniqueItems\":true}},\"required\":[\"score\"],\"type\":\"object\"}\nCANONICAL_JSON_EXAMPLE_1:\n{\"note\":\"é\",\"score\":0.5,\"tags\":[\"a\"]}"
+          ],
+          "env": [
+            "CLAUDE_CONFIG_DIR=<TMP>/home/claude-config",
+            "HOME=<TMP>/home",
+            "LANG=en_US.UTF-8",
+            "PATH=<TMP>/bin:/usr/bin:/bin",
+            "SHELL=/bin/zsh",
+            "TMPDIR=<TMP>",
+            "USER=judge"
+          ],
+          "cwd": "<TMP>/home/.codex-judge/sandbox\n",
+          "stdin": "Rate this turn:\n$ pytest -q\n12 passed",
+          "home": ".\n./.codex\n./.codex-judge\n./.codex-judge/sandbox\n./.codex/auth.json\n./.local\n./.local/share\n./.local/share/devin\n./.local/share/devin/credentials.toml\n",
+          "links": ""
+        }
+      ]
+    },
+    {
+      "name": "codex schema file and prose",
+      "provider": "codex",
+      "model": "gpt-5.5",
+      "schema": true,
+      "system_prompt": "You rate agent sessions.\nBe strict. 😀\n\nREQUIRED_JSON_SCHEMA:\n{\"additionalProperties\":false,\"properties\":{\"note\":{\"description\":\"ünïcode — 日本\",\"type\":\"string\"},\"score\":{\"type\":\"number\"},\"tags\":{\"items\":{\"type\":\"string\"},\"type\":\"array\",\"uniqueItems\":true}},\"required\":[\"score\"],\"type\":\"object\"}\nCANONICAL_JSON_EXAMPLE_1:\n{\"note\":\"é\",\"score\":0.5,\"tags\":[\"a\"]}",
+      "prompt": "Rate this turn:\n$ pytest -q\n12 passed",
+      "answers": [
+        {
+          "out": "{\"score\": 1, \"tags\": []}",
+          "err": "",
+          "code": 0
+        }
+      ],
+      "calls": [
+        {
+          "name": "codex\n",
+          "argv": [
+            "exec",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--strict-config",
+            "-c",
+            "default_permissions=\"judge\"",
+            "-c",
+            "permissions.judge.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"read\"}}",
+            "-c",
+            "permissions.judge.network.enabled=false",
+            "-c",
+            "allow_login_shell=false",
+            "-c",
+            "web_search=\"disabled\"",
+            "-c",
+            "features.apps=false",
+            "--model",
+            "gpt-5.5",
+            "--output-schema",
+            "<TMP>/home/.codex-judge/sandbox/.judge-output-schema-X.json",
+            "-C",
+            "<TMP>/home/.codex-judge/sandbox",
+            "-"
+          ],
+          "env": [
+            "CODEX_HOME=<TMP>/home/.codex-judge",
+            "HOME=<TMP>/home/.codex-judge/sandbox/home",
+            "LANG=en_US.UTF-8",
+            "PATH=<TMP>/bin:/usr/bin:/bin",
+            "SHELL=/bin/zsh",
+            "TMPDIR=<TMP>",
+            "USER=judge"
+          ],
+          "cwd": "<TMP>/home/.codex-judge/sandbox\n",
+          "stdin": "You rate agent sessions.\nBe strict. 😀\n\nREQUIRED_JSON_SCHEMA:\n{\"additionalProperties\":false,\"properties\":{\"note\":{\"description\":\"ünïcode — 日本\",\"type\":\"string\"},\"score\":{\"type\":\"number\"},\"tags\":{\"items\":{\"type\":\"string\"},\"type\":\"array\",\"uniqueItems\":true}},\"required\":[\"score\"],\"type\":\"object\"}\nCANONICAL_JSON_EXAMPLE_1:\n{\"note\":\"é\",\"score\":0.5,\"tags\":[\"a\"]}\n\nRate this turn:\n$ pytest -q\n12 passed",
+          "schema": "{\"type\": \"object\", \"properties\": {\"score\": {\"type\": \"number\"}, \"tags\": {\"type\": [\"array\", \"null\"], \"items\": {\"type\": \"string\"}}, \"note\": {\"type\": [\"string\", \"null\"], \"description\": \"\\u00fcn\\u00efcode \\u2014 \\u65e5\\u672c\"}}, \"required\": [\"note\", \"score\", \"tags\"], \"additionalProperties\": false}",
+          "home": ".\n",
+          "links": ""
+        }
+      ]
+    },
+    {
+      "name": "codex plain fenced",
+      "provider": "codex",
+      "model": "gpt-5.5",
+      "schema": false,
+      "system_prompt": "",
+      "prompt": "Rate this turn:\n$ pytest -q\n12 passed",
+      "answers": [
+        {
+          "out": "thinking {not json}\n```json\n{\"score\": 0.25}\n```\ndone",
+          "err": "",
+          "code": 0
+        }
+      ],
+      "calls": [
+        {
+          "name": "codex\n",
+          "argv": [
+            "exec",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--strict-config",
+            "-c",
+            "default_permissions=\"judge\"",
+            "-c",
+            "permissions.judge.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"read\"}}",
+            "-c",
+            "permissions.judge.network.enabled=false",
+            "-c",
+            "allow_login_shell=false",
+            "-c",
+            "web_search=\"disabled\"",
+            "-c",
+            "features.apps=false",
+            "--model",
+            "gpt-5.5",
+            "-C",
+            "<TMP>/home/.codex-judge/sandbox",
+            "-"
+          ],
+          "env": [
+            "CODEX_HOME=<TMP>/home/.codex-judge",
+            "HOME=<TMP>/home/.codex-judge/sandbox/home",
+            "LANG=en_US.UTF-8",
+            "PATH=<TMP>/bin:/usr/bin:/bin",
+            "SHELL=/bin/zsh",
+            "TMPDIR=<TMP>",
+            "USER=judge"
+          ],
+          "cwd": "<TMP>/home/.codex-judge/sandbox\n",
+          "stdin": "Rate this turn:\n$ pytest -q\n12 passed",
+          "home": ".\n",
+          "links": ""
+        }
+      ]
+    },
+    {
+      "name": "codex rejects schema then answers plain",
+      "provider": "codex",
+      "model": "gpt-5.5",
+      "schema": true,
+      "system_prompt": "You rate agent sessions.\nBe strict. 😀\n\nREQUIRED_JSON_SCHEMA:\n{\"additionalProperties\":false,\"properties\":{\"note\":{\"description\":\"ünïcode — 日本\",\"type\":\"string\"},\"score\":{\"type\":\"number\"},\"tags\":{\"items\":{\"type\":\"string\"},\"type\":\"array\",\"uniqueItems\":true}},\"required\":[\"score\"],\"type\":\"object\"}\nCANONICAL_JSON_EXAMPLE_1:\n{\"note\":\"é\",\"score\":0.5,\"tags\":[\"a\"]}",
+      "prompt": "Rate this turn:\n$ pytest -q\n12 passed",
+      "answers": [
+        {
+          "out": "",
+          "err": "error: unknown option '--output-schema'",
+          "code": 2
+        },
+        {
+          "out": "{\"score\": 0.5}",
+          "err": "",
+          "code": 0
+        }
+      ],
+      "calls": [
+        {
+          "name": "codex\n",
+          "argv": [
+            "exec",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--strict-config",
+            "-c",
+            "default_permissions=\"judge\"",
+            "-c",
+            "permissions.judge.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"read\"}}",
+            "-c",
+            "permissions.judge.network.enabled=false",
+            "-c",
+            "allow_login_shell=false",
+            "-c",
+            "web_search=\"disabled\"",
+            "-c",
+            "features.apps=false",
+            "--model",
+            "gpt-5.5",
+            "--output-schema",
+            "<TMP>/home/.codex-judge/sandbox/.judge-output-schema-X.json",
+            "-C",
+            "<TMP>/home/.codex-judge/sandbox",
+            "-"
+          ],
+          "env": [
+            "CODEX_HOME=<TMP>/home/.codex-judge",
+            "HOME=<TMP>/home/.codex-judge/sandbox/home",
+            "LANG=en_US.UTF-8",
+            "PATH=<TMP>/bin:/usr/bin:/bin",
+            "SHELL=/bin/zsh",
+            "TMPDIR=<TMP>",
+            "USER=judge"
+          ],
+          "cwd": "<TMP>/home/.codex-judge/sandbox\n",
+          "stdin": "You rate agent sessions.\nBe strict. 😀\n\nREQUIRED_JSON_SCHEMA:\n{\"additionalProperties\":false,\"properties\":{\"note\":{\"description\":\"ünïcode — 日本\",\"type\":\"string\"},\"score\":{\"type\":\"number\"},\"tags\":{\"items\":{\"type\":\"string\"},\"type\":\"array\",\"uniqueItems\":true}},\"required\":[\"score\"],\"type\":\"object\"}\nCANONICAL_JSON_EXAMPLE_1:\n{\"note\":\"é\",\"score\":0.5,\"tags\":[\"a\"]}\n\nRate this turn:\n$ pytest -q\n12 passed",
+          "schema": "{\"type\": \"object\", \"properties\": {\"score\": {\"type\": \"number\"}, \"tags\": {\"type\": [\"array\", \"null\"], \"items\": {\"type\": \"string\"}}, \"note\": {\"type\": [\"string\", \"null\"], \"description\": \"\\u00fcn\\u00efcode \\u2014 \\u65e5\\u672c\"}}, \"required\": [\"note\", \"score\", \"tags\"], \"additionalProperties\": false}",
+          "home": ".\n",
+          "links": ""
+        },
+        {
+          "name": "codex\n",
+          "argv": [
+            "exec",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--strict-config",
+            "-c",
+            "default_permissions=\"judge\"",
+            "-c",
+            "permissions.judge.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"read\"}}",
+            "-c",
+            "permissions.judge.network.enabled=false",
+            "-c",
+            "allow_login_shell=false",
+            "-c",
+            "web_search=\"disabled\"",
+            "-c",
+            "features.apps=false",
+            "--model",
+            "gpt-5.5",
+            "-C",
+            "<TMP>/home/.codex-judge/sandbox",
+            "-"
+          ],
+          "env": [
+            "CODEX_HOME=<TMP>/home/.codex-judge",
+            "HOME=<TMP>/home/.codex-judge/sandbox/home",
+            "LANG=en_US.UTF-8",
+            "PATH=<TMP>/bin:/usr/bin:/bin",
+            "SHELL=/bin/zsh",
+            "TMPDIR=<TMP>",
+            "USER=judge"
+          ],
+          "cwd": "<TMP>/home/.codex-judge/sandbox\n",
+          "stdin": "You rate agent sessions.\nBe strict. 😀\n\nREQUIRED_JSON_SCHEMA:\n{\"additionalProperties\":false,\"properties\":{\"note\":{\"description\":\"ünïcode — 日本\",\"type\":\"string\"},\"score\":{\"type\":\"number\"},\"tags\":{\"items\":{\"type\":\"string\"},\"type\":\"array\",\"uniqueItems\":true}},\"required\":[\"score\"],\"type\":\"object\"}\nCANONICAL_JSON_EXAMPLE_1:\n{\"note\":\"é\",\"score\":0.5,\"tags\":[\"a\"]}\n\nRate this turn:\n$ pytest -q\n12 passed",
+          "home": ".\n",
+          "links": ""
+        }
+      ]
+    },
+    {
+      "name": "codex failure with provider envelope, prompt echo dropped",
+      "provider": "codex",
+      "model": "gpt-5.5",
+      "schema": false,
+      "system_prompt": "",
+      "prompt": "Rate this turn:\n$ pytest -q\n12 passed",
+      "answers": [
+        {
+          "out": "Rate this turn:\n$ pytest -q\n12 passed",
+          "err": "{\"status\": 401, \"error\": {\"code\": \"unauthorized\", \"message\": \"bad token=abc123 here\"}}",
+          "code": 1
+        }
+      ],
+      "calls": [
+        {
+          "name": "codex\n",
+          "argv": [
+            "exec",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--strict-config",
+            "-c",
+            "default_permissions=\"judge\"",
+            "-c",
+            "permissions.judge.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"read\"}}",
+            "-c",
+            "permissions.judge.network.enabled=false",
+            "-c",
+            "allow_login_shell=false",
+            "-c",
+            "web_search=\"disabled\"",
+            "-c",
+            "features.apps=false",
+            "--model",
+            "gpt-5.5",
+            "-C",
+            "<TMP>/home/.codex-judge/sandbox",
+            "-"
+          ],
+          "env": [
+            "CODEX_HOME=<TMP>/home/.codex-judge",
+            "HOME=<TMP>/home/.codex-judge/sandbox/home",
+            "LANG=en_US.UTF-8",
+            "PATH=<TMP>/bin:/usr/bin:/bin",
+            "SHELL=/bin/zsh",
+            "TMPDIR=<TMP>",
+            "USER=judge"
+          ],
+          "cwd": "<TMP>/home/.codex-judge/sandbox\n",
+          "stdin": "Rate this turn:\n$ pytest -q\n12 passed",
+          "home": ".\n",
+          "links": ""
+        }
+      ]
+    },
+    {
+      "name": "devin fenced schema answer and session cleanup",
+      "provider": "devin",
+      "model": "claude-opus-5",
+      "schema": true,
+      "system_prompt": "You rate agent sessions.\nBe strict. 😀\n\nREQUIRED_JSON_SCHEMA:\n{\"additionalProperties\":false,\"properties\":{\"note\":{\"description\":\"ünïcode — 日本\",\"type\":\"string\"},\"score\":{\"type\":\"number\"},\"tags\":{\"items\":{\"type\":\"string\"},\"type\":\"array\",\"uniqueItems\":true}},\"required\":[\"score\"],\"type\":\"object\"}\nCANONICAL_JSON_EXAMPLE_1:\n{\"note\":\"é\",\"score\":0.5,\"tags\":[\"a\"]}",
+      "prompt": "Rate this turn:\n$ pytest -q\n12 passed",
+      "answers": [
+        {
+          "out": "```json\n{\"score\": 0.9}\n```\n",
+          "err": "",
+          "code": 0
+        }
+      ],
+      "calls": [
+        {
+          "name": "devin\n",
+          "argv": [
+            "-p",
+            "--model",
+            "claude-opus-5",
+            "--config",
+            "<TMP>/home/.devin-judge/home/.config/devin/config.json",
+            "--permission-mode",
+            "auto",
+            "--respect-workspace-trust",
+            "false",
+            "--prompt-file",
+            "<TMP>/home/.devin-judge/prompts/prompt-X.txt",
+            "--export",
+            "<TMP>/home/.devin-judge/prompts/prompt-X.export.json"
+          ],
+          "env": [
+            "HOME=<TMP>/home/.devin-judge/home",
+            "LANG=en_US.UTF-8",
+            "PATH=<TMP>/bin:/usr/bin:/bin",
+            "SHELL=/bin/zsh",
+            "TMPDIR=<TMP>",
+            "USER=judge"
+          ],
+          "cwd": "<TMP>/home/.devin-judge/workspace/call-X\n",
+          "stdin": "",
+          "prompt": "You have no tools in this call. Any tool request is denied and ends the call with no answer. Answer from the text below alone.\n\nYou rate agent sessions.\nBe strict. 😀\n\nREQUIRED_JSON_SCHEMA:\n{\"additionalProperties\":false,\"properties\":{\"note\":{\"description\":\"ünïcode — 日本\",\"type\":\"string\"},\"score\":{\"type\":\"number\"},\"tags\":{\"items\":{\"type\":\"string\"},\"type\":\"array\",\"uniqueItems\":true}},\"required\":[\"score\"],\"type\":\"object\"}\nCANONICAL_JSON_EXAMPLE_1:\n{\"note\":\"é\",\"score\":0.5,\"tags\":[\"a\"]}\n\nRate this turn:\n$ pytest -q\n12 passed",
+          "config": "{\"version\": 1, \"shell\": {\"setup_complete\": true}, \"subagents_enabled\": false, \"read_config_from\": {\"cloud\": false}, \"permissions\": {\"deny\": [\"read\", \"edit\", \"grep\", \"glob\", \"exec\", \"Fetch(*)\", \"mcp__*\"]}, \"hooks\": {\"PreToolUse\": [{\"matcher\": \".*\", \"hooks\": [{\"type\": \"command\", \"command\": \"echo 'This call has no tools.' >&2; exit 2\"}]}]}}",
+          "home": ".\n./.config\n./.config/devin\n./.config/devin/config.json\n./.local\n./.local/share\n./.local/share/devin\n./.local/share/devin/credentials.toml\n",
+          "links": "./.local/share/devin/credentials.toml -> <TMP>/home/.local/share/devin/credentials.toml\n"
+        },
+        {
+          "name": "devin\n",
+          "argv": [
+            "rm",
+            "session-1",
+            "--force"
+          ],
+          "env": [
+            "HOME=<TMP>/home/.devin-judge/home",
+            "LANG=en_US.UTF-8",
+            "PATH=<TMP>/bin:/usr/bin:/bin",
+            "SHELL=/bin/zsh",
+            "TMPDIR=<TMP>",
+            "USER=judge"
+          ],
+          "cwd": "<TMP>/home/.devin-judge/prompts\n",
+          "stdin": "",
+          "home": ".\n./.config\n./.config/devin\n./.config/devin/config.json\n./.local\n./.local/share\n./.local/share/devin\n./.local/share/devin/credentials.toml\n",
+          "links": "./.local/share/devin/credentials.toml -> <TMP>/home/.local/share/devin/credentials.toml\n"
+        }
+      ]
+    },
+    {
+      "name": "devin retries a rate limit",
+      "provider": "devin",
+      "model": "claude-opus-5",
+      "schema": false,
+      "system_prompt": "",
+      "prompt": "Rate this turn:\n$ pytest -q\n12 passed",
+      "answers": [
+        {
+          "out": "",
+          "err": "Error: rate limit reached (429)",
+          "code": 1
+        },
+        {
+          "out": "{\"score\": 0.1, \"why\": \"x\"}",
+          "err": "",
+          "code": 0
+        }
+      ],
+      "calls": [
+        {
+          "name": "devin\n",
+          "argv": [
+            "-p",
+            "--model",
+            "claude-opus-5",
+            "--config",
+            "<TMP>/home/.devin-judge/home/.config/devin/config.json",
+            "--permission-mode",
+            "auto",
+            "--respect-workspace-trust",
+            "false",
+            "--prompt-file",
+            "<TMP>/home/.devin-judge/prompts/prompt-X.txt",
+            "--export",
+            "<TMP>/home/.devin-judge/prompts/prompt-X.export.json"
+          ],
+          "env": [
+            "HOME=<TMP>/home/.devin-judge/home",
+            "LANG=en_US.UTF-8",
+            "PATH=<TMP>/bin:/usr/bin:/bin",
+            "SHELL=/bin/zsh",
+            "TMPDIR=<TMP>",
+            "USER=judge"
+          ],
+          "cwd": "<TMP>/home/.devin-judge/workspace/call-X\n",
+          "stdin": "",
+          "prompt": "You have no tools in this call. Any tool request is denied and ends the call with no answer. Answer from the text below alone.\n\nRate this turn:\n$ pytest -q\n12 passed",
+          "config": "{\"version\": 1, \"shell\": {\"setup_complete\": true}, \"subagents_enabled\": false, \"read_config_from\": {\"cloud\": false}, \"permissions\": {\"deny\": [\"read\", \"edit\", \"grep\", \"glob\", \"exec\", \"Fetch(*)\", \"mcp__*\"]}, \"hooks\": {\"PreToolUse\": [{\"matcher\": \".*\", \"hooks\": [{\"type\": \"command\", \"command\": \"echo 'This call has no tools.' >&2; exit 2\"}]}]}}",
+          "home": ".\n./.config\n./.config/devin\n./.config/devin/config.json\n./.local\n./.local/share\n./.local/share/devin\n./.local/share/devin/credentials.toml\n",
+          "links": "./.local/share/devin/credentials.toml -> <TMP>/home/.local/share/devin/credentials.toml\n"
+        },
+        {
+          "name": "devin\n",
+          "argv": [
+            "rm",
+            "session-1",
+            "--force"
+          ],
+          "env": [
+            "HOME=<TMP>/home/.devin-judge/home",
+            "LANG=en_US.UTF-8",
+            "PATH=<TMP>/bin:/usr/bin:/bin",
+            "SHELL=/bin/zsh",
+            "TMPDIR=<TMP>",
+            "USER=judge"
+          ],
+          "cwd": "<TMP>/home/.devin-judge/prompts\n",
+          "stdin": "",
+          "home": ".\n./.config\n./.config/devin\n./.config/devin/config.json\n./.local\n./.local/share\n./.local/share/devin\n./.local/share/devin/credentials.toml\n",
+          "links": "./.local/share/devin/credentials.toml -> <TMP>/home/.local/share/devin/credentials.toml\n"
+        },
+        {
+          "name": "devin\n",
+          "argv": [
+            "-p",
+            "--model",
+            "claude-opus-5",
+            "--config",
+            "<TMP>/home/.devin-judge/home/.config/devin/config.json",
+            "--permission-mode",
+            "auto",
+            "--respect-workspace-trust",
+            "false",
+            "--prompt-file",
+            "<TMP>/home/.devin-judge/prompts/prompt-X.txt",
+            "--export",
+            "<TMP>/home/.devin-judge/prompts/prompt-X.export.json"
+          ],
+          "env": [
+            "HOME=<TMP>/home/.devin-judge/home",
+            "LANG=en_US.UTF-8",
+            "PATH=<TMP>/bin:/usr/bin:/bin",
+            "SHELL=/bin/zsh",
+            "TMPDIR=<TMP>",
+            "USER=judge"
+          ],
+          "cwd": "<TMP>/home/.devin-judge/workspace/call-X\n",
+          "stdin": "",
+          "prompt": "You have no tools in this call. Any tool request is denied and ends the call with no answer. Answer from the text below alone.\n\nRate this turn:\n$ pytest -q\n12 passed",
+          "config": "{\"version\": 1, \"shell\": {\"setup_complete\": true}, \"subagents_enabled\": false, \"read_config_from\": {\"cloud\": false}, \"permissions\": {\"deny\": [\"read\", \"edit\", \"grep\", \"glob\", \"exec\", \"Fetch(*)\", \"mcp__*\"]}, \"hooks\": {\"PreToolUse\": [{\"matcher\": \".*\", \"hooks\": [{\"type\": \"command\", \"command\": \"echo 'This call has no tools.' >&2; exit 2\"}]}]}}",
+          "home": ".\n./.config\n./.config/devin\n./.config/devin/config.json\n./.local\n./.local/share\n./.local/share/devin\n./.local/share/devin/credentials.toml\n",
+          "links": "./.local/share/devin/credentials.toml -> <TMP>/home/.local/share/devin/credentials.toml\n"
+        },
+        {
+          "name": "devin\n",
+          "argv": [
+            "rm",
+            "session-3",
+            "--force"
+          ],
+          "env": [
+            "HOME=<TMP>/home/.devin-judge/home",
+            "LANG=en_US.UTF-8",
+            "PATH=<TMP>/bin:/usr/bin:/bin",
+            "SHELL=/bin/zsh",
+            "TMPDIR=<TMP>",
+            "USER=judge"
+          ],
+          "cwd": "<TMP>/home/.devin-judge/prompts\n",
+          "stdin": "",
+          "home": ".\n./.config\n./.config/devin\n./.config/devin/config.json\n./.local\n./.local/share\n./.local/share/devin\n./.local/share/devin/credentials.toml\n",
+          "links": "./.local/share/devin/credentials.toml -> <TMP>/home/.local/share/devin/credentials.toml\n"
+        }
+      ]
+    },
+    {
+      "name": "claude structured output retries exhausted",
+      "provider": "claude",
+      "model": "claude-opus-5",
+      "schema": true,
+      "system_prompt": "REQUIRED_JSON_SCHEMA:\n{\"additionalProperties\":false,\"properties\":{\"note\":{\"description\":\"ünïcode — 日本\",\"type\":\"string\"},\"score\":{\"type\":\"number\"},\"tags\":{\"items\":{\"type\":\"string\"},\"type\":\"array\",\"uniqueItems\":true}},\"required\":[\"score\"],\"type\":\"object\"}\nCANONICAL_JSON_EXAMPLE_1:\n{\"note\":\"é\",\"score\":0.5,\"tags\":[\"a\"]}",
+      "prompt": "Rate this turn:\n$ pytest -q\n12 passed",
+      "answers": [
+        {
+          "out": "{\"is_error\": true, \"subtype\": \"error_max_structured_output_retries\", \"result\": \"x\"}",
+          "err": "",
+          "code": 1
+        },
+        {
+          "out": "{\"is_error\": true, \"subtype\": \"error_max_structured_output_retries\", \"result\": \"x\"}",
+          "err": "",
+          "code": 1
+        },
+        {
+          "out": "{\"is_error\": true, \"subtype\": \"error_max_structured_output_retries\", \"result\": \"x\"}",
+          "err": "",
+          "code": 1
+        }
+      ],
+      "calls": [
+        {
+          "name": "claude\n",
+          "argv": [
+            "-p",
+            "--output-format",
+            "json",
+            "--model",
+            "claude-opus-5",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+            "--safe-mode",
+            "--disable-slash-commands",
+            "--no-chrome",
+            "--json-schema",
+            "{\"type\":\"object\",\"properties\":{\"score\":{\"type\":\"number\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"uniqueItems\":true},\"note\":{\"type\":\"string\",\"description\":\"\\u00fcn\\u00efcode \\u2014 \\u65e5\\u672c\"}},\"required\":[\"score\"],\"additionalProperties\":false}",
+            "--system-prompt",
+            "REQUIRED_JSON_SCHEMA:\n{\"additionalProperties\":false,\"properties\":{\"note\":{\"description\":\"ünïcode — 日本\",\"type\":\"string\"},\"score\":{\"type\":\"number\"},\"tags\":{\"items\":{\"type\":\"string\"},\"type\":\"array\",\"uniqueItems\":true}},\"required\":[\"score\"],\"type\":\"object\"}\nCANONICAL_JSON_EXAMPLE_1:\n{\"note\":\"é\",\"score\":0.5,\"tags\":[\"a\"]}"
+          ],
+          "env": [
+            "CLAUDE_CONFIG_DIR=<TMP>/home/claude-config",
+            "HOME=<TMP>/home",
+            "LANG=en_US.UTF-8",
+            "PATH=<TMP>/bin:/usr/bin:/bin",
+            "SHELL=/bin/zsh",
+            "TMPDIR=<TMP>",
+            "USER=judge"
+          ],
+          "cwd": "<TMP>/home/.codex-judge/sandbox\n",
+          "stdin": "Rate this turn:\n$ pytest -q\n12 passed",
+          "home": ".\n./.codex\n./.codex-judge\n./.codex-judge/sandbox\n./.codex/auth.json\n./.local\n./.local/share\n./.local/share/devin\n./.local/share/devin/credentials.toml\n",
+          "links": ""
+        },
+        {
+          "name": "claude\n",
+          "argv": [
+            "-p",
+            "--output-format",
+            "json",
+            "--model",
+            "claude-opus-5",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+            "--safe-mode",
+            "--disable-slash-commands",
+            "--no-chrome",
+            "--json-schema",
+            "{\"type\":\"object\",\"properties\":{\"score\":{\"type\":\"number\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"uniqueItems\":true},\"note\":{\"type\":\"string\",\"description\":\"\\u00fcn\\u00efcode \\u2014 \\u65e5\\u672c\"}},\"required\":[\"score\"],\"additionalProperties\":false}",
+            "--system-prompt",
+            "REQUIRED_JSON_SCHEMA:\n{\"additionalProperties\":false,\"properties\":{\"note\":{\"description\":\"ünïcode — 日本\",\"type\":\"string\"},\"score\":{\"type\":\"number\"},\"tags\":{\"items\":{\"type\":\"string\"},\"type\":\"array\",\"uniqueItems\":true}},\"required\":[\"score\"],\"type\":\"object\"}\nCANONICAL_JSON_EXAMPLE_1:\n{\"note\":\"é\",\"score\":0.5,\"tags\":[\"a\"]}"
+          ],
+          "env": [
+            "CLAUDE_CONFIG_DIR=<TMP>/home/claude-config",
+            "HOME=<TMP>/home",
+            "LANG=en_US.UTF-8",
+            "PATH=<TMP>/bin:/usr/bin:/bin",
+            "SHELL=/bin/zsh",
+            "TMPDIR=<TMP>",
+            "USER=judge"
+          ],
+          "cwd": "<TMP>/home/.codex-judge/sandbox\n",
+          "stdin": "Rate this turn:\n$ pytest -q\n12 passed",
+          "home": ".\n./.codex\n./.codex-judge\n./.codex-judge/sandbox\n./.codex/auth.json\n./.local\n./.local/share\n./.local/share/devin\n./.local/share/devin/credentials.toml\n",
+          "links": ""
+        },
+        {
+          "name": "claude\n",
+          "argv": [
+            "-p",
+            "--output-format",
+            "json",
+            "--model",
+            "claude-opus-5",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+            "--safe-mode",
+            "--disable-slash-commands",
+            "--no-chrome",
+            "--json-schema",
+            "{\"type\":\"object\",\"properties\":{\"score\":{\"type\":\"number\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"uniqueItems\":true},\"note\":{\"type\":\"string\",\"description\":\"\\u00fcn\\u00efcode \\u2014 \\u65e5\\u672c\"}},\"required\":[\"score\"],\"additionalProperties\":false}",
+            "--system-prompt",
+            "REQUIRED_JSON_SCHEMA:\n{\"additionalProperties\":false,\"properties\":{\"note\":{\"description\":\"ünïcode — 日本\",\"type\":\"string\"},\"score\":{\"type\":\"number\"},\"tags\":{\"items\":{\"type\":\"string\"},\"type\":\"array\",\"uniqueItems\":true}},\"required\":[\"score\"],\"type\":\"object\"}\nCANONICAL_JSON_EXAMPLE_1:\n{\"note\":\"é\",\"score\":0.5,\"tags\":[\"a\"]}"
+          ],
+          "env": [
+            "CLAUDE_CONFIG_DIR=<TMP>/home/claude-config",
+            "HOME=<TMP>/home",
+            "LANG=en_US.UTF-8",
+            "PATH=<TMP>/bin:/usr/bin:/bin",
+            "SHELL=/bin/zsh",
+            "TMPDIR=<TMP>",
+            "USER=judge"
+          ],
+          "cwd": "<TMP>/home/.codex-judge/sandbox\n",
+          "stdin": "Rate this turn:\n$ pytest -q\n12 passed",
+          "home": ".\n./.codex\n./.codex-judge\n./.codex-judge/sandbox\n./.codex/auth.json\n./.local\n./.local/share\n./.local/share/devin\n./.local/share/devin/credentials.toml\n",
+          "links": ""
+        }
+      ]
+    }
+  ]
+}

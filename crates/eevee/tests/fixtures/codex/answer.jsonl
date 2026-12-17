@@ -1,0 +1,4 @@
+{"type":"thread.started","thread_id":"t-answer"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"{\"score\":0.75,\"tags\":[\"ok\"],\"note\":null}"}}
+{"type":"turn.completed","usage":{"input_tokens":300,"cached_input_tokens":10,"output_tokens":25}}

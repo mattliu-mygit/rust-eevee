@@ -1,0 +1,1035 @@
+//! `run_once` for Codex: each (level, settings, options) keeps the command line the run it is
+//! ported from uses, what Codex can't enforce is refused, the `--json` stream becomes events and
+//! an outcome, a schema answer is written to a file and checked, and a timeout or a cancel ends
+//! the whole process group without touching a kept session. The `codex` here is a stand-in on a
+//! temporary `PATH` that records how it was started and replays a recorded stream. The `none`
+//! command line is pinned against the golden record in `tests/golden.rs`.
+
+mod support;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use eevee::error::Kind;
+use eevee::events::{EndReason, Event, FileChange, FileChangeKind, StepStatus, ToolKind};
+use eevee::once::{Outcome, Usage, run_once};
+use eevee::spec::{
+    Additions, Agent, CodexOptions, Effort, Level, Login, Placement, Profile, RunSpec, Settings,
+};
+use serde_json::{Value, json};
+use support::{Folder, Recorded, assert_same_command_line, recording_stand_in, stand_in};
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/codex")
+        .join(name)
+}
+
+/// Shell that writes the file `-o` names with the setup's `answer` file, when both exist, and
+/// copies the file `--output-schema` names into the record folder.
+fn answering(record: &Path, answer: &Path) -> String {
+    format!(
+        "prev=''; out=''; schema=''\n\
+         for arg in \"$@\"; do\n\
+           [ \"$prev\" = -o ] && out=\"$arg\"\n\
+           [ \"$prev\" = --output-schema ] && schema=\"$arg\"\n\
+           prev=\"$arg\"\n\
+         done\n\
+         [ -n \"$schema\" ] && /bin/cp \"$schema\" '{record}/schema'\n\
+         [ -n \"$out\" ] && [ -f '{answer}' ] && /bin/cat '{answer}' > \"$out\"\n",
+        record = record.display(),
+        answer = answer.display(),
+    )
+}
+
+/// A temporary folder with a stand-in `codex` on its `bin/`, a workdir, and a record folder.
+struct Setup {
+    folder: Folder,
+}
+
+impl Setup {
+    /// A stand-in that records how it was started, writes the answer file when the setup has an
+    /// answer, then prints the fixture `stream`.
+    fn replaying(name: &str, stream: &str) -> Setup {
+        let setup = Setup::bare(name);
+        let then = format!(
+            "{}/bin/cat '{}'",
+            answering(&setup.record(), &setup.answer()),
+            fixture(stream).display()
+        );
+        recording_stand_in(&setup.folder.bin(), "codex", &setup.record(), &then);
+        setup
+    }
+
+    /// A stand-in running `body`.
+    fn running(name: &str, body: &str) -> Setup {
+        let setup = Setup::bare(name);
+        stand_in(&setup.folder.bin(), "codex", body);
+        setup
+    }
+
+    fn bare(name: &str) -> Setup {
+        let folder = Folder::new(name);
+        std::fs::create_dir_all(folder.path().join("work")).unwrap();
+        Setup { folder }
+    }
+
+    fn path(&self) -> &Path {
+        self.folder.path()
+    }
+
+    fn record(&self) -> PathBuf {
+        self.path().join("record")
+    }
+
+    /// What the stand-in writes to the file `-o` names, once written.
+    fn answer(&self) -> PathBuf {
+        self.path().join("answer")
+    }
+
+    fn answers(&self, text: &str) {
+        std::fs::write(self.answer(), text).unwrap();
+    }
+
+    fn recorded(&self) -> Recorded {
+        Recorded::read(&self.record())
+    }
+
+    fn ran(&self) -> bool {
+        self.record().join("argv").exists()
+    }
+
+    /// Codex at level `none` with `settings: none`, on this setup's `PATH`.
+    fn spec(&self) -> RunSpec {
+        let path = format!("{}:/usr/bin:/bin", self.folder.bin().display());
+        RunSpec {
+            agent: Agent::Codex {
+                model: Some("codex-model".into()),
+                options: CodexOptions {
+                    skip_git_repo_check: true,
+                    ..CodexOptions::default()
+                },
+            },
+            profile: Profile {
+                level: Level::None,
+                settings: Settings::None,
+                folders: Vec::new(),
+                network: false,
+                web: false,
+                effort: None,
+                keep_session: false,
+            },
+            workdir: self.path().join("work"),
+            placement: Placement::Local,
+            login: Login::Stored,
+            additions: Additions {
+                env: BTreeMap::from([("PATH".to_string(), path)]),
+                ..Additions::default()
+            },
+            system_prompt: None,
+            answer_schema: None,
+            resume: None,
+            timeout: Duration::from_secs(30),
+            transcript_dir: self.path().join("transcripts"),
+        }
+    }
+}
+
+fn options(spec: &mut RunSpec) -> &mut CodexOptions {
+    match &mut spec.agent {
+        Agent::Codex { options, .. } => options,
+        _ => unreachable!(),
+    }
+}
+
+fn set_model(spec: &mut RunSpec, name: &str) {
+    if let Agent::Codex { model, .. } = &mut spec.agent {
+        *model = Some(name.into());
+    }
+}
+
+fn run(spec: &RunSpec, prompt: &str) -> Result<Outcome, eevee::error::Error> {
+    run_once(spec, prompt, &AtomicBool::new(false), None)
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
+fn schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "score": {"type": "number"},
+            "tags": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+            "note": {"type": "string"},
+        },
+        "required": ["score"],
+        "additionalProperties": false,
+    })
+}
+
+/// A form's command line, given the answer file eevee chose for the run (`-o`).
+type Argv = Box<dyn Fn(&str) -> Vec<String>>;
+
+/// One source form: the spec that expresses it and the command line it runs with.
+struct Form {
+    name: &'static str,
+    spec: RunSpec,
+    argv: Argv,
+}
+
+/// Each form ported, with neutral paths and names. The source passes the prompt as an argument
+/// after `--` and its model as `-m`; here the prompt goes on stdin (`-`), the model as `--model`,
+/// the run starts in its workdir also by `-C` (`codex exec resume` takes none), and the last
+/// message goes to the run's answer file (`-o`).
+fn forms(setup: &Setup) -> Vec<Form> {
+    let base = setup.spec();
+    let workdir = base.workdir.display().to_string();
+    let with = |change: &dyn Fn(&mut RunSpec)| {
+        let mut spec = base.clone();
+        change(&mut spec);
+        spec
+    };
+    let tail = move |answer: &str| strings(&["-o", answer, "-C", &workdir, "-"]);
+
+    // A poll: the read-only sandbox, none of the user's config, no web search.
+    let poll = with(&|s| {
+        set_model(s, "poll-model");
+        s.profile.level = Level::ReadOnly;
+        s.profile.effort = Some(Effort::High);
+    });
+    let poll_tail = tail.clone();
+    let poll_argv = move |answer: &str| {
+        let mut argv = strings(&[
+            "exec",
+            "--json",
+            "--model",
+            "poll-model",
+            "-c",
+            "model_reasoning_effort=\"high\"",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "read-only",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "-c",
+            "approval_policy=\"never\"",
+            "-c",
+            "web_search=\"disabled\"",
+        ]);
+        argv.extend(poll_tail(answer));
+        argv
+    };
+
+    // A Read run: as a poll, with Codex's web search.
+    let read = with(&|s| {
+        set_model(s, "read-model");
+        s.profile.level = Level::ReadOnly;
+        s.profile.web = true;
+        s.profile.effort = Some(Effort::High);
+    });
+    let read_tail = tail.clone();
+    let read_argv = move |answer: &str| {
+        let mut argv = strings(&[
+            "exec",
+            "--json",
+            "--model",
+            "read-model",
+            "-c",
+            "model_reasoning_effort=\"high\"",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "read-only",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "-c",
+            "approval_policy=\"never\"",
+            "-c",
+            "web_search=\"live\"",
+        ]);
+        argv.extend(read_tail(answer));
+        argv
+    };
+
+    // A resolution: the workspace-write sandbox in its empty folder with the network on, none of
+    // the user's config, no web search.
+    let resolution = with(&|s| {
+        set_model(s, "review-model");
+        s.profile.level = Level::Auto;
+        s.profile.network = true;
+        s.profile.effort = Some(Effort::High);
+    });
+    let resolution_tail = tail.clone();
+    let resolution_argv = move |answer: &str| {
+        let mut argv = strings(&[
+            "exec",
+            "--json",
+            "--model",
+            "review-model",
+            "-c",
+            "model_reasoning_effort=\"high\"",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "workspace-write",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "-c",
+            "approval_policy=\"never\"",
+            "-c",
+            "sandbox_workspace_write.network_access=true",
+            "-c",
+            "web_search=\"disabled\"",
+        ]);
+        argv.extend(resolution_tail(answer));
+        argv
+    };
+
+    // A review: the workspace-write sandbox with the network on, in the user's config, with
+    // extra writable folders and the user's chat MCP servers turned off.
+    let review_folders = [
+        "/runs/r1",
+        "/checkouts/base",
+        "/trees",
+        "/cache/go",
+        "/clone/.git",
+    ];
+    let review = with(&|s| {
+        set_model(s, "review-model");
+        s.profile = Profile {
+            level: Level::Auto,
+            settings: Settings::User,
+            folders: review_folders.iter().map(PathBuf::from).collect(),
+            network: true,
+            web: true,
+            effort: Some(Effort::Medium),
+            keep_session: false,
+        };
+        *options(s) = CodexOptions {
+            disabled_mcp_servers: strings(&["team-chat", "chat_2"]),
+            ..CodexOptions::default()
+        };
+    });
+    let review_tail = tail.clone();
+    let review_argv = move |answer: &str| {
+        let mut argv = strings(&[
+            "exec",
+            "--json",
+            "--model",
+            "review-model",
+            "-c",
+            "model_reasoning_effort=\"medium\"",
+            "--ephemeral",
+            "--sandbox",
+            "workspace-write",
+            "-c",
+            "approval_policy=\"never\"",
+            "-c",
+            "sandbox_workspace_write.network_access=true",
+            "-c",
+            "mcp_servers.team-chat.enabled=false",
+            "-c",
+            "mcp_servers.chat_2.enabled=false",
+        ]);
+        for folder in review_folders {
+            argv.extend(strings(&["--add-dir", folder]));
+        }
+        argv.extend(review_tail(answer));
+        argv
+    };
+
+    // An ask: workspace-write in the user's config with the session kept, its sandbox and
+    // writable folders as config, which `codex exec resume` also takes.
+    let ask_folders = [
+        "/runs/r1",
+        "/asks/empty",
+        "/trees",
+        "/asks/workspace",
+        "/cache/go",
+        "/clone/.git",
+    ];
+    let ask = with(&|s| {
+        set_model(s, "ask-model");
+        s.profile = Profile {
+            level: Level::Auto,
+            settings: Settings::User,
+            folders: ask_folders.iter().map(PathBuf::from).collect(),
+            network: true,
+            web: true,
+            effort: Some(Effort::High),
+            keep_session: true,
+        };
+    });
+    let ask_head = move |resume: bool| {
+        let mut argv = strings(&["exec"]);
+        if resume {
+            argv.push("resume".into());
+        }
+        argv.extend(strings(&[
+            "--json",
+            "--model",
+            "ask-model",
+            "-c",
+            "model_reasoning_effort=\"high\"",
+            "--skip-git-repo-check",
+            "-c",
+            "sandbox_mode=\"workspace-write\"",
+            "-c",
+            "approval_policy=\"never\"",
+            "-c",
+            "sandbox_workspace_write.network_access=true",
+            "-c",
+            &format!(
+                "sandbox_workspace_write.writable_roots={}",
+                json!(ask_folders)
+            ),
+        ]));
+        argv
+    };
+    let ask_tail = tail.clone();
+    let ask_argv = move |answer: &str| {
+        let mut argv = ask_head(false);
+        argv.extend(ask_tail(answer));
+        argv
+    };
+    let mut resumed = ask.clone();
+    resumed.resume = Some("s-prev".into());
+    let resumed_argv = move |answer: &str| {
+        let mut argv = ask_head(true);
+        argv.extend(strings(&["-o", answer, "s-prev", "-"]));
+        argv
+    };
+
+    vec![
+        Form {
+            name: "poll",
+            spec: poll,
+            argv: Box::new(poll_argv),
+        },
+        Form {
+            name: "read",
+            spec: read,
+            argv: Box::new(read_argv),
+        },
+        Form {
+            name: "resolution",
+            spec: resolution,
+            argv: Box::new(resolution_argv),
+        },
+        Form {
+            name: "review",
+            spec: review,
+            argv: Box::new(review_argv),
+        },
+        Form {
+            name: "ask",
+            spec: ask,
+            argv: Box::new(ask_argv),
+        },
+        Form {
+            name: "ask resumed",
+            spec: resumed,
+            argv: Box::new(resumed_argv),
+        },
+    ]
+}
+
+/// The answer file the recorded run was given: in the run's own transcript folder.
+fn answer_file(setup: &Setup, recorded: &Recorded) -> String {
+    let line = support::CommandLine::read(&recorded.argv);
+    let answer = line.flags["-o"][0].clone();
+    assert!(
+        Path::new(&answer).starts_with(setup.path().join("transcripts")),
+        "{answer}"
+    );
+    assert!(answer.ends_with("/answer.txt"), "{answer}");
+    answer
+}
+
+#[test]
+fn each_source_form_keeps_its_command_line() {
+    let setup = Setup::replaying("codex-forms", "answer.jsonl");
+    for form in forms(&setup) {
+        let _ = std::fs::remove_dir_all(setup.record());
+        std::fs::create_dir_all(setup.record()).unwrap();
+        let _ = run(&form.spec, "What changed?");
+        let seen = setup.recorded();
+        println!("form {}", form.name);
+        let answer = answer_file(&setup, &seen);
+        assert_same_command_line(&seen.argv, &(form.argv)(&answer));
+        assert_eq!(seen.stdin, "What changed?", "{}", form.name);
+        assert_eq!(seen.cwd, form.spec.workdir.canonicalize().unwrap());
+    }
+}
+
+#[test]
+fn the_system_prompt_opens_the_prompt() {
+    let setup = Setup::replaying("codex-system", "answer.jsonl");
+    let mut spec = setup.spec();
+    spec.system_prompt = Some("You rate agent sessions.\nBe strict.".into());
+    let _ = run(&spec, "Rate this turn.");
+    assert_eq!(
+        setup.recorded().stdin,
+        "You rate agent sessions.\nBe strict.\n\nRate this turn."
+    );
+
+    // An empty one leaves the prompt as it is.
+    spec.system_prompt = Some(String::new());
+    let _ = run(&spec, "Rate this turn.");
+    assert_eq!(setup.recorded().stdin, "Rate this turn.");
+
+    // Each effort is the value Codex's `model_reasoning_effort` takes.
+    for (effort, value) in [
+        (Effort::Low, "low"),
+        (Effort::Medium, "medium"),
+        (Effort::High, "high"),
+        (Effort::XHigh, "xhigh"),
+    ] {
+        spec.profile.effort = Some(effort);
+        let _ = run(&spec, "Rate it.");
+        let line = support::CommandLine::read(&setup.recorded().argv);
+        assert!(
+            line.flags["-c"].contains(&format!("model_reasoning_effort=\"{value}\"")),
+            "{effort:?}: {line:?}"
+        );
+    }
+}
+
+#[test]
+fn settings_none_runs_in_an_isolated_home_and_settings_user_in_the_users() {
+    let setup = Setup::replaying("codex-homes", "answer.jsonl");
+    let spec = setup.spec();
+    let _ = run(&spec, "Go.").unwrap();
+    let seen = setup.recorded();
+    let home = PathBuf::from(&seen.env["HOME"]);
+    assert_ne!(home, PathBuf::from(std::env::var("HOME").unwrap()));
+    assert!(
+        home.canonicalize().is_err(),
+        "the isolated home {} outlived its run",
+        home.display()
+    );
+    assert_eq!(
+        seen.env["CODEX_HOME"],
+        home.join(".codex").display().to_string()
+    );
+    // Nothing of the parent's but the platform essentials, the home, and Codex's login.
+    let allowed = [
+        "PATH",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "HOME",
+        "CODEX_HOME",
+        "PWD",
+        "SHLVL",
+        "_",
+        "OLDPWD",
+    ];
+    for key in seen.env.keys() {
+        assert!(allowed.contains(&key.as_str()), "{key} reached codex");
+    }
+
+    // The user's own home, with the parent's CODEX_HOME when it has one.
+    let mut user = spec.clone();
+    user.profile.level = Level::Auto;
+    user.profile.settings = Settings::User;
+    user.profile.network = true;
+    let _ = run(&user, "Go.").unwrap();
+    let seen = setup.recorded();
+    assert_eq!(seen.env["HOME"], std::env::var("HOME").unwrap());
+    assert_eq!(
+        seen.env.get("CODEX_HOME"),
+        std::env::var("CODEX_HOME")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .as_ref()
+    );
+}
+
+#[test]
+fn a_setting_codex_cant_enforce_is_refused() {
+    let setup = Setup::replaying("codex-refused", "answer.jsonl");
+    let base = setup.spec();
+    let with = |change: &dyn Fn(&mut RunSpec)| {
+        let mut spec = base.clone();
+        change(&mut spec);
+        spec
+    };
+    let cases: Vec<(RunSpec, &[&str])> = vec![
+        // The user's MCP servers would load, and their tools run outside any sandbox.
+        (
+            with(&|s| s.profile.settings = Settings::User),
+            &["codex", "none", "settings: user"],
+        ),
+        (
+            with(&|s| {
+                s.profile.level = Level::ReadOnly;
+                s.profile.settings = Settings::User;
+            }),
+            &["codex", "read_only", "settings: user"],
+        ),
+        // The read-only sandbox has no network.
+        (
+            with(&|s| {
+                s.profile.level = Level::ReadOnly;
+                s.profile.network = true;
+            }),
+            &["codex", "read_only", "network: true"],
+        ),
+        // Nobody answers an approval in a one-shot run.
+        (
+            with(&|s| {
+                s.profile.level = Level::Ask;
+                s.profile.settings = Settings::User;
+            }),
+            &["codex", "ask"],
+        ),
+        // An isolated home, where Codex keeps its sessions, is removed when the run ends.
+        (
+            with(&|s| s.profile.keep_session = true),
+            &["codex", "keep_session", "settings: none"],
+        ),
+        (
+            with(&|s| s.resume = Some("s-prev".into())),
+            &["codex", "resume", "settings: none"],
+        ),
+        // Settings off load no MCP server to turn off.
+        (
+            with(&|s| options(s).disabled_mcp_servers = strings(&["chat"])),
+            &["codex", "disabled_mcp_servers", "settings: none"],
+        ),
+        // Codex reads a dotted or quoted name as another server, so this one would stay on.
+        (
+            with(&|s| {
+                s.profile.level = Level::Auto;
+                s.profile.settings = Settings::User;
+                s.profile.network = true;
+                options(s).disabled_mcp_servers = strings(&["chat", "my.chat"]);
+            }),
+            &["codex", "my.chat"],
+        ),
+        // Codex's highest effort is xhigh.
+        (
+            with(&|s| s.profile.effort = Some(Effort::Max)),
+            &["codex", "effort", "max"],
+        ),
+        // Everything allowed needs a provider.
+        (
+            with(&|s| {
+                s.profile.level = Level::Full;
+                s.profile.network = true;
+            }),
+            &["full"],
+        ),
+    ];
+    for (spec, words) in cases {
+        let error = run(&spec, "Go.").unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+        for word in words {
+            assert!(
+                error.message.contains(word),
+                "{word:?} in {:?}",
+                error.message
+            );
+        }
+        assert!(!setup.ran(), "a refused run started codex: {error}");
+    }
+
+    // The same settings where Codex can enforce them run.
+    let mut fine = base.clone();
+    fine.profile.level = Level::ReadOnly;
+    assert!(fine.check().is_ok());
+    fine.profile.level = Level::Auto;
+    fine.profile.settings = Settings::User;
+    fine.profile.keep_session = true;
+    fine.resume = Some("s-prev".into());
+    options(&mut fine).disabled_mcp_servers = strings(&["team-chat", "chat_2"]);
+    assert!(fine.check().is_ok());
+}
+
+#[test]
+fn a_schema_answer_is_written_to_a_file_and_checked() {
+    let setup = Setup::replaying("codex-schema", "answer.jsonl");
+    let mut spec = setup.spec();
+    spec.answer_schema = Some(schema());
+    // The answer file wins over the stream's last message, and the nulls Codex gives for fields
+    // the schema left optional are dropped.
+    setup.answers(r#"{"score": 0.5, "tags": ["ok"], "note": null}"#);
+    let outcome = run(&spec, "Rate it.").unwrap();
+    assert_eq!(
+        outcome.answer,
+        r#"{"score": 0.5, "tags": ["ok"], "note": null}"#
+    );
+    assert_eq!(
+        outcome.structured,
+        Some(json!({"score": 0.5, "tags": ["ok"]}))
+    );
+    assert_eq!(outcome.end, EndReason::Completed);
+    assert_eq!(outcome.session_id.as_deref(), Some("t-answer"));
+    assert_eq!(
+        outcome.usage,
+        Some(Usage {
+            input_tokens: 300,
+            output_tokens: 25,
+            cache_read_tokens: 10,
+            cache_write_tokens: 0,
+            cost_usd: None,
+        })
+    );
+
+    // Codex got the schema as its strict mode takes it: every property required, the optional
+    // ones nullable, no `uniqueItems`, in the schema's own key order, in the run's folder.
+    let seen = setup.recorded();
+    let line = support::CommandLine::read(&seen.argv);
+    let file = PathBuf::from(&line.flags["--output-schema"][0]);
+    assert_eq!(file.parent(), outcome.transcript.raw.parent());
+    let written = std::fs::read_to_string(setup.record().join("schema")).unwrap();
+    assert_eq!(
+        written,
+        r#"{"type":"object","properties":{"score":{"type":"number"},"tags":{"type":["array","null"],"items":{"type":"string"}},"note":{"type":["string","null"]}},"required":["note","score","tags"],"additionalProperties":false}"#
+    );
+    assert_eq!(
+        PathBuf::from(answer_file(&setup, &seen)).parent(),
+        outcome.transcript.raw.parent()
+    );
+
+    // An answer that doesn't fit the schema, as given, or that isn't JSON.
+    for bad in [
+        r#"{"score": "high"}"#,
+        r#"{"score": 1, "tags": ["a", "a"]}"#,
+        r#"{"score": 1, "extra": true}"#,
+        "no json here",
+    ] {
+        setup.answers(bad);
+        let error = run(&spec, "Rate it.").unwrap_err();
+        assert_eq!(error.kind, Kind::AnswerInvalid, "{bad}: {error}");
+    }
+
+    // Without an answer file, the stream's last message is the answer.
+    std::fs::remove_file(setup.answer()).unwrap();
+    let outcome = run(&spec, "Rate it.").unwrap();
+    assert_eq!(
+        outcome.structured,
+        Some(json!({"score": 0.75, "tags": ["ok"]}))
+    );
+
+    // Without a schema, there is no schema file and no structured answer.
+    spec.answer_schema = None;
+    let outcome = run(&spec, "Rate it.").unwrap();
+    let line = support::CommandLine::read(&setup.recorded().argv);
+    assert!(!line.flags.contains_key("--output-schema"), "{line:?}");
+    assert_eq!(outcome.structured, None);
+    assert_eq!(
+        outcome.answer,
+        r#"{"score":0.75,"tags":["ok"],"note":null}"#
+    );
+}
+
+fn step(id: &str, kind: ToolKind, title: &str, status: StepStatus) -> Event {
+    Event::ToolStep {
+        step_id: id.into(),
+        kind,
+        title: title.into(),
+        status,
+        detail: None,
+        files_changed: Vec::new(),
+    }
+}
+
+fn raw(line: &str) -> Event {
+    Event::Raw {
+        source: "codex".into(),
+        value: serde_json::from_str(line).unwrap_or_else(|_| Value::String(line.into())),
+    }
+}
+
+/// Runs the fixture `stream`, returning what the channel got, after checking the transcript
+/// files hold the same: the stream as Codex printed it, and the events as JSON lines.
+fn events_of(stream: &str) -> (Outcome, Vec<Event>) {
+    let setup = Setup::replaying("codex-events", stream);
+    let (sender, receiver) = mpsc::channel();
+    let outcome = run_once(&setup.spec(), "Go.", &AtomicBool::new(false), Some(&sender)).unwrap();
+    drop(sender);
+    let sent: Vec<Event> = receiver.iter().collect();
+    assert_eq!(
+        std::fs::read(&outcome.transcript.raw).unwrap(),
+        std::fs::read(fixture(stream)).unwrap()
+    );
+    let written: Vec<Event> = std::fs::read_to_string(&outcome.transcript.events)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(written, sent);
+    (outcome, sent)
+}
+
+#[test]
+fn the_stream_becomes_events() {
+    let lines: Vec<String> = std::fs::read_to_string(fixture("tools.jsonl"))
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let (outcome, events) = events_of("tools.jsonl");
+    let edit = |status| Event::ToolStep {
+        step_id: "item_4".into(),
+        kind: ToolKind::Edit,
+        title: "Edit /work/notes.txt, /work/src/main.rs".into(),
+        status,
+        detail: None,
+        files_changed: vec![
+            FileChange {
+                path: "/work/notes.txt".into(),
+                kind: FileChangeKind::Added,
+            },
+            FileChange {
+                path: "/work/src/main.rs".into(),
+                kind: FileChangeKind::Modified,
+            },
+        ],
+    };
+    assert_eq!(
+        events,
+        vec![
+            Event::TurnStarted {
+                turn_id: "turn-1".into()
+            },
+            Event::Thinking {
+                text: "**Checking the tests**".into()
+            },
+            Event::Message {
+                message_id: "item_1".into(),
+                text: "I'll run the tests first.".into()
+            },
+            // A command shows without the shell Codex runs it in.
+            step(
+                "item_2",
+                ToolKind::Execute,
+                "cargo test",
+                StepStatus::Running
+            ),
+            step(
+                "item_2",
+                ToolKind::Execute,
+                "cargo test",
+                StepStatus::Completed
+            ),
+            step(
+                "item_3",
+                ToolKind::Execute,
+                "grep -n 'fn main' src/main.rs",
+                StepStatus::Running
+            ),
+            step(
+                "item_3",
+                ToolKind::Execute,
+                "grep -n 'fn main' src/main.rs",
+                StepStatus::Failed
+            ),
+            edit(StepStatus::Running),
+            edit(StepStatus::Completed),
+            step(
+                "item_5",
+                ToolKind::Other,
+                "mcp__docs__search",
+                StepStatus::Running
+            ),
+            step(
+                "item_5",
+                ToolKind::Other,
+                "mcp__docs__search",
+                StepStatus::Failed
+            ),
+            step("ws_1", ToolKind::Fetch, "web search", StepStatus::Running),
+            step(
+                "ws_1",
+                ToolKind::Fetch,
+                "latest stable Rust release",
+                StepStatus::Completed
+            ),
+            raw(&lines[14]),
+            raw("not json"),
+            Event::Message {
+                message_id: "item_7".into(),
+                text: "{\"reply\":\"hi\"}".into()
+            },
+            Event::Usage {
+                input_tokens: 47891,
+                output_tokens: 53,
+                cache_read_tokens: 32000,
+                cache_write_tokens: 12,
+                cost_usd: None
+            },
+            Event::TurnEnded {
+                reason: EndReason::Completed,
+                error: None
+            },
+        ]
+    );
+    // No answer file: the last message is the answer.
+    assert_eq!(outcome.answer, "{\"reply\":\"hi\"}");
+    assert_eq!(
+        outcome.session_id.as_deref(),
+        Some("00000000-0000-4000-8000-00000000c0de")
+    );
+    assert_eq!(outcome.end, EndReason::Completed);
+    assert_eq!(outcome.error, None);
+
+    // A failed turn: its error, after the status lines before it.
+    let (outcome, events) = events_of("failed.jsonl");
+    assert_eq!(
+        events,
+        vec![
+            Event::TurnStarted {
+                turn_id: "turn-1".into()
+            },
+            Event::Status {
+                text: "Reconnecting... 1/5".into()
+            },
+            Event::TurnEnded {
+                reason: EndReason::Failed,
+                error: Some("stream disconnected before completion".into())
+            },
+        ]
+    );
+    assert_eq!(outcome.end, EndReason::Failed);
+    assert_eq!(
+        outcome.error.as_deref(),
+        Some("stream disconnected before completion")
+    );
+    assert_eq!(outcome.session_id.as_deref(), Some("t-failed"));
+}
+
+/// Whether a process `pid` still runs (a zombie counts as gone).
+fn alive(pid: i32) -> bool {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&out.stdout);
+    !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+}
+
+fn gone_soon(pid: i32) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        if !alive(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+/// A stand-in that writes its argv, its home, and a session file in `$CODEX_HOME/sessions` when
+/// the run isn't ephemeral, as Codex does, then starts a child, writes both process ids, and
+/// waits.
+const SLEEPER: &str = "here=\"${0%/*}/..\"\n\
+     printf '%s\\n' \"$@\" > \"$here/argv\"\n\
+     printf '%s' \"$HOME\" > \"$here/home\"\n\
+     case \" $* \" in *' --ephemeral '*) ;; *)\n\
+       /bin/mkdir -p \"$CODEX_HOME/sessions\" && echo '{}' > \"$CODEX_HOME/sessions/s-slow.jsonl\" ;;\n\
+     esac\n\
+     /bin/sleep 30 &\n\
+     echo $! > \"$here/child.pid\"\n\
+     echo $$ > \"$here/leader.pid\"\n\
+     printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"s-slow\"}' '{\"type\":\"turn.started\"}'\n\
+     wait";
+
+fn pids(setup: &Setup) -> (i32, i32) {
+    let read = |name: &str| -> i32 {
+        std::fs::read_to_string(setup.path().join(name))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    (read("leader.pid"), read("child.pid"))
+}
+
+#[test]
+fn timeout_and_cancel_end_it_and_clean_its_session() {
+    // A timeout ends an ephemeral run, which leaves no session: its isolated home is gone.
+    let setup = Setup::running("codex-timeout", SLEEPER);
+    let mut spec = setup.spec();
+    spec.timeout = Duration::from_millis(1500);
+    let started = Instant::now();
+    let error = run(&spec, "Go.").unwrap_err();
+    assert_eq!(error.kind, Kind::Timeout, "{error}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let (leader, child) = pids(&setup);
+    assert!(gone_soon(leader), "codex outlived its timeout");
+    assert!(gone_soon(child), "codex's child outlived its timeout");
+    let argv = std::fs::read_to_string(setup.path().join("argv")).unwrap();
+    assert!(argv.lines().any(|arg| arg == "--ephemeral"), "{argv}");
+    let home = std::fs::read_to_string(setup.path().join("home")).unwrap();
+    assert!(
+        !Path::new(&home).exists(),
+        "the isolated home {home} outlived its run"
+    );
+
+    // A cancel ends a run that keeps its session, which eevee leaves for a later resume.
+    let setup = Setup::running("codex-cancel", SLEEPER);
+    let mut spec = setup.spec();
+    spec.profile.level = Level::Auto;
+    spec.profile.settings = Settings::User;
+    spec.profile.network = true;
+    spec.profile.keep_session = true;
+    let codex_home = setup.path().join("codex-home");
+    spec.additions
+        .env
+        .insert("CODEX_HOME".into(), codex_home.display().to_string());
+    let cancel = AtomicBool::new(false);
+    let (sender, receiver) = mpsc::channel();
+    let error = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // Cancel once codex has started and said something.
+            let first = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(
+                first,
+                Event::TurnStarted {
+                    turn_id: "turn-1".into()
+                }
+            );
+            cancel.store(true, Ordering::SeqCst);
+            receiver
+        });
+        run_once(&spec, "Go.", &cancel, Some(&sender)).unwrap_err()
+    });
+    assert_eq!(error.kind, Kind::Cancelled, "{error}");
+    let (leader, child) = pids(&setup);
+    assert!(gone_soon(leader), "codex outlived its cancel");
+    assert!(gone_soon(child), "codex's child outlived its cancel");
+    let argv = std::fs::read_to_string(setup.path().join("argv")).unwrap();
+    assert!(!argv.lines().any(|arg| arg == "--ephemeral"), "{argv}");
+    assert!(codex_home.join("sessions/s-slow.jsonl").exists());
+
+    // The events file says how the turn ended.
+    let runs: Vec<PathBuf> = std::fs::read_dir(setup.path().join("transcripts"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(runs.len(), 1);
+    let events = std::fs::read_to_string(runs[0].join("events.jsonl")).unwrap();
+    let last: Event = serde_json::from_str(events.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        last,
+        Event::TurnEnded {
+            reason: EndReason::Interrupted,
+            error: Some("cancelled".into())
+        }
+    );
+}

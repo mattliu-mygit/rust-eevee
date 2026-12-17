@@ -23,11 +23,21 @@ use crate::error::{Error, Kind};
 use crate::events::{EndReason, Event};
 use crate::home::RunHome;
 use crate::registry::Cli;
-use crate::spec::{Agent, RunSpec};
+use crate::spec::{Agent, RunSpec, Settings};
 use crate::streams::Stream;
 use crate::streams::claude::ClaudeStream;
+use crate::streams::codex::CodexStream;
 
 mod claude;
+mod codex;
+
+/// A CLI's command line after the binary, the variables it sets on top of the run's
+/// environment, and the file it writes its answer to, when it writes one.
+pub(crate) struct CommandLine {
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub answer_file: Option<PathBuf>,
+}
 
 /// How a run went.
 #[derive(Clone, Debug, PartialEq)]
@@ -98,14 +108,20 @@ pub fn run_once(
         })?),
         None => None,
     };
-    let (cli, line, stream): (Cli, claude::CommandLine, Box<dyn Stream>) = match &spec.agent {
+    // Claude's command line is whole before the run's folder exists; Codex's names files in it.
+    let (cli, claude_line, stream): (Cli, Option<CommandLine>, Box<dyn Stream>) = match &spec.agent
+    {
         Agent::Claude { model, options } => (
             Cli::Claude,
-            claude::command_line(spec, model.as_deref(), options)?,
+            Some(claude::command_line(spec, model.as_deref(), options)?),
             Box::new(ClaudeStream::new()),
         ),
-        Agent::Codex { .. } | Agent::Devin { .. } | Agent::Cursor { .. } | Agent::Acp { .. } => {
-            return Err(refused("run_once runs only Claude so far".into()));
+        Agent::Codex { .. } => {
+            codex::refuse(spec)?;
+            (Cli::Codex, None, Box::new(CodexStream::new()))
+        }
+        Agent::Devin { .. } | Agent::Cursor { .. } | Agent::Acp { .. } => {
+            return Err(refused("run_once runs only Claude and Codex so far".into()));
         }
     };
     if cancel.load(Ordering::SeqCst) {
@@ -115,12 +131,35 @@ pub fn run_once(
         });
     }
 
-    // Claude always runs in the user's home.
-    let home = RunHome::user();
+    // Claude always runs in the user's home; Codex without the user's settings in an isolated
+    // one, removed when the run ends, on every path.
+    let home = match (cli, spec.profile.settings) {
+        (Cli::Codex, Settings::None) => RunHome::isolated(cli, &spec.workdir)?,
+        _ => RunHome::user(),
+    };
     let mut env = run_env(&home, cli, &spec.additions);
-    env.extend(line.env);
     let binary = cli.check(env.get("PATH").map(String::as_str).unwrap_or("").as_ref())?;
     let folder = run_folder(spec, cli)?;
+    let line = match (&spec.agent, claude_line) {
+        (_, Some(line)) => line,
+        (Agent::Codex { model, options }, None) => {
+            let line = codex::command_line(spec, model.as_deref(), options, &folder)?;
+            if let Some(schema) = &spec.answer_schema {
+                let path = folder.join(codex::SCHEMA_FILE);
+                let text = serde_json::to_string(&codex::strict_schema(schema))
+                    .map_err(|e| refused(format!("answer_schema can't be written as JSON: {e}")))?;
+                std::fs::write(&path, text)
+                    .map_err(|e| failed(format!("can't write {}: {e}", path.display())))?;
+            }
+            line
+        }
+        _ => unreachable!("every other agent was refused above"),
+    };
+    env.extend(line.env);
+    let stdin = match cli {
+        Cli::Codex => codex::stdin(spec, prompt),
+        _ => prompt.to_string(),
+    };
     let transcript = Transcript {
         raw: folder.join("stream.jsonl"),
         events: folder.join("events.jsonl"),
@@ -131,7 +170,7 @@ pub fn run_once(
         args: line.args,
         env,
         cwd: spec.workdir.clone(),
-        stdin: prompt.to_string(),
+        stdin,
     };
     let ran = process.run(
         cli,
@@ -168,7 +207,7 @@ pub fn run_once(
         Ended::Exited(status) => status,
     };
     let session_id = shared.stream.session_id();
-    let Some(finished) = shared.stream.result().cloned() else {
+    let Some(mut finished) = shared.stream.result().cloned() else {
         let message = format!(
             "{name} exited ({status}) without a result: {} ({place})",
             tail(&stderr)
@@ -179,6 +218,28 @@ pub fn run_once(
             message,
         });
     };
+    if finished.end == EndReason::Completed {
+        // The answer file, when the CLI wrote one, is the answer.
+        if let Some(text) = line
+            .answer_file
+            .as_ref()
+            .and_then(|file| std::fs::read_to_string(file).ok())
+            .filter(|text| !text.trim().is_empty())
+        {
+            finished.answer = text;
+        }
+        // Codex's structured answer is its answer's JSON, less the nulls its strict schema let
+        // it give for optional fields.
+        if let (Cli::Codex, Some(schema)) = (cli, &spec.answer_schema) {
+            finished.structured =
+                serde_json::from_str(&finished.answer)
+                    .ok()
+                    .map(|mut answer: serde_json::Value| {
+                        codex::drop_optional_nulls(&mut answer, schema);
+                        answer
+                    });
+        }
+    }
     if let (Some(validator), EndReason::Completed) = (&validator, finished.end) {
         let Some(structured) = &finished.structured else {
             return Err(Error {

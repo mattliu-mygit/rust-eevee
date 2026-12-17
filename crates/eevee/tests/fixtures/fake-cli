@@ -1,0 +1,39 @@
+#!/bin/sh
+# A stand-in for the claude, codex, devin, and Cursor's agent CLIs in the golden test
+# (tests/golden.rs, cli-golden.json). Each call records, under dump/<n>/ beside this script, its
+# name, argv (NUL-separated), environment, working folder, stdin, the files its flags name (and,
+# for agent, its HOME's .cursor/cli-config.json as config), and its HOME's tree; then it answers
+# with answers/<k>.out, .err, and .code, k counting the calls that aren't `devin rm`. A `--export`
+# file gets a minimal ATIF document with a session ID, as Devin writes one.
+dir=$(cd "$(dirname "$0")" && pwd)
+n=$(($(cat "$dir/calls" 2>/dev/null || echo 0) + 1))
+echo "$n" >"$dir/calls"
+out="$dir/dump/$n"
+mkdir -p "$out"
+basename "$0" >"$out/name"
+for arg in "$@"; do printf '%s\0' "$arg"; done >"$out/argv"
+env | LC_ALL=C sort >"$out/env"
+pwd >"$out/cwd"
+cat >"$out/stdin"
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    --prompt-file) cp "$arg" "$out/prompt" ;;
+    --output-schema) cp "$arg" "$out/schema" ;;
+    --config) cp "$arg" "$out/config" ;;
+    --export) printf '{"schema_version": "ATIF-v1.7", "session_id": "session-%s", "steps": []}' "$n" >"$arg" ;;
+  esac
+  prev="$arg"
+done
+[ "$(basename "$0")" = agent ] && [ -f "$HOME/.cursor/cli-config.json" ] &&
+  cp "$HOME/.cursor/cli-config.json" "$out/config"
+(cd "$HOME" && find . | LC_ALL=C sort) >"$out/home"
+(cd "$HOME" && find . -type l | LC_ALL=C sort | while read -r link; do
+  printf '%s -> %s\n' "$link" "$(readlink "$link")"
+done) >"$out/links"
+[ "$(basename "$0")" = devin ] && [ "$1" = rm ] && exit 0
+k=$(($(cat "$dir/answered" 2>/dev/null || echo 0) + 1))
+echo "$k" >"$dir/answered"
+[ -f "$dir/answers/$k.out" ] && cat "$dir/answers/$k.out"
+[ -f "$dir/answers/$k.err" ] && cat "$dir/answers/$k.err" >&2
+exit "$(cat "$dir/answers/$k.code" 2>/dev/null || echo 0)"
