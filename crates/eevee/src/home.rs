@@ -33,6 +33,16 @@ impl RunHome {
 
     /// [`RunHome::isolated`] with the user's home at `real`.
     pub fn isolated_from(real: &Path, cli: Cli, workdir: &Path) -> Result<RunHome, Error> {
+        RunHome::isolated_for(real, cli, Some(workdir))
+    }
+
+    /// [`RunHome::isolated_from`], checked against `workdir` when the home is for a run that has
+    /// one; a sign-in check has none.
+    pub(crate) fn isolated_for(
+        real: &Path,
+        cli: Cli,
+        workdir: Option<&Path>,
+    ) -> Result<RunHome, Error> {
         if cli == Cli::Claude {
             return Err(Error::new(
                 Kind::Refused,
@@ -50,7 +60,9 @@ impl RunHome {
             codex_home: None,
         };
         let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        if canonical(&home.root).starts_with(canonical(workdir)) {
+        if let Some(workdir) = workdir
+            && canonical(&home.root).starts_with(canonical(workdir))
+        {
             return Err(Error::new(
                 Kind::Refused,
                 format!(

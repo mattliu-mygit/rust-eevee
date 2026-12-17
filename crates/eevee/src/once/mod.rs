@@ -114,6 +114,30 @@ pub fn write_none_home(cli: Cli, home: &RunHome, user_home: &Path) -> Result<(),
     write_files(&files)
 }
 
+/// The home and environment a product's sign-in check for `cli` runs the CLI's own status
+/// command with: those its level `none` runs with `settings: none` get, from the parent
+/// environment `parent_env`, whose `HOME` is the user's. For Codex, Devin, and Cursor that is a
+/// fresh isolated home linking only the CLI's stored login, with [`write_none_home`]'s files
+/// written, removed when the returned [`RunHome`] is dropped; for Claude, which always runs in
+/// the user's home, that home. The environment is the run's ([`crate::env::run_env_from`] with
+/// no additions): platform essentials, `HOME` the returned home, and the CLI's login variables.
+pub fn status_env(
+    cli: Cli,
+    parent_env: &BTreeMap<String, String>,
+) -> Result<(RunHome, BTreeMap<String, String>), Error> {
+    let user_home = user_home_in(parent_env);
+    let home = match cli {
+        Cli::Claude => RunHome::user_at(&user_home),
+        Cli::Codex | Cli::Devin | Cli::Cursor => {
+            let home = RunHome::isolated_for(&user_home, cli, None)?;
+            write_none_home(cli, &home, &user_home)?;
+            home
+        }
+    };
+    let env = run_env_from(&home, cli, &crate::spec::Additions::default(), parent_env);
+    Ok((home, env))
+}
+
 /// `text` with a code fence around the whole of it dropped, when what it holds is one JSON
 /// object, as Devin and Cursor often write one.
 pub(crate) fn unfenced(text: &str) -> &str {

@@ -1,6 +1,7 @@
 //! `once::write_none_home`: the files a level `none` run puts in its isolated home, written into
 //! a home for a product's sign-in check. Each must be byte for byte what `run_once` gave the CLI,
-//! since both come from the same code.
+//! since both come from the same code. `once::status_env` builds that home and the environment
+//! the check runs with.
 
 mod support;
 
@@ -11,7 +12,7 @@ use std::time::Duration;
 
 use eevee::error::Kind;
 use eevee::home::RunHome;
-use eevee::once::{run_once, write_none_home};
+use eevee::once::{run_once, status_env, write_none_home};
 use eevee::registry::Cli;
 use eevee::spec::{
     Additions, Agent, CursorOptions, DevinOptions, Level, Login, Placement, Profile, RunSpec,
@@ -182,4 +183,55 @@ fn codex_gets_no_files_and_the_users_home_is_refused() {
     let refused = write_none_home(Cli::Cursor, &RunHome::user_at(&home), &home).unwrap_err();
     assert_eq!(refused.kind, Kind::Refused, "{refused}");
     assert_eq!(tree(&home), before, "the user's home is untouched");
+}
+
+#[test]
+fn status_env_is_the_home_and_environment_a_none_run_gets() {
+    let folder = Folder::new("status-env");
+    let (home, mut parent) = setup(&folder);
+    parent.insert("GH_TOKEN".into(), "a-secret-no-check-sees".into());
+    parent.insert("CURSOR_API_KEY".into(), "cursor-key".into());
+    parent.insert("CLAUDE_CONFIG_DIR".into(), "/home/user/.claude-alt".into());
+    std::fs::create_dir_all(home.join(".codex")).unwrap();
+    std::fs::write(home.join(".codex/auth.json"), "{}").unwrap();
+
+    for (cli, file) in [
+        (Cli::Devin, ".config/devin/config.json"),
+        (Cli::Cursor, ".cursor/cli-config.json"),
+    ] {
+        let ran = run_none(&folder, cli, &parent);
+        let (isolated, env) = status_env(cli, &parent).unwrap();
+        assert!(isolated.is_isolated());
+        let written = std::fs::read(isolated.path().join(file)).unwrap();
+        assert_eq!(written, ran, "{}", cli.binary());
+        assert_eq!(env["HOME"], isolated.path().display().to_string());
+        assert_eq!(env["PATH"], parent["PATH"]);
+        assert!(!env.contains_key("GH_TOKEN"), "{env:?}");
+        assert_eq!(
+            env.get("CURSOR_API_KEY").map(String::as_str),
+            (cli == Cli::Cursor).then_some("cursor-key"),
+            "{}",
+            cli.binary()
+        );
+    }
+
+    // Codex's login is in a home of its own, which its CODEX_HOME names.
+    let (codex, env) = status_env(Cli::Codex, &parent).unwrap();
+    let codex_home = codex.codex_home().unwrap();
+    assert!(codex_home.join("auth.json").is_symlink());
+    assert_eq!(env["CODEX_HOME"], codex_home.display().to_string());
+    assert_eq!(env["HOME"], codex.path().display().to_string());
+
+    // Claude always runs in the user's home, with its CLAUDE_CONFIG_DIR.
+    let (claude, env) = status_env(Cli::Claude, &parent).unwrap();
+    assert!(!claude.is_isolated());
+    assert_eq!(claude.path(), home);
+    assert_eq!(env["HOME"], home.display().to_string());
+    assert_eq!(env["CLAUDE_CONFIG_DIR"], "/home/user/.claude-alt");
+
+    // The isolated homes go when dropped.
+    let (devin, _) = status_env(Cli::Devin, &parent).unwrap();
+    let path = devin.path().to_path_buf();
+    drop(devin);
+    assert!(!path.exists());
 }
