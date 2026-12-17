@@ -673,9 +673,8 @@ impl Shared {
         Ok(())
     }
 
-    /// One line of the CLI's stream, with its newline when it has one.
-    /// Reads one line of the stream; nothing once the run has ended, as a reader eevee stopped
-    /// waiting for may still hand one over.
+    /// Reads one line of the CLI's stream, `bytes` with its newline when it has one; nothing once
+    /// the run has ended, as a reader eevee stopped waiting for may still hand one over.
     pub(crate) fn line(&mut self, bytes: &[u8]) {
         if self.ended {
             return;

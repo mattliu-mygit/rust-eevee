@@ -100,7 +100,8 @@ pub enum Answer {
     Option(String),
     /// A question request's answers, in order: one per question, or fewer, which answer the
     /// first questions (the rest go unanswered); at least one. Where a question has options, an
-    /// answer names one of them, by its `option_id` or its label.
+    /// answer names one of them, by its `option_id` or its label; an `option_id` wins over
+    /// another option's label that reads the same.
     Text(Vec<String>),
     /// No answer: the request is cancelled.
     Cancel,
@@ -1026,7 +1027,7 @@ impl Conn {
     fn call(&self, method: &str, params: Value) -> Result<Value, Error> {
         self.request(method, |id| {
             (
-                id.to_string(),
+                acp::request_key(&json!(id)),
                 json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
             )
         })
@@ -1235,6 +1236,19 @@ impl Conn {
             .turn
             .as_ref()
             .is_some_and(|active| active.cancelled_at.is_none());
+        let key = acp::request_key(&id);
+        if state
+            .turn
+            .as_ref()
+            .is_some_and(|active| active.pending.contains_key(&key))
+        {
+            // The earlier request with this id still waits for its answer; this one is refused
+            // rather than put in its place, as Codex's app-server refuses one.
+            self.send(json!({"jsonrpc": "2.0", "id": id,
+                             "error": {"code": acp::INVALID_REQUEST,
+                                       "message": "Duplicate request id"}}));
+            return;
+        }
         let asked = state.reader.acp().asked(&id, method, &params);
         match asked {
             Some(_) if !taking => {
@@ -1248,7 +1262,7 @@ impl Conn {
                     .as_mut()
                     .expect("taking")
                     .pending
-                    .insert(acp::request_key(&id), Pending::Acp(pending));
+                    .insert(key, Pending::Acp(pending));
                 state.emit_all(events);
             }
             None => {

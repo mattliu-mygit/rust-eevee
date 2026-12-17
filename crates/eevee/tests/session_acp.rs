@@ -358,7 +358,7 @@ fn an_approval_waits_for_respond() {
     assert_eq!(
         events.last(),
         Some(&Event::ApprovalRequested {
-            request_id: "101".into(),
+            request_id: "number:101".into(),
             // The request names only its tool call, whose title came with the call.
             title: "Run make build".into(),
             detail: Some("make build".into()),
@@ -378,14 +378,15 @@ fn an_approval_waits_for_respond() {
 
     // An option the request doesn't offer, a text answer, and a request nobody made are refused.
     for (id, answer) in [
-        ("101", Answer::Option("always".into())),
-        ("101", Answer::Text(vec!["yes".into()])),
+        ("number:101", Answer::Option("always".into())),
+        ("number:101", Answer::Text(vec!["yes".into()])),
         ("999", Answer::Option("allow".into())),
     ] {
         let error = turn.respond(id, answer).unwrap_err();
         assert_eq!(error.kind, Kind::Refused, "{error}");
     }
-    turn.respond("101", Answer::Option("allow".into())).unwrap();
+    turn.respond("number:101", Answer::Option("allow".into()))
+        .unwrap();
     assert_eq!(
         until(&turn, ended),
         [
@@ -401,7 +402,7 @@ fn an_approval_waits_for_respond() {
     );
     // Answered once, it can't be answered again.
     let error = turn
-        .respond("101", Answer::Option("allow".into()))
+        .respond("number:101", Answer::Option("allow".into()))
         .unwrap_err();
     assert_eq!(error.kind, Kind::Refused, "{error}");
 }
@@ -444,7 +445,7 @@ fn a_question_waits_for_respond_text() {
                                          "todos": [{"content": "Build"}]}}),
             },
             Event::QuestionAsked {
-                request_id: "201".into(),
+                request_id: "number:201".into(),
                 questions: vec![Question {
                     question: "Which target?".into(),
                     options: vec![qo("dev", "Dev"), qo("prod", "Prod")],
@@ -464,17 +465,17 @@ fn a_question_waits_for_respond_text() {
         Answer::Text(vec!["Dev".into(), "Prod".into()]),
         Answer::Option("dev".into()),
     ] {
-        let error = turn.respond("201", answer).unwrap_err();
+        let error = turn.respond("number:201", answer).unwrap_err();
         assert_eq!(error.kind, Kind::Refused, "{error}");
     }
-    turn.respond("201", Answer::Text(vec!["Prod".into()]))
+    turn.respond("number:201", Answer::Text(vec!["Prod".into()]))
         .unwrap();
     // Then a plan, which waits for approval.
     let events = until(&turn, |e| matches!(e, Event::ApprovalRequested { .. }));
     assert_eq!(
         events,
         [Event::ApprovalRequested {
-            request_id: "202".into(),
+            request_id: "number:202".into(),
             title: "Release".into(),
             detail: None,
             options: vec![
@@ -484,7 +485,7 @@ fn a_question_waits_for_respond_text() {
             plan: Some("Two steps.\n\n1. Build\n2. Ship".into()),
         }]
     );
-    turn.respond("202", Answer::Option("approve".into()))
+    turn.respond("number:202", Answer::Option("approve".into()))
         .unwrap();
     assert_eq!(
         until(&turn, ended),
@@ -1185,4 +1186,93 @@ fn an_agent_exiting_mid_turn_fails_the_turn_while_a_child_holds_its_stdout() {
     assert_eq!(turn.wait().unwrap_err().kind, Kind::Failed);
     let error = session.turn("Hello?").map(|_| ()).unwrap_err();
     assert_eq!(error.kind, Kind::Failed, "{error}");
+}
+
+/// An empty `transcript_dir` means the workdir's parent, as its docs say: it isn't refused, and
+/// the session's transcript folder is made there.
+#[test]
+fn an_empty_transcript_dir_means_the_workdirs_parent() {
+    let setup = Setup::new("session-empty-transcripts");
+    let mut spec = setup.devin();
+    spec.transcript_dir = PathBuf::new();
+    assert_eq!(spec.check().map_err(|e| e.message), Ok(()));
+    let before: Vec<_> = std::fs::read_dir(setup.folder.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    let session = Session::start(&spec).unwrap();
+    let made: Vec<_> = std::fs::read_dir(setup.folder.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| !before.contains(name))
+        .collect();
+    assert_eq!(
+        made.len(),
+        1,
+        "one transcript folder beside the workdir: {made:?}"
+    );
+    session.stop().unwrap();
+}
+
+/// The ids of the agent's requests the stand-in logged answers for, with whether each was an
+/// error, in order.
+fn answers(setup: &Setup) -> Vec<(Value, bool)> {
+    setup
+        .logged("answer")
+        .into_iter()
+        .map(|answer| (answer["id"].clone(), !answer["error"].is_null()))
+        .collect()
+}
+
+#[test]
+fn two_requests_whose_ids_differ_only_in_type_are_both_answered() {
+    let setup = Setup::new("acp-session-twin-ids");
+    let session = Session::start(&setup.devin()).unwrap();
+    let turn = session.turn("twin").unwrap();
+    let mut ids = Vec::new();
+    while ids.len() < 2 {
+        if let Event::ApprovalRequested { request_id, .. } = next(&turn) {
+            ids.push(request_id);
+        }
+    }
+    assert_ne!(ids[0], ids[1]);
+    for id in &ids {
+        turn.respond(id, Answer::Option("allow".into())).unwrap();
+    }
+    setup.wait_logged("answer", |answer| answer["id"] == json!("7"));
+    setup.wait_logged("answer", |answer| answer["id"] == json!(7));
+    assert_eq!(answers(&setup), [(json!(7), false), (json!("7"), false)]);
+    turn.interrupt().unwrap();
+    until(&turn, ended);
+}
+
+#[test]
+fn a_request_reusing_an_open_requests_id_is_refused_and_the_first_still_waits() {
+    let setup = Setup::new("acp-session-reused-id");
+    let session = Session::start(&setup.devin()).unwrap();
+    let turn = session.turn("reuse").unwrap();
+    let request_id = loop {
+        if let Event::ApprovalRequested { request_id, .. } = next(&turn) {
+            break request_id;
+        }
+    };
+    // The second is refused with an error, never shown, and the first is still answerable.
+    setup.wait_logged("answer", |answer| answer["id"] == json!(9));
+    assert_eq!(answers(&setup), [(json!(9), true)]);
+    turn.respond(&request_id, Answer::Option("allow".into()))
+        .unwrap();
+    let since = Instant::now();
+    while answers(&setup).len() < 2 {
+        assert!(since.elapsed() < WAIT, "{:?}", setup.log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(answers(&setup), [(json!(9), true), (json!(9), false)]);
+    turn.interrupt().unwrap();
+    let events = until(&turn, ended);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::ApprovalRequested { .. })),
+        "{events:?}"
+    );
 }

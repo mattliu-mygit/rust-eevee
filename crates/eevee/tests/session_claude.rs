@@ -1783,3 +1783,24 @@ fn a_turns_claude_has_ended_when_the_turn_has() {
         "rounds whose Claude ran on"
     );
 }
+
+/// A session's start gives Claude's `--version` the check's own 10 s, not the turn's timeout, so
+/// a 1 s timeout doesn't fail a start whose `claude --version` takes 1.5 s.
+#[test]
+fn a_starts_version_check_is_not_capped_at_the_turns_timeout() {
+    let setup = Setup::new("claude-session-slow-version");
+    support::bare_stand_in(
+        &setup.folder.bin(),
+        "claude",
+        &format!(
+            "[ \"$1\" = --version ] && {{ sleep 1.5; echo '{}'; exit 0; }}\nexec '{}' '{}' \"$@\"",
+            support::version_line("claude").unwrap(),
+            python().display(),
+            fixture().display()
+        ),
+    );
+    let mut spec = setup.spec();
+    spec.timeout = Duration::from_secs(1);
+    let started = Session::start(&spec);
+    assert!(started.is_ok(), "{:?}", started.err());
+}

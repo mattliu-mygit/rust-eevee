@@ -168,6 +168,20 @@ for line in sys.stdin:
                     {"id": "q1", "prompt": "Which target?",
                      "options": [{"id": "dev", "label": "Dev"}, {"id": "prod", "label": "Prod"}]}]}})
             continue
+        if "twin" in text:
+            # Two requests open at once whose ids differ only in their JSON type.
+            for rid in (7, "7"):
+                send({"id": rid, "method": "session/request_permission", "params": {
+                    "sessionId": SESSION, "toolCall": {"toolCallId": "call-" + type(rid).__name__},
+                    "options": [{"optionId": "allow", "name": "Allow once", "kind": "allow_once"}]}})
+            continue
+        if "reuse" in text:
+            # A second request reusing the id of one still open.
+            for call in ("call-a", "call-b"):
+                send({"id": 9, "method": "session/request_permission", "params": {
+                    "sessionId": SESSION, "toolCall": {"toolCallId": call},
+                    "options": [{"optionId": "allow", "name": "Allow once", "kind": "allow_once"}]}})
+            continue
         if "approve" in text:
             update({"sessionUpdate": "tool_call", "toolCallId": "call-2",
                     "title": "Run make build", "kind": "execute", "status": "pending",

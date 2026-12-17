@@ -36,7 +36,8 @@ pub struct RunSpec {
     /// allowed to live this long plus 5 minutes.
     pub timeout: Duration,
     /// Where a run's transcript goes: each run gets a folder of its own inside it. Empty means
-    /// the workdir's parent.
+    /// the workdir's parent, which [`RunSpec::check`] then needs to be outside the workdir: the
+    /// workdir an absolute path without `..`, and not `/`.
     pub transcript_dir: PathBuf,
     /// Lets level `full` run on this machine ([`Placement::Local`]), which is otherwise refused.
     /// A product sets it only from an explicit setting of the user's, never by default.
@@ -78,9 +79,11 @@ impl RunSpec {
     /// Claude's `auto` with `settings: none`. A path it would turn into text that isn't valid
     /// UTF-8, and a permission rule that is empty or padded with whitespace, are refused, by
     /// name, rather than guessed at; so are a session id, model name, folder, or rule a CLI
-    /// would read as a flag, and a `transcript_dir` that is relative or goes through `..`.
+    /// would read as a flag, and a `transcript_dir` that is relative or goes through `..` (or, when it is empty, a
+    /// workdir that is, or is `/`).
     pub fn check(&self) -> Result<(), Error> {
         check_utf8(self)?;
+        check_transcript_dir(self)?;
         check_cli_values(self)?;
         check_placement(self)?;
         if let (Level::Full, Placement::Local) = (self.profile.level, &self.placement)
@@ -100,19 +103,6 @@ impl RunSpec {
             Agent::Cursor { .. } => check_cursor(self),
             Agent::Acp { .. } => check_acp(&self.profile),
         }?;
-        // The run folder is made under it, which checks that it is outside the workdir by
-        // comparing paths: a relative one, or one through `..`, could land it inside.
-        if !self.transcript_dir.is_absolute()
-            || self
-                .transcript_dir
-                .components()
-                .any(|c| c == std::path::Component::ParentDir)
-        {
-            return Err(refused(format!(
-                "transcript_dir {} must be an absolute path without ..",
-                self.transcript_dir.display()
-            )));
-        }
         check_isolated_env(self)
     }
 }
@@ -163,6 +153,35 @@ fn check_cli_values(spec: &RunSpec) -> Result<(), Error> {
         for tool in options.tools.iter().flatten() {
             dashed("claude: options.tools", tool.trim())?;
         }
+    }
+    Ok(())
+}
+
+/// The spec's `transcript_dir` is an absolute path without `..`, or empty with a workdir that is
+/// one and isn't `/`.
+fn check_transcript_dir(spec: &RunSpec) -> Result<(), Error> {
+    // The run folder is made under it, which checks that it is outside the workdir by
+    // comparing paths: a relative one, or one through `..`, could land it inside. An empty
+    // one means the workdir's parent, so the workdir must then be such a path, not `/`.
+    let plain = |path: &Path| {
+        path.is_absolute()
+            && !path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+    };
+    if spec.transcript_dir.as_os_str().is_empty() {
+        if !plain(&spec.workdir) || spec.workdir.parent().is_none() {
+            return Err(refused(format!(
+                "transcript_dir is empty, which means the workdir's parent, so workdir {} \
+                 must be an absolute path without .., and not /",
+                spec.workdir.display()
+            )));
+        }
+    } else if !plain(&spec.transcript_dir) {
+        return Err(refused(format!(
+            "transcript_dir {} must be an absolute path without ..",
+            spec.transcript_dir.display()
+        )));
     }
     Ok(())
 }

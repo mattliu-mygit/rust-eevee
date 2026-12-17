@@ -1612,3 +1612,25 @@ fn a_transcript_dir_that_isnt_a_plain_absolute_path_is_refused() {
     }
     assert!(!setup.workdir().join("transcripts").exists());
 }
+
+#[test]
+fn an_empty_transcript_dir_needs_a_plain_absolute_workdir_below_the_root() {
+    // Empty means the workdir's parent, which is outside the workdir only when the workdir is
+    // absolute, without `..`, and not `/`.
+    let setup = Setup::new("devin-empty-transcript-dir");
+    for workdir in [
+        PathBuf::from("work"),
+        setup.path().join("missing/../work"),
+        PathBuf::from("/"),
+    ] {
+        let mut spec = setup.spec();
+        spec.transcript_dir = PathBuf::new();
+        spec.workdir = workdir.clone();
+        let error = spec.check().unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{workdir:?}: {error}");
+        assert!(
+            error.message.contains("transcript_dir is empty"),
+            "{workdir:?}: {error}"
+        );
+    }
+}

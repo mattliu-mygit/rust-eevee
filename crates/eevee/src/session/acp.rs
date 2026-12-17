@@ -25,7 +25,9 @@
 //! `cursor/create_plan` (a plan to approve or reject), whose params and answers are guesses in
 //! ACP's outcome style ([`Pending::answer`]). Every other request the agent makes, such as
 //! `fs/read_text_file`, gets JSON-RPC's "method not found": the client offers no files or
-//! terminals.
+//! terminals. Requests are told apart by their id's JSON type as well as its value
+//! ([`request_key`]), so `7` and `"7"` are two requests; one reusing the id of a request still
+//! waiting gets JSON-RPC's "invalid request", and the earlier one keeps waiting.
 
 use std::collections::HashMap;
 
@@ -40,6 +42,8 @@ use crate::events::{
 pub(crate) const PROTOCOL_VERSION: i64 = 1;
 /// JSON-RPC's "method not found".
 pub(crate) const METHOD_NOT_FOUND: i64 = -32601;
+/// JSON-RPC's "invalid request".
+pub(crate) const INVALID_REQUEST: i64 = -32600;
 /// Cursor's login, which `authenticate` names.
 pub(crate) const CURSOR_LOGIN: &str = "cursor_login";
 const PERMISSION: &str = "session/request_permission";
@@ -103,9 +107,14 @@ pub(crate) fn error_text(error: &Value) -> String {
         .map_or_else(|| error.to_string(), str::to_string)
 }
 
-/// A request id as text: a string as it is, a number in decimal.
+/// A request id as text, by its JSON type as well as its value, so `7` and `"7"` stay apart:
+/// `string:<id>` or `number:<id>`, as Codex's are, and any other id as `json:<its JSON>`.
 pub(crate) fn request_key(id: &Value) -> String {
-    id.as_str().map_or_else(|| id.to_string(), str::to_string)
+    match id {
+        Value::String(text) => format!("string:{text}"),
+        Value::Number(number) => format!("number:{number}"),
+        other => format!("json:{other}"),
+    }
 }
 
 /// The answer to a request the user or the turn's end left unanswered.
@@ -291,13 +300,15 @@ impl Pending {
                         texts.len()
                     ));
                 }
-                // Fewer answers answer the first questions.
+                // Fewer answers answer the first questions. An option's id wins over another's
+                // label that reads the same.
                 let mut answers = Vec::new();
                 for (question, text) in questions.iter().zip(texts) {
-                    let chosen = question
-                        .options
+                    let options = &question.options;
+                    let chosen = options
                         .iter()
-                        .find(|(id, label)| label == text || id == text)
+                        .find(|(id, _)| id == text)
+                        .or_else(|| options.iter().find(|(_, label)| label == text))
                         .map(|(id, _)| id)
                         .ok_or_else(|| format!("{text} isn't one of the question's options"))?;
                     answers.push(json!({"questionId": question.id,
@@ -821,8 +832,10 @@ mod tests {
         assert_eq!(parse_line("Starting..."), None);
         assert_eq!(parse_line(r#"{"jsonrpc":"2.0"}"#), None);
         assert_eq!(error_text(&json!({"message": "boom"})), "boom");
-        assert_eq!(request_key(&json!(101)), "101");
-        assert_eq!(request_key(&json!("r-1")), "r-1");
+        assert_eq!(request_key(&json!(101)), "number:101");
+        assert_eq!(request_key(&json!("r-1")), "string:r-1");
+        assert_eq!(request_key(&json!("101")), "string:101");
+        assert_eq!(request_key(&json!(null)), "json:null");
     }
 
     #[test]
@@ -1137,5 +1150,20 @@ mod tests {
             title(&mut updates, json!({"toolCallId": "c9", "title": ""})),
             "The agent asks for permission"
         );
+    }
+    #[test]
+    fn an_option_id_that_is_another_options_label_picks_by_id() {
+        let mut updates = Updates::default();
+        let params = json!({"questions": [{"id": "q1", "prompt": "How many workers?",
+            "options": [{"id": "a", "label": "2"}, {"id": "2", "label": "Two hundred"}]}]});
+        let (_, pending) = updates.asked(&json!(9), ASK_QUESTION, &params).unwrap();
+        let chosen = |text: &str| {
+            pending
+                .answer(&Answer::Text(vec![text.into()]))
+                .map(|answer| answer["outcome"]["answers"][0]["selectedOptionIds"].clone())
+        };
+        assert_eq!(chosen("2"), Ok(json!(["2"])), "an id wins over a label");
+        assert_eq!(chosen("Two hundred"), Ok(json!(["2"])));
+        assert_eq!(chosen("a"), Ok(json!(["a"])));
     }
 }

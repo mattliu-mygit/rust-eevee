@@ -118,12 +118,13 @@ pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Erro
     let env = run_env_from(&home, Cli::Claude, &spec.additions, &parent);
     let binary = Cli::Claude.check(env.get("PATH").map(String::as_str).unwrap_or("").as_ref())?;
     // Refused now rather than at the first turn; each turn's Claude is checked again, from the
-    // cache unless Claude was updated.
+    // cache unless Claude was updated. A start gives the check its own limit, not a turn's
+    // timeout, as `Conn::spawn` does.
     crate::version::check_run(
         Cli::Claude,
         &binary,
         &env,
-        spec.timeout,
+        crate::version::TIMEOUT,
         &AtomicBool::new(false),
     )?;
     let id = match resume {
