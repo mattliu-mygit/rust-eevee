@@ -38,7 +38,7 @@ struct Running {
 
 #[derive(Default)]
 struct RunState {
-    /// Set when the command starts.
+    /// Set before the request looks its environment up, so a `delete` from then on stops it.
     environment: Option<EnvironmentId>,
     /// The command's process group, whose id is its process id; set when it starts.
     group: Option<i32>,
@@ -68,6 +68,15 @@ impl Commands {
             fed: Mutex::new(Some(fed)),
         });
         self.running.lock().unwrap().insert(request_id, running);
+    }
+
+    /// Notes the environment of `exec` request `request_id` before it is looked up. A `delete`
+    /// removes the folder before stopping the environment's commands, so a request either finds
+    /// no environment or is stopped by that `delete`, before or after its command starts.
+    pub(super) fn claim(&self, request_id: u64, environment: &EnvironmentId) {
+        if let Some(running) = self.find(request_id) {
+            running.state.lock().unwrap().environment = Some(environment.clone());
+        }
     }
 
     /// Runs the command of `exec` request `request_id`, streaming its output to `output`.
@@ -227,10 +236,17 @@ fn execute(
         if state.stopped.is_some() {
             return Err(provider("stopped before it started"));
         }
-        let child = command
-            .spawn()
-            .map_err(|e| provider(format!("can't start {program} in {cwd:?}: {e}")))?;
-        state.environment = Some(environment.id.clone());
+        let child = command.spawn().map_err(|e| {
+            // A `delete` may have removed the folder and not yet stopped this request.
+            if environment.exists() {
+                provider(format!("can't start {program} in {cwd:?}: {e}"))
+            } else {
+                error(
+                    ErrorKind::NotFound,
+                    format!("environment {} was deleted", environment.id.0),
+                )
+            }
+        })?;
         state.group = Some(child.id() as i32);
         child
     };

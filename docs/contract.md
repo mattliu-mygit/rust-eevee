@@ -131,7 +131,7 @@ The params also hold:
 - `idempotency_key`: a second `create` with the same key answers the environment first created
   with it, whatever the new definition says, instead of creating another, so a client can retry a
   `create` whose answer it lost. Once that environment is deleted or its lifetime has ended, the
-  key creates a new one.
+  key may create a new one.
 - `from_snapshot`: a snapshot whose files the provider restores into `workdir`, or `null`.
 
 ```json contract-example create_params

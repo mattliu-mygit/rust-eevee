@@ -66,6 +66,14 @@ impl Store {
         request: &CreateRequest,
         capabilities: &Capabilities,
     ) -> Result<EnvironmentId, Error> {
+        // A retry answers the first environment even when its new definition would be refused.
+        let _creating = self.creating.lock().unwrap();
+        for found in self.environments()? {
+            if found.meta.idempotency_key == request.idempotency_key {
+                return Ok(found.id);
+            }
+        }
+
         let definition = &request.definition;
         let lifetime = definition.lifetime_seconds;
         if lifetime == 0 || lifetime > capabilities.max_lifetime_seconds {
@@ -85,13 +93,6 @@ impl Store {
         }
         let workdir = inside(Path::new(""), &definition.workdir)?;
         resolve_secrets(&definition.secrets)?;
-
-        let _creating = self.creating.lock().unwrap();
-        for found in self.environments()? {
-            if found.meta.idempotency_key == request.idempotency_key {
-                return Ok(found.id);
-            }
-        }
         let snapshot = match &request.from_snapshot {
             Some(snapshot) => {
                 let folder = self.snapshot_folder(snapshot);
@@ -226,6 +227,11 @@ impl Store {
 impl Environment {
     pub(super) fn deadline(&self) -> SystemTime {
         UNIX_EPOCH + Duration::from_millis(self.meta.deadline_unix_ms)
+    }
+
+    /// Whether the environment's folder is still there, which a `delete` ends.
+    pub(super) fn exists(&self) -> bool {
+        self.root.is_dir()
     }
 
     pub(super) fn workdir(&self) -> &str {

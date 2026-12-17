@@ -175,8 +175,8 @@ impl Provider {
             }
             "delete" => {
                 let params: EnvironmentParams = parse(params)?;
-                self.commands.stop_environment(&params.id);
                 self.store.delete(&params.id)?;
+                self.commands.stop_environment(&params.id);
                 reply(Empty {})
             }
             "list" => {
@@ -195,6 +195,7 @@ impl Provider {
                 "this provider can't keep a command's stdin open",
             ));
         }
+        self.commands.claim(request_id, &params.id);
         let environment = self.store.environment(&params.id)?;
         self.commands
             .run(request_id, &environment, &params.request, &self.output)

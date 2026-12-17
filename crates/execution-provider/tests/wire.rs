@@ -282,6 +282,14 @@ fn a_reused_idempotency_key_returns_the_first_environment() {
     let mut other = definition();
     other["workdir"] = json!("/elsewhere");
     assert_eq!(session.create_keyed(other.clone(), "same"), first);
+    let mut refused = definition();
+    refused["lifetime_seconds"] = json!(0);
+    refused["secrets"] = json!(["MISSING"]);
+    assert_eq!(
+        session.create_keyed(refused, "same"),
+        first,
+        "the key is looked up before the definition is checked"
+    );
 
     session.call("delete", json!({"id": first}));
     assert_ne!(
@@ -424,6 +432,29 @@ fn delete_stops_the_environments_commands() {
     let [exec_answer, delete_answer] = two_responses(&session, exec, delete);
     assert_eq!(kind(&exec_answer["error"]), "not_found", "{exec_answer}");
     assert_eq!(delete_answer["result"], json!({}), "{delete_answer}");
+}
+
+#[test]
+fn an_exec_sent_just_before_delete_fails_as_gone_and_leaves_nothing_running() {
+    let mut session = Session::start();
+    for _ in 0..10 {
+        let env = session.create(definition());
+        let exec = session.send("exec", exec_params(&env, &["sleep", "17.4242"]));
+        let delete = session.send("delete", json!({"id": env}));
+        let [exec_answer, delete_answer] = two_responses(&session, exec, delete);
+        assert_eq!(kind(&exec_answer["error"]), "not_found", "{exec_answer}");
+        assert_eq!(delete_answer["result"], json!({}), "{delete_answer}");
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let survivors = Command::new("pgrep")
+        .args(["-f", "sleep 17.4242"])
+        .output()
+        .unwrap();
+    assert!(
+        survivors.stdout.is_empty(),
+        "commands survived their environment: {}",
+        String::from_utf8_lossy(&survivors.stdout)
+    );
 }
 
 #[test]
