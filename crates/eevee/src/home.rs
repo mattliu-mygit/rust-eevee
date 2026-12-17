@@ -18,13 +18,21 @@ pub struct RunHome {
 impl RunHome {
     /// A fresh temporary home linking only `cli`'s stored login under the user's home (`HOME`),
     /// removed when dropped. Refused when it would sit inside `workdir`, where the run could read
-    /// its login as part of its workspace.
+    /// its login as part of its workspace, and for Claude, which always runs in the user's home.
     pub fn isolated(cli: Cli, workdir: &Path) -> Result<RunHome, Error> {
         RunHome::isolated_from(&user_home(), cli, workdir)
     }
 
     /// [`RunHome::isolated`] with the user's home at `real`.
     pub fn isolated_from(real: &Path, cli: Cli, workdir: &Path) -> Result<RunHome, Error> {
+        if cli == Cli::Claude {
+            return Err(Error {
+                kind: Kind::Refused,
+                message: "Claude runs in the user's home; its tools are turned off by its \
+                          command line"
+                    .into(),
+            });
+        }
         let path = fresh_folder()?;
         // Dropped, and so removed, on any error below.
         let home = RunHome {
@@ -86,20 +94,16 @@ impl Drop for RunHome {
 
 /// Each CLI's stored login, relative to a home, which an isolated home links at the same place.
 /// Codex keeps its login in `~/.codex/auth.json` (the run's `CODEX_HOME` points at the isolated
-/// home's `.codex`), Devin in `~/.local/share/devin/credentials.toml`, and Claude Code in
-/// `~/.claude/.credentials.json` where there is no keychain. On a Mac, Claude Code and Cursor's
-/// `agent` keep their logins in the user's keychain, which they find under `HOME`.
-pub(crate) fn logins(cli: Cli) -> &'static [&'static str] {
+/// home's `.codex`), Devin in `~/.local/share/devin/credentials.toml`, and Cursor's `agent`, on a
+/// Mac, in the user's keychain, which it finds under `HOME`. Claude never gets an isolated home.
+fn logins(cli: Cli) -> &'static [&'static str] {
     match cli {
-        Cli::Claude => &[".claude/.credentials.json", KEYCHAINS],
+        Cli::Claude => &[],
         Cli::Codex => &[".codex/auth.json"],
         Cli::Devin => &[".local/share/devin/credentials.toml"],
-        Cli::Cursor => &[KEYCHAINS],
+        Cli::Cursor => &["Library/Keychains"],
     }
 }
-
-/// The user's keychains, under a home.
-const KEYCHAINS: &str = "Library/Keychains";
 
 /// The user's home: `HOME`, or `/` without one.
 fn user_home() -> PathBuf {

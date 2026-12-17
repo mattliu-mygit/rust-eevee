@@ -1,5 +1,5 @@
-//! A run's environment: only platform essentials, the run's home, the login's location
-//! variables, and what the spec adds. Nothing else of the parent's, such as a GitHub token or a
+//! A run's environment: only platform essentials, the run's home, the login's variables, and
+//! what the spec adds. Nothing else of the parent's, such as a GitHub token or a
 //! proxy, reaches a CLI.
 
 use std::collections::BTreeMap;
@@ -8,9 +8,11 @@ use crate::home::RunHome;
 use crate::registry::Cli;
 use crate::spec::Additions;
 
-/// The parent's variables a run keeps: the CLI is found on `PATH`, and `TMPDIR`, `LANG`, and
-/// `LC_*` are the platform's. eevee doesn't give a CLI a terminal, so `TERM` isn't kept.
-const ESSENTIALS: [&str; 3] = ["PATH", "TMPDIR", "LANG"];
+/// The platform essentials a run keeps from its parent, when set and not empty. eevee doesn't
+/// give a CLI a terminal, so `TERM` isn't kept.
+const ESSENTIALS: [&str; 10] = [
+    "PATH", "USER", "LOGNAME", "SHELL", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "LC_CTYPE",
+];
 
 /// `PATH` when the parent has none.
 const DEFAULT_PATH: &str = "/bin:/usr/bin";
@@ -33,9 +35,7 @@ pub fn run_env_from(
     let passed = |key: &str| parent.get(key).filter(|value| !value.is_empty());
     let mut env: BTreeMap<String, String> = parent
         .iter()
-        .filter(|(key, value)| {
-            !value.is_empty() && (ESSENTIALS.contains(&key.as_str()) || key.starts_with("LC_"))
-        })
+        .filter(|(key, value)| !value.is_empty() && ESSENTIALS.contains(&key.as_str()))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     env.entry("PATH".into())
@@ -55,8 +55,7 @@ pub fn run_env_from(
                 env.insert("CODEX_HOME".into(), dir.clone());
             }
         }
-        // An isolated home holds Claude Code's login where it looks without the variable.
-        Cli::Claude if home.is_isolated() => {}
+        // Claude always runs in the user's home.
         Cli::Claude => {
             if let Some(dir) = passed("CLAUDE_CONFIG_DIR") {
                 env.insert("CLAUDE_CONFIG_DIR".into(), dir.clone());

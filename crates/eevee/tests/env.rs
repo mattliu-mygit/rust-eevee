@@ -18,6 +18,8 @@ use eevee::spec::{Additions, Agent, Level, Login, Placement, Profile, RunSpec};
 use support::{Folder, Recorded, recording_stand_in};
 
 const ALL: [Cli; 4] = [Cli::Claude, Cli::Codex, Cli::Devin, Cli::Cursor];
+/// The CLIs that get an isolated home; Claude runs in the user's.
+const ISOLATED: [Cli; 3] = [Cli::Codex, Cli::Devin, Cli::Cursor];
 
 /// The parent's environment: platform essentials, every CLI's login variables, and secrets no
 /// run may see.
@@ -31,7 +33,12 @@ fn parent(path: &str, home: &Path) -> BTreeMap<String, String> {
         ("LC_CTYPE", "UTF-8"),
         ("TERM", "xterm-256color"),
         ("USER", "someone"),
+        ("LOGNAME", "someone"),
         ("SHELL", "/bin/zsh"),
+        ("TMP", "/tmp/parent-tmp"),
+        ("TEMP", ""),
+        ("LC_MESSAGES", "C"),
+        ("EDITOR", "vi"),
         ("GH_TOKEN", "gh-secret"),
         ("GITHUB_TOKEN", "github-secret"),
         ("OPENAI_API_KEY", "openai-secret"),
@@ -76,17 +83,23 @@ fn the_environment_holds_only_the_allowlist_and_additions() {
     std::fs::create_dir_all(&real).unwrap();
     std::fs::create_dir_all(&workdir).unwrap();
     let parent_env = parent("/usr/bin:/bin", &real);
+    // The platform essentials (an empty `TEMP` isn't passed on), the run's home, and the
+    // spec's additions; not `TERM`, `LC_MESSAGES`, or `EDITOR`.
     let essentials = [
         "PATH",
-        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
         "TMPDIR",
+        "TMP",
         "LANG",
         "LC_ALL",
         "LC_CTYPE",
+        "HOME",
         "MY_TOOL_MODE",
     ];
 
-    for cli in ALL {
+    for cli in ISOLATED {
         let isolated = RunHome::isolated_from(&real, cli, &workdir).unwrap();
         let env = run_env_from(&isolated, cli, &additions(), &parent_env);
         let mut expected: BTreeSet<&str> = essentials.into();
@@ -103,6 +116,7 @@ fn the_environment_holds_only_the_allowlist_and_additions() {
         assert_eq!(env["HOME"], isolated.path().display().to_string());
         assert_eq!(env["PATH"], "/usr/bin:/bin");
         assert_eq!(env["TMPDIR"], "/tmp/parent-tmp/");
+        assert_eq!(env["USER"], "someone");
         assert_eq!(env["MY_TOOL_MODE"], "quiet");
         if cli == Cli::Codex {
             assert_eq!(
@@ -110,7 +124,9 @@ fn the_environment_holds_only_the_allowlist_and_additions() {
                 isolated.path().join(".codex").display().to_string()
             );
         }
+    }
 
+    for cli in ALL {
         let user = RunHome::user_at(&real);
         let env = run_env_from(&user, cli, &additions(), &parent_env);
         let mut expected: BTreeSet<&str> = essentials.into();
@@ -131,7 +147,21 @@ fn the_environment_holds_only_the_allowlist_and_additions() {
         if cli == Cli::Codex {
             assert_eq!(env["CODEX_HOME"], "/elsewhere/codex");
         }
+        if cli == Cli::Claude {
+            assert_eq!(env["CLAUDE_CONFIG_DIR"], "/elsewhere/claude");
+        }
     }
+
+    // Claude's config folder passes only when the parent sets it.
+    let mut unset = parent_env.clone();
+    unset.insert("CLAUDE_CONFIG_DIR".into(), String::new());
+    let env = run_env_from(
+        &RunHome::user_at(&real),
+        Cli::Claude,
+        &Additions::default(),
+        &unset,
+    );
+    assert!(!env.contains_key("CLAUDE_CONFIG_DIR"));
 
     // A parent with no PATH still gives the CLI the system's folders, and empty values aren't
     // passed on.
@@ -179,7 +209,21 @@ fn the_environment_holds_only_the_allowlist_and_additions() {
     // `run_env` reads this process's environment; it still passes only the allowlist.
     let env = run_env(&isolated, Cli::Codex, &Additions::default());
     let allowed = |key: &str| {
-        ["PATH", "HOME", "TMPDIR", "LANG", "CODEX_HOME"].contains(&key) || key.starts_with("LC_")
+        [
+            "PATH",
+            "USER",
+            "LOGNAME",
+            "SHELL",
+            "TMPDIR",
+            "TMP",
+            "TEMP",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "HOME",
+            "CODEX_HOME",
+        ]
+        .contains(&key)
     };
     assert!(env.keys().all(|k| allowed(k)), "{env:?}");
 }
@@ -187,7 +231,7 @@ fn the_environment_holds_only_the_allowlist_and_additions() {
 /// Each CLI's stored login under a home, as its isolated home links it.
 fn logins(cli: Cli) -> &'static [&'static str] {
     match cli {
-        Cli::Claude => &[".claude/.credentials.json", "Library/Keychains"],
+        Cli::Claude => &[],
         Cli::Codex => &[".codex/auth.json"],
         Cli::Devin => &[".local/share/devin/credentials.toml"],
         Cli::Cursor => &["Library/Keychains"],
@@ -218,10 +262,14 @@ fn an_isolated_home_links_only_the_clis_stored_login() {
     let real = folder.path().join("real-home");
     let workdir = folder.path().join("work");
     std::fs::create_dir_all(&workdir).unwrap();
-    let mut files: Vec<&str> = ALL.iter().flat_map(|cli| logins(*cli).to_vec()).collect();
+    let mut files: Vec<&str> = ISOLATED
+        .iter()
+        .flat_map(|cli| logins(*cli).to_vec())
+        .collect();
     // Decoys: each CLI's own settings, and the user's other secrets.
     files.extend([
         ".claude.json",
+        ".claude/.credentials.json",
         ".claude/settings.json",
         ".claude/CLAUDE.md",
         ".codex/config.toml",
@@ -245,7 +293,7 @@ fn an_isolated_home_links_only_the_clis_stored_login() {
         }
     }
 
-    for cli in ALL {
+    for cli in ISOLATED {
         let home = RunHome::isolated_from(&real, cli, &workdir).unwrap();
         let root = home.path().to_path_buf();
         assert!(
@@ -274,7 +322,7 @@ fn an_isolated_home_links_only_the_clis_stored_login() {
     // A login the user doesn't have is skipped: the CLI reports it.
     let empty = folder.path().join("empty-home");
     std::fs::create_dir_all(&empty).unwrap();
-    for cli in ALL {
+    for cli in ISOLATED {
         let home = RunHome::isolated_from(&empty, cli, &workdir).unwrap();
         assert_eq!(entries(home.path()), BTreeSet::new(), "{cli:?}");
     }
@@ -282,6 +330,26 @@ fn an_isolated_home_links_only_the_clis_stored_login() {
     // A home inside the workdir would let the run read its login as workspace: refused.
     let inside = RunHome::isolated_from(&real, Cli::Codex, Path::new("/")).unwrap_err();
     assert_eq!(inside.kind, Kind::Refused);
+}
+
+#[test]
+fn claudes_isolated_home_is_refused() {
+    let folder = Folder::new("claude-home");
+    let real = folder.path().join("real-home");
+    let workdir = folder.path().join("work");
+    std::fs::create_dir_all(real.join(".claude")).unwrap();
+    std::fs::write(real.join(".claude/.credentials.json"), "login").unwrap();
+    std::fs::create_dir_all(&workdir).unwrap();
+    for error in [
+        RunHome::isolated_from(&real, Cli::Claude, &workdir).unwrap_err(),
+        RunHome::isolated(Cli::Claude, &workdir).unwrap_err(),
+    ] {
+        assert_eq!(error.kind, Kind::Refused);
+        assert_eq!(
+            error.message,
+            "Claude runs in the user's home; its tools are turned off by its command line"
+        );
+    }
 }
 
 #[test]
