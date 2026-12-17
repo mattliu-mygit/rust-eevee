@@ -4,8 +4,8 @@
 //!
 //! Each case starts a provider process of its own, so a case that crashes the provider fails
 //! alone, and runs on a thread of its own with a 15-minute deadline, so a provider that stops
-//! answering still gets a report. The slow cases, which wait 60 or 90 seconds for `list` or a
-//! lifetime, run beside the others. Every environment the suite creates carries the label
+//! answering still gets a report. The slow cases, which wait 30 to 90 seconds for a stopped
+//! command's background job, `list`, or a lifetime, run beside the others. Every environment the suite creates carries the label
 //! `conformance=<random>`; at the end, pass or fail, the suite deletes the snapshots it made and
 //! every environment it created or `list` finds with that label.
 //!
@@ -66,6 +66,12 @@ const LIST_POLL: Duration = Duration::from_secs(1);
 /// How long after its deadline, or a cancel, the contract gives a provider to answer a stopped
 /// command.
 const STOP_DELAY: Duration = Duration::from_secs(20);
+/// When the timeout and cancel cases' commands write `late.txt` from a background job: 10
+/// seconds past the 20 the contract gives a provider to stop a command and everything it started,
+/// so a provider that uses all 20 still stops the job first.
+const LATE_WRITE: Duration = Duration::from_secs(30);
+/// How long after the job would have written `late.txt` the cases look for it.
+const LATE_MARGIN: Duration = Duration::from_secs(2);
 /// The contract's limit on one message's decoded tar. The 64 MiB case puts a file this size,
 /// whose tar's headers take it over.
 const TAR_LIMIT: usize = 64 * 1024 * 1024;
@@ -522,9 +528,9 @@ const CASES: &[Case] = &[
     case!(initialize_speaks_contract_1),
     case!(check_succeeds),
     case!(exec_returns_the_exit_code_and_both_streams),
-    case!(a_command_past_its_timeout_is_command_timeout),
+    case!(a_command_past_its_timeout_is_command_timeout, slow),
     case!(stdin_round_trips),
-    case!(cancel_stops_a_command),
+    case!(cancel_stops_a_command, slow),
     case!(put_then_get_round_trips_modes),
     case!(put_past_64_mib_is_invalid_naming_the_limit),
     case!(a_snapshot_restores_only_the_workdir),
@@ -887,23 +893,63 @@ fn exec_returns_the_exit_code_and_both_streams(context: &Context) -> CaseResult 
     provider.delete(&id).must("delete")
 }
 
+/// The script of the timeout and cancel cases: it prints `started`, starts a background job that
+/// writes `late.txt` 30 seconds later, and runs for 60 seconds.
+fn late_script() -> String {
+    format!(
+        "echo started; (sleep {}; echo late > late.txt) & sleep 60",
+        LATE_WRITE.as_secs()
+    )
+}
+
+// Both cases time the job from when `started` arrives, which is after the command started, so a
+// job a provider didn't stop has written `late.txt` by then plus 30 seconds. A provider that stops
+// the command within 20 seconds of its 1-second timeout stops the job by 21 seconds after it
+// started, before it writes. After a cancel the margin is 10 seconds less the time `started`
+// takes to arrive and the cancel to follow it.
+
 fn a_command_past_its_timeout_is_command_timeout(context: &Context) -> CaseResult {
     let provider = context.provider()?;
     let id = context.create(&provider)?;
-    let started = Instant::now();
-    let script = "(sleep 3; echo late > late.txt) & sleep 30";
+    let script = late_script();
+    let request = ExecRequest {
+        argv: vec!["sh".to_string(), "-c".to_string(), script.clone()],
+        cwd: None,
+        env: BTreeMap::new(),
+        timeout_seconds: 1,
+        stdin: false,
+    };
+    let mut started = None;
+    let result = provider.exec(
+        &id,
+        &request,
+        &mut |stream, _| {
+            if stream == Stream::Stdout {
+                started.get_or_insert_with(Instant::now);
+            }
+        },
+        &|| false,
+    );
+    let answered = Instant::now();
     must_fail(
-        exec(&provider, &id, &["sh", "-c", script], &[], 1),
+        result,
         ErrorKind::CommandTimeout,
         &format!("sh -c {script:?} with timeout_seconds 1"),
     )?;
-    let took = started.elapsed();
+    let Some(started) = started else {
+        return Err(Fail::Failed(format!(
+            "sh -c {script:?} printed nothing before its 1-second timeout"
+        )));
+    };
+    let took = answered - started;
     ensure!(
         took < Duration::from_secs(1) + STOP_DELAY,
-        "the command's answer came {took:?} after it started; the contract allows 20 seconds \
+        "the command's answer came {took:?} after its output; the contract allows 20 seconds \
          after its 1-second timeout"
     );
-    std::thread::sleep(Duration::from_secs(5));
+    std::thread::sleep(
+        (started + LATE_WRITE + LATE_MARGIN).saturating_duration_since(Instant::now()),
+    );
     sh(
         &provider,
         &id,
@@ -949,10 +995,10 @@ fn stdin_round_trips(context: &Context) -> CaseResult {
 fn cancel_stops_a_command(context: &Context) -> CaseResult {
     let mut raw = context.raw()?;
     let id = context.raw_create(&mut raw, &context.request())?;
-    let script = "echo started; (sleep 3; echo late > late.txt) & sleep 30";
+    let script = late_script();
     let exec = raw.send(
         "exec",
-        exec_params(&id, &["sh", "-c", script], json!({}), COMMAND_TIMEOUT),
+        exec_params(&id, &["sh", "-c", &script], json!({}), 2 * COMMAND_TIMEOUT),
     )?;
     raw.wait_until(COMMAND_WAIT, "the command printing started", |raw| {
         raw.output(exec, "stdout").starts_with(b"started") || raw.answered(exec)
@@ -964,6 +1010,7 @@ fn cancel_stops_a_command(context: &Context) -> CaseResult {
     );
     let started = Instant::now();
     let cancel = raw.send("cancel", json!({"request_id": exec}))?;
+    let cancelled = Instant::now();
     match raw.answer(exec, COMMAND_WAIT)? {
         Err(e) if e.kind == ErrorKind::Provider && e.message == "cancelled" => {}
         answer => {
@@ -977,7 +1024,7 @@ fn cancel_stops_a_command(context: &Context) -> CaseResult {
         answer == Ok(json!({})),
         "cancel answered {answer:?}; want {{}}"
     );
-    let took = started.elapsed();
+    let took = cancelled.elapsed();
     ensure!(
         took < STOP_DELAY,
         "the cancelled command's answer came {took:?} after the cancel; the contract allows 20 \
@@ -990,7 +1037,9 @@ fn cancel_stops_a_command(context: &Context) -> CaseResult {
         "cancel of a request id the provider doesn't know answered {answer:?}; want {{}}"
     );
 
-    std::thread::sleep(Duration::from_secs(5));
+    std::thread::sleep(
+        (started + LATE_WRITE + LATE_MARGIN).saturating_duration_since(Instant::now()),
+    );
     let argv = ["sh", "-c", "test ! -e late.txt"];
     let answer = raw.call(
         "exec",
