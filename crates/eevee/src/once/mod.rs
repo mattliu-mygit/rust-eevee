@@ -400,6 +400,25 @@ pub fn run_once(
     })
 }
 
+/// The events a CLI's printed stream says, read line by line as [`run_once`] reads them, such as
+/// a run's raw transcript read again. Devin prints only its answer and its events come from its
+/// export, so Devin is refused.
+pub fn replay(cli: Cli, raw: &str) -> Result<Vec<Event>, Error> {
+    let mut stream: Box<dyn Stream> = match cli {
+        Cli::Claude => Box::new(ClaudeStream::new()),
+        Cli::Codex => Box::new(CodexStream::new()),
+        Cli::Cursor => Box::new(CursorStream::new()),
+        Cli::Devin => {
+            return Err(refused(
+                "Devin's events come from its export, not what it prints".into(),
+            ));
+        }
+    };
+    let mut events: Vec<Event> = raw.lines().flat_map(|line| stream.line(line)).collect();
+    events.extend(stream.exited(true));
+    Ok(events)
+}
+
 fn refused(message: String) -> Error {
     Error {
         kind: Kind::Refused,

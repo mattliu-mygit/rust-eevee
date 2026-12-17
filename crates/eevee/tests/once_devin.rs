@@ -1438,3 +1438,19 @@ fn an_answer_file_that_already_exists_is_refused() {
     let outcome = run(&spec, "Go.").unwrap();
     assert_eq!(outcome.answer, "A fresh answer.");
 }
+
+#[test]
+fn a_devin_runs_trajectory_is_its_export_byte_for_byte() {
+    let setup = Setup::new("devin-trajectory");
+    setup.prints("{\"reply\":\"hi\"}\n");
+    setup.exports("tools.export.json");
+    let outcome = run(&setup.spec(), "Go.").unwrap();
+    let export = outcome
+        .transcript
+        .export
+        .expect("a Devin run keeps its export");
+    assert_eq!(
+        std::fs::read(&export).unwrap(),
+        std::fs::read(fixture("tools.export.json")).unwrap()
+    );
+}

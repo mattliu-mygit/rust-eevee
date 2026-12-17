@@ -1,0 +1,132 @@
+{
+  "schema_version": "ATIF-v1.7",
+  "session_id": "c1",
+  "agent": {
+    "name": "claude-code",
+    "version": "2.1.314",
+    "model_name": "sonnet"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "source": "system",
+      "message": "Answer with one JSON object."
+    },
+    {
+      "step_id": 2,
+      "source": "user",
+      "message": "Run echo hi."
+    },
+    {
+      "step_id": 3,
+      "source": "agent",
+      "message": "",
+      "model_name": "claude-sonnet-5-5",
+      "reasoning_content": "I should run echo first.",
+      "tool_calls": [
+        {
+          "tool_call_id": "toolu_echo",
+          "function_name": "Bash",
+          "arguments": {
+            "command": "echo hi"
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "source_call_id": "toolu_echo",
+            "content": "hi"
+          }
+        ]
+      },
+      "metrics": {
+        "prompt_tokens": 200,
+        "completion_tokens": 20,
+        "cached_tokens": 80
+      }
+    },
+    {
+      "step_id": 4,
+      "source": "agent",
+      "message": "",
+      "model_name": "claude-sonnet-5-5",
+      "tool_calls": [
+        {
+          "tool_call_id": "toolu_task",
+          "function_name": "Task",
+          "arguments": {
+            "description": "Say hi",
+            "prompt": "Say hi in one word."
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "source_call_id": "toolu_task",
+            "content": "Hi",
+            "subagent_trajectory_ref": [
+              {
+                "trajectory_id": "toolu_task"
+              }
+            ]
+          }
+        ]
+      },
+      "metrics": {
+        "prompt_tokens": 150,
+        "completion_tokens": 18,
+        "cached_tokens": 0
+      }
+    },
+    {
+      "step_id": 5,
+      "source": "agent",
+      "message": "{\"reply\": \"hi\"}",
+      "model_name": "claude-sonnet-5-5",
+      "metrics": {
+        "prompt_tokens": 200,
+        "completion_tokens": 9,
+        "cached_tokens": 0
+      }
+    }
+  ],
+  "final_metrics": {
+    "total_prompt_tokens": 550,
+    "total_completion_tokens": 49,
+    "total_cached_tokens": 80,
+    "total_cost_usd": 0.01,
+    "total_steps": 5
+  },
+  "subagent_trajectories": [
+    {
+      "schema_version": "ATIF-v1.7",
+      "session_id": "c1",
+      "trajectory_id": "toolu_task",
+      "agent": {
+        "name": "claude-code",
+        "version": "2.1.314",
+        "model_name": "sonnet"
+      },
+      "steps": [
+        {
+          "step_id": 1,
+          "source": "user",
+          "message": "Say hi in one word."
+        },
+        {
+          "step_id": 2,
+          "source": "agent",
+          "message": "Hi",
+          "model_name": "claude-haiku-5",
+          "metrics": {
+            "prompt_tokens": 30,
+            "completion_tokens": 2,
+            "cached_tokens": 0
+          }
+        }
+      ]
+    }
+  ]
+}

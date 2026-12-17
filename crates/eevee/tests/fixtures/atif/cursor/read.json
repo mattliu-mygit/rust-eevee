@@ -1,0 +1,51 @@
+{
+  "schema_version": "ATIF-v1.7",
+  "session_id": "00000000-0000-4000-8000-0000000c0501",
+  "agent": {
+    "name": "cursor-agent",
+    "version": "unknown",
+    "model_name": "gemini-4-neon"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "source": "user",
+      "message": "Read note.txt."
+    },
+    {
+      "step_id": 2,
+      "source": "agent",
+      "message": "",
+      "reasoning_content": "**Processing User's Direct Instruction**\n\nI'm prioritizing the user's explicit instruction to read a file and format the output as JSON. My focus is on executing this specific task accurately and solely.\n\n",
+      "tool_calls": [
+        {
+          "tool_call_id": "0_tool_00000000-0000-4000-8000-000000000001",
+          "function_name": "read",
+          "arguments": {
+            "path": "/work/note.txt"
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "source_call_id": "0_tool_00000000-0000-4000-8000-000000000001",
+            "content": "The note says: pin the toolchain.\n"
+          }
+        ]
+      }
+    },
+    {
+      "step_id": 3,
+      "source": "agent",
+      "message": "{\"reply\": \"The note says: pin the toolchain.\"}",
+      "reasoning_content": "**Clarifying the reply**\n\nI'm grappling with the precise phrasing for the \"reply.\" I'm examining whether it should be just `\"pin the toolchain.\"` or the full `\"The note says: pin the toolchain.\"` based on the exact content of `note.txt` and the prompt's wording.\n\n"
+    }
+  ],
+  "final_metrics": {
+    "total_prompt_tokens": 38181,
+    "total_completion_tokens": 445,
+    "total_cached_tokens": 23816,
+    "total_steps": 3
+  }
+}

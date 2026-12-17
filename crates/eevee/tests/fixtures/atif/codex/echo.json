@@ -1,0 +1,53 @@
+{
+  "schema_version": "ATIF-v1.7",
+  "session_id": "00000000-0000-4000-8000-00000000c0de",
+  "agent": {
+    "name": "codex",
+    "version": "unknown",
+    "model_name": "gpt-6"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "source": "user",
+      "message": "Run echo hi."
+    },
+    {
+      "step_id": 2,
+      "source": "agent",
+      "message": "",
+      "tool_calls": [
+        {
+          "tool_call_id": "item_0",
+          "function_name": "command_execution",
+          "arguments": {
+            "command": "/bin/zsh -lc 'echo hi'"
+          }
+        }
+      ],
+      "observation": {
+        "results": [
+          {
+            "source_call_id": "item_0",
+            "content": "hi\n",
+            "extra": {
+              "exit_code": 0,
+              "status": "completed"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "step_id": 3,
+      "source": "agent",
+      "message": "{\"reply\":\"hi\"}"
+    }
+  ],
+  "final_metrics": {
+    "total_prompt_tokens": 47891,
+    "total_completion_tokens": 53,
+    "total_cached_tokens": 32000,
+    "total_steps": 3
+  }
+}
