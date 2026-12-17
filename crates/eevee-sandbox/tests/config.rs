@@ -15,10 +15,10 @@ default = "local"
 command = "~/.local/share/eevee/coreweave/bin/coreweave-provider"
 team = "my-forge-team"        # the Forge team whose secrets and billing it uses
 
-[whooper]
+[another-product]
 review = "coreweave"            # Asks and swarms stay on the default
 
-[golem]
+[example-product]
 draft_calls = "coreweave"
 judge_calls = "local"
 tool_calls = "coreweave"
@@ -81,7 +81,10 @@ fn assert_invalid(error: Error, path: &Path, mentions: &str) {
 fn jobs_override_products_which_override_the_default() {
     let (_folder, path, config) = load(&format!("{EXAMPLE}\n[elsewhere]\nreview = \"nowhere\"\n"));
 
-    let review = config.provider_for("whooper", "review").unwrap().unwrap();
+    let review = config
+        .provider_for("another-product", "review")
+        .unwrap()
+        .unwrap();
     assert_eq!(
         review,
         ProviderSpec {
@@ -93,11 +96,16 @@ fn jobs_override_products_which_override_the_default() {
             options: json!({"team": "my-forge-team"}),
         }
     );
-    assert_eq!(config.provider_for("whooper", "ask").unwrap(), None);
-    assert_eq!(config.provider_for("golem", "judge_calls").unwrap(), None);
+    assert_eq!(config.provider_for("another-product", "ask").unwrap(), None);
     assert_eq!(
         config
-            .provider_for("golem", "draft_calls")
+            .provider_for("example-product", "judge_calls")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        config
+            .provider_for("example-product", "draft_calls")
             .unwrap()
             .map(|spec| spec.name),
         Some("coreweave".into())
@@ -111,8 +119,16 @@ fn jobs_override_products_which_override_the_default() {
 fn a_missing_config_file_means_everything_runs_locally() {
     let folder = Folder::new();
     let config = Config::load_from(&folder.0.join("config.toml")).unwrap();
-    assert_eq!(config.provider_for("whooper", "review").unwrap(), None);
-    assert_eq!(config.provider_for("golem", "draft_calls").unwrap(), None);
+    assert_eq!(
+        config.provider_for("another-product", "review").unwrap(),
+        None
+    );
+    assert_eq!(
+        config
+            .provider_for("example-product", "draft_calls")
+            .unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -122,17 +138,23 @@ fn the_product_default_applies_to_jobs_without_their_own_setting() {
 default = "local"
 [providers.fake]
 command = ["fake-provider", "serve"]
-[whooper]
+[another-product]
 default = "fake"
 ask = "local"
 "#,
     );
-    let spec = config.provider_for("whooper", "review").unwrap().unwrap();
+    let spec = config
+        .provider_for("another-product", "review")
+        .unwrap()
+        .unwrap();
     assert_eq!(spec.name, "fake");
     assert_eq!(spec.command, vec!["fake-provider", "serve"]);
     assert_eq!(spec.options, json!({}));
-    assert_eq!(config.provider_for("whooper", "ask").unwrap(), None);
-    assert_eq!(config.provider_for("golem", "review").unwrap(), None);
+    assert_eq!(config.provider_for("another-product", "ask").unwrap(), None);
+    assert_eq!(
+        config.provider_for("example-product", "review").unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -142,20 +164,28 @@ fn the_top_level_default_applies_to_products_without_a_setting() {
 default = "fake"
 [providers.fake]
 command = "/opt/fake-provider"
-[golem]
+[example-product]
 judge_calls = "local"
 "#,
     );
-    let spec = config.provider_for("whooper", "review").unwrap().unwrap();
+    let spec = config
+        .provider_for("another-product", "review")
+        .unwrap()
+        .unwrap();
     assert_eq!(spec.command, vec!["/opt/fake-provider"]);
     assert_eq!(
         config
-            .provider_for("golem", "draft_calls")
+            .provider_for("example-product", "draft_calls")
             .unwrap()
             .map(|spec| spec.name),
         Some("fake".into())
     );
-    assert_eq!(config.provider_for("golem", "judge_calls").unwrap(), None);
+    assert_eq!(
+        config
+            .provider_for("example-product", "judge_calls")
+            .unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -167,12 +197,12 @@ default = "a"
 command = ["~/bin/provider", "~", "--state=~/state", "~other/x"]
 [providers.b]
 command = "~"
-[golem]
+[example-product]
 judge_calls = "b"
 "#,
     );
     let a = config
-        .provider_for("golem", "draft_calls")
+        .provider_for("example-product", "draft_calls")
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -185,7 +215,7 @@ judge_calls = "b"
         ]
     );
     let b = config
-        .provider_for("golem", "judge_calls")
+        .provider_for("example-product", "judge_calls")
         .unwrap()
         .unwrap();
     assert_eq!(b.command, vec![home()]);
@@ -209,7 +239,7 @@ memory_gib = 8
 "#,
     );
     let spec = config
-        .provider_for("golem", "draft_calls")
+        .provider_for("example-product", "draft_calls")
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -264,19 +294,21 @@ command = []
 command = 7
 [providers.badarg]
 command = ["x", 7]
-[whooper]
+[another-product]
 review = 3
-[golem]
+[example-product]
 a = "nocommand"
 b = "emptycommand"
 c = "badcommand"
 d = "badarg"
-[prompting-time]
+[third-product]
 chats = "local"
 "#,
     );
     assert_invalid(
-        config.provider_for("whooper", "review").unwrap_err(),
+        config
+            .provider_for("another-product", "review")
+            .unwrap_err(),
         &path,
         "review",
     );
@@ -287,25 +319,24 @@ chats = "local"
         ("d", "badarg"),
     ] {
         assert_invalid(
-            config.provider_for("golem", job).unwrap_err(),
+            config.provider_for("example-product", job).unwrap_err(),
             &path,
             provider,
         );
     }
     // A product whose own settings are fine isn't stopped by another's mistakes.
-    assert_eq!(
-        config.provider_for("prompting-time", "chats").unwrap(),
-        None
-    );
+    assert_eq!(config.provider_for("third-product", "chats").unwrap(), None);
 }
 
 #[test]
 fn a_product_section_that_is_not_a_table_is_invalid() {
-    let (_folder, path, config) = load("whooper = \"coreweave\"\n");
+    let (_folder, path, config) = load("another-product = \"coreweave\"\n");
     assert_invalid(
-        config.provider_for("whooper", "review").unwrap_err(),
+        config
+            .provider_for("another-product", "review")
+            .unwrap_err(),
         &path,
-        "whooper",
+        "another-product",
     );
 }
 
@@ -313,36 +344,46 @@ fn a_product_section_that_is_not_a_table_is_invalid() {
 fn setting_reads_a_string_from_the_products_table() {
     let (_folder, path, config) = load(
         r#"
-calls_image = "top-level, not golem's"
-[golem]
-calls_image = "registry.example/golem-calls:1"
+calls_image = "top-level, not example-product's"
+[example-product]
+calls_image = "registry.example/example-product-calls:1"
 tools_image = 7
-[whooper]
+[another-product]
 review = "local"
 "#,
     );
     assert_eq!(
-        config.setting("golem", "calls_image").unwrap().as_deref(),
-        Some("registry.example/golem-calls:1")
+        config
+            .setting("example-product", "calls_image")
+            .unwrap()
+            .as_deref(),
+        Some("registry.example/example-product-calls:1")
     );
-    assert_eq!(config.setting("golem", "missing").unwrap(), None);
+    assert_eq!(config.setting("example-product", "missing").unwrap(), None);
     assert_eq!(
-        config.setting("prompting-time", "calls_image").unwrap(),
+        config.setting("third-product", "calls_image").unwrap(),
         None
     );
-    let error = config.setting("golem", "tools_image").unwrap_err();
-    assert_invalid(error, &path, "golem.tools_image");
+    let error = config
+        .setting("example-product", "tools_image")
+        .unwrap_err();
+    assert_invalid(error, &path, "example-product.tools_image");
 
-    let (_folder, path, config) = load("golem = 3\n");
+    let (_folder, path, config) = load("example-product = 3\n");
     assert_invalid(
-        config.setting("golem", "tools_image").unwrap_err(),
+        config
+            .setting("example-product", "tools_image")
+            .unwrap_err(),
         &path,
-        "golem",
+        "example-product",
     );
 
     let folder = Folder::new();
     let config = Config::load_from(&folder.0.join("config.toml")).unwrap();
-    assert_eq!(config.setting("golem", "tools_image").unwrap(), None);
+    assert_eq!(
+        config.setting("example-product", "tools_image").unwrap(),
+        None
+    );
 }
 
 /// Runs `test` again in a child run of this test binary with `env` set, and checks that it ran and
@@ -372,10 +413,10 @@ fn in_child() -> bool {
     std::env::var_os("CONFIG_TEST_CHILD").is_some()
 }
 
-fn whooper_review_from_load() -> Option<String> {
+fn another_product_review_from_load() -> Option<String> {
     let config = Config::load().unwrap();
     config
-        .provider_for("whooper", "review")
+        .provider_for("another-product", "review")
         .unwrap()
         .map(|spec| spec.name)
 }
@@ -383,7 +424,10 @@ fn whooper_review_from_load() -> Option<String> {
 #[test]
 fn load_reads_the_file_eevee_config_names() {
     if in_child() {
-        assert_eq!(whooper_review_from_load().as_deref(), Some("coreweave"));
+        assert_eq!(
+            another_product_review_from_load().as_deref(),
+            Some("coreweave")
+        );
         return;
     }
     assert_eq!(eevee_sandbox::config::CONFIG_VARIABLE, "EEVEE_CONFIG");
@@ -398,7 +442,10 @@ fn load_reads_the_file_eevee_config_names() {
 #[test]
 fn load_reads_the_config_under_home_by_default() {
     if in_child() {
-        assert_eq!(whooper_review_from_load().as_deref(), Some("coreweave"));
+        assert_eq!(
+            another_product_review_from_load().as_deref(),
+            Some("coreweave")
+        );
         let home = std::env::var("HOME").unwrap();
         assert_eq!(
             Config::load().unwrap().path(),

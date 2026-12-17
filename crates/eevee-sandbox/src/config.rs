@@ -8,7 +8,7 @@
 //! command = "~/.local/share/eevee/coreweave/bin/coreweave-provider"
 //! team = "my-forge-team"
 //!
-//! [whooper]
+//! [example-product]
 //! review = "coreweave"
 //! ```
 //!
@@ -148,8 +148,8 @@ impl Config {
         }))
     }
 
-    /// The string `key` in `product`'s table, such as the image `[golem] tools_image` names, or
-    /// `None` when it isn't set.
+    /// The string `key` in `product`'s table, such as the image `[example-product] tools_image`
+    /// names, or `None` when it isn't set.
     pub fn setting(&self, product: &str, key: &str) -> Result<Option<String>, Error> {
         match self.section(product)?.and_then(|section| section.get(key)) {
             None => Ok(None),

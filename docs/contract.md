@@ -1,9 +1,9 @@
 # eevee provider contract, version 1
 
 A provider is a program that creates environments (containers or sandboxes, locally or on a
-cloud), runs commands in them, and moves files in and out. Golem, Whooper, and Prompting Time start
-a provider and call it through this contract, with the `eevee-sandbox` crate, when a job is
-configured to run somewhere other than the Mac. `schema/contract-v1.json` validates every message
+cloud), runs commands in them, and moves files in and out. Products start a provider and call it
+through this contract, with the `eevee-sandbox` crate, when a job is configured to run somewhere
+other than the user's machine. `schema/contract-v1.json` validates every message
 below, and the test `crates/eevee-sandbox/tests/schema.rs` checks that every example in this
 document decodes into its Rust type, encodes back unchanged, and fits the schema.
 
@@ -168,8 +168,8 @@ The params also hold:
     "secrets": ["DEVIN_TOKEN"],
     "services": null
   },
-  "labels": {"owner": "a1b2", "product": "golem", "job": "draft_calls"},
-  "idempotency_key": "golem-3f9c2e7a",
+  "labels": {"owner": "a1b2", "product": "example-product", "job": "draft_calls"},
+  "idempotency_key": "example-product-3f9c2e7a",
   "from_snapshot": null
 }
 ```
@@ -344,7 +344,7 @@ it. Until then a new environment may be missing from the list, and a deleted one
 lifetime has ended, may still be listed, with any `state`.
 
 ```json contract-example list_params
-{"labels": {"owner": "a1b2", "product": "golem"}}
+{"labels": {"owner": "a1b2", "product": "example-product"}}
 ```
 
 ```json contract-example list_result
@@ -352,7 +352,7 @@ lifetime has ended, may still be listed, with any `state`.
   "environments": [
     {
       "id": "env-7d41",
-      "labels": {"owner": "a1b2", "product": "golem", "job": "draft_calls"},
+      "labels": {"owner": "a1b2", "product": "example-product", "job": "draft_calls"},
       "state": "running"
     }
   ]

@@ -51,7 +51,7 @@ const create = {
     secrets: ["DEVIN_TOKEN"],
     services: null,
   },
-  labels: { owner: "a1b2", product: "golem" },
+  labels: { owner: "a1b2", product: "example-product" },
   idempotency_key: "k1",
   from_snapshot: null,
 };

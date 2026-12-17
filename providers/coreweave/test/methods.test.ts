@@ -36,8 +36,8 @@ function definition(overrides: Record<string, unknown> = {}) {
 function createParams(def = definition(), more: Record<string, unknown> = {}) {
   return {
     definition: def,
-    labels: { owner: "a1b2", product: "golem" },
-    idempotency_key: "golem-3f9c2e7a",
+    labels: { owner: "a1b2", product: "example-product" },
+    idempotency_key: "example-product-3f9c2e7a",
     from_snapshot: null,
     ...more,
   };
@@ -102,8 +102,8 @@ describe("create", () => {
         containerImage: "python:3.12-slim",
         resources: { cpu: "2", memory: "4Gi" },
         maxLifetimeSeconds: 3600,
-        displayName: `ep-${sha256("golem-3f9c2e7a")}`,
-        tags: ["owner.a1b2", "product.golem"],
+        displayName: `ep-${sha256("example-product-3f9c2e7a")}`,
+        tags: ["owner.a1b2", "product.example-product"],
         workingDir: "/workspace",
         fileSystemSnapshot: { mountPath: "/workspace", restoreFromSnapshotId: "s1" },
         network: { egress: [{ dnsName: "api.devin.ai" }] },
@@ -390,12 +390,12 @@ describe("ids, files, snapshots, and list", () => {
       files: new Map(),
       alive: true,
     });
-    expect(await call("list", { labels: { owner: "a1b2", product: "golem" } })).toEqual({
-      environments: [{ id, labels: { owner: "a1b2", product: "golem" }, state: "running" }],
+    expect(await call("list", { labels: { owner: "a1b2", product: "example-product" } })).toEqual({
+      environments: [{ id, labels: { owner: "a1b2", product: "example-product" }, state: "running" }],
     });
     expect(await call("list", { labels: { owner: "a1b2" } })).toEqual({
       environments: [
-        { id, labels: { owner: "a1b2", product: "golem" }, state: "running" },
+        { id, labels: { owner: "a1b2", product: "example-product" }, state: "running" },
         { id: other, labels: { owner: "a1b2" }, state: "running" },
       ],
     });

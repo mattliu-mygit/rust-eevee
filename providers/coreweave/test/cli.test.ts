@@ -51,19 +51,19 @@ function sandbox(tags: string[]): CreateOptions {
 describe("list", () => {
   it("list prints one line per environment with its labels", async () => {
     const double = new DoubleSandboxes();
-    const golem = await double.create(sandbox(["product.golem", "owner.a1b2"]));
-    const whooper = await double.create(sandbox(["product.whooper", "owner.a1b2"]));
-    await double.create(sandbox(["product.golem", "owner.ffff"]));
+    const example = await double.create(sandbox(["product.example-product", "owner.a1b2"]));
+    const another = await double.create(sandbox(["product.another-product", "owner.a1b2"]));
+    await double.create(sandbox(["product.example-product", "owner.ffff"]));
 
     const all = await run(["list", "--label", "owner=a1b2"], { double });
     expect(all.code).toBe(0);
     expect(all.out).toBe(
-      `${golem} running owner=a1b2 product=golem\n${whooper} running owner=a1b2 product=whooper\n`,
+      `${example} running owner=a1b2 product=example-product\n${another} running owner=a1b2 product=another-product\n`,
     );
 
     // `--label k=v` is the tag `k.v`, and several labels must all match.
-    const one = await run(["list", "--label", "owner=a1b2", "--label", "product=golem", "--team", "forge-team"], { double });
-    expect(one.out).toBe(`${golem} running owner=a1b2 product=golem\n`);
+    const one = await run(["list", "--label", "owner=a1b2", "--label", "product=example-product", "--team", "forge-team"], { double });
+    expect(one.out).toBe(`${example} running owner=a1b2 product=example-product\n`);
     expect(one.connected).toEqual([{ key: "test-key", team: "forge-team" }]);
   });
 
@@ -82,7 +82,7 @@ describe("list", () => {
 describe("delete and check", () => {
   it("delete removes an environment and check creates none", async () => {
     const double = new DoubleSandboxes();
-    const id = await double.create(sandbox(["product.golem"]));
+    const id = await double.create(sandbox(["product.example-product"]));
     const deleted = await run(["delete", id], { double });
     expect(deleted.code).toBe(0);
     expect(double.deleted).toEqual([id]);

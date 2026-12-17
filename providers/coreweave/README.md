@@ -11,7 +11,7 @@ SDK; no product needs to change.
 `release/coreweave-provider-<version>.tar.gz` and prints its SHA-256. The archive holds the folder
 `coreweave-provider/` with `provider.json`, `bin/coreweave-provider`, and
 `dist/coreweave-provider.mjs`, a single file that bundles the SDK, so it runs with only Node 22 or
-later on `PATH`. Unpack it anywhere; Prompting Time installs it this way.
+later on `PATH`. Unpack it anywhere; a product can install it this way.
 
 Store the Forge API key in the macOS Keychain (service `eevee.coreweave`, account
 `forge-api-key`). `set-key` reads it from stdin, never from an argument, so no process list or
