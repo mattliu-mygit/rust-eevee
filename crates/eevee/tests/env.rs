@@ -15,7 +15,8 @@ use eevee::error::Kind;
 use eevee::home::RunHome;
 use eevee::registry::Cli;
 use eevee::spec::{
-    Additions, Agent, ClaudeOptions, Level, Login, Placement, Profile, RunSpec, Settings,
+    Additions, Agent, ClaudeOptions, CodexOptions, CursorOptions, DevinOptions, Level, Login,
+    Placement, Profile, RunSpec, Settings,
 };
 use support::{Folder, Recorded, recording_stand_in};
 
@@ -459,4 +460,111 @@ fn full_locally_is_refused() {
     let mut chosen = spec(Level::Full);
     chosen.allow_full_locally = true;
     assert_eq!(chosen.check(), Ok(()));
+}
+
+#[test]
+fn additions_cant_replace_an_isolated_homes_locations() {
+    let folder = Folder::new("isolated-additions");
+    let workdir = folder.path().join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let agents = [
+        Agent::Codex {
+            model: None,
+            options: CodexOptions::default(),
+        },
+        Agent::Devin {
+            model: None,
+            options: DevinOptions::default(),
+        },
+        Agent::Cursor {
+            model: None,
+            options: CursorOptions::default(),
+        },
+    ];
+    for agent in agents {
+        let mut base = spec(Level::None);
+        base.agent = agent;
+        base.workdir = workdir.clone();
+        base.profile.network = false;
+        base.transcript_dir = folder.path().join("transcripts");
+        assert_eq!(base.check(), Ok(()), "{:?}", base.agent);
+        for key in [
+            "HOME",
+            "CODEX_HOME",
+            "DEVIN_SESSIONS_DIR",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+        ] {
+            let mut moved = base.clone();
+            moved.additions.env.insert(key.into(), "/home/user".into());
+            let error = moved.check().unwrap_err();
+            assert_eq!(error.kind, Kind::Refused, "{key} on {:?}", moved.agent);
+            assert!(
+                error.message.contains(&format!("additions.env sets {key}")),
+                "{}",
+                error.message
+            );
+        }
+        // Other variables still go through.
+        let mut other = base.clone();
+        other
+            .additions
+            .env
+            .insert("MY_TOOL_MODE".into(), "quiet".into());
+        assert_eq!(other.check(), Ok(()));
+    }
+
+    // With the user's settings the run is in the user's home, which a product may name.
+    let mut user = spec(Level::Auto);
+    user.additions
+        .env
+        .insert("HOME".into(), "/home/user".into());
+    assert_eq!(user.check(), Ok(()));
+}
+
+/// The variable naming the test a child test process runs.
+const CHILD_VAR: &str = "EEVEE_ENV_TEST";
+
+#[test]
+fn a_parent_variable_that_isnt_utf8_is_skipped() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let name = "a_parent_variable_that_isnt_utf8_is_skipped";
+    let folder = Folder::new("env-not-utf8");
+    let real = folder.path().join("real-home");
+    std::fs::create_dir_all(&real).unwrap();
+    if std::env::var(CHILD_VAR).as_deref() != Ok(name) {
+        // This test again, in a child whose environment holds a value and a name that aren't
+        // UTF-8, which `std::env::vars` would crash on.
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads", "1"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("TMPDIR", std::env::temp_dir())
+            .env("USER", "someone")
+            .env("LC_ALL", OsString::from_vec(b"en_US.\xff".to_vec()))
+            .env(OsString::from_vec(b"NOT_\xffUTF8".to_vec()), "1")
+            .env(CHILD_VAR, name)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+    let home = RunHome::user_at(&real);
+    for env in [
+        run_env(&home, Cli::Codex, &Additions::default()),
+        eevee::env::acp_env(&home, &BTreeMap::new(), &Additions::default()),
+    ] {
+        assert_eq!(
+            keys(&env),
+            BTreeSet::from(["HOME", "PATH", "TMPDIR", "USER"])
+        );
+        assert_eq!(env["PATH"], "/usr/bin:/bin");
+    }
 }

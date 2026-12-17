@@ -22,7 +22,7 @@ const CURSOR_LOGIN_ENV: [&str; 2] = ["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"];
 
 /// The environment `cli` runs with in `home`, from this process's environment.
 pub fn run_env(home: &RunHome, cli: Cli, additions: &Additions) -> BTreeMap<String, String> {
-    run_env_from(home, cli, additions, &std::env::vars().collect())
+    run_env_from(home, cli, additions, &parent_env())
 }
 
 /// [`run_env`] with the parent's environment `parent`.
@@ -74,7 +74,7 @@ pub fn acp_env(
     agent_env: &BTreeMap<String, String>,
     additions: &Additions,
 ) -> BTreeMap<String, String> {
-    acp_env_from(home, agent_env, additions, &std::env::vars().collect())
+    acp_env_from(home, agent_env, additions, &parent_env())
 }
 
 /// [`acp_env`] with the parent's environment `parent`.
@@ -88,6 +88,14 @@ pub fn acp_env_from(
     env.extend(agent_env.clone());
     env.extend(additions.env.clone());
     env
+}
+
+/// This process's environment, without the variables whose name or value isn't UTF-8, which no
+/// run is given.
+fn parent_env() -> BTreeMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
 }
 
 /// The platform essentials `parent` sets, `PATH` defaulted, and `HOME` the run's home.

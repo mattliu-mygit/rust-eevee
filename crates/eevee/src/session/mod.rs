@@ -135,16 +135,17 @@ impl Session {
     /// Starts `spec`'s agent and opens a new session, or resumes `spec.resume` when it names
     /// one. Claude starts only for each turn ([`claude`]).
     pub fn start(spec: &RunSpec) -> Result<Session, Error> {
-        match &spec.resume {
-            Some(id) => Session::open(spec, Some(id)),
-            None => Session::open(spec, None),
-        }
+        Session::open(spec)
     }
 
-    /// Starts `spec`'s agent and loads its session `session_id`. A Claude session finds out
-    /// whether Claude has it at its first turn.
+    /// Starts `spec`'s agent and loads its session `session_id`: [`Session::start`] with
+    /// `spec.resume` set to it, so it refuses what resuming can't keep. A Claude session finds
+    /// out whether Claude has it at its first turn.
     pub fn resume(spec: &RunSpec, session_id: &str) -> Result<Session, Error> {
-        Session::open(spec, Some(session_id))
+        Session::start(&RunSpec {
+            resume: Some(session_id.to_string()),
+            ..spec.clone()
+        })
     }
 
     /// The agent's session id, which [`Session::resume`] takes. A new Claude session's id is
@@ -224,8 +225,9 @@ impl Session {
         }
     }
 
-    fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Error> {
+    fn open(spec: &RunSpec) -> Result<Session, Error> {
         spec.check()?;
+        let resume = spec.resume.as_deref();
         let preset = refuse(spec)?;
         if preset == Some(Cli::Claude) {
             return claude::open(spec, resume);

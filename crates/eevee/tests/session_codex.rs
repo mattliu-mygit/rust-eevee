@@ -1541,6 +1541,24 @@ fn settings_a_session_cant_keep_are_refused() {
         },
         "keep_session",
     );
+    // `Session::resume` refuses what `Session::start` with `resume` set refuses.
+    let resume_refused = |change: &dyn Fn(&mut RunSpec), says: &str| {
+        let mut spec = base.clone();
+        change(&mut spec);
+        let error = Session::resume(&spec, "thread-existing")
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+        assert!(error.message.contains(says), "{says}: {error}");
+    };
+    resume_refused(&|s| s.profile.keep_session = false, "keep_session");
+    resume_refused(
+        &|s| {
+            s.profile.settings = Settings::None;
+            s.profile.keep_session = false;
+        },
+        "can't resume with settings: none",
+    );
     refused(
         &|s| {
             s.agent = Agent::Codex {

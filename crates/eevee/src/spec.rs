@@ -56,7 +56,44 @@ impl RunSpec {
             Agent::Devin { options, .. } => check_devin(self, options),
             Agent::Cursor { .. } => check_cursor(self),
             Agent::Acp { .. } => check_acp(&self.profile),
-        }
+        }?;
+        check_isolated_env(self)
+    }
+}
+
+/// The variables that say where a CLI keeps its login, settings, and sessions: an isolated
+/// home sets `HOME` (and Codex's `CODEX_HOME`) and leaves the others unset, so any of them in
+/// `additions.env` would point the CLI back at the user's files.
+const ISOLATED_HOME_ENV: [&str; 5] = [
+    "HOME",
+    "CODEX_HOME",
+    "DEVIN_SESSIONS_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+];
+
+/// Codex, Devin, and Cursor with `settings: none` run in an isolated home, which a variable in
+/// `additions.env` naming where their files are would undo; with the user's settings a product
+/// may name the user's home.
+fn check_isolated_env(spec: &RunSpec) -> Result<(), Error> {
+    let cli = match &spec.agent {
+        Agent::Codex { .. } => "codex",
+        Agent::Devin { .. } => "devin",
+        Agent::Cursor { .. } => "cursor",
+        Agent::Claude { .. } | Agent::Acp { .. } => return Ok(()),
+    };
+    if spec.profile.settings == Settings::User {
+        return Ok(());
+    }
+    match ISOLATED_HOME_ENV
+        .iter()
+        .find(|key| spec.additions.env.contains_key(**key))
+    {
+        Some(key) => Err(refused(format!(
+            "{cli}: additions.env sets {key}, but settings: none runs {cli} in an isolated \
+             home, which {key} would point back at the user's files"
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -811,7 +848,10 @@ pub enum Login {
 /// What the product adds to the run's minimal environment.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Additions {
-    /// Variables set for the CLI, on top of the platform essentials and the login's.
+    /// Variables set for the CLI, on top of the platform essentials and the login's. In an
+    /// isolated home (Codex, Devin, and Cursor with `settings: none`) a variable saying where
+    /// the CLI keeps its files (`HOME`, `CODEX_HOME`, `DEVIN_SESSIONS_DIR`, `XDG_CONFIG_HOME`,
+    /// `XDG_DATA_HOME`) is refused, since it would undo the isolation.
     pub env: BTreeMap<String, String>,
     /// Files written before the run: path, contents, and Unix mode (such as `0o644`).
     pub files: Vec<(PathBuf, Vec<u8>, u32)>,
