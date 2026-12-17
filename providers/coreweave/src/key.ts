@@ -11,7 +11,7 @@ export type Run = (
   input?: string,
 ) => { status: number | null; stdout: string; stderr?: string };
 
-const ITEM = ["-s", "execution-providers.coreweave", "-a", "forge-api-key"];
+const ITEM = ["-s", "eevee.coreweave", "-a", "forge-api-key"];
 
 /**
  * Runs a program to completion in a session of its own. `security` reads a password from the

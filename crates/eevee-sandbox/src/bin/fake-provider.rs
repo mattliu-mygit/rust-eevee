@@ -13,7 +13,7 @@ fn main() -> ExitCode {
         eprintln!("fake-provider: set FAKE_PROVIDER_STATE to the folder for its state");
         return ExitCode::from(2);
     };
-    match execution_provider::fake::serve(Path::new(&state)) {
+    match eevee_sandbox::fake::serve(Path::new(&state)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("fake-provider: {e}");

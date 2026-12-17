@@ -1,6 +1,6 @@
 # coreweave-provider
 
-Serves the execution provider contract (`docs/contract.md`) on CoreWeave Sandboxes. It is a
+Serves the eevee provider contract (`docs/contract.md`) on CoreWeave Sandboxes. It is a
 TypeScript program for Node 22 or later, and CoreWeave's official SDK `@coreweave/cwsandbox` is its
 only runtime dependency, pinned to an exact version. When CoreWeave's API changes, bump the pinned
 SDK; no product needs to change.
@@ -13,7 +13,7 @@ SDK; no product needs to change.
 `dist/coreweave-provider.mjs`, a single file that bundles the SDK, so it runs with only Node 22 or
 later on `PATH`. Unpack it anywhere; Prompting Time installs it this way.
 
-Store the Forge API key in the macOS Keychain (service `execution-providers.coreweave`, account
+Store the Forge API key in the macOS Keychain (service `eevee.coreweave`, account
 `forge-api-key`). `set-key` reads it from stdin, never from an argument, so no process list or
 shell history shows it:
 
@@ -22,7 +22,7 @@ pbpaste | coreweave-provider/bin/coreweave-provider set-key
 ```
 
 The provider reads `WANDB_API_KEY` first when it is set, then the Keychain. Then point a product at
-it in `~/.config/execution-providers/config.toml`:
+it in `~/.config/eevee/config.toml`:
 
 ```toml
 [providers.coreweave]
@@ -139,7 +139,7 @@ keys must be too.
 `commands.start` has no environment option and no server-side deadline, so `exec` runs:
 
 ```
-sh -c '<outer>' sh '<inner>' /tmp/.execution-provider-<random>.pid [env K=V ...] argv...
+sh -c '<outer>' sh '<inner>' /tmp/.eevee-<random>.pid [env K=V ...] argv...
 ```
 
 - The outer script runs the inner one under `setsid -w`, giving the command a session and process

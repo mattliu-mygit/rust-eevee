@@ -13,8 +13,8 @@ function recorder(answer: (args: string[]) => { status: number | null; stdout: s
   return { calls, run };
 }
 
-const FIND = ["find-generic-password", "-s", "execution-providers.coreweave", "-a", "forge-api-key", "-w"];
-const ADD = ["add-generic-password", "-U", "-s", "execution-providers.coreweave", "-a", "forge-api-key", "-w"];
+const FIND = ["find-generic-password", "-s", "eevee.coreweave", "-a", "forge-api-key", "-w"];
+const ADD = ["add-generic-password", "-U", "-s", "eevee.coreweave", "-a", "forge-api-key", "-w"];
 
 describe("forgeKey", () => {
   it("the environment wins over the Keychain, and a missing key names set-key", () => {

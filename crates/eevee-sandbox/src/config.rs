@@ -1,11 +1,11 @@
-//! Which provider, if any, runs a product's job, as `~/.config/execution-providers/config.toml`
+//! Which provider, if any, runs a product's job, as `~/.config/eevee/config.toml`
 //! says:
 //!
 //! ```toml
 //! default = "local"
 //!
 //! [providers.coreweave]
-//! command = "~/.local/share/execution-providers/coreweave/bin/coreweave-provider"
+//! command = "~/.local/share/eevee/coreweave/bin/coreweave-provider"
 //! team = "my-forge-team"
 //!
 //! [whooper]
@@ -24,7 +24,7 @@ use toml::{Table, Value};
 use crate::error::{Error, ErrorKind};
 
 /// The variable naming a config file to read instead of the default one.
-pub const CONFIG_VARIABLE: &str = "EXECUTION_PROVIDERS_CONFIG";
+pub const CONFIG_VARIABLE: &str = "EEVEE_CONFIG";
 
 /// The reserved name for the product's own code path.
 const LOCAL: &str = "local";
@@ -46,16 +46,16 @@ pub struct ProviderSpec {
 }
 
 impl Config {
-    /// Reads the file `$EXECUTION_PROVIDERS_CONFIG` names, when set and not empty, else
-    /// `~/.config/execution-providers/config.toml`. A missing file means everything runs locally.
+    /// Reads the file `$EEVEE_CONFIG` names, when set and not empty, else
+    /// `~/.config/eevee/config.toml`. A missing file means everything runs locally.
     pub fn load() -> Result<Config, Error> {
         let path = match std::env::var_os(CONFIG_VARIABLE) {
             Some(path) if !path.is_empty() => PathBuf::from(path),
             _ => match home() {
-                Some(home) => PathBuf::from(home).join(".config/execution-providers/config.toml"),
+                Some(home) => PathBuf::from(home).join(".config/eevee/config.toml"),
                 None => {
                     return Err(invalid(format!(
-                        "HOME is not set, so the execution providers config can't be found; set {CONFIG_VARIABLE}"
+                        "HOME is not set, so the eevee config can't be found; set {CONFIG_VARIABLE}"
                     )));
                 }
             },

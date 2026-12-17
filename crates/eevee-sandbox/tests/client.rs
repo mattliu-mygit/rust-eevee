@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use execution_provider::client::{Deadlines, Provider};
-use execution_provider::error::{Error, ErrorKind};
-use execution_provider::types::*;
+use eevee_sandbox::client::{Deadlines, Provider};
+use eevee_sandbox::error::{Error, ErrorKind};
+use eevee_sandbox::types::*;
 
 /// A client of a `fake-provider serve` with its own state folder, which it removes when dropped.
 struct Fake {

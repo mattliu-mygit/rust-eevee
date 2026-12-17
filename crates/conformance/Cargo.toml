@@ -1,6 +1,6 @@
 [package]
 name = "conformance"
-description = "The conformance suite every execution provider must pass"
+description = "The conformance suite every eevee provider must pass"
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
@@ -9,7 +9,7 @@ default-run = "conformance"
 
 [dependencies]
 # Feature `fake` for the binary `conformance-fake-provider`, which the suite's own test runs.
-execution-provider = { path = "../execution-provider", features = ["fake"] }
+eevee-sandbox = { path = "../eevee-sandbox", features = ["fake"] }
 serde_json = "1.0.157"
 base64 = "0.23.1"
 # 0.4.47 was published on 2026-12-14, less than 7 days ago.

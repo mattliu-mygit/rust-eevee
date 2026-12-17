@@ -2,7 +2,7 @@
   "name": "coreweave-provider",
   "version": "0.1.0",
   "private": true,
-  "description": "Execution provider contract v1 on CoreWeave Sandboxes, through @coreweave/cwsandbox",
+  "description": "eevee provider contract v1 on CoreWeave Sandboxes, through @coreweave/cwsandbox",
   "type": "module",
   "engines": {
     "node": ">=22"

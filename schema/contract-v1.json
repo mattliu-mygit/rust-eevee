@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Execution provider contract, version 1",
+  "title": "eevee provider contract, version 1",
   "description": "The messages of contract version 1 (docs/contract.md). Each method's params and result, each notification's params, and the JSON-RPC error object is a definition named <method>_params, <method>_result, exec_output, exec_stdin, or error; validate a message against the definition its method names.",
   "$defs": {
     "environment_id": {

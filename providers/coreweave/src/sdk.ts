@@ -202,7 +202,7 @@ class CoreWeave implements Sandboxes {
 
   async writeFiles(id: string, path: string, tar: Uint8Array): Promise<void> {
     const sandbox = await this.sandbox(id);
-    const temporary = `/tmp/.execution-provider-${randomBytes(8).toString("hex")}.tar`;
+    const temporary = `/tmp/.eevee-${randomBytes(8).toString("hex")}.tar`;
     await sandbox.files.writeStream(temporary, tar);
     const ran = await this.run(id, extractArgv(path, temporary));
     if (ran.exitCode !== 0) {
@@ -212,7 +212,7 @@ class CoreWeave implements Sandboxes {
 
   async readFiles(id: string, path: string): Promise<Uint8Array> {
     const sandbox = await this.sandbox(id);
-    const temporary = `/tmp/.execution-provider-${randomBytes(8).toString("hex")}.tar`;
+    const temporary = `/tmp/.eevee-${randomBytes(8).toString("hex")}.tar`;
     try {
       const ran = await this.run(id, packArgv(path, temporary));
       if (ran.exitCode === NOTHING_AT_PATH) throw new ContractError("not_found", `nothing at ${path}`);

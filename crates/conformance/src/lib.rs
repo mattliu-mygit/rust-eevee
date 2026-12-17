@@ -1,4 +1,4 @@
-//! The conformance suite every execution provider must pass: [`run`] calls a provider through the
+//! The conformance suite every eevee provider must pass: [`run`] calls a provider through the
 //! client the products use, and through raw JSON-RPC lines where the client hides what a case
 //! checks, and reports each case as passed, failed with a reason, or skipped with a reason.
 //!
@@ -25,9 +25,9 @@ use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use execution_provider::client::Provider;
-use execution_provider::error::{Error, ErrorKind};
-use execution_provider::types::*;
+use eevee_sandbox::client::Provider;
+use eevee_sandbox::error::{Error, ErrorKind};
+use eevee_sandbox::types::*;
 use serde_json::{Value, json};
 
 use raw::Raw;
@@ -1779,7 +1779,7 @@ mod tests {
 
     #[test]
     fn every_label_the_suite_uses_fits_the_rule() {
-        use execution_provider::types::label_problem;
+        use eevee_sandbox::types::label_problem;
         let run = random_label();
         assert_eq!(label_problem("conformance", &run), None, "{run}");
         for which in ["a", "b"] {

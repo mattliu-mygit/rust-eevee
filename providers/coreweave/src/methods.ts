@@ -295,7 +295,7 @@ export class Methods {
     const cancelled = () => new ContractError("provider", "cancelled");
     if (running.cancelled) throw cancelled();
 
-    const pidfile = `/tmp/.execution-provider-${randomBytes(8).toString("hex")}.pid`;
+    const pidfile = `/tmp/.eevee-${randomBytes(8).toString("hex")}.pid`;
     const argv = commandArgv(p.argv, p.env, pidfile, p.stdin);
 
     const controller = new AbortController();

@@ -1,11 +1,11 @@
-# Execution provider contract, version 1
+# eevee provider contract, version 1
 
-An execution provider is a program that creates environments (containers or sandboxes, locally
-or on a cloud), runs commands in them, and moves files in and out. Golem, Whooper, and Prompting
-Time start a provider and call it through this contract when a job is configured to run somewhere
-other than the Mac. `schema/contract-v1.json` validates every message below, and the test
-`crates/execution-provider/tests/schema.rs` checks that every example in this document decodes into
-its Rust type, encodes back unchanged, and fits the schema.
+A provider is a program that creates environments (containers or sandboxes, locally or on a
+cloud), runs commands in them, and moves files in and out. Golem, Whooper, and Prompting Time start
+a provider and call it through this contract, with the `eevee-sandbox` crate, when a job is
+configured to run somewhere other than the Mac. `schema/contract-v1.json` validates every message
+below, and the test `crates/eevee-sandbox/tests/schema.rs` checks that every example in this
+document decodes into its Rust type, encodes back unchanged, and fits the schema.
 
 ## Transport
 
@@ -421,9 +421,9 @@ contract allows:
 
 ## The fake provider
 
-`fake-provider serve`, built with the `execution-provider` crate's feature `fake`, serves this
+`fake-provider serve`, built with the `eevee-sandbox` crate's feature `fake`, serves this
 contract for tests, with each environment as a folder on the Mac. A product can build its own test
-binary from `execution_provider::fake::serve`.
+binary from `eevee_sandbox::fake::serve`.
 
 - Its state lives in the folder `$FAKE_PROVIDER_STATE`. Environment `<id>` is `envs/<id>/`, whose
   `root/` stands for the environment's `/`, so `/workspace/x` is `envs/<id>/root/workspace/x`.

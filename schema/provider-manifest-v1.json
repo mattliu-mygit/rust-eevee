@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Execution provider manifest, version 1",
+  "title": "eevee provider manifest, version 1",
   "description": "provider.json, at the top of a provider's folder: what a product needs to install, configure, and start the provider.",
   "type": "object",
   "additionalProperties": false,

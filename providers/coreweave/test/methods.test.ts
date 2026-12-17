@@ -222,7 +222,7 @@ describe("exec", () => {
     expect(run!.argv.slice(0, 2)).toEqual(["sh", "-c"]);
     expect(run!.argv[2]).toContain("setsid -w");
     expect(run!.argv[2]).toContain("</dev/null");
-    expect(run!.argv[5]).toMatch(/^\/tmp\/\.execution-provider-[0-9a-f]+\.pid$/);
+    expect(run!.argv[5]).toMatch(/^\/tmp\/\.eevee-[0-9a-f]+\.pid$/);
 
     await call("exec", execParams(id, { argv: ["cat"], cwd: "/tmp", stdin: true }), 50);
     const [, second] = double.execs;

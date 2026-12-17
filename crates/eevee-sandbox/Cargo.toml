@@ -1,6 +1,6 @@
 [package]
-name = "execution-provider"
-description = "The execution provider contract's message types, and the client that calls a provider"
+name = "eevee-sandbox"
+description = "eevee's sandbox layer: the provider contract's message types, and the client that calls a provider"
 edition.workspace = true
 version.workspace = true
 publish.workspace = true

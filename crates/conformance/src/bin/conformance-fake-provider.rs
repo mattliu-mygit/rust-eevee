@@ -3,5 +3,5 @@
 
 fn main() -> std::io::Result<()> {
     let state = std::env::var_os("FAKE_PROVIDER_STATE").expect("set FAKE_PROVIDER_STATE");
-    execution_provider::fake::serve(std::path::Path::new(&state))
+    eevee_sandbox::fake::serve(std::path::Path::new(&state))
 }

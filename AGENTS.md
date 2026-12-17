@@ -1,9 +1,10 @@
-# Execution providers
+# eevee
 
-This repository holds the execution provider contract (`docs/contract.md`, validated by
-`schema/contract-v1.json`), the Rust crate `execution-provider` that Golem, Whooper, and Prompting
-Time use to call providers, the conformance suite every provider must pass (`crates/conformance`),
-and the providers themselves. A provider is a program the products start as `<provider> serve` and
+eevee is a shared Rust library that runs coding-agent CLIs locally or in cloud sandboxes. This
+repository holds its provider contract (`docs/contract.md`, validated by
+`schema/contract-v1.json`), the Rust crate `eevee-sandbox` (lib `eevee_sandbox`) that Golem,
+Whooper, and Prompting Time use to call providers, the conformance suite every provider must pass
+(`crates/conformance`), and the providers themselves. A provider is a program the products start as `<provider> serve` and
 speak JSON-RPC 2.0 to over its stdin and stdout, so a job can run in a container or a cloud sandbox
 instead of on the Mac.
 
@@ -26,7 +27,7 @@ npx vitest run
 npx tsc --noEmit
 ```
 
-`crates/execution-provider/tests/schema.rs` checks that every `contract-example` in
+`crates/eevee-sandbox/tests/schema.rs` checks that every `contract-example` in
 `docs/contract.md` decodes into its Rust type, encodes back unchanged, and fits the schema. Change
 the document, the schema, and the types together.
 
@@ -45,15 +46,15 @@ the document, the schema, and the types together.
   from 2026-12-18 on, else `1.2.0`. The lockfile is committed. The CoreWeave provider has no other
   runtime dependency.
 - The CoreWeave provider reads the Forge API key from `WANDB_API_KEY` when set, else from the macOS
-  Keychain item with service `execution-providers.coreweave` and account `forge-api-key`. Never from
-  the config file.
+  Keychain item with service `eevee.coreweave` and account `forge-api-key`. Never from the config
+  file.
 - Every environment carries the labels the caller passes. A label's key and value use only letters,
   digits, `_`, and `-`, the value ends in a letter or digit, and the two together are at most 58
   characters (`types::label_problem`); anything else is `invalid`. The CoreWeave provider stores
   label `k` = `v` as the tag `k.v`, because CoreWeave tags allow only letters, digits, `.`, `_`,
   and `-`, at most 59 characters.
-- Config file: `~/.config/execution-providers/config.toml`; `default` and any job set to `local`
-  mean the product's own code path, not a provider.
+- Config file: `~/.config/eevee/config.toml`, or the file `$EEVEE_CONFIG` names; `default` and any
+  job set to `local` mean the product's own code path, not a provider.
 - Nothing is pushed or published without the owner's say-so.
 - An environment definition takes a registry `image` only. Building from a Dockerfile waits until a
   product needs it; until then images are built and pushed to a registry by hand.

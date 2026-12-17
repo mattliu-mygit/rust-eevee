@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use execution_provider::config::{Config, ProviderSpec};
-use execution_provider::error::{Error, ErrorKind};
+use eevee_sandbox::config::{Config, ProviderSpec};
+use eevee_sandbox::error::{Error, ErrorKind};
 use serde_json::json;
 
 /// The design's example config.
@@ -12,7 +12,7 @@ const EXAMPLE: &str = r#"
 default = "local"
 
 [providers.coreweave]
-command = "~/.local/share/execution-providers/coreweave/bin/coreweave-provider"
+command = "~/.local/share/eevee/coreweave/bin/coreweave-provider"
 team = "my-forge-team"        # the Forge team whose secrets and billing it uses
 
 [whooper]
@@ -31,7 +31,7 @@ impl Folder {
     fn new() -> Folder {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "execution-provider-config-{}-{}",
+            "eevee-sandbox-config-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -87,7 +87,7 @@ fn jobs_override_products_which_override_the_default() {
         ProviderSpec {
             name: "coreweave".into(),
             command: vec![format!(
-                "{}/.local/share/execution-providers/coreweave/bin/coreweave-provider",
+                "{}/.local/share/eevee/coreweave/bin/coreweave-provider",
                 home()
             )],
             options: json!({"team": "my-forge-team"}),
@@ -381,15 +381,16 @@ fn whooper_review_from_load() -> Option<String> {
 }
 
 #[test]
-fn load_reads_the_file_execution_providers_config_names() {
+fn load_reads_the_file_eevee_config_names() {
     if in_child() {
         assert_eq!(whooper_review_from_load().as_deref(), Some("coreweave"));
         return;
     }
+    assert_eq!(eevee_sandbox::config::CONFIG_VARIABLE, "EEVEE_CONFIG");
     let (_folder, path, _config) = load(EXAMPLE);
     run_in_child(
-        "load_reads_the_file_execution_providers_config_names",
-        &[("EXECUTION_PROVIDERS_CONFIG", &path)],
+        "load_reads_the_file_eevee_config_names",
+        &[("EEVEE_CONFIG", &path)],
         &[],
     );
 }
@@ -401,17 +402,17 @@ fn load_reads_the_config_under_home_by_default() {
         let home = std::env::var("HOME").unwrap();
         assert_eq!(
             Config::load().unwrap().path(),
-            Path::new(&home).join(".config/execution-providers/config.toml")
+            Path::new(&home).join(".config/eevee/config.toml")
         );
         return;
     }
     let home = Folder::new();
-    let folder = home.0.join(".config/execution-providers");
+    let folder = home.0.join(".config/eevee");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("config.toml"), EXAMPLE).unwrap();
     run_in_child(
         "load_reads_the_config_under_home_by_default",
         &[("HOME", &home.0)],
-        &["EXECUTION_PROVIDERS_CONFIG"],
+        &["EEVEE_CONFIG"],
     );
 }

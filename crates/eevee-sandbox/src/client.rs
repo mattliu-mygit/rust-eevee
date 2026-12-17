@@ -816,7 +816,7 @@ impl Stderr {
 
     /// Adds a line about something the client ignored, quoting only what the provider wrote.
     fn note(&self, text: &str) {
-        let line = format!("execution-provider client: {text}\n");
+        let line = format!("eevee-sandbox client: {text}\n");
         keep_last(
             &mut self.state.lock().unwrap().ring,
             line.as_bytes(),
