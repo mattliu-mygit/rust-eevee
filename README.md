@@ -534,8 +534,10 @@ least 8 characters long with `[redacted]`:
   which is how tokens look in Codex's JSON and Devin's TOML.
 
 It is all or nothing: a missing file is reported missing, but a link, a folder, or a file it can't
-read makes it print nothing, and the run fails saying why, never what. A cancelled run reads
-nothing back; a run that timed out keeps its timeout when the redaction fails too.
+read makes it print nothing, and the run fails saying why, never what, with `Kind::Unreadable` and
+the CLI's exit status, so a product can tell it from a CLI that exited without a result. A
+cancelled run reads nothing back; a run that timed out keeps its timeout when the redaction fails
+too.
 
 Each of those is also replaced with every `/` escaped as `\/`, as some JSON writers do. The
 redaction reads at most 64 MiB of a file, the login file included, so what eevee holds stays

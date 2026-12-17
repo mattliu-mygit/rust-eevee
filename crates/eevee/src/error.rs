@@ -21,12 +21,12 @@ pub struct Error {
     pub transcript: Option<Box<Transcript>>,
     /// The CLI's exit status, when the CLI exited before the run failed: a `run_once` that
     /// ended without a result, with an answer that doesn't fit `answer_schema`, or, on a
-    /// provider, whose output couldn't be read back. On a provider it is the status the provider
-    /// reported for the CLI's command, the CLI's own. A signal ends the two differently: on
-    /// this machine a CLI a signal ended has `None`; on a provider it has `Some(128 + N)` for
-    /// signal `N`, since the contract reports only that, as a shell does. `None` too for a
-    /// timeout, a cancel, a refusal, a provider's error before the CLI exited, and every session
-    /// error.
+    /// provider, whose output couldn't be read back (`Unreadable`). On a provider it is the
+    /// status the provider reported for the CLI's command, the CLI's own. A signal ends the two
+    /// differently: on this machine a CLI a signal ended has `None`; on a provider it has
+    /// `Some(128 + N)` for signal `N`, since the contract reports only that, as a shell does.
+    /// `None` too for a timeout, a cancel, a refusal, a provider's error before the CLI exited,
+    /// and every session error.
     pub exit_code: Option<i32>,
 }
 
@@ -75,6 +75,11 @@ pub enum Kind {
     AnswerInvalid,
     Timeout,
     Cancelled,
+    /// On a provider, the CLI exited but its output couldn't be read back through the redaction,
+    /// such as a link or a folder where an output file should be, or a file over 64 MiB; the
+    /// message says why, never what, and [`Error::exit_code`] is the CLI's status. A product can
+    /// tell it from a CLI that exited without a result (`Failed`): the CLI may have answered.
+    Unreadable,
     /// The CLI or the run failed for another reason; the message says why.
     Failed,
     /// The provider failed, with the contract's kind.
@@ -92,6 +97,7 @@ impl fmt::Display for Kind {
             Kind::AnswerInvalid => "answer_invalid",
             Kind::Timeout => "timeout",
             Kind::Cancelled => "cancelled",
+            Kind::Unreadable => "unreadable",
             Kind::Failed => "failed",
             Kind::Sandbox(kind) => kind.as_str(),
         })

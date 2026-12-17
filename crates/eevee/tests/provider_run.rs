@@ -388,7 +388,9 @@ ln -s "$root$HOME/token" "$out"
         let spec = world.spec(agent, level, &provider);
         let (result, events) = run(&spec, "Link it.");
         let error = result.unwrap_err();
-        assert_eq!(error.kind, Kind::Failed, "{name}: {error}");
+        // Unreadable, not Failed: the CLI exited 0, and may have answered.
+        assert_eq!(error.kind, Kind::Unreadable, "{name}: {error}");
+        assert_eq!(error.exit_code, Some(0), "{name}");
         assert!(
             error.message.contains("couldn't be read without its login"),
             "{name}: {error}"
@@ -402,6 +404,39 @@ ln -s "$root$HOME/token" "$out"
         assert!(world.sent("get").is_empty(), "{name}: nothing is fetched");
         assert!(world.environments().is_empty(), "{name}");
     }
+}
+
+#[test]
+fn a_failing_cli_whose_output_cant_be_read_back_is_unreadable_with_its_exit_code() {
+    // Codex's answer file a link to its login, and Codex then exits 3.
+    let world = World::new("unreadable-exit");
+    world.stand_in(
+        "codex",
+        r#"cat >/dev/null
+root="${FAKE_PROVIDER_ROOT:?}"
+prev=""
+for arg in "$@"; do
+  [ "$prev" = "-o" ] && answer="$root$arg"
+  prev="$arg"
+done
+ln -s "$root$CODEX_HOME/auth.json" "$answer"
+exit 3
+"#,
+    );
+    let provider = world.provider();
+    let spec = world.spec(codex(), Level::Auto, &provider);
+    let error = run(&spec, "Link it.").0.unwrap_err();
+    assert_eq!(error.kind, Kind::Unreadable, "{error}");
+    assert_eq!(error.exit_code, Some(3));
+    // The CLI's own failure comes first, then why its output is missing.
+    assert!(
+        error.message.starts_with("codex exited (")
+            && error.message.contains("couldn't be read without its login"),
+        "{error}"
+    );
+    assert!(error.transcript.is_some());
+    world.assert_no_secret();
+    assert!(world.environments().is_empty());
 }
 
 #[test]
@@ -917,7 +952,7 @@ dd if=/dev/zero of="$answer" bs=1 count=0 seek=67108865 2>/dev/null
     let spec = world.spec(codex(), Level::Auto, &provider);
     let (result, events) = run(&spec, "Fill it.");
     let error = result.unwrap_err();
-    assert_eq!(error.kind, Kind::Failed, "{error}");
+    assert_eq!(error.kind, Kind::Unreadable, "{error}");
     assert!(
         error.message.contains("run/answer.txt is 67108865 bytes")
             && error.message.contains("64 MiB"),

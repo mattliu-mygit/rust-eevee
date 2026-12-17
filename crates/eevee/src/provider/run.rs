@@ -250,8 +250,8 @@ pub(crate) fn run_once(
             Ok(attempted) => break attempted,
             Err(failure) => failure,
         };
-        let (message, exit_code) = match failure {
-            Failure::Final(e) => (e.message, e.exit_code),
+        let error = match failure {
+            Failure::Final(error) => error,
             Failure::Provider {
                 doing,
                 error,
@@ -308,10 +308,9 @@ pub(crate) fn run_once(
                 continue;
             }
         };
-        lock(&shared).ended(EndReason::Failed, Some(message.clone()));
-        return Err(Error::new(Kind::Failed, message)
-            .with_transcript(&transcript)
-            .with_exit_code(exit_code));
+        // Its own kind, such as `Unreadable` for output the redaction couldn't read back.
+        lock(&shared).ended(EndReason::Failed, Some(error.message.clone()));
+        return Err(error.with_transcript(&transcript));
     };
     let answer_file = line.answer_file.clone();
     let mut outcome = finish(
@@ -959,7 +958,7 @@ impl Job<'_> {
         };
         let unread = |why: String| {
             Failure::Final(Error::new(
-                Kind::Failed,
+                Kind::Unreadable,
                 format!(
                     "{}'s output couldn't be read without its login: {why}",
                     self.cli.binary()

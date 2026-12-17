@@ -772,7 +772,7 @@ fn a_link_or_folder_at_an_absolute_output_fails_the_run() {
             vec![PathBuf::from("/out/result.json")],
         );
         let error = run(&spec, "Link it.").0.unwrap_err();
-        assert_eq!(error.kind, Kind::Failed, "{make}: {error}");
+        assert_eq!(error.kind, Kind::Unreadable, "{make}: {error}");
         assert!(
             error.message.contains("couldn't be read without its login"),
             "{make}: {error}"
