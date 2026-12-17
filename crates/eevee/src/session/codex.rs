@@ -40,7 +40,9 @@
 //! [`crate::spec::RunSpec::allow_full_locally`] on this machine) asks for nothing and has no
 //! sandbox. Levels `none` and `read_only` have no session yet. `settings: none` runs in an
 //! isolated home (Codex's own, holding its login, outside the run's), where no config of the
-//! user's loads; `keep_session: false` starts an `ephemeral` thread. Effort goes with each
+//! user's loads. Unlike `run_once`'s `codex exec`, the app-server gets no `--ignore-user-config`
+//! or `--ignore-rules`: it relies on the isolated `CODEX_HOME` alone, which holds no config or
+//! rules of the user's. `keep_session: false` starts an `ephemeral` thread. Effort goes with each
 //! `turn/start`, as the source sends it; a new thread's first prompt opens with the system
 //! prompt, as `run_once` gives Codex one. [`CodexOptions::context_budget`] goes in the thread's
 //! config (`model_auto_compact_token_limit`), refused, as the source refuses it, on any Codex

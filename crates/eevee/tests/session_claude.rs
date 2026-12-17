@@ -669,6 +669,11 @@ fn dropping_a_turn_interrupts_it() {
         until(&turn, ended).last(),
         Some(&end(EndReason::Completed, None))
     );
+    // Once the turn has ended its channel closes, so a loop over its events ends.
+    assert_eq!(
+        turn.events().recv_timeout(Duration::from_secs(5)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    );
     let interrupts = std::fs::read_to_string(&session.transcript().raw)
         .unwrap()
         .lines()

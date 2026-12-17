@@ -45,9 +45,11 @@ impl Error {
 pub enum Kind {
     /// The CLI isn't installed.
     CliMissing,
-    /// The installed CLI isn't the pinned version.
+    /// Reserved, never returned yet: the installed CLI isn't a version eevee supports. eevee
+    /// doesn't check versions yet.
     CliVersion,
-    /// The CLI has no stored login.
+    /// Reserved, never returned yet: the CLI has no stored login. Today a missing login shows as
+    /// `Failed`, with the CLI's own stderr.
     LoginMissing,
     /// The CLI said something its adapter can't read.
     Protocol,

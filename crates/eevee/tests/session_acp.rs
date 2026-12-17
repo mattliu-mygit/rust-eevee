@@ -578,6 +578,11 @@ fn dropping_a_turn_interrupts_it() {
         until(&turn, ended).last(),
         Some(&end(EndReason::Completed, None))
     );
+    // Once the turn has ended its channel closes, so a loop over its events ends.
+    assert_eq!(
+        turn.events().recv_timeout(Duration::from_secs(5)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    );
     assert_eq!(setup.logged("cancel").len(), 1);
     // Its waiting approval was answered cancelled, never approved.
     let answer = setup.wait_logged("answer", |e| e["id"] == 101);

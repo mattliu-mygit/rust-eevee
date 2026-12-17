@@ -99,7 +99,8 @@ Devin (`devin acp`), Cursor (`agent acp`), and any custom ACP command. `session.
 returns a `Turn` whose channel streams the turn's events. While it runs, `respond(id, answer)`
 answers an approval or a question, `interrupt()` cancels it, and `steer(text)` redirects it
 (Codex adds the text to the running turn; the others cancel it and send the text as the next
-turn). `wait()` says how it ended. `stop()`, or dropping the session, stops the agent and
+turn). `wait()` says how it ended. Dropping a `Turn` before it ends interrupts it and waits for it
+to end, so the next turn can start. `stop()`, or dropping the session, stops the agent and
 everything it started. A job whose approvals a person should see and answer runs as a session at
 level `ask`.
 
@@ -155,10 +156,13 @@ fn main() -> Result<(), eevee::error::Error> {
                 };
                 turn.respond(&request_id, answer)?;
             }
-            Event::TurnEnded { .. } => break,
+            // This product shows no questions, so it cancels them rather than leave the turn
+            // waiting for an answer.
+            Event::QuestionAsked { request_id, .. } => turn.respond(&request_id, Answer::Cancel)?,
             _ => {}
         }
     }
+    // The loop ends once the turn, and any turn a steer started after it, has ended.
     println!("ended: {:?}", turn.wait()?);
     session.stop()
 }
@@ -230,22 +234,29 @@ settings on it: it runs only with `settings: user`, `network: true`, `web: true`
 
 A structured answer (`answer_schema`) goes to Claude (`--json-schema`) and Codex
 (`--output-schema`) natively. Devin and Cursor can't take a schema: the product's prompt says what
-to answer (Devin's in its `answer_file`), and eevee checks the answer against the schema; an answer
-that doesn't fit is `answer_invalid`, never a silent pass.
+to answer, and eevee checks the answer against the schema; an answer that doesn't fit is
+`answer_invalid`, never a silent pass. Devin's answer is what it prints, or, when the spec names an
+`answer_file` (which the prompt must ask Devin to write), that file's text.
 
 Every run starts from a minimal environment: `PATH`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `TMP`,
-`TEMP`, `LANG`, `LC_ALL`, `LC_CTYPE`, the run's `HOME`, the login's location (`CLAUDE_CONFIG_DIR`,
-`CODEX_HOME`, or Cursor's login variables), and the spec's `additions.env`. Nothing else of the
-parent's reaches the CLI, tokens and proxies included.
+`TEMP`, `LANG`, `LC_ALL`, `LC_CTYPE`, and the run's `HOME`; the login's location
+(`CLAUDE_CONFIG_DIR`, or `CODEX_HOME`: the user's, or Codex's isolated home); Cursor's credentials
+`CURSOR_API_KEY` and `CURSOR_AUTH_TOKEN`, passed on from the parent to Cursor only; the variables a
+custom ACP agent's spec names; the variables a CLI's own options set (such as Claude's
+`CLAUDE_CODE_DISABLE_AUTO_MEMORY` or Devin's `DEVIN_SESSIONS_DIR`); and the spec's
+`additions.env`. Nothing else of the parent's reaches the CLI, tokens and proxies included. In an
+isolated home, `additions.env` may not set `HOME`, `CODEX_HOME`, `DEVIN_SESSIONS_DIR`,
+`XDG_CONFIG_HOME`, or `XDG_DATA_HOME`, which would point the CLI back at the user's files.
 
 ## Events
 
 A running agent reports what it does as `events-v1` events, the same for every CLI and for both
-`run_once` and sessions: turn started; message chunks and final messages; thinking; model and
-token information per message; tool steps (kind, title, status, details, files changed, and the
-call as the CLI made it); approval requests and questions for the user; status; usage and cost;
-compaction; sub-agents and their events; and turn ended (completed, interrupted, or failed, with
-the error). Approvals and questions are always top-level events, a sub-agent's included, so a page
+`run_once` and sessions: turn started; messages the agent was given during the run, such as a
+sub-agent's task (`user_message`; the run's own prompt isn't repeated); message chunks and final
+messages; thinking; model and token information per message; tool steps (kind, title, status,
+details, files changed, and the call as the CLI made it); approval requests and questions for the
+user; status; usage and cost; compaction; sub-agents and their events; and turn ended (completed,
+interrupted, or failed, with the error). Approvals and questions are always top-level events, a sub-agent's included, so a page
 that ignores sub-agents can still answer them. Anything an adapter doesn't recognize is kept as a
 `raw` event rather than dropped.
 
@@ -263,7 +274,9 @@ Each run and each session gets a folder of its own, readable only by the user, i
 `transcript_dir` (the workdir's parent when empty). It holds the CLI's stream as it printed it
 (`stream.jsonl`; Devin's printed answer in `stdout.log`), the run's events (`events.jsonl`), and
 the CLI's stderr (`stderr.log`); a Devin run also keeps the session export Devin writes (ATIF).
-`Outcome::transcript` and `Session::transcript` name the files.
+`Outcome::transcript` and `Session::transcript` name the files, and so does `Error::transcript`
+when a run fails after its files were created (it timed out, was cancelled, gave an answer that
+doesn't fit its schema, or ended without one), so a product can keep a failed run's stderr.
 
 `eevee::atif::from_events` builds an ATIF v1.7 trajectory (Harbor's Agent Trajectory Interchange
 Format, which trajectory viewers show as a chat) from a run's events, with one rule set for every
@@ -279,7 +292,9 @@ happens, sessions, and transcripts. Each product keeps:
 - its storage: run folders, databases, queues;
 - its interface;
 - which profile each job uses;
-- its own tools, passed to a run as additions (variables, files, and MCP servers);
+- its own tools, passed to a run as additions: variables, and MCP servers (which ACP and Claude
+  sessions start; `run_once` and Codex sessions refuse them for now). Files are in the spec but
+  not built yet, so a run that names any is refused;
 - any conversation runtime of its own (queues, context budget, compaction, handoff), which calls
   eevee underneath, and any bridge into an async runtime.
 

@@ -82,9 +82,13 @@ A run is described by:
 - **workdir**: where the run starts.
 - **placement**: local, or a provider placement from the config file.
 - **login**: stored, or a provider secret.
-- **additions**: environment variables, files, and MCP servers.
-- **answer_schema** (optional): a JSON Schema the answer must fit. Claude enforces it natively; for
-  other CLIs the agent writes the answer to a file, which eevee checks against the schema.
+- **additions**: environment variables, files, and MCP servers. Files aren't built yet: a run that
+  names any is refused. MCP servers start in ACP and Claude sessions; `run_once` and Codex sessions
+  refuse them for now.
+- **answer_schema** (optional): a JSON Schema the answer must fit. Claude enforces it natively
+  (`--json-schema`); Codex takes it as `--output-schema`. Devin and Cursor can't take one: the
+  product's prompt says what to answer (Devin's optionally in an answer file the prompt names), and
+  eevee checks the answer against the schema, so an answer that doesn't fit is `answer_invalid`.
 
 Sessions:
 
@@ -199,9 +203,13 @@ replacing Golem's per-CLI converters; Golem's golden tests move into eevee to pi
 ## Errors
 
 eevee's errors carry the provider contract's kinds when a provider caused them, plus: `cli_missing`
-(the CLI isn't installed), `cli_version` (not the pinned version), `login_missing`, `protocol` (the CLI
-said something its adapter can't read), `refused` (a profile the placement or the CLI can't enforce,
-such as `full` locally), and `answer_invalid` (the structured answer doesn't fit its schema).
+(the CLI isn't installed), `protocol` (the CLI said something its adapter can't read), `refused` (a
+profile the placement or the CLI can't enforce, such as `full` locally), `answer_invalid` (the
+structured answer doesn't fit its schema), `timeout`, `cancelled`, and `failed`. `cli_version` and
+`login_missing` are reserved and never returned yet: eevee doesn't check CLI versions (whether to
+refuse a CLI that isn't the pinned version or only record its version is still open), and a missing
+login shows as `failed` with the CLI's stderr until provider logins rework it. A failed run's error
+names its transcript once the transcript's files exist.
 
 ## Order of work
 

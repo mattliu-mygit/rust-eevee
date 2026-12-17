@@ -810,8 +810,9 @@ pub struct CodexOptions {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DevinOptions {
     /// Permission rules allowed without asking, in Devin's syntax, such as `Exec(gh pr view)`:
-    /// at `read_only` the only ones (the user's own allow rules are dropped), at `auto` added to
-    /// the user's.
+    /// at `read_only` the only ones (the user's own allow rules are dropped), at `auto` and
+    /// `full` (which gets the same config as `auto`) added to the user's, and in a session at
+    /// any level added to the user's.
     pub allow: Vec<String>,
     /// Permission rules denied, in Devin's syntax, such as `mcp__chat__*`, added to the user's.
     pub deny: Vec<String>,

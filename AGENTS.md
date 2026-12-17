@@ -80,11 +80,13 @@ command line, environment, and protocol, so moving a product onto eevee changes 
 sees. Port the behavior, not the product's concepts: eevee's names are levels, settings, and
 options, never a product's jobs. When a source's command line has a flag the profile's three
 layers don't express, it becomes a typed option of that CLI (and its test), not an
-`extra_args_unchecked` entry. The differences eevee makes on purpose are few and written down
-where they are tested: every `run_once` streams (`claude -p --output-format stream-json
---verbose`, `codex exec --json`, Cursor's `--output-format stream-json`), and every prompt goes on
-stdin (Devin's in a file), never on the command line, where it could pass the argument limit and
-show in `ps`.
+`extra_args_unchecked` entry. Each difference eevee makes on purpose is written down where it is
+tested: the golden record's mappings in `tests/golden.rs`'s docs, and each adapter's in its module
+docs (`src/once/*.rs`, `src/session/*.rs`), pinned by the `tests/once_*.rs` and
+`tests/session_*.rs` beside it. Two apply to every CLI: every `run_once` streams (`claude -p
+--output-format stream-json --verbose`, `codex exec --json`, Cursor's `--output-format
+stream-json`), and every prompt goes on stdin (Devin's in a file), never on the command line, where
+it could pass the argument limit and show in `ps`.
 
 Where each mapping came from, and what pins it:
 

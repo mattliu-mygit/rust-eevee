@@ -22,9 +22,10 @@
 //!   `ask`, `auto`, and `full`.
 //!
 //! Both are blocking: they start the CLI as a process on this machine, in a process group of its
-//! own, with a minimal environment ([`crate::env`]) and, without the user's settings, an
-//! isolated home linking only the CLI's stored login ([`crate::home`]); every path out of a run
-//! stops that group.
+//! own, with a minimal environment ([`crate::env`]) and, for Codex, Devin, and Cursor without the
+//! user's settings, an isolated home linking only the CLI's stored login ([`crate::home`]);
+//! Claude never gets one, and runs in the user's home with its settings turned off by flags.
+//! Every path out of a run stops that group.
 //!
 //! # A one-shot run
 //!
@@ -133,10 +134,13 @@
 //!             };
 //!             turn.respond(&request_id, answer)?;
 //!         }
-//!         Event::TurnEnded { .. } => break,
+//!         // This product shows no questions, so it cancels them rather than leave the turn
+//!         // waiting for an answer.
+//!         Event::QuestionAsked { request_id, .. } => turn.respond(&request_id, Answer::Cancel)?,
 //!         _ => {}
 //!     }
 //! }
+//! // The loop ends once the turn, and any turn a steer started after it, has ended.
 //! println!("ended: {:?}", turn.wait()?);
 //! let id = session.id().to_string(); // Session::resume takes it later.
 //! session.stop()?;

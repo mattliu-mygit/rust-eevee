@@ -33,7 +33,7 @@
 //! spec asks for none it would have to turn off ([`Agent::Acp`]). An agent that doesn't offer the mode a
 //! level needs, or refuses it, is refused (`Refused`) and stopped, rather than run in another.
 //!
-//! [`Session::turn`] sends a prompt; its [`Turn`] streams the turn's events ([`acp::Updates`]
+//! [`Session::turn`] sends a prompt; its [`Turn`] streams the turn's events (`session/acp.rs`
 //! says how `session/update`s become events). Every `session/request_permission` becomes an
 //! [`Event::ApprovalRequested`] and Cursor's questions an [`Event::QuestionAsked`], which wait
 //! for [`Turn::respond`]. [`Turn::interrupt`] cancels the turn (`session/cancel`), and
@@ -137,7 +137,7 @@ impl Link {
 
 impl Session {
     /// Starts `spec`'s agent and opens a new session, or resumes `spec.resume` when it names
-    /// one. Claude starts only for each turn ([`claude`]).
+    /// one. Claude starts only for each turn (`session/claude.rs`).
     pub fn start(spec: &RunSpec) -> Result<Session, Error> {
         Session::open(spec)
     }
