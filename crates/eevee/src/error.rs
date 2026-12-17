@@ -19,6 +19,14 @@ pub struct Error {
     /// every error `Session::turn`, `Turn::steer`, and `Turn::wait` return. `None` for a refusal
     /// or a failure before then. Boxed, so a `Result` carrying an `Error` stays small.
     pub transcript: Option<Box<Transcript>>,
+    /// The CLI's exit status, when the CLI exited before the run failed: a `run_once` that
+    /// ended without a result, with an answer that doesn't fit `answer_schema`, or, on a
+    /// provider, whose output couldn't be read back. On a provider it is the status the provider
+    /// reported for the CLI's command, the CLI's own: a CLI a signal ended there reads as 128
+    /// plus the signal's number, as in a shell. `None` for a timeout, a cancel, a CLI a signal
+    /// ended on this machine, a refusal, a provider's error before the CLI exited, and every
+    /// session error.
+    pub exit_code: Option<i32>,
 }
 
 impl Error {
@@ -28,7 +36,14 @@ impl Error {
             kind,
             message,
             transcript: None,
+            exit_code: None,
         }
+    }
+
+    /// This error with the CLI's exit status `exit_code`.
+    pub fn with_exit_code(mut self, exit_code: Option<i32>) -> Error {
+        self.exit_code = exit_code;
+        self
     }
 
     /// This error with `transcript`, unless it names one already.

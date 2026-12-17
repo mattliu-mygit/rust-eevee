@@ -714,6 +714,7 @@ fn a_failed_run_returns_its_error_and_keeps_its_stderr() {
     );
     let outcome = run(&setup.spec(), "Rate it.").unwrap();
     assert_eq!(outcome.end, EndReason::Failed);
+    assert_eq!(outcome.exit_code, Some(1));
     assert_eq!(
         outcome.error.as_deref(),
         Some("error_max_structured_output_retries: x")
@@ -732,6 +733,7 @@ fn a_failed_run_returns_its_error_and_keeps_its_stderr() {
     let outcome = run(&setup.spec(), "Go.").unwrap();
     assert_eq!(outcome.end, EndReason::Completed);
     assert_eq!(outcome.error, None);
+    assert_eq!(outcome.exit_code, Some(0));
     assert_eq!(
         std::fs::read_to_string(&outcome.transcript.stderr).unwrap(),
         ""
@@ -750,6 +752,7 @@ fn a_failed_run_returns_its_error_and_keeps_its_stderr() {
     );
     let outcome = run(&setup.spec(), "Go.").unwrap();
     assert_eq!(outcome.end, EndReason::Failed);
+    assert_eq!(outcome.exit_code, Some(2));
     assert_eq!(
         outcome.error.as_deref(),
         Some("claude: lost the session file")
@@ -763,6 +766,19 @@ fn a_failed_run_returns_its_error_and_keeps_its_stderr() {
     let error = run(&setup.spec(), "Go.").unwrap_err();
     assert_eq!(error.kind, Kind::Failed);
     assert!(error.message.contains("cannot reach the model"), "{error}");
+    assert_eq!(error.exit_code, Some(3));
+
+    // A CLI a signal ended has no exit code.
+    let setup = Setup::running("claude-killed", "kill -9 $$");
+    let error = run(&setup.spec(), "Go.").unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+    assert_eq!(error.exit_code, None);
+    // Nor has a refusal.
+    let mut spec = setup.spec();
+    spec.profile.level = Level::Ask;
+    let error = run(&spec, "Go.").unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert_eq!(error.exit_code, None);
 }
 
 #[test]
@@ -1135,6 +1151,7 @@ fn a_timeout_kills_the_process_group() {
     let started = Instant::now();
     let error = run(&spec, "Go.").unwrap_err();
     assert_eq!(error.kind, Kind::Timeout, "{error}");
+    assert_eq!(error.exit_code, None);
     assert!(started.elapsed() < Duration::from_secs(10));
     // The error names the run's transcript, whose files are there to keep.
     let transcript = error.transcript.as_ref().expect("a transcript");
@@ -1168,6 +1185,7 @@ fn cancel_stops_it() {
         run_once(&spec, "Go.", &cancel, Some(&sender)).unwrap_err()
     });
     assert_eq!(error.kind, Kind::Cancelled, "{error}");
+    assert_eq!(error.exit_code, None);
     let (leader, child) = pids(&setup);
     assert!(gone_soon(leader), "the CLI outlived its cancel");
     assert!(gone_soon(child), "the CLI's child outlived its cancel");

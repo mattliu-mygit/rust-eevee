@@ -111,6 +111,11 @@ pub struct Outcome {
     /// Why the run failed: the CLI's own error when it reported one, else the end of its
     /// stderr; `None` when it didn't fail.
     pub error: Option<String>,
+    /// The CLI's exit status: on this machine its process's, on a provider the status the
+    /// provider reported for its command, the CLI's own (a CLI a signal ended there reads as
+    /// 128 plus the signal's number, as in a shell). `None` when a signal ended it on this
+    /// machine.
+    pub exit_code: Option<i32>,
 }
 
 /// A run's transcript files, written as the run goes.
@@ -346,6 +351,10 @@ pub(crate) fn finish(
     }
     let name = cli.binary();
     let place = format!("transcript in {}", folder.display());
+    let exit_code = match &ended {
+        Ended::Exited(status) => status.code(),
+        Ended::TimedOut | Ended::Cancelled => None,
+    };
     let status = match ended {
         Ended::Cancelled => {
             shared.ended(EndReason::Interrupted, Some("cancelled".into()));
@@ -371,7 +380,9 @@ pub(crate) fn finish(
             tail(&stderr)
         );
         shared.ended(EndReason::Failed, Some(message.clone()));
-        return Err(Error::new(Kind::Failed, message).with_transcript(&transcript));
+        return Err(Error::new(Kind::Failed, message)
+            .with_transcript(&transcript)
+            .with_exit_code(exit_code));
     };
     // A non-zero exit fails a run even after its stream said the turn completed.
     if finished.end == EndReason::Completed && !status.success() {
@@ -415,7 +426,9 @@ pub(crate) fn finish(
         let Some(structured) = &finished.structured else {
             let message = format!("{name} gave no structured answer ({place})");
             shared.ended(EndReason::Failed, Some(message.clone()));
-            return Err(Error::new(Kind::AnswerInvalid, message).with_transcript(&transcript));
+            return Err(Error::new(Kind::AnswerInvalid, message)
+                .with_transcript(&transcript)
+                .with_exit_code(exit_code));
         };
         let problems: Vec<String> = validator
             .iter_errors(structured)
@@ -428,7 +441,9 @@ pub(crate) fn finish(
                 problems.join("; ")
             );
             shared.ended(EndReason::Failed, Some(message.clone()));
-            return Err(Error::new(Kind::AnswerInvalid, message).with_transcript(&transcript));
+            return Err(Error::new(Kind::AnswerInvalid, message)
+                .with_transcript(&transcript)
+                .with_exit_code(exit_code));
         }
     }
     let error = match finished.end {
@@ -446,6 +461,7 @@ pub(crate) fn finish(
         transcript,
         usage: finished.usage,
         end: finished.end,
+        exit_code,
     })
 }
 

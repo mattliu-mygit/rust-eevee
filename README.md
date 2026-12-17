@@ -43,8 +43,11 @@ answer, an error, a timeout, a cancel, a stop, a drop) stops the whole group.
 `run_once(spec, prompt, cancel, events)` runs the CLI's print mode once (`claude -p`,
 `codex exec`, `devin -p`, `agent -p`) and returns an `Outcome`: the answer, the structured answer
 when the spec gives a JSON Schema (checked against it, `answer_invalid` when it doesn't fit), the
-CLI's session id, the transcript files, usage, and how the run ended. Nobody answers approvals in
-a one-shot run, so it refuses level `ask`. A spec's `resume` continues a CLI session one run at a
+CLI's session id, the transcript files, usage, how the run ended, and the CLI's exit status
+(`exit_code`). A failed run's `Error` carries the exit status too when the CLI had exited, and
+`None` for a timeout, a cancel, a CLI a signal ended, a refusal, or a provider's error before the
+CLI exited; on a provider the status is the one the provider reported for the CLI's command.
+Nobody answers approvals in a one-shot run, so it refuses level `ask`. A spec's `resume` continues a CLI session one run at a
 time.
 
 ```rust,no_run

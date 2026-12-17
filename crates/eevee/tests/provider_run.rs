@@ -1011,3 +1011,60 @@ fn codex_at_none_comes_back_only_through_the_redaction() {
     assert!(world.sent("get").is_empty());
     assert!(world.environments().is_empty());
 }
+
+#[test]
+fn the_clis_exit_code_comes_back() {
+    let replay = |code: i32| {
+        format!(
+            "cat >/dev/null\ncat '{}'\nexit {code}",
+            fixture("claude/text-blocks.jsonl").display()
+        )
+    };
+    // Streamed back at `none`, and through the wrapper at `read_only`: a zero and a non-zero
+    // exit, the wrapper's reported status being the CLI's.
+    for level in [Level::None, Level::ReadOnly] {
+        for code in [0, 4] {
+            let world = World::new("exit-code");
+            world.stand_in("claude", &replay(code));
+            let provider = world.provider();
+            let spec = world.spec(claude(), level, &provider);
+            let outcome = run(&spec, "Go.").0.unwrap();
+            assert_eq!(outcome.exit_code, Some(code), "{level:?}");
+            assert_eq!(
+                outcome.end == eevee::events::EndReason::Completed,
+                code == 0,
+                "{level:?} {code}"
+            );
+        }
+        // A CLI that exits without a result: the error carries its exit code.
+        let world = World::new("exit-code-error");
+        world.stand_in("claude", "cat >/dev/null\nexit 3");
+        let provider = world.provider();
+        let spec = world.spec(claude(), level, &provider);
+        let error = run(&spec, "Go.").0.unwrap_err();
+        assert_eq!(error.kind, Kind::Failed, "{level:?}: {error}");
+        assert_eq!(error.exit_code, Some(3), "{level:?}");
+    }
+
+    // A timeout has none.
+    let world = World::new("exit-code-timeout");
+    world.stand_in("claude", "cat >/dev/null\nsleep 30");
+    let provider = world.provider();
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    spec.timeout = Duration::from_secs(1);
+    let error = run(&spec, "Go.").0.unwrap_err();
+    assert_eq!(error.kind, Kind::Timeout, "{error}");
+    assert_eq!(error.exit_code, None);
+
+    // Nor has a provider's error before the CLI exited.
+    let world = World::new("exit-code-provider");
+    world.stand_in("claude", &replay(0));
+    let provider = world.provider_with(
+        json!([{"method": "exec", "argv": "claude", "kind": "auth"}]),
+        json!({}),
+    );
+    let spec = world.spec(claude(), Level::None, &provider);
+    let error = run(&spec, "Go.").0.unwrap_err();
+    assert_eq!(error.kind, Kind::Sandbox(ErrorKind::Auth), "{error}");
+    assert_eq!(error.exit_code, None);
+}

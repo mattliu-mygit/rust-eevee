@@ -238,18 +238,22 @@ pub(crate) fn run_once(
             Ok(attempted) => break attempted,
             Err(failure) => failure,
         };
-        let message = match failure {
-            Failure::Final(e) => e.message,
-            Failure::Provider { doing, error } => {
+        let (message, exit_code) = match failure {
+            Failure::Final(e) => (e.message, e.exit_code),
+            Failure::Provider {
+                doing,
+                error,
+                exit_code,
+            } => {
                 let wait = BACKOFF * 2u32.pow(attempt);
                 let wait = wait.max(Duration::from_secs(error.retry_after_seconds.unwrap_or(0)));
                 let passing = matches!(error.kind, ErrorKind::NoResponse | ErrorKind::Quota);
                 let message = provider_message(cli, &doing, &error);
                 if !passing || attempt >= RETRIES || wait > MAX_RETRY_WAIT {
                     lock(&shared).ended(EndReason::Failed, Some(message.clone()));
-                    return Err(
-                        Error::new(Kind::Sandbox(error.kind), message).with_transcript(&transcript)
-                    );
+                    return Err(Error::new(Kind::Sandbox(error.kind), message)
+                        .with_transcript(&transcript)
+                        .with_exit_code(exit_code));
                 }
                 // No time is left for another attempt: a timeout, saying what it couldn't retry.
                 if Instant::now() >= deadline {
@@ -293,7 +297,9 @@ pub(crate) fn run_once(
             }
         };
         lock(&shared).ended(EndReason::Failed, Some(message.clone()));
-        return Err(Error::new(Kind::Failed, message).with_transcript(&transcript));
+        return Err(Error::new(Kind::Failed, message)
+            .with_transcript(&transcript)
+            .with_exit_code(exit_code));
     };
     let answer_file = line.answer_file.clone();
     finish(
@@ -589,8 +595,13 @@ struct Job<'a> {
 
 /// Why an attempt has no outcome.
 enum Failure {
-    /// A provider's error, which may be retried; `doing` says what eevee couldn't do.
-    Provider { doing: String, error: SandboxError },
+    /// A provider's error, which may be retried; `doing` says what eevee couldn't do, and
+    /// `exit_code` is the CLI's exit status when it had exited by then.
+    Provider {
+        doing: String,
+        error: SandboxError,
+        exit_code: Option<i32>,
+    },
     /// A failure no retry helps, such as a redaction that fails.
     Final(Error),
 }
@@ -633,7 +644,11 @@ impl Job<'_> {
     ) -> Result<Attempted, Failure> {
         let provider_failure = |doing: &str| {
             let doing = doing.to_string();
-            move |error| Failure::Provider { doing, error }
+            move |error| Failure::Provider {
+                doing,
+                error,
+                exit_code: None,
+            }
         };
         let ended = |ended| Ok((self.ran(shared, ended), BTreeMap::new()));
         if self.cancelled() {
@@ -681,6 +696,7 @@ impl Job<'_> {
                     return Err(Failure::Provider {
                         doing: format!("{step} the login step"),
                         error,
+                        exit_code: None,
                     });
                 }
             }
@@ -765,6 +781,7 @@ impl Job<'_> {
                 return Err(Failure::Provider {
                     doing: format!("{step} the CLI"),
                     error,
+                    exit_code: None,
                 });
             }
         };
@@ -776,6 +793,10 @@ impl Job<'_> {
         }
         files.extend(self.line.outputs.iter().cloned());
         let mut outputs = BTreeMap::new();
+        let exit_code = match &ended {
+            Ended::Exited(status) => status.code(),
+            Ended::TimedOut | Ended::Cancelled => None,
+        };
         if !files.is_empty() && !matches!(ended, Ended::Cancelled) {
             match self.redact(id, &files) {
                 Ok(read) => outputs = files.into_iter().zip(read).collect(),
@@ -792,9 +813,15 @@ impl Job<'_> {
                         error.message =
                             format!("{} exited ({status}); {}", self.cli.binary(), error.message);
                     }
-                    return Err(Failure::Final(error));
+                    return Err(Failure::Final(error.with_exit_code(exit_code)));
                 }
-                Err(failure) => return Err(failure),
+                Err(Failure::Provider { doing, error, .. }) => {
+                    return Err(Failure::Provider {
+                        doing,
+                        error,
+                        exit_code,
+                    });
+                }
             }
         }
         let mut sink = sink.lock().unwrap_or_else(|e| e.into_inner());
@@ -897,6 +924,7 @@ impl Job<'_> {
                 return Err(Failure::Provider {
                     doing: format!("{step} the redaction"),
                     error,
+                    exit_code: None,
                 });
             }
         }
