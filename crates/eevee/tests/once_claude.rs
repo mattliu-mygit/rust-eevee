@@ -205,6 +205,12 @@ fn none_profile_runs_the_tool_disabled_command_line() {
         let line = support::CommandLine::read(&setup.recorded().argv);
         assert_eq!(line.flags["--effort"], [value], "{effort:?}");
     }
+
+    // An empty system prompt leaves Claude's own.
+    spec.system_prompt = Some(String::new());
+    let _ = run(&spec, "Rate it.");
+    let line = support::CommandLine::read(&setup.recorded().argv);
+    assert!(!line.flags.contains_key("--system-prompt"), "{line:?}");
 }
 
 /// One source form: the spec that expresses it and the command line and variables it runs with.
@@ -551,7 +557,10 @@ fn a_setting_claude_cant_enforce_is_refused() {
     let cases: Vec<(RunSpec, &[&str])> = vec![
         // Claude's commands can always reach the network.
         (
-            with(&|s| s.profile.level = Level::Auto),
+            with(&|s| {
+                s.profile.level = Level::Auto;
+                s.profile.settings = Settings::User;
+            }),
             &["claude", "network: false"],
         ),
         (
@@ -590,6 +599,27 @@ fn a_setting_claude_cant_enforce_is_refused() {
             }),
             &["claude", "ask"],
         ),
+        // Auto mode with settings off has no source, and would still load MCP servers.
+        (
+            with(&|s| {
+                s.profile.level = Level::Auto;
+                s.profile.network = true;
+            }),
+            &["claude", "auto", "settings: none"],
+        ),
+        // A spending limit Claude can't hold.
+        (
+            with(&|s| options(s).budget_usd = Some(-1.0)),
+            &["claude", "budget_usd"],
+        ),
+        (
+            with(&|s| options(s).budget_usd = Some(f64::NAN)),
+            &["claude", "budget_usd"],
+        ),
+        (
+            with(&|s| options(s).budget_usd = Some(f64::INFINITY)),
+            &["claude", "budget_usd"],
+        ),
         // Everything allowed needs a provider.
         (
             with(&|s| {
@@ -617,12 +647,103 @@ fn a_setting_claude_cant_enforce_is_refused() {
     fine.profile.level = Level::ReadOnly;
     assert!(fine.check().is_ok());
     fine.profile.level = Level::Auto;
+    fine.profile.settings = Settings::User;
     fine.profile.network = true;
+    options(&mut fine).budget_usd = Some(0.0);
     assert!(fine.check().is_ok());
     let error = with(&|s| s.profile.level = Level::Auto)
         .check()
         .unwrap_err();
     assert_eq!(error.kind, Kind::Refused);
+}
+
+#[test]
+fn a_workdirs_own_claude_settings_are_refused_with_settings_none() {
+    for file in ["settings.json", "settings.local.json"] {
+        let setup = Setup::replaying("claude-project-settings", "resumed.jsonl");
+        let mut spec = setup.spec();
+        spec.profile.level = Level::ReadOnly;
+        spec.profile.network = true;
+        assert!(spec.check().is_ok());
+
+        // Its allow rules would approve commands under dontAsk, and its hooks would run.
+        let settings = spec.workdir.join(".claude").join(file);
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, r#"{"permissions": {"allow": ["Bash"]}}"#).unwrap();
+        let error = run(&spec, "Go.").unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+        for word in ["claude", "settings: none", &settings.display().to_string()] {
+            assert!(
+                error.message.contains(word),
+                "{word:?} in {:?}",
+                error.message
+            );
+        }
+        assert!(!setup.ran(), "a refused run started claude");
+
+        // Level none's safe mode turns project settings off too.
+        spec.profile.level = Level::None;
+        assert!(spec.check().is_ok());
+    }
+}
+
+#[test]
+fn the_schema_keeps_its_key_order() {
+    let setup = Setup::replaying("claude-schema-order", "resumed.jsonl");
+    let mut spec = setup.spec();
+    let written = r#"{"type":"object","required":["verdict","reason"],"properties":{"verdict":{"type":"string"},"reason":{"type":"string"},"approval":{"type":"boolean"}},"additionalProperties":false}"#;
+    spec.answer_schema = Some(serde_json::from_str(written).unwrap());
+    let _ = run(&spec, "Judge it.");
+    let line = support::CommandLine::read(&setup.recorded().argv);
+    assert_eq!(line.flags["--json-schema"], [written]);
+}
+
+#[test]
+fn a_failed_run_returns_its_error_and_keeps_its_stderr() {
+    // Claude's own error, from its result line, with what it wrote to stderr kept in a file.
+    let setup = Setup::bare("claude-failed");
+    recording_stand_in(
+        &setup.folder.bin(),
+        "claude",
+        &setup.record(),
+        &format!(
+            "echo 'structured output retries ran out' >&2\n/bin/cat '{}'\nexit 1",
+            fixture("retries-exhausted.jsonl").display()
+        ),
+    );
+    let outcome = run(&setup.spec(), "Rate it.").unwrap();
+    assert_eq!(outcome.end, EndReason::Failed);
+    assert_eq!(
+        outcome.error.as_deref(),
+        Some("error_max_structured_output_retries: x")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&outcome.transcript.stderr).unwrap(),
+        "structured output retries ran out\n"
+    );
+    assert_eq!(
+        outcome.transcript.stderr.parent(),
+        outcome.transcript.raw.parent()
+    );
+
+    // A run that ended well has no error.
+    let setup = Setup::replaying("claude-succeeded", "resumed.jsonl");
+    let outcome = run(&setup.spec(), "Go.").unwrap();
+    assert_eq!(outcome.end, EndReason::Completed);
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        std::fs::read_to_string(&outcome.transcript.stderr).unwrap(),
+        ""
+    );
+
+    // A CLI that dies without a result fails with the end of its stderr.
+    let setup = Setup::running(
+        "claude-crashed",
+        "echo 'cannot reach the model' >&2\nexit 3",
+    );
+    let error = run(&setup.spec(), "Go.").unwrap_err();
+    assert_eq!(error.kind, Kind::Failed);
+    assert!(error.message.contains("cannot reach the model"), "{error}");
 }
 
 #[test]

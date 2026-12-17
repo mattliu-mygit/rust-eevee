@@ -1,7 +1,7 @@
 //! The run spec: everything a product says about one run of an agent CLI.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::error::{Error, Kind};
@@ -37,7 +37,7 @@ impl RunSpec {
             return Err(refused("full needs a provider placement".into()));
         }
         match &self.agent {
-            Agent::Claude { options, .. } => check_claude(&self.profile, options),
+            Agent::Claude { options, .. } => check_claude(&self.profile, options, &self.workdir),
             _ => Ok(()),
         }
     }
@@ -48,7 +48,10 @@ const CLAUDE_COMMAND_TOOLS: [&str; 2] = ["Bash", "PowerShell"];
 /// Claude's web search and fetch tools.
 pub(crate) const CLAUDE_WEB_TOOLS: [&str; 2] = ["WebFetch", "WebSearch"];
 
-fn check_claude(profile: &Profile, options: &ClaudeOptions) -> Result<(), Error> {
+/// The project settings files Claude reads from a workdir's `.claude`.
+const CLAUDE_PROJECT_SETTINGS: [&str; 2] = ["settings.json", "settings.local.json"];
+
+fn check_claude(profile: &Profile, options: &ClaudeOptions, workdir: &Path) -> Result<(), Error> {
     let tools = options.tools.as_deref();
     let names = |set: &[&str]| -> Vec<String> {
         tools
@@ -69,6 +72,36 @@ fn check_claude(profile: &Profile, options: &ClaudeOptions) -> Result<(), Error>
              approve more than reads"
                 .into(),
         ));
+    }
+    // Auto mode with settings off has no source, and `--setting-sources project` without
+    // `--strict-mcp-config` would still load the user's and the workdir's MCP servers.
+    if profile.level == Level::Auto && profile.settings == Settings::None {
+        return Err(refused(
+            "claude can't keep auto with settings: none: the user's and the workdir's MCP \
+             servers would still load"
+                .into(),
+        ));
+    }
+    // Settings off at a level with tools loads only the workdir's project settings, which must
+    // hold none: their allow rules would approve commands and their hooks would run.
+    if profile.level != Level::None && profile.settings == Settings::None {
+        for file in CLAUDE_PROJECT_SETTINGS {
+            let path = workdir.join(".claude").join(file);
+            if path.symlink_metadata().is_ok() {
+                return Err(refused(format!(
+                    "claude can't keep settings: none in a workdir with settings of its own: {} \
+                     would load, with its allow rules and hooks",
+                    path.display()
+                )));
+            }
+        }
+    }
+    if let Some(budget) = options.budget_usd
+        && !(budget.is_finite() && budget >= 0.0)
+    {
+        return Err(refused(format!(
+            "claude: budget_usd must be a finite amount of at least 0, not {budget}"
+        )));
     }
     // Without a list of its own, every level but none and read_only has Claude's default
     // tools, the shell included.
@@ -183,7 +216,10 @@ pub enum Settings {
     /// The user's own settings, rules, MCP servers, and plugins.
     User,
     /// None of them: Codex, Devin, and Cursor get an isolated home holding only the stored
-    /// login; Claude, which always runs in the user's home, turns them off by flags.
+    /// login; Claude, which always runs in the user's home, turns them off by flags. At a level
+    /// with tools Claude still reads the workdir's own project settings, so a Claude run with
+    /// tools needs a workdir without `.claude/settings.json` or `.claude/settings.local.json`
+    /// (refused otherwise), and Claude refuses `settings: none` at `auto`.
     None,
 }
 

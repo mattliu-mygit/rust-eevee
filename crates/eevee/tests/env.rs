@@ -389,7 +389,11 @@ fn spec(level: Level) -> RunSpec {
         },
         profile: Profile {
             level,
-            settings: Settings::None,
+            // Claude keeps settings off only at the levels without auto mode.
+            settings: match level {
+                Level::Ask | Level::Auto => Settings::User,
+                _ => Settings::None,
+            },
             folders: Vec::new(),
             network: true,
             web: false,

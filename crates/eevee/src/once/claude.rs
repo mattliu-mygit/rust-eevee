@@ -19,10 +19,11 @@
 //! `settings: user` loads the user's own settings: only those at level `none`
 //! (`--setting-sources user`), and everything the user's own session in the workdir would load
 //! at `auto`. `settings: none` at level `none` is safe mode (every customization off, Chrome
-//! too); at the levels with tools it loads only the workdir's project settings
+//! too); at `read_only` it loads only the workdir's project settings
 //! (`--setting-sources project`), so no allow rule of the user's approves a command while a
-//! product can still give the run skills in the workdir's `.claude/skills`. `read_only` with
-//! `settings: user` is refused ([`crate::spec::RunSpec::check`]).
+//! product can still give the run skills in the workdir's `.claude/skills`; a workdir holding
+//! settings of its own is refused. `read_only` with `settings: user` and `auto` with
+//! `settings: none` are refused ([`crate::spec::RunSpec::check`]).
 
 use std::collections::BTreeMap;
 
@@ -147,7 +148,8 @@ pub(crate) fn command_line(
         })?;
         args.extend(["--json-schema".into(), compact]);
     }
-    if let Some(system) = &spec.system_prompt {
+    // An empty system prompt leaves Claude's own.
+    if let Some(system) = spec.system_prompt.as_ref().filter(|s| !s.is_empty()) {
         args.extend(["--system-prompt".into(), system.clone()]);
     }
     args.extend(options.extra_args_unchecked.iter().cloned());

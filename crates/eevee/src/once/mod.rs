@@ -42,6 +42,9 @@ pub struct Outcome {
     pub usage: Option<Usage>,
     /// How the run ended, as the CLI reported it.
     pub end: EndReason,
+    /// Why the run failed: the CLI's own error when it reported one, else the end of its
+    /// stderr; `None` when it didn't fail.
+    pub error: Option<String>,
 }
 
 /// A run's transcript files, written as the run goes.
@@ -51,6 +54,8 @@ pub struct Transcript {
     pub raw: PathBuf,
     /// The run's events, one JSON object per line.
     pub events: PathBuf,
+    /// What the CLI wrote to stderr.
+    pub stderr: PathBuf,
 }
 
 /// Tokens a run used, and their cost when the CLI reports it.
@@ -119,6 +124,7 @@ pub fn run_once(
     let transcript = Transcript {
         raw: folder.join("stream.jsonl"),
         events: folder.join("events.jsonl"),
+        stderr: folder.join("stderr.log"),
     };
     let process = Process {
         binary,
@@ -195,7 +201,14 @@ pub fn run_once(
             });
         }
     }
+    let error = match finished.end {
+        EndReason::Completed => None,
+        EndReason::Failed | EndReason::Interrupted => {
+            Some(finished.error.clone().unwrap_or_else(|| tail(&stderr)))
+        }
+    };
     Ok(Outcome {
+        error,
         answer: finished.answer,
         structured: finished.structured,
         session_id,
@@ -350,6 +363,7 @@ impl Process {
             events: create(&transcript.events)?,
             sender,
         }));
+        let mut stderr_file = create(&transcript.stderr)?;
         let name = cli.binary();
         let mut child = Command::new(&self.binary)
             .args(&self.args)
@@ -391,6 +405,7 @@ impl Process {
         std::thread::spawn(move || {
             let mut chunk = [0u8; 8192];
             while let Ok(read @ 1..) = errors.read(&mut chunk) {
+                let _ = stderr_file.write_all(&chunk[..read]);
                 let mut all = collected.lock().unwrap_or_else(|e| e.into_inner());
                 all.extend_from_slice(&chunk[..read]);
                 // Keep the last 64 KiB.
