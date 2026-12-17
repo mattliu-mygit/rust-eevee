@@ -128,8 +128,10 @@ The params also hold:
 - `labels`: string pairs the environment carries, which `list` matches. Products label every
   environment with at least `owner`, `product`, and `job`, so each can find and delete its own
   leftovers.
-- `idempotency_key`: a second `create` with the same key answers the first one's environment
-  instead of creating another, so a client can retry a `create` whose answer it lost.
+- `idempotency_key`: a second `create` with the same key answers the environment first created
+  with it, whatever the new definition says, instead of creating another, so a client can retry a
+  `create` whose answer it lost. Once that environment is deleted or its lifetime has ended, the
+  key creates a new one.
 - `from_snapshot`: a snapshot whose files the provider restores into `workdir`, or `null`.
 
 ```json contract-example create_params
@@ -161,11 +163,16 @@ notifications while it runs and answers the request with its exit code when it e
 
 - `argv`: the program and its arguments, run without a shell.
 - `cwd`: the folder to run in, or `null` for the definition's `workdir`.
-- `env`: environment variables added to the command's, on top of the environment's secrets.
+- `env`: environment variables added to the command's, on top of the environment's secrets. A key
+  naming one of the environment's secrets is `invalid`, and the error names the key.
 - `timeout_seconds`: at least 1. When the command runs longer, the provider stops it and
   everything it started and fails the request with `command_timeout`.
 - `stdin`: when `true`, the command's stdin stays open for `exec/stdin` notifications until one
   closes it; when `false`, the command's stdin is empty.
+
+The client may send `exec/stdin` notifications and `cancel` for the request as soon as it has sent
+the request: the provider keeps those that arrive before the command starts and applies them when
+it does, and a cancelled command never starts.
 
 ```json contract-example exec_params
 {
@@ -180,7 +187,8 @@ notifications while it runs and answers the request with its exit code when it e
 
 The result comes after every `exec/output` notification for the command. A command killed by a
 signal it didn't get from `cancel` or a timeout exits with 128 plus the signal's number, as in a
-shell.
+shell. A command still running when its environment is deleted or its lifetime ends fails with
+`not_found`.
 
 ```json contract-example exec_result
 {"exit_code": 3}
@@ -245,7 +253,7 @@ entry's file mode.
 ### `get`
 
 Packs `path` into a tar: a folder's contents, with entry names relative to the folder, or a single
-file as one entry named by the file's name.
+file as one entry named by the file's name. Nothing at `path` is `not_found`.
 
 ```json contract-example get_params
 {"id": "env-7d41", "path": "/workspace/out"}
@@ -326,7 +334,8 @@ word for the environment's state, such as `running`, for people to read.
 Every error a provider returns is a JSON-RPC error object with code `-32000`, a message for
 people, and `data` holding the error's `kind` and `retry_after_seconds`, a number of seconds to
 wait before retrying, or `null`. This includes a method the provider doesn't know (`unsupported`)
-and params it can't read (`invalid`).
+and params it can't read (`invalid`). A line that isn't a JSON-RPC message is answered with an
+`invalid` error whose `id` is `null`.
 
 ```json contract-example error
 {
@@ -344,7 +353,7 @@ The kinds, and when each applies:
 | `no_response` | The provider lost contact with the platform running the environment, so the command may still be running. The client also uses this kind for every pending and later call when the provider process exits. |
 | `quota` | The platform refused for lack of capacity or quota. `retry_after_seconds` says when to retry, when the platform says. |
 | `auth` | The provider's own credentials are missing or rejected. |
-| `not_found` | The environment, or the snapshot in `from_snapshot`, doesn't exist or its lifetime has ended. `delete` and `delete_snapshot` never fail this way. |
+| `not_found` | The environment, or the snapshot in `from_snapshot`, doesn't exist or its lifetime has ended, or nothing is at `get`'s `path`. `delete` and `delete_snapshot` never fail this way. |
 | `unsupported` | The request needs a capability the provider lacks, or names a method it doesn't know. |
 | `invalid` | The request is malformed or breaks a limit: an unknown secret name, a lifetime over the maximum, a tar over 64 MiB, a path outside the environment. |
 | `provider` | Anything else, and a cancelled `exec`. |
@@ -358,3 +367,25 @@ naming the secret, and leaves no environment behind.
 
 A secret's value never appears in a command's arguments, in a message of this contract, in the
 provider's log, or in a file the environment's commands can read.
+
+## The fake provider
+
+`fake-provider serve`, built with the `execution-provider` crate's feature `fake`, serves this
+contract for tests, with each environment as a folder on the Mac. A product can build its own test
+binary from `execution_provider::fake::serve`.
+
+- Its state lives in the folder `$FAKE_PROVIDER_STATE`. Environment `<id>` is `envs/<id>/`, whose
+  `root/` stands for the environment's `/`, so `/workspace/x` is `envs/<id>/root/workspace/x`.
+  Snapshot `<id>` is `snapshots/<id>/`, a copy of the environment's `root/<workdir>`.
+- Commands run on the Mac as the provider's user, in `root/` plus `cwd`, each in a process group
+  of its own that `cancel`, a timeout, `delete`, and the end of the lifetime kill. Commands see
+  the Mac's paths, not the environment's, so they should use paths relative to their folder.
+- It doesn't run `image` or `services`, enforce `network` or `resources`, or confine commands to
+  `root/`. It checks a path's `..` parts, but a symlink in the environment can point out of it.
+- Secret `NAME` comes from `FAKE_PROVIDER_SECRET_NAME` in the provider's environment, read again
+  for each command and never written to a file. No `FAKE_PROVIDER_` variable reaches a command.
+- `initialize` reports contract versions `[1]`, every capability `true`, `max_lifetime_seconds`
+  2592000, and no CPU or memory limit. `FAKE_PROVIDER_CONTRACT_VERSIONS`, a JSON list, and
+  `FAKE_PROVIDER_CAPABILITIES`, a JSON object of the fields to change, override them, and a
+  request needing a capability set to `false` fails with `unsupported`.
+- When its stdin closes, it stops every running command and exits.

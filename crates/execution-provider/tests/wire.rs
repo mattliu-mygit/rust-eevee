@@ -1,0 +1,521 @@
+//! The fake provider over its real transport: raw JSON-RPC lines on the stdin and stdout of
+//! `fake-provider serve`.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+/// A running `fake-provider serve` with its own state folder.
+struct Session {
+    child: Child,
+    stdin: ChildStdin,
+    lines: Receiver<Value>,
+    state: PathBuf,
+    next_id: u64,
+}
+
+impl Session {
+    fn start() -> Session {
+        Session::start_with(&[])
+    }
+
+    fn start_with(env: &[(&str, &str)]) -> Session {
+        // Tests run in parallel, so each session's folder carries a number of its own.
+        static SESSIONS: AtomicU64 = AtomicU64::new(0);
+        let state = std::env::temp_dir().join(format!(
+            "fake-provider-test-{}-{}",
+            std::process::id(),
+            SESSIONS.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&state);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fake-provider"))
+            .arg("serve")
+            .env("FAKE_PROVIDER_STATE", &state)
+            .envs(env.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let (send, lines) = channel();
+        std::thread::spawn(move || {
+            for line in stdout.lines() {
+                let line = line.unwrap();
+                let message = serde_json::from_str(&line)
+                    .unwrap_or_else(|e| panic!("stdout line {line:?} isn't JSON: {e}"));
+                if send.send(message).is_err() {
+                    return;
+                }
+            }
+        });
+        Session {
+            child,
+            stdin,
+            lines,
+            state,
+            next_id: 0,
+        }
+    }
+
+    /// Writes one raw line to the provider's stdin.
+    fn write(&mut self, message: Value) {
+        writeln!(self.stdin, "{message}").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    /// Sends a request and returns its id.
+    fn send(&mut self, method: &str, params: Value) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        id
+    }
+
+    fn next_line(&self) -> Value {
+        self.lines
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the provider should answer within 20 seconds")
+    }
+
+    /// Reads lines until the response to `id`, returning the notifications seen on the way.
+    fn response(&self, id: u64) -> (Value, Vec<Value>) {
+        let mut notifications = Vec::new();
+        loop {
+            let line = self.next_line();
+            assert_eq!(line["jsonrpc"], "2.0", "{line}");
+            if line["id"] == json!(id) {
+                return (line, notifications);
+            }
+            assert!(line.get("id").is_none(), "unexpected response {line}");
+            notifications.push(line);
+        }
+    }
+
+    /// Sends a request and returns its result, failing on an error.
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send(method, params);
+        let (response, _) = self.response(id);
+        assert!(
+            response.get("error").is_none(),
+            "{method} failed: {response}"
+        );
+        response["result"].clone()
+    }
+
+    /// Sends a request that must fail and returns its error object.
+    fn error(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send(method, params);
+        let (response, _) = self.response(id);
+        assert_eq!(response["error"]["code"], -32000, "{response}");
+        response["error"].clone()
+    }
+
+    fn create(&mut self, definition: Value) -> String {
+        self.create_keyed(definition, &format!("key-{}", self.next_id))
+    }
+
+    fn create_keyed(&mut self, definition: Value, key: &str) -> String {
+        let result = self.call(
+            "create",
+            json!({
+                "definition": definition,
+                "labels": {"owner": "test", "product": "wire"},
+                "idempotency_key": key,
+                "from_snapshot": null,
+            }),
+        );
+        result["id"].as_str().unwrap().to_string()
+    }
+
+    /// Runs `script` with `sh -c` and returns its exit code and its stdout.
+    fn sh(&mut self, env: &str, script: &str) -> (i64, String) {
+        let id = self.send("exec", exec_params(env, &["sh", "-c", script]));
+        let (response, notifications) = self.response(id);
+        assert!(response.get("error").is_none(), "exec failed: {response}");
+        let (stdout, _) = streams(&notifications);
+        (
+            response["result"]["exit_code"].as_i64().unwrap(),
+            stdout.concat(),
+        )
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.state);
+    }
+}
+
+fn definition() -> Value {
+    json!({
+        "image": "python:3.12-slim",
+        "install": null,
+        "workdir": "/workspace",
+        "resources": {"cpu": "1", "memory": "1Gi"},
+        "lifetime_seconds": 3600,
+        "network": {"mode": "off"},
+        "secrets": [],
+        "services": null,
+    })
+}
+
+fn exec_params(env: &str, argv: &[&str]) -> Value {
+    json!({
+        "id": env,
+        "argv": argv,
+        "cwd": null,
+        "env": {},
+        "timeout_seconds": 60,
+        "stdin": false,
+    })
+}
+
+/// Each stream's decoded `exec/output` chunks, in order.
+fn streams(notifications: &[Value]) -> (Vec<String>, Vec<String>) {
+    use base64::Engine;
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    for notification in notifications {
+        assert_eq!(notification["method"], "exec/output", "{notification}");
+        let params = &notification["params"];
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(params["data_base64"].as_str().unwrap())
+            .unwrap();
+        let data = String::from_utf8(data).unwrap();
+        match params["stream"].as_str().unwrap() {
+            "stdout" => stdout.push(data),
+            "stderr" => stderr.push(data),
+            other => panic!("unknown stream {other}"),
+        }
+    }
+    (stdout, stderr)
+}
+
+fn kind(error: &Value) -> &str {
+    error["data"]["kind"].as_str().unwrap()
+}
+
+#[test]
+fn a_session_over_stdio_creates_runs_and_deletes() {
+    let mut session = Session::start();
+
+    let initialized = session.call(
+        "initialize",
+        json!({"contract_versions": [1], "options": {}}),
+    );
+    assert_eq!(initialized["contract_versions"], json!([1]));
+
+    let env = session.create(definition());
+
+    let id = session.send(
+        "exec",
+        exec_params(&env, &["sh", "-c", "echo out; echo err >&2; exit 3"]),
+    );
+    let (response, notifications) = session.response(id);
+    assert_eq!(response["result"], json!({"exit_code": 3}), "{response}");
+    for notification in &notifications {
+        assert_eq!(notification["params"]["request_id"], json!(id));
+    }
+    let (stdout, stderr) = streams(&notifications);
+    assert_eq!(stdout, ["out\n"]);
+    assert_eq!(stderr, ["err\n"]);
+
+    assert_eq!(session.call("delete", json!({"id": env})), json!({}));
+
+    let error = session.error("exec", exec_params(&env, &["true"]));
+    assert_eq!(kind(&error), "not_found", "{error}");
+}
+
+#[test]
+fn secrets_reach_commands_and_nothing_else_does() {
+    let mut session = Session::start_with(&[("FAKE_PROVIDER_SECRET_TOKEN", "s3cret")]);
+    let mut with_secret = definition();
+    with_secret["secrets"] = json!(["TOKEN"]);
+    let env = session.create(with_secret);
+
+    let (code, stdout) = session.sh(&env, r#"printf %s "$TOKEN"; env | grep FAKE_PROVIDER_"#);
+    assert_eq!(
+        (code, stdout.as_str()),
+        (1, "s3cret"),
+        "only the named secret, by its name"
+    );
+
+    let mut params = exec_params(&env, &["true"]);
+    params["env"] = json!({"TOKEN": "replaced"});
+    let error = session.error("exec", params);
+    assert_eq!(kind(&error), "invalid", "{error}");
+    assert!(
+        error["message"].as_str().unwrap().contains("TOKEN"),
+        "{error}"
+    );
+
+    let before = session.call("list", json!({"labels": {}}));
+    let mut unknown = definition();
+    unknown["secrets"] = json!(["MISSING"]);
+    let error = session.error(
+        "create",
+        json!({"definition": unknown, "labels": {}, "idempotency_key": "m", "from_snapshot": null}),
+    );
+    assert_eq!(kind(&error), "invalid", "{error}");
+    assert!(
+        error["message"].as_str().unwrap().contains("MISSING"),
+        "{error}"
+    );
+    assert_eq!(
+        session.call("list", json!({"labels": {}})),
+        before,
+        "nothing created"
+    );
+}
+
+#[test]
+fn a_reused_idempotency_key_returns_the_first_environment() {
+    let mut session = Session::start();
+    let first = session.create_keyed(definition(), "same");
+    let mut other = definition();
+    other["workdir"] = json!("/elsewhere");
+    assert_eq!(session.create_keyed(other.clone(), "same"), first);
+
+    session.call("delete", json!({"id": first}));
+    assert_ne!(
+        session.create_keyed(other, "same"),
+        first,
+        "a deleted one frees its key"
+    );
+}
+
+#[test]
+fn put_and_get_move_files_and_keep_paths_inside_the_environment() {
+    use base64::Engine;
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let mut session = Session::start();
+    let env = session.create(definition());
+
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(3);
+    header.set_mode(0o755);
+    builder
+        .append_data(&mut header, "sub/run.sh", &b"hi\n"[..])
+        .unwrap();
+    let tar = base64.encode(builder.into_inner().unwrap());
+    session.call(
+        "put",
+        json!({"id": env, "path": "/workspace/in", "tar_base64": tar}),
+    );
+    let (code, stdout) = session.sh(&env, "test -x in/sub/run.sh && cat in/sub/run.sh");
+    assert_eq!((code, stdout.as_str()), (0, "hi\n"));
+
+    let entries = |tar_base64: &Value| -> Vec<String> {
+        let tar = base64.decode(tar_base64.as_str().unwrap()).unwrap();
+        tar::Archive::new(tar.as_slice())
+            .entries()
+            .unwrap()
+            .map(|entry| entry.unwrap().path().unwrap().display().to_string())
+            .collect()
+    };
+    let folder = session.call("get", json!({"id": env, "path": "/workspace/in"}));
+    assert_eq!(entries(&folder["tar_base64"]), ["sub", "sub/run.sh"]);
+    let file = session.call(
+        "get",
+        json!({"id": env, "path": "/workspace/in/sub/run.sh"}),
+    );
+    assert_eq!(entries(&file["tar_base64"]), ["run.sh"]);
+
+    let error = session.error("get", json!({"id": env, "path": "/workspace/missing"}));
+    assert_eq!(kind(&error), "not_found", "{error}");
+    let error = session.error(
+        "put",
+        json!({"id": env, "path": "/workspace/../../x", "tar_base64": tar}),
+    );
+    assert_eq!(kind(&error), "invalid", "{error}");
+    let mut params = exec_params(&env, &["true"]);
+    params["cwd"] = json!("/..");
+    assert_eq!(kind(&session.error("exec", params)), "invalid");
+}
+
+#[test]
+fn a_snapshot_restores_the_workdir_into_a_new_environment() {
+    let mut session = Session::start();
+    let env = session.create(definition());
+    session.sh(&env, "echo kept > file");
+    let snapshot = session.call("snapshot", json!({"id": env}))["snapshot_id"].clone();
+    session.call("delete", json!({"id": env}));
+
+    let restored = session.call(
+        "create",
+        json!({"definition": definition(), "labels": {}, "idempotency_key": "r", "from_snapshot": snapshot}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(session.sh(&restored, "cat file"), (0, "kept\n".to_string()));
+
+    session.call("delete_snapshot", json!({"snapshot_id": snapshot}));
+    session.call("delete_snapshot", json!({"snapshot_id": snapshot}));
+    let error = session.error(
+        "create",
+        json!({"definition": definition(), "labels": {}, "idempotency_key": "g", "from_snapshot": snapshot}),
+    );
+    assert_eq!(kind(&error), "not_found", "{error}");
+}
+
+#[test]
+fn a_timeout_stops_the_command_and_what_it_started() {
+    let mut session = Session::start();
+    let env = session.create(definition());
+    let mut params = exec_params(&env, &["sh", "-c", "sleep 60 & echo $! > pid; wait"]);
+    params["timeout_seconds"] = json!(1);
+    let error = session.error("exec", params);
+    assert_eq!(kind(&error), "command_timeout", "{error}");
+
+    let (code, _) = session.sh(&env, "sleep 0.5; kill -0 $(cat pid)");
+    assert_ne!(code, 0, "the background sleep was killed too");
+}
+
+/// Reads lines until the responses to both ids, skipping notifications, in the order of the ids.
+fn two_responses(session: &Session, first: u64, second: u64) -> [Value; 2] {
+    let (mut a, mut b) = (None, None);
+    while a.is_none() || b.is_none() {
+        let line = session.next_line();
+        match line["id"].as_u64() {
+            Some(id) if id == first => a = Some(line),
+            Some(id) if id == second => b = Some(line),
+            _ => assert!(line.get("id").is_none(), "unexpected response {line}"),
+        }
+    }
+    [a.unwrap(), b.unwrap()]
+}
+
+#[test]
+fn cancel_stops_a_command_even_one_just_sent() {
+    let mut session = Session::start();
+    let env = session.create(definition());
+    let exec = session.send("exec", exec_params(&env, &["sleep", "60"]));
+    let cancel = session.send("cancel", json!({"request_id": exec}));
+    let [exec_answer, cancel_answer] = two_responses(&session, exec, cancel);
+    assert_eq!(kind(&exec_answer["error"]), "provider", "{exec_answer}");
+    assert_eq!(exec_answer["error"]["message"], "cancelled");
+    assert_eq!(cancel_answer["result"], json!({}), "{cancel_answer}");
+
+    assert_eq!(
+        session.call("cancel", json!({"request_id": 999})),
+        json!({})
+    );
+}
+
+#[test]
+fn delete_stops_the_environments_commands() {
+    let mut session = Session::start();
+    let env = session.create(definition());
+    let exec = session.send(
+        "exec",
+        exec_params(&env, &["sh", "-c", "echo started; sleep 60"]),
+    );
+    assert_eq!(session.next_line()["method"], "exec/output");
+    let delete = session.send("delete", json!({"id": env}));
+    let [exec_answer, delete_answer] = two_responses(&session, exec, delete);
+    assert_eq!(kind(&exec_answer["error"]), "not_found", "{exec_answer}");
+    assert_eq!(delete_answer["result"], json!({}), "{delete_answer}");
+}
+
+#[test]
+fn stdin_notifications_feed_the_command() {
+    let mut session = Session::start();
+    let env = session.create(definition());
+    let mut params = exec_params(&env, &["cat"]);
+    params["stdin"] = json!(true);
+    let exec = session.send("exec", params);
+    for (data, close) in [("aGVsbG8K", false), ("", true)] {
+        session.write(json!({"jsonrpc": "2.0", "method": "exec/stdin",
+            "params": {"request_id": exec, "data_base64": data, "close": close}}));
+    }
+    let (response, notifications) = session.response(exec);
+    assert_eq!(response["result"], json!({"exit_code": 0}), "{response}");
+    assert_eq!(streams(&notifications).0.concat(), "hello\n");
+}
+
+#[test]
+fn an_environment_past_its_lifetime_is_gone() {
+    let mut session = Session::start();
+    let mut short = definition();
+    short["lifetime_seconds"] = json!(1);
+    let env = session.create(short);
+
+    let error = session.error("exec", exec_params(&env, &["sleep", "30"]));
+    assert_eq!(
+        kind(&error),
+        "not_found",
+        "a running command ends with it: {error}"
+    );
+    let listed = session.call("list", json!({"labels": {}}));
+    assert_eq!(listed, json!({"environments": []}));
+    assert_eq!(session.call("delete", json!({"id": env})), json!({}));
+}
+
+#[test]
+fn list_matches_every_given_label() {
+    let mut session = Session::start();
+    let env = session.create(definition());
+    let listed = session.call("list", json!({"labels": {"product": "wire"}}));
+    assert_eq!(
+        listed,
+        json!({"environments": [{"id": env, "labels": {"owner": "test", "product": "wire"}, "state": "running"}]})
+    );
+    let listed = session.call("list", json!({"labels": {"product": "wire", "job": "x"}}));
+    assert_eq!(listed, json!({"environments": []}));
+}
+
+#[test]
+fn settings_override_versions_and_capabilities_and_refusals_follow_them() {
+    let mut session = Session::start_with(&[
+        ("FAKE_PROVIDER_CONTRACT_VERSIONS", "[2]"),
+        (
+            "FAKE_PROVIDER_CAPABILITIES",
+            r#"{"snapshots": false, "stdin": false, "max_lifetime_seconds": 3600}"#,
+        ),
+    ]);
+    let initialized = session.call(
+        "initialize",
+        json!({"contract_versions": [1], "options": {}}),
+    );
+    assert_eq!(initialized["contract_versions"], json!([2]));
+    assert_eq!(initialized["capabilities"]["snapshots"], false);
+    assert_eq!(initialized["capabilities"]["network_allowlist"], true);
+
+    let mut long = definition();
+    long["lifetime_seconds"] = json!(3601);
+    let error = session.error(
+        "create",
+        json!({"definition": long, "labels": {}, "idempotency_key": "l", "from_snapshot": null}),
+    );
+    assert_eq!(kind(&error), "invalid", "{error}");
+
+    let env = session.create(definition());
+    assert_eq!(
+        kind(&session.error("snapshot", json!({"id": env}))),
+        "unsupported"
+    );
+    let mut params = exec_params(&env, &["cat"]);
+    params["stdin"] = json!(true);
+    assert_eq!(kind(&session.error("exec", params)), "unsupported");
+}
+
+#[test]
+fn unknown_methods_and_unreadable_lines_are_errors() {
+    let mut session = Session::start();
+    assert_eq!(kind(&session.error("resize", json!({}))), "unsupported");
+
+    writeln!(session.stdin, "not json").unwrap();
+    session.stdin.flush().unwrap();
+    let line = session.next_line();
+    assert_eq!(line["id"], Value::Null, "{line}");
+    assert_eq!(kind(&line["error"]), "invalid", "{line}");
+}
