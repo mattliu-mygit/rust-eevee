@@ -723,3 +723,40 @@ fn unknown_methods_and_unreadable_lines_are_errors() {
     assert_eq!(line["id"], Value::Null, "{line}");
     assert_eq!(kind(&line["error"]), "invalid", "{line}");
 }
+
+/// Several providers starting at once on one state folder, whose trash holds what an earlier
+/// provider left, all start: none removes the trash folder another is creating.
+#[test]
+fn providers_sharing_a_state_folder_all_start() {
+    let state = std::env::temp_dir().join(format!("fake-provider-shared-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state);
+    for round in 0..20 {
+        for left in 0..4 {
+            let folder = state.join("trash").join(format!("env-{round}-{left}"));
+            std::fs::create_dir_all(folder.join("work")).unwrap();
+            std::fs::write(folder.join("work/file"), "left").unwrap();
+        }
+        let providers: Vec<Child> = (0..8)
+            .map(|_| {
+                Command::new(env!("CARGO_BIN_EXE_fake-provider"))
+                    .arg("serve")
+                    .env("FAKE_PROVIDER_STATE", &state)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for provider in providers {
+            let output = provider.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "round {round}: a provider failed to start: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        assert!(state.join("trash").is_dir());
+    }
+    let _ = std::fs::remove_dir_all(&state);
+}

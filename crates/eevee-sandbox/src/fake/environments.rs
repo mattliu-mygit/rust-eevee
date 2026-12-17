@@ -64,9 +64,15 @@ impl Store {
         };
         fs::create_dir_all(&store.envs)?;
         fs::create_dir_all(&store.snapshots)?;
-        // Folders an earlier provider couldn't remove; nothing runs in them now.
-        let _ = remove_all(&store.trash);
+        // Folders an earlier provider couldn't remove; nothing runs in them now. The trash
+        // folder itself stays: another provider starting on the same state folder may be
+        // creating it, or moving an environment into it, at this moment.
         fs::create_dir_all(&store.trash)?;
+        if let Ok(entries) = fs::read_dir(&store.trash) {
+            for entry in entries.flatten() {
+                let _ = remove_all(&entry.path());
+            }
+        }
         Ok(store)
     }
 

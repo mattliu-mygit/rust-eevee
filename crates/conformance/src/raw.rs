@@ -260,10 +260,14 @@ impl Raw {
                 Ok(())
             }
             Err(RecvTimeoutError::Timeout) => Err(timed_out()),
-            Err(RecvTimeoutError::Disconnected) => Err(format!(
-                "the provider closed its stdout{}",
-                self.stderr_tail()
-            )),
+            Err(RecvTimeoutError::Disconnected) => {
+                // Its last stderr, such as why it exited, may still be on its way.
+                let _ = self.stderr_ended.recv_timeout(DRAIN_GRACE);
+                Err(format!(
+                    "the provider closed its stdout{}",
+                    self.stderr_tail()
+                ))
+            }
         }
     }
 
@@ -318,5 +322,29 @@ fn collect_strings(value: &Value, strings: &mut Vec<String>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_provider_that_closes_its_stdout_is_quoted_with_its_last_stderr() {
+        // It closes its stdout at once and says why on stderr a moment later.
+        let command = [
+            "/bin/sh",
+            "-c",
+            "exec 1>&-; sleep 0.3; echo 'why it exited' >&2",
+            "provider",
+        ]
+        .map(String::from);
+        let mut raw = Raw::spawn(&command).unwrap();
+        let error = raw.answer(0, Duration::from_secs(5)).unwrap_err();
+        assert!(
+            error.starts_with("the provider closed its stdout"),
+            "{error}"
+        );
+        assert!(error.contains("why it exited"), "{error}");
     }
 }
