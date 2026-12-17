@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use super::Answer;
 use crate::events::{
     ApprovalKind, ApprovalOption, EndReason, Event, FileChange, FileChangeKind, Question,
-    StepStatus, ToolCall, ToolKind,
+    QuestionOption, StepStatus, ToolCall, ToolKind,
 };
 
 pub(crate) const PROTOCOL_VERSION: i64 = 1;
@@ -284,13 +284,14 @@ impl Pending {
                 )),
             },
             (Asked::Questions(questions), Answer::Text(texts)) => {
-                if texts.len() != questions.len() {
+                if texts.is_empty() || texts.len() > questions.len() {
                     return Err(format!(
                         "the request asks {} questions, and the answer answers {}",
                         questions.len(),
                         texts.len()
                     ));
                 }
+                // Fewer answers answer the first questions.
                 let mut answers = Vec::new();
                 for (question, text) in questions.iter().zip(texts) {
                     let chosen = question
@@ -666,6 +667,7 @@ impl Updates {
                 title,
                 detail,
                 options,
+                plan: None,
             },
             Asked::Permission(ids),
         )
@@ -706,7 +708,13 @@ fn question(request_id: String, params: &Value) -> Option<(Event, Asked)> {
         }
         questions.push(Question {
             question: first_text(item, &["prompt", "question", "title"]).unwrap_or_default(),
-            options: options.iter().map(|(_, label)| label.clone()).collect(),
+            options: options
+                .iter()
+                .map(|(id, label)| QuestionOption {
+                    option_id: id.clone(),
+                    label: label.clone(),
+                })
+                .collect(),
             multiple: item["allowMultiple"] == true || item["allow_multiple"] == true,
         });
         asked.push(AskedQuestion {
@@ -727,7 +735,8 @@ fn question(request_id: String, params: &Value) -> Option<(Event, Asked)> {
 }
 
 /// A `cursor/create_plan` request. Guessed shape: `{toolCallId, name, overview, plan
-/// (Markdown), todos: [{content}]}`. It offers approve and reject.
+/// (Markdown), todos: [{content}]}`. It offers approve and reject, and its event's `plan` holds
+/// the plan's text (empty when the request has none), which says it is a plan.
 fn plan(request_id: String, params: &Value) -> (Event, Asked) {
     let mut parts: Vec<String> = ["overview", "plan", "content", "text"]
         .iter()
@@ -759,11 +768,12 @@ fn plan(request_id: String, params: &Value) -> (Event, Asked) {
             request_id,
             title: first_text(params, &["name", "title"])
                 .unwrap_or_else(|| "The agent proposes a plan".into()),
-            detail: (!parts.is_empty()).then(|| parts.join("\n\n")),
+            detail: None,
             options: vec![
                 option(APPROVE, "Approve", ApprovalKind::AllowOnce),
                 option(REJECT, "Reject", ApprovalKind::RejectOnce),
             ],
+            plan: Some(parts.join("\n\n")),
         },
         Asked::Plan,
     )
@@ -961,5 +971,86 @@ mod tests {
                 .asked(&json!(7), "fs/read_text_file", &json!({}))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_cursor_question_names_its_options_ids_and_takes_ids_labels_or_fewer_answers() {
+        let mut updates = Updates::default();
+        let params = json!({"questions": [
+            {"id": "q1", "prompt": "Which split?",
+             "options": [{"id": "dev", "label": "Dev"}, {"id": "test"}]},
+            {"id": "q2", "prompt": "Which judge?", "options": [{"id": "j1", "label": "One"}]},
+        ]});
+        let (event, pending) = updates.asked(&json!(9), ASK_QUESTION, &params).unwrap();
+        let Event::QuestionAsked { questions, .. } = event else {
+            panic!("{event:?}")
+        };
+        let option = |option_id: &str, label: &str| QuestionOption {
+            option_id: option_id.into(),
+            label: label.into(),
+        };
+        assert_eq!(
+            questions[0].options,
+            [option("dev", "Dev"), option("test", "test")]
+        );
+        let answered = |texts: &[&str]| {
+            pending.answer(&Answer::Text(texts.iter().map(|t| t.to_string()).collect()))
+        };
+        let both = json!({"outcome": {"outcome": "answered", "answers": [
+            {"questionId": "q1", "selectedOptionIds": ["dev"]},
+            {"questionId": "q2", "selectedOptionIds": ["j1"]}]}});
+        assert_eq!(answered(&["dev", "j1"]), Ok(both.clone()));
+        assert_eq!(answered(&["Dev", "One"]), Ok(both));
+        // Fewer answers answer the first questions; none, or more than asked, are refused.
+        assert_eq!(
+            answered(&["dev"]),
+            Ok(json!({"outcome": {"outcome": "answered", "answers": [
+                {"questionId": "q1", "selectedOptionIds": ["dev"]}]}}))
+        );
+        assert!(answered(&[]).is_err());
+        assert!(answered(&["dev", "j1", "x"]).is_err());
+    }
+
+    #[test]
+    fn a_cursor_plan_is_an_approval_whose_plan_holds_its_text() {
+        let mut updates = Updates::default();
+        let (event, pending) = updates
+            .asked(
+                &json!(3),
+                CREATE_PLAN,
+                &json!({"name": "Ship", "overview": "Two steps.", "todos": [{"content": "Build"}]}),
+            )
+            .unwrap();
+        let Event::ApprovalRequested {
+            title,
+            detail,
+            plan,
+            ..
+        } = event
+        else {
+            panic!("{event:?}")
+        };
+        assert_eq!(
+            (title.as_str(), detail, plan.as_deref()),
+            ("Ship", None, Some("Two steps.\n\n- Build"))
+        );
+        assert_eq!(
+            pending.answer(&Answer::Option("reject".into())),
+            Ok(json!({"outcome": {"outcome": "rejected"}}))
+        );
+        // A plan without text still says it is one.
+        let (event, _) = updates.asked(&json!(4), CREATE_PLAN, &json!({})).unwrap();
+        assert!(
+            matches!(event, Event::ApprovalRequested { plan: Some(text), .. } if text.is_empty())
+        );
+        // A permission request is no plan.
+        let (event, _) = updates
+            .asked(
+                &json!(5),
+                PERMISSION,
+                &json!({"toolCall": {"toolCallId": "c"}}),
+            )
+            .unwrap();
+        assert!(matches!(event, Event::ApprovalRequested { plan: None, .. }));
     }
 }

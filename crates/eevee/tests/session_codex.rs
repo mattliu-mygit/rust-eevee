@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use eevee::error::Kind;
 use eevee::events::{
     AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, FileChange, FileChangeKind,
-    Question, StepStatus, ToolCall, ToolKind,
+    Question, QuestionOption, StepStatus, ToolCall, ToolKind,
 };
 use eevee::session::{Answer, Session, Turn};
 use eevee::spec::{
@@ -253,6 +253,14 @@ fn sub(agent_id: &str, event: Event) -> Event {
 }
 
 /// An approval's options, as the source answers them: `accept` or `decline`.
+/// An option a CLI names by its label alone, which is its id.
+fn qo(label: &str) -> QuestionOption {
+    QuestionOption {
+        option_id: label.into(),
+        label: label.into(),
+    }
+}
+
 fn options() -> Vec<ApprovalOption> {
     vec![
         ApprovalOption {
@@ -282,6 +290,7 @@ fn command_approval(request_id: &str, command: &str, cwd: &str, reason: Option<&
         title: format!("Run {command}"),
         detail: pretty(detail),
         options: options(),
+        plan: None,
     }
 }
 
@@ -550,6 +559,7 @@ fn the_recorded_session_replays() {
                 "reason": "Move the invented file.",
             })),
             options: options(),
+            plan: None,
         }
     );
     assert_eq!(
@@ -560,6 +570,7 @@ fn the_recorded_session_replays() {
             detail: pretty(json!({"permissions": {"network": {"enabled": true}},
                                   "cwd": "/invented/project"})),
             options: options(),
+            plan: None,
         }
     );
     assert_eq!(
@@ -569,7 +580,7 @@ fn the_recorded_session_replays() {
             questions: vec![
                 Question {
                     question: "Which invented option?".into(),
-                    options: vec!["Alpha".into()],
+                    options: vec![qo("Alpha")],
                     multiple: false,
                 },
                 Question {
@@ -746,6 +757,7 @@ fn an_approval_waits_for_respond() {
                 "reason": "Move it.",
             })),
             options: options(),
+            plan: None,
         }
     );
     turn.respond("string:file-4", Answer::Option("decline".into()))
@@ -790,7 +802,7 @@ fn a_question_waits_for_respond_text() {
                 questions: vec![
                     Question {
                         question: "Which colour?".into(),
-                        options: vec!["Blue".into(), "Red".into()],
+                        options: vec![qo("Blue"), qo("Red")],
                         multiple: false,
                     },
                     Question {
@@ -802,9 +814,11 @@ fn a_question_waits_for_respond_text() {
             },
         ]
     );
-    // One answer per question, none empty; an option answer is refused.
+    // At least one answer and no more than the questions, none empty; an option answer is
+    // refused.
     for answer in [
-        Answer::Text(vec!["Blue".into()]),
+        Answer::Text(Vec::new()),
+        Answer::Text(vec!["Blue".into(), "Ada".into(), "More".into()]),
         Answer::Text(vec!["Blue".into(), " ".into()]),
         Answer::Option("accept".into()),
     ] {
@@ -832,6 +846,17 @@ fn a_question_waits_for_respond_text() {
         setup.answers_to(json!("question-2")),
         [json!({"id": "question-2",
                 "error": {"code": -32004, "message": "The user cancelled the request"}})]
+    );
+
+    // Fewer answers answer the first questions.
+    let turn = session.turn("A question").unwrap();
+    until(&turn, asked);
+    turn.respond("string:question-3", Answer::Text(vec!["Red".into()]))
+        .unwrap();
+    until(&turn, ended);
+    assert_eq!(
+        setup.answers_to(json!("question-3")),
+        [json!({"id": "question-3", "result": {"answers": {"colour": {"answers": ["Red"]}}}})]
     );
 }
 

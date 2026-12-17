@@ -78,7 +78,9 @@ use super::{
 };
 use crate::env::{parent_of, run_env_from};
 use crate::error::{Error, Kind};
-use crate::events::{AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, Question};
+use crate::events::{
+    AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, Question, labelled,
+};
 use crate::home::{RunHome, user_home_in};
 use crate::once::claude::effort_value;
 use crate::once::{CommandLine, Transcript};
@@ -726,7 +728,7 @@ impl Pending {
                 Err("a question is answered with text, one per question".into())
             }
             (Some(questions), Answer::Text(texts)) => {
-                if texts.len() != questions.len() {
+                if texts.is_empty() || texts.len() > questions.len() {
                     return Err(format!(
                         "the request asks {} questions, and the answer answers {}",
                         questions.len(),
@@ -736,6 +738,7 @@ impl Pending {
                 if texts.iter().any(|text| text.trim().is_empty()) {
                     return Err("an answer can't be empty".into());
                 }
+                // Fewer answers answer the first questions.
                 let answers: Map<String, Value> = questions
                     .iter()
                     .zip(texts)
@@ -819,6 +822,7 @@ fn asked(request_id: &str, request: &Value) -> Result<(Event, Pending), Value> {
                 option(ALLOW, "Allow", ApprovalKind::AllowOnce),
                 option(DENY, "Deny", ApprovalKind::RejectOnce),
             ],
+            plan: None,
         },
         Pending {
             request_id: request_id.to_string(),
@@ -860,7 +864,7 @@ fn questions(input: &Value) -> Option<Vec<Question>> {
             };
             Some(Question {
                 question: question.to_string(),
-                options,
+                options: labelled(options),
                 multiple,
             })
         })
@@ -1093,5 +1097,27 @@ impl Conn {
             return;
         }
         self.turn_over(state, reason, error, usage);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fewer_answers_answer_the_first_questions() {
+        let pending = Pending {
+            request_id: "r".into(),
+            input: json!({"questions": []}),
+            questions: Some(vec!["Color?".into(), "Size?".into()]),
+        };
+        let reply = pending.reply(&Answer::Text(vec!["Blue".into()])).unwrap();
+        assert_eq!(
+            reply["response"]["response"]["updatedInput"]["answers"],
+            json!({"Color?": "Blue"})
+        );
+        for refused in [Vec::new(), vec!["a".into(), "b".into(), "c".into()]] {
+            assert!(pending.reply(&Answer::Text(refused)).is_err());
+        }
     }
 }

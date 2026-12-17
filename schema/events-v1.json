@@ -269,7 +269,8 @@
         "request_id",
         "title",
         "detail",
-        "options"
+        "options",
+        "plan"
       ],
       "properties": {
         "type": {
@@ -292,6 +293,12 @@
           "items": {
             "$ref": "#/$defs/approval_option"
           }
+        },
+        "plan": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false
@@ -671,11 +678,28 @@
         "options": {
           "type": "array",
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/question_option"
           }
         },
         "multiple": {
           "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "question_option": {
+      "description": "One of a question's options: the id the CLI gave it (its label when the CLI gives none) and its label. An answer may name either.",
+      "type": "object",
+      "required": [
+        "option_id",
+        "label"
+      ],
+      "properties": {
+        "option_id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
         }
       },
       "additionalProperties": false

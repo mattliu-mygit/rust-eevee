@@ -141,12 +141,33 @@ fn examples() -> Vec<Event> {
                     kind: ApprovalKind::RejectAlways,
                 },
             ],
+            plan: None,
+        },
+        Event::ApprovalRequested {
+            request_id: "req-3".into(),
+            title: "Release".into(),
+            detail: None,
+            options: vec![ApprovalOption {
+                option_id: "approve".into(),
+                label: "Approve".into(),
+                kind: ApprovalKind::AllowOnce,
+            }],
+            plan: Some("1. Build\n2. Ship".into()),
         },
         Event::QuestionAsked {
             request_id: "req-2".into(),
             questions: vec![Question {
                 question: "Which branch?".into(),
-                options: vec!["main".into(), "dev".into()],
+                options: vec![
+                    QuestionOption {
+                        option_id: "main".into(),
+                        label: "Main".into(),
+                    },
+                    QuestionOption {
+                        option_id: "dev".into(),
+                        label: "Dev".into(),
+                    },
+                ],
                 multiple: false,
             }],
         },

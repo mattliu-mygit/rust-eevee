@@ -109,7 +109,7 @@ use super::{
 use crate::error::{Error, Kind};
 use crate::events::{
     AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, FileChange, FileChangeKind,
-    Question, StepStatus, ToolCall, ToolKind,
+    Question, StepStatus, ToolCall, ToolKind, labelled,
 };
 use crate::process::{GRACE, exited, signal_group};
 use crate::registry::Cli;
@@ -605,13 +605,14 @@ impl Pending {
                 return Err("questions take text answers, one per question".into());
             }
             (Asked::Input(ids), Answer::Text(texts)) => {
-                if texts.len() != ids.len() {
+                if texts.is_empty() || texts.len() > ids.len() {
                     return Err(format!(
                         "the request asks {} questions, and {} answers came",
                         ids.len(),
                         texts.len()
                     ));
                 }
+                // Fewer answers answer the first questions.
                 if texts.iter().any(|text| text.trim().is_empty()) {
                     return Err("an answer can't be empty".into());
                 }
@@ -1712,6 +1713,7 @@ fn asked(
                 title,
                 detail: serde_json::to_string_pretty(&Value::Object(detail)).ok(),
                 options: options.clone(),
+                plan: None,
             },
             kind,
         )
@@ -1852,7 +1854,7 @@ fn user_input(params: &Value) -> Result<(Vec<Question>, Vec<String>), String> {
         ids.push(id);
         questions.push(Question {
             question,
-            options,
+            options: labelled(options),
             multiple: false,
         });
     }

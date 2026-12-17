@@ -13,7 +13,12 @@ agent: AgentInfo | null, } | { "type": "message_delta", message_id: string, text
 /**
  * The model message the thinking belongs to, when the CLI says so.
  */
-message_id: string | null, } | { "type": "message_info", message_id: string, model: string | null, usage: TokenCounts | null, } | { "type": "user_message", text: string, } | { "type": "tool_step", step_id: string, kind: ToolKind, title: string, status: StepStatus, detail: string | null, files_changed: Array<FileChange>, call: ToolCall | null, } | { "type": "approval_requested", request_id: string, title: string, detail: string | null, options: Array<ApprovalOption>, } | { "type": "question_asked", request_id: string, questions: Array<Question>, } | { "type": "status", text: string, } | { "type": "usage", 
+message_id: string | null, } | { "type": "message_info", message_id: string, model: string | null, usage: TokenCounts | null, } | { "type": "user_message", text: string, } | { "type": "tool_step", step_id: string, kind: ToolKind, title: string, status: StepStatus, detail: string | null, files_changed: Array<FileChange>, call: ToolCall | null, } | { "type": "approval_requested", request_id: string, title: string, detail: string | null, options: Array<ApprovalOption>, 
+/**
+ * Set when the agent asks to approve a plan (Cursor's `cursor/create_plan`) rather than
+ * a tool call: the plan's text, empty when it sent none. `null` otherwise.
+ */
+plan: string | null, } | { "type": "question_asked", request_id: string, questions: Array<Question>, } | { "type": "status", text: string, } | { "type": "usage", 
 /**
  * Input tokens, not counting those read from the cache (`cache_read_tokens`), on every
  * CLI.
@@ -58,6 +63,8 @@ export type ApprovalOption = { option_id: string, label: string, kind: ApprovalK
 
 export type ApprovalKind = "allow_once" | "allow_always" | "reject_once" | "reject_always";
 
-export type Question = { question: string, options: Array<string>, multiple: boolean, };
+export type Question = { question: string, options: Array<QuestionOption>, multiple: boolean, };
+
+export type QuestionOption = { option_id: string, label: string, };
 
 export type EndReason = "completed" | "interrupted" | "failed";

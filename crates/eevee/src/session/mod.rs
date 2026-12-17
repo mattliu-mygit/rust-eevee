@@ -95,7 +95,9 @@ const CANCEL_GRACE: Duration = Duration::from_secs(30);
 pub enum Answer {
     /// One of an approval's options, by its `option_id`.
     Option(String),
-    /// A question's answers, one per question, each one of its options.
+    /// A question request's answers, in order: one per question, or fewer, which answer the
+    /// first questions (the rest go unanswered); at least one. Where a question has options, an
+    /// answer names one of them, by its `option_id` or its label.
     Text(Vec<String>),
     /// No answer: the request is cancelled.
     Cancel,

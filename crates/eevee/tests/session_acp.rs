@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use eevee::error::Kind;
 use eevee::events::{
-    AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, Question, StepStatus, ToolCall,
-    ToolKind,
+    AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, Question, QuestionOption,
+    StepStatus, ToolCall, ToolKind,
 };
 use eevee::session::{Answer, Session, Turn};
 use eevee::spec::{
@@ -202,6 +202,13 @@ fn end(reason: EndReason, error: Option<&str>) -> Event {
     }
 }
 
+fn qo(option_id: &str, label: &str) -> QuestionOption {
+    QuestionOption {
+        option_id: option_id.into(),
+        label: label.into(),
+    }
+}
+
 fn option(id: &str, label: &str, kind: ApprovalKind) -> ApprovalOption {
     ApprovalOption {
         option_id: id.into(),
@@ -358,6 +365,7 @@ fn an_approval_waits_for_respond() {
                 option("allow", "Allow once", ApprovalKind::AllowOnce),
                 option("reject", "Reject", ApprovalKind::RejectOnce),
             ],
+            plan: None,
         })
     );
     // The turn waits for the answer.
@@ -438,7 +446,7 @@ fn a_question_waits_for_respond_text() {
                 request_id: "201".into(),
                 questions: vec![Question {
                     question: "Which target?".into(),
-                    options: vec!["Dev".into(), "Prod".into()],
+                    options: vec![qo("dev", "Dev"), qo("prod", "Prod")],
                     multiple: false,
                 }],
             },
@@ -467,11 +475,12 @@ fn a_question_waits_for_respond_text() {
         [Event::ApprovalRequested {
             request_id: "202".into(),
             title: "Release".into(),
-            detail: Some("Two steps.\n\n1. Build\n2. Ship".into()),
+            detail: None,
             options: vec![
                 option("approve", "Approve", ApprovalKind::AllowOnce),
                 option("reject", "Reject", ApprovalKind::RejectOnce),
             ],
+            plan: Some("Two steps.\n\n1. Build\n2. Ship".into()),
         }]
     );
     turn.respond("202", Answer::Option("approve".into()))

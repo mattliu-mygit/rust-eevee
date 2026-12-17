@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use eevee::error::Kind;
 use eevee::events::{
-    AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, Question, StepStatus, ToolCall,
-    ToolKind,
+    AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, Question, QuestionOption,
+    StepStatus, ToolCall, ToolKind,
 };
 use eevee::session::{Answer, Session, Turn};
 use eevee::spec::{
@@ -173,6 +173,14 @@ fn until(turn: &Turn, stop: impl Fn(&Event) -> bool) -> Vec<Event> {
 
 fn ended(event: &Event) -> bool {
     matches!(event, Event::TurnEnded { .. })
+}
+
+/// An option a CLI names by its label alone, which is its id.
+fn qo(label: &str) -> QuestionOption {
+    QuestionOption {
+        option_id: label.into(),
+        label: label.into(),
+    }
 }
 
 fn started(turn_id: &str, session_id: &str, version: Option<&str>) -> Event {
@@ -440,6 +448,7 @@ fn an_approval_waits_for_respond() {
                 kind: ApprovalKind::RejectOnce,
             },
         ],
+        plan: None,
     };
 
     let turn = session.turn("Please approve the write").unwrap();
@@ -534,7 +543,7 @@ fn a_question_waits_for_respond_text() {
                 request_id: "request-2".into(),
                 questions: vec![Question {
                     question: "Which color?".into(),
-                    options: vec!["BLUE".into(), "GREEN".into()],
+                    options: vec![qo("BLUE"), qo("GREEN")],
                     multiple: false,
                 }],
             },

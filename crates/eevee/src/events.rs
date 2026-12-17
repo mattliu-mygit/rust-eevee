@@ -59,6 +59,9 @@ pub enum Event {
         title: String,
         detail: Option<String>,
         options: Vec<ApprovalOption>,
+        /// Set when the agent asks to approve a plan (Cursor's `cursor/create_plan`) rather than
+        /// a tool call: the plan's text, empty when it sent none. `null` otherwise.
+        plan: Option<String>,
     },
     /// The agent waits until the user answers `questions`.
     QuestionAsked {
@@ -205,8 +208,27 @@ pub enum ApprovalKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct Question {
     pub question: String,
-    pub options: Vec<String>,
+    pub options: Vec<QuestionOption>,
     pub multiple: bool,
+}
+
+/// One of a question's options: the id the CLI gave it (its label when the CLI gives none) and
+/// its label. An answer may name either.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct QuestionOption {
+    pub option_id: String,
+    pub label: String,
+}
+
+/// Options a CLI names only by their labels, each label its id.
+pub(crate) fn labelled(labels: Vec<String>) -> Vec<QuestionOption> {
+    labels
+        .into_iter()
+        .map(|label| QuestionOption {
+            option_id: label.clone(),
+            label,
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -234,6 +256,7 @@ pub fn page_types() -> String {
         ApprovalOption::decl(&config),
         ApprovalKind::decl(&config),
         Question::decl(&config),
+        QuestionOption::decl(&config),
         EndReason::decl(&config),
     ];
     let mut out = PAGE_TYPES_HEADER.to_string();
