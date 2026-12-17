@@ -610,6 +610,18 @@ fn check_claude(profile: &Profile, options: &ClaudeOptions, provider: bool) -> R
             profile.level.name()
         )));
     }
+    // At ask, auto, and full the user's settings load the user's MCP servers (only none and
+    // read_only pass `--strict-mcp-config` with them), and their tools can reach the network.
+    if !profile.network
+        && profile.settings == Settings::User
+        && matches!(profile.level, Level::Ask | Level::Auto | Level::Full)
+    {
+        return Err(refused(format!(
+            "claude can't enforce network: false at level {} with settings: user: the user's \
+             MCP servers would load, and their tools can reach the network",
+            profile.level.name()
+        )));
+    }
     let web = names(&CLAUDE_WEB_TOOLS);
     if !profile.web && !web.is_empty() {
         return Err(refused(format!(
@@ -656,6 +668,15 @@ fn check_codex(
              can reach the network"
                 .into(),
         ));
+    }
+    // The user's config loads the user's MCP servers, whose tools run outside Codex's sandbox
+    // and can reach the network; `disabled_mcp_servers` turns off only those it names.
+    if !profile.network && settings_user {
+        return Err(refused(format!(
+            "codex can't enforce network: false at level {} with settings: user: the user's MCP \
+             servers would load, and their tools run outside its sandbox and can reach the network",
+            profile.level.name()
+        )));
     }
     // An isolated home, where Codex keeps its sessions, is removed when the run ends.
     if !settings_user && profile.keep_session {
@@ -1179,7 +1200,8 @@ pub struct Profile {
     pub settings: Settings,
     /// Folders the run may use besides its workdir.
     pub folders: Vec<PathBuf>,
-    /// Whether the agent's commands may reach the network.
+    /// Whether the agent's commands, and the tools of the MCP servers it loads, may reach the
+    /// network.
     pub network: bool,
     /// Whether its web search and fetch tools are on.
     pub web: bool,

@@ -273,7 +273,9 @@ What runs where today (anything else is refused):
   flags). On a provider, where nothing of the user's exists, runs take `settings: none`, which
   there also runs Devin above level `none` and Claude's `auto`.
 - `folders`: extra folders the run may use besides its workdir.
-- `network`: whether the agent's commands may reach the network.
+- `network`: whether the agent's commands may reach the network. `network: false` covers the
+  user's MCP servers too, whose tools can reach the network: Claude at `ask`, `auto`, and `full`
+  and Codex at every level load them with `settings: user`, so that pair is refused there.
 - `web`: whether its web search and fetch tools are on.
 - `effort`: the model's reasoning effort.
 - `keep_session`: whether the CLI keeps the session so a later run can resume it.

@@ -809,6 +809,8 @@ fn a_setting_codex_cant_enforce_is_refused() {
     assert!(fine.check().is_ok());
     fine.profile.level = Level::Auto;
     fine.profile.settings = Settings::User;
+    // The user's MCP servers load with the user's settings, and can reach the network.
+    fine.profile.network = true;
     fine.profile.keep_session = true;
     fine.resume = Some("s-prev".into());
     options(&mut fine).disabled_mcp_servers = strings(&["team-chat", "chat_2"]);
@@ -1418,4 +1420,23 @@ fn a_path_that_isnt_utf8_is_refused_by_name() {
         assert_eq!(error.kind, Kind::Refused, "{field}: {error}");
         assert!(!setup.ran(), "{field}: codex ran");
     }
+}
+
+#[test]
+fn network_false_with_the_users_mcp_servers_is_refused() {
+    // At auto with the user's settings Codex loads the user's MCP servers, whose tools run
+    // outside its sandbox and can reach the network.
+    let setup = Setup::replaying("codex-user-mcp", "answer.jsonl");
+    let mut spec = setup.spec();
+    spec.profile.level = Level::Auto;
+    spec.profile.settings = Settings::User;
+    let error = spec.check().unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    for word in ["codex", "network: false", "settings: user", "MCP"] {
+        assert!(error.message.contains(word), "{word:?} in {error}");
+    }
+    assert_eq!(run(&spec, "Go.").unwrap_err().kind, Kind::Refused);
+    assert!(!setup.ran());
+    spec.profile.network = true;
+    assert_eq!(spec.check(), Ok(()));
 }

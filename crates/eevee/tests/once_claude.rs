@@ -655,6 +655,27 @@ fn a_padded_or_empty_tool_rule_is_refused_by_name() {
 }
 
 #[test]
+fn network_false_with_the_users_mcp_servers_is_refused() {
+    // At auto with the user's settings Claude loads the user's MCP servers, whose tools can reach
+    // the network whatever its own tools are.
+    let setup = Setup::replaying("claude-user-mcp", "resumed.jsonl");
+    let mut spec = setup.spec();
+    spec.profile.level = Level::Auto;
+    spec.profile.settings = Settings::User;
+    options(&mut spec).tools = Some(strings(&["Read", "Edit"]));
+    let error = spec.check().unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    for word in ["claude", "network: false", "settings: user", "MCP"] {
+        assert!(error.message.contains(word), "{word:?} in {error}");
+    }
+    assert_eq!(run(&spec, "Go.").unwrap_err().kind, Kind::Refused);
+    assert!(!setup.ran());
+    // With the network on, or the user's settings off on a provider's fresh home, it runs.
+    spec.profile.network = true;
+    assert_eq!(spec.check(), Ok(()));
+}
+
+#[test]
 fn a_setting_claude_cant_enforce_is_refused() {
     let setup = Setup::replaying("claude-refused", "resumed.jsonl");
     let base = setup.spec();

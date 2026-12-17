@@ -1433,8 +1433,9 @@ fn each_level_and_setting_maps_to_the_app_server_and_its_thread() {
     assert_eq!(argv, strs(&["app-server"]));
     assert_eq!(start, thread("never", "danger-full-access"));
 
-    // The shared settings and Codex's options: the model, effort per turn, the network,
-    // folders, web search, MCP servers turned off, a thread nobody keeps, extra arguments.
+    // The shared settings and Codex's options: the model, effort per turn, folders, web search,
+    // MCP servers turned off, a thread nobody keeps, extra arguments. (With the user's settings
+    // the network stays on: the user's MCP servers load.)
     let (argv, _, start, turn) = started_with(&with(&|s| {
         s.agent = Agent::Codex {
             model: Some("gpt-stand-in".into()),
@@ -1445,7 +1446,6 @@ fn each_level_and_setting_maps_to_the_app_server_and_its_thread() {
             },
         };
         s.profile.effort = Some(Effort::High);
-        s.profile.network = false;
         s.profile.web = false;
         s.profile.folders = vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")];
         s.profile.keep_session = false;
@@ -1457,7 +1457,7 @@ fn each_level_and_setting_maps_to_the_app_server_and_its_thread() {
             "-c",
             "model=\"gpt-stand-in\"",
             "-c",
-            "sandbox_workspace_write.network_access=false",
+            "sandbox_workspace_write.network_access=true",
             "-c",
             "sandbox_workspace_write.writable_roots=[\"/tmp/a\",\"/tmp/b\"]",
             "-c",
@@ -1477,6 +1477,16 @@ fn each_level_and_setting_maps_to_the_app_server_and_its_thread() {
         turn,
         json!({"threadId": "thread-1", "input": [{"type": "text", "text": "Hello?"}],
                "effort": "high"})
+    );
+    // The network off, with no settings, so no MCP server of the user's loads.
+    let (argv, _, _, _) = started_with(&with(&|s| {
+        s.profile.settings = Settings::None;
+        s.profile.network = false;
+        s.profile.keep_session = false;
+    }));
+    assert!(
+        argv.contains(&"sandbox_workspace_write.network_access=false".to_string()),
+        "{argv:?}"
     );
     // Codex's lowest effort, which only Codex takes.
     let (_, _, _, turn) = started_with(&with(&|s| s.profile.effort = Some(Effort::Minimal)));
