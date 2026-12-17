@@ -1,0 +1,65 @@
+{
+ "schema_version": "ATIF-v1.7",
+ "agent": {
+  "name": "devin",
+  "version": "3000.11.234",
+  "model_name": "Example Model",
+  "tool_definitions": [],
+  "extra": {
+   "permission_mode": "AcceptEdits"
+  }
+ },
+ "session_id": "s-answer",
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-12-01T00:00:01.000000+00:00",
+   "source": "system",
+   "message": "You are Devin.",
+   "extra": {
+    "telemetry": {
+     "source": "system",
+     "operation": "unknown"
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-12-01T00:00:02.000000+00:00",
+   "source": "user",
+   "message": "Rate it.",
+   "extra": {
+    "telemetry": {
+     "source": "user",
+     "operation": "unknown"
+    }
+   }
+  },
+  {
+   "step_id": 3,
+   "timestamp": "2026-12-01T00:00:03.000000+00:00",
+   "source": "agent",
+   "message": "{\"score\": 0.75}",
+   "model_name": "example-model",
+   "tool_calls": [],
+   "metrics": {
+    "prompt_tokens": 400,
+    "completion_tokens": 25,
+    "cached_tokens": 100
+   },
+   "extra": {
+    "committed_acu_cost": 0.01,
+    "telemetry": {
+     "source": "assistant",
+     "operation": "inference"
+    }
+   }
+  }
+ ],
+ "final_metrics": {
+  "total_prompt_tokens": 400,
+  "total_completion_tokens": 25,
+  "total_cached_tokens": 100,
+  "total_steps": 3
+ }
+}

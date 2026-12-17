@@ -5,6 +5,7 @@ use crate::once::Usage;
 
 pub(crate) mod claude;
 pub(crate) mod codex;
+pub(crate) mod devin;
 
 /// A CLI's stream, read one line at a time.
 pub(crate) trait Stream: Send {
@@ -17,6 +18,12 @@ pub(crate) trait Stream: Send {
 
     /// How the run ended, once the stream has said.
     fn result(&self) -> Option<&Finished>;
+
+    /// The events the CLI's exit says, `success` being whether it exited 0, once its last line
+    /// was read; for a CLI whose events come from a file it writes, such as Devin's export.
+    fn exited(&mut self, _success: bool) -> Vec<Event> {
+        Vec::new()
+    }
 }
 
 /// What a stream's last word says.

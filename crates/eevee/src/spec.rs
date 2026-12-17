@@ -41,6 +41,7 @@ impl RunSpec {
             Agent::Codex { options, .. } => {
                 check_codex(&self.profile, options, self.resume.is_some(), &self.workdir)
             }
+            Agent::Devin { options, .. } => check_devin(self, options),
             _ => Ok(()),
         }
     }
@@ -204,6 +205,173 @@ fn check_codex(
     Ok(())
 }
 
+/// Devin's project config folder in a workdir: its `config.json` and `config.local.json`
+/// (permissions, hooks, and imports), `mcp_config.json` and `mcp_config.local.json`, and
+/// `hooks.v1.json`, which load whatever `--config` says.
+const DEVIN_PROJECT_CONFIG: &str = ".devin";
+
+fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
+    let profile = &spec.profile;
+    let level = profile.level.name();
+    let settings_none = profile.settings == Settings::None;
+    match (profile.level, profile.settings) {
+        // Devin can't turn its tools off; with the user's settings, the user's hooks would
+        // still run and the user's plugins and MCP servers load.
+        (Level::None, Settings::User) => {
+            return Err(refused(
+                "devin can't keep none with settings: user: the user's hooks, plugins, and MCP \
+                 servers would load"
+                    .into(),
+            ));
+        }
+        (Level::ReadOnly | Level::Auto | Level::Ask, Settings::None) => {
+            return Err(refused(format!(
+                "devin runs settings: none only at level none, not at {level}: no run needs it \
+                 yet, and a workdir's own config and the account's team plugins would still load"
+            )));
+        }
+        _ => {}
+    }
+    if profile.level == Level::None {
+        if !options.allow.is_empty() {
+            return Err(refused(
+                "devin: level none has no tools, but options.allow names some".into(),
+            ));
+        }
+        if options.answer_file.is_some() {
+            return Err(refused(
+                "devin: level none has no tools to write options.answer_file with; what it \
+                 prints is the answer"
+                    .into(),
+            ));
+        }
+    }
+    // Level none's tools are off only by its config, its hook, and an empty folder to start in;
+    // read_only edits its workdir (accept-edits), where it writes its answer file. Either way the
+    // workdir holds nothing, a config of Devin's own least of all.
+    if matches!(profile.level, Level::None | Level::ReadOnly) {
+        let project = spec.workdir.join(DEVIN_PROJECT_CONFIG);
+        if settings_none && project.symlink_metadata().is_ok() {
+            return Err(refused(format!(
+                "devin can't keep settings: none in a workdir with a config of its own: {} \
+                 would load, with its allow rules and hooks",
+                project.display()
+            )));
+        }
+        let mut entries = std::fs::read_dir(&spec.workdir).map_err(|e| {
+            refused(format!(
+                "devin's level {level} needs an empty workdir, and {} can't be read: {e}",
+                spec.workdir.display()
+            ))
+        })?;
+        if let Some(entry) = entries.next() {
+            let name = entry
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .unwrap_or_default();
+            return Err(refused(format!(
+                "devin's level {level} needs an empty workdir, since Devin can't turn its \
+                 reading tools off{}: {} holds {name}",
+                if profile.level == Level::ReadOnly {
+                    " and edits its workdir"
+                } else {
+                    ""
+                },
+                spec.workdir.display()
+            )));
+        }
+    }
+    // The prompt file goes in the run's folder, outside the workdir.
+    if !spec.transcript_dir.as_os_str().is_empty() {
+        let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let workdir = canonical(&spec.workdir);
+        let mut inside = spec.transcript_dir.starts_with(&spec.workdir);
+        // The nearest folder of it that exists, with links resolved.
+        if let Some(existing) = spec.transcript_dir.ancestors().find(|a| a.exists()) {
+            let rest = spec
+                .transcript_dir
+                .strip_prefix(existing)
+                .unwrap_or(Path::new(""));
+            inside |= canonical(existing).join(rest).starts_with(&workdir);
+        }
+        if inside {
+            return Err(refused(format!(
+                "devin's prompt file goes in the run's transcript folder, which would sit \
+                 inside the workdir {}",
+                spec.workdir.display()
+            )));
+        }
+    }
+    let rules = |prefixes: &[&str]| -> Vec<String> {
+        options
+            .allow
+            .iter()
+            .filter(|rule| {
+                let rule = rule.to_ascii_lowercase();
+                prefixes.iter().any(|p| rule.starts_with(p))
+            })
+            .cloned()
+            .collect()
+    };
+    // At read_only only the commands options.allow names run; at auto smart mode runs those it
+    // judges safe. Either way they can reach the network.
+    let commands = match profile.level {
+        Level::None => false,
+        Level::ReadOnly => !rules(&["exec"]).is_empty(),
+        Level::Ask | Level::Auto | Level::Full => true,
+    };
+    if commands && !profile.network {
+        return Err(refused(format!(
+            "devin can't enforce network: false at level {level}: its commands can reach the \
+             network"
+        )));
+    }
+    let fetches = rules(&["fetch", "webfetch", "web_search"]);
+    if !profile.web && profile.level == Level::ReadOnly && !fetches.is_empty() {
+        return Err(refused(format!(
+            "devin: web: false, but options.allow names {}",
+            fetches.join(", ")
+        )));
+    }
+    if !profile.web && matches!(profile.level, Level::Ask | Level::Auto | Level::Full) {
+        return Err(refused(format!(
+            "devin can't keep web: false at level {level}: it fetches and searches the web as \
+             it does any other call"
+        )));
+    }
+    if !profile.folders.is_empty() {
+        return Err(refused(
+            "devin can't give folders besides its workdir: it has no flag for them".into(),
+        ));
+    }
+    if profile.effort.is_some() {
+        return Err(refused(
+            "devin takes no effort; its model's name carries it, such as a model ending -high"
+                .into(),
+        ));
+    }
+    // An isolated home, where Devin keeps its sessions, is removed when the run ends.
+    if settings_none && profile.keep_session {
+        return Err(refused(
+            "devin can't keep_session with settings: none: its isolated home, where it keeps \
+             sessions, is removed when the run ends"
+                .into(),
+        ));
+    }
+    if settings_none && spec.resume.is_some() {
+        return Err(refused(
+            "devin can't resume with settings: none: its isolated home holds no session".into(),
+        ));
+    }
+    if settings_none && options.sessions_dir.is_some() {
+        return Err(refused(
+            "devin: sessions_dir with settings: none: the run's isolated home keeps its session, \
+             and eevee deletes the sessions it finds there"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 fn refused(message: String) -> Error {
     Error {
         kind: Kind::Refused,
@@ -297,7 +465,9 @@ pub enum Settings {
     /// (refused otherwise), and Claude refuses `settings: none` at `auto`. Codex's isolated home,
     /// where it keeps its sessions, goes when the run ends, so Codex refuses `settings: none`
     /// with `keep_session` or `resume`, and in a workdir holding `.codex/config.toml`, which
-    /// would still load.
+    /// would still load. Devin runs `settings: none` only at level `none`, which needs an empty
+    /// workdir (a workdir's `.devin` config would load), and refuses it with `keep_session`,
+    /// `resume`, or a `sessions_dir`.
     None,
 }
 
@@ -348,10 +518,21 @@ pub struct CodexOptions {
 /// Devin's own options. The default adds nothing to the command line or the environment.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DevinOptions {
-    /// Permission rules allowed, in Devin's syntax.
+    /// Permission rules allowed without asking, in Devin's syntax, such as `Exec(gh pr view)`:
+    /// at `read_only` the only ones (the user's own allow rules are dropped), at `auto` added to
+    /// the user's.
     pub allow: Vec<String>,
-    /// Permission rules denied, in Devin's syntax.
+    /// Permission rules denied, in Devin's syntax, such as `mcp__chat__*`, added to the user's.
     pub deny: Vec<String>,
+    /// The file the prompt asks Devin to write its answer to, relative to the workdir or
+    /// absolute: its text is the run's answer, and the run has none without it. `None`: what
+    /// Devin prints is the answer. Devin has no flag for an answer file, so the prompt must name
+    /// it.
+    pub answer_file: Option<PathBuf>,
+    /// Where Devin keeps the run's session (`DEVIN_SESSIONS_DIR`: its session store at
+    /// `<dir>/cli/sessions.db`, the login and plugins staying where they are); `None` is the
+    /// home's own store. Only with `settings: user`.
+    pub sessions_dir: Option<PathBuf>,
     /// Appended to the command line as given, for a flag eevee doesn't support yet.
     pub extra_args_unchecked: Vec<String>,
 }

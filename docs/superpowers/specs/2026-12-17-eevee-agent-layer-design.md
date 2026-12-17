@@ -159,7 +159,8 @@ spelling and tests it:
   limit, turning off auto memory or project instructions (`CLAUDE.md`), and partial messages in the
   stream.
 - Codex: MCP servers to turn off by name, and running outside a Git repository.
-- Devin: allow and deny permission rules.
+- Devin: allow and deny permission rules, the answer file its prompt names, and where it keeps
+  its sessions.
 - Cursor: none yet.
 
 Every CLI's options also hold `extra_args_unchecked`, appended to the command line as given: an

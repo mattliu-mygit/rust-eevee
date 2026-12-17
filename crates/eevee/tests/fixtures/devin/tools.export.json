@@ -1,0 +1,363 @@
+{
+ "schema_version": "ATIF-v1.7",
+ "agent": {
+  "name": "devin",
+  "version": "3000.11.234",
+  "model_name": "Example Model",
+  "tool_definitions": [],
+  "extra": {
+   "permission_mode": "AcceptEdits"
+  }
+ },
+ "session_id": "s-tools",
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-12-01T00:00:01.000000+00:00",
+   "source": "system",
+   "message": "You are Devin.",
+   "extra": {
+    "telemetry": {
+     "source": "system",
+     "operation": "unknown"
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-12-01T00:00:02.000000+00:00",
+   "source": "user",
+   "message": "An earlier question.",
+   "extra": {
+    "telemetry": {
+     "source": "user",
+     "operation": "unknown"
+    }
+   }
+  },
+  {
+   "step_id": 3,
+   "timestamp": "2026-12-01T00:00:03.000000+00:00",
+   "source": "agent",
+   "message": "An earlier answer.",
+   "model_name": "example-model",
+   "tool_calls": [],
+   "metrics": {
+    "prompt_tokens": 9000,
+    "completion_tokens": 90,
+    "cached_tokens": 0
+   },
+   "extra": {
+    "committed_acu_cost": 0.01,
+    "telemetry": {
+     "source": "assistant",
+     "operation": "inference"
+    }
+   }
+  },
+  {
+   "step_id": 4,
+   "timestamp": "2026-12-01T00:00:04.000000+00:00",
+   "source": "user",
+   "message": "Check the tests, then answer.",
+   "extra": {
+    "telemetry": {
+     "source": "user",
+     "operation": "unknown"
+    }
+   }
+  },
+  {
+   "step_id": 5,
+   "timestamp": "2026-12-01T00:00:05.000000+00:00",
+   "source": "system",
+   "message": "<available_skills>none</available_skills>",
+   "extra": {
+    "telemetry": {
+     "source": "system",
+     "operation": "unknown"
+    }
+   }
+  },
+  {
+   "step_id": 6,
+   "timestamp": "2026-12-01T00:00:06.000000+00:00",
+   "source": "agent",
+   "message": "",
+   "model_name": "example-model",
+   "reasoning_content": "Checking the tests",
+   "tool_calls": [
+    {
+     "tool_call_id": "call_1",
+     "function_name": "exec",
+     "arguments": {
+      "command": "cargo test"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "call_1",
+      "content": "test result: ok. 3 passed"
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 1200,
+    "completion_tokens": 30,
+    "cached_tokens": 200,
+    "extra": {
+     "cache_creation_input_tokens": 500
+    }
+   },
+   "extra": {
+    "committed_acu_cost": 0.01,
+    "telemetry": {
+     "source": "assistant",
+     "operation": "inference"
+    }
+   }
+  },
+  {
+   "step_id": 7,
+   "timestamp": "2026-12-01T00:00:07.000000+00:00",
+   "source": "agent",
+   "message": "I'll read the source.",
+   "model_name": "example-model",
+   "tool_calls": [
+    {
+     "tool_call_id": "call_2",
+     "function_name": "read",
+     "arguments": {
+      "file_path": "/work/src/main.rs"
+     }
+    },
+    {
+     "tool_call_id": "call_3",
+     "function_name": "grep",
+     "arguments": {
+      "pattern": "fn main",
+      "path": "/work"
+     }
+    },
+    {
+     "tool_call_id": "call_4",
+     "function_name": "find_file_by_name",
+     "arguments": {
+      "pattern": "**/*.rs"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "call_2",
+      "content": "fn main() {}"
+     },
+     {
+      "source_call_id": "call_3",
+      "content": "src/main.rs:1"
+     },
+     {
+      "source_call_id": "call_4",
+      "content": "/work/src/main.rs"
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 1500,
+    "completion_tokens": 40,
+    "cached_tokens": 1000
+   },
+   "extra": {
+    "committed_acu_cost": 0.01,
+    "telemetry": {
+     "source": "assistant",
+     "operation": "inference"
+    }
+   }
+  },
+  {
+   "step_id": 8,
+   "timestamp": "2026-12-01T00:00:08.000000+00:00",
+   "source": "agent",
+   "message": "",
+   "model_name": "example-model",
+   "tool_calls": [
+    {
+     "tool_call_id": "call_5",
+     "function_name": "write",
+     "arguments": {
+      "file_path": "/work/notes.txt",
+      "content": "ok\n"
+     }
+    },
+    {
+     "tool_call_id": "call_6",
+     "function_name": "edit",
+     "arguments": {
+      "file_path": "/work/src/main.rs",
+      "old_string": "{}",
+      "new_string": "{ }"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "call_5",
+      "content": "File created successfully at: /work/notes.txt"
+     },
+     {
+      "source_call_id": "call_6",
+      "content": "The file /work/src/main.rs has been updated."
+     }
+    ]
+   },
+   "extra": {
+    "committed_acu_cost": 0.01,
+    "telemetry": {
+     "source": "assistant",
+     "operation": "inference"
+    }
+   }
+  },
+  {
+   "step_id": 9,
+   "timestamp": "2026-12-01T00:00:09.000000+00:00",
+   "source": "agent",
+   "message": "",
+   "model_name": "example-model",
+   "tool_calls": [
+    {
+     "tool_call_id": "call_7",
+     "function_name": "exec",
+     "arguments": {
+      "command": "git push"
+     }
+    },
+    {
+     "tool_call_id": "call_8",
+     "function_name": "webfetch",
+     "arguments": {
+      "url": "https://example.com/notes"
+     }
+    },
+    {
+     "tool_call_id": "call_9",
+     "function_name": "web_search",
+     "arguments": {
+      "query": "latest stable Rust release"
+     }
+    },
+    {
+     "tool_call_id": "call_10",
+     "function_name": "mcp_call_tool",
+     "arguments": {
+      "server_name": "docs",
+      "tool_name": "search",
+      "arguments": {}
+     }
+    },
+    {
+     "tool_call_id": "call_11",
+     "function_name": "todo_write",
+     "arguments": {
+      "todos": []
+     }
+    },
+    {
+     "tool_call_id": "call_12",
+     "function_name": "skill",
+     "arguments": {
+      "skill": "review"
+     }
+    },
+    {
+     "tool_call_id": "call_13",
+     "function_name": "get_output",
+     "arguments": {
+      "shell_id": "a1"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "call_7",
+      "content": "Tool execution was rejected by the user"
+     },
+     {
+      "source_call_id": "call_8",
+      "content": "# Notes"
+     },
+     {
+      "source_call_id": "call_9",
+      "content": "Rust 1.99"
+     },
+     {
+      "source_call_id": "call_10",
+      "content": "[]"
+     },
+     {
+      "source_call_id": "call_11",
+      "content": "Todos updated"
+     },
+     {
+      "source_call_id": "call_12",
+      "content": "Instructions for the review skill"
+     }
+    ]
+   },
+   "extra": {
+    "committed_acu_cost": 0.01,
+    "telemetry": {
+     "source": "assistant",
+     "operation": "inference"
+    }
+   }
+  },
+  {
+   "step_id": 10,
+   "timestamp": "2026-12-01T00:00:10.000000+00:00",
+   "source": "agent",
+   "message": "{\"reply\":\"hi\"}",
+   "model_name": "example-model",
+   "tool_calls": [],
+   "metrics": {
+    "prompt_tokens": 1800,
+    "completion_tokens": 12,
+    "cached_tokens": 1500,
+    "extra": {
+     "cache_creation_input_tokens": 100
+    }
+   },
+   "extra": {
+    "committed_acu_cost": 0.01,
+    "telemetry": {
+     "source": "assistant",
+     "operation": "inference"
+    }
+   }
+  },
+  {
+   "step_id": 11,
+   "timestamp": "2026-12-01T00:00:11.000000+00:00",
+   "source": "unknown",
+   "message": "A step this reader doesn't know.",
+   "extra": {
+    "telemetry": {
+     "source": "unknown",
+     "operation": "unknown"
+    }
+   }
+  }
+ ],
+ "final_metrics": {
+  "total_prompt_tokens": 13500,
+  "total_completion_tokens": 172,
+  "total_cached_tokens": 2700,
+  "total_steps": 11
+ }
+}

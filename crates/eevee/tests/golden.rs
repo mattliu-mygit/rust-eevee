@@ -15,12 +15,19 @@
 //!   `HOME=<TMP>/home/.codex-judge/sandbox/home` and eevee's `CODEX_HOME=<TMP>/eevee-home-…` and
 //!   `HOME=<TMP>/eevee-home-…/home`, are `<CODEX_HOME>` and `<RUN_HOME>`. The user's home in the
 //!   record also holds the record's `.codex-judge` state, which eevee doesn't keep.
+//! - Devin's layout: the record's home (`<TMP>/home/.devin-judge/home`) and eevee's isolated
+//!   home (`<TMP>/eevee-home-…`) are `<RUN_HOME>`; the record's prompt and export files, in its
+//!   prompts folder, and eevee's, in the run's folder, are `<PROMPT>` and `<EXPORT>`, and the
+//!   folders themselves, where `devin rm` runs, `<RUN>`; the record's workspace
+//!   (`<TMP>/home/.devin-judge/workspace/call-X`) is `<WORKDIR>`. Devin's command line is
+//!   otherwise the record's as it is, and its prompt and config files compare by content (the
+//!   config as JSON in its own key order). One run is one `devin -p` call and its `devin rm`.
 //! - JSON schemas, on the command line or in a file, compare as JSON in their own key order:
 //!   the record escapes non-ASCII and spaces its separators, eevee doesn't.
 //!
 //! Each scenario runs in a child test process whose whole environment is the record's parent
-//! environment, so nothing of this process's reaches the comparison. Devin's and Cursor's
-//! scenarios are skipped until their `run_once` lands (`agent` returns `None`).
+//! environment, so nothing of this process's reaches the comparison. Cursor's scenarios are
+//! skipped until its `run_once` lands (`agent` returns `None`).
 
 mod support;
 
@@ -32,8 +39,8 @@ use std::time::Duration;
 
 use eevee::once::run_once;
 use eevee::spec::{
-    Additions, Agent, ClaudeOptions, CodexOptions, Level, Login, Placement, Profile, RunSpec,
-    Settings,
+    Additions, Agent, ClaudeOptions, CodexOptions, DevinOptions, Level, Login, Placement, Profile,
+    RunSpec, Settings,
 };
 use serde_json::Value;
 use support::{Folder, assert_same_command_line};
@@ -64,8 +71,12 @@ fn agent(provider: &str, model: &str) -> Option<Agent> {
                 ..CodexOptions::default()
             },
         }),
-        // Devin's and Cursor's `run_once` add their arms here.
-        "devin" | "cursor" => None,
+        "devin" => Some(Agent::Devin {
+            model,
+            options: DevinOptions::default(),
+        }),
+        // Cursor's `run_once` adds its arm here.
+        "cursor" => None,
         other => panic!("unknown provider {other}"),
     }
 }
@@ -247,6 +258,7 @@ fn expected_argv(provider: &str, argv: &[String]) -> Vec<String> {
             let cd = argv.iter().position(|a| a == "-C").unwrap();
             argv.splice(cd..cd, ["-o".to_string(), "<ANSWER>".to_string()]);
         }
+        "devin" => {}
         _ => unreachable!(),
     }
     argv
@@ -307,12 +319,18 @@ fn none_profile_matches_the_golden_command_line() {
 
         let calls = dumps(&bin, &tmp);
         let want = scenario["calls"].as_array().unwrap();
-        // One run_once is one call; the record's retries are its caller's.
-        assert!(
-            !calls.is_empty() && calls.len() <= want.len(),
-            "{name}: {} calls",
-            calls.len()
-        );
+        // One run_once is one call, and for Devin the `devin rm` after it; the record's retries
+        // are its caller's.
+        let one_run = match provider {
+            "devin" => {
+                1 + want
+                    .iter()
+                    .position(|call| call["argv"][0] == "rm")
+                    .expect("a Devin call deletes its session")
+            }
+            _ => 1,
+        };
+        assert_eq!(calls.len(), one_run, "{name}: {} calls", calls.len());
         for (number, (got, want)) in calls.iter().zip(want).enumerate() {
             let want_argv = want["argv"].as_array().unwrap();
             let want: BTreeMap<String, String> = want
@@ -340,6 +358,7 @@ fn none_profile_matches_the_golden_command_line() {
 
             // The record's layout and eevee's, mapped to the same placeholders.
             let judge = "<TMP>/home/.codex-judge";
+            let devin = "<TMP>/home/.devin-judge";
             let mut theirs: Vec<(String, String)> = [
                 (
                     format!("{judge}/sandbox/.judge-output-schema-X.json"),
@@ -348,6 +367,11 @@ fn none_profile_matches_the_golden_command_line() {
                 (format!("{judge}/sandbox/home"), "<RUN_HOME>"),
                 (format!("{judge}/sandbox"), "<WORKDIR>"),
                 (judge.to_string(), "<CODEX_HOME>"),
+                (format!("{devin}/home"), "<RUN_HOME>"),
+                (format!("{devin}/prompts/prompt-X.txt"), "<PROMPT>"),
+                (format!("{devin}/prompts/prompt-X.export.json"), "<EXPORT>"),
+                (format!("{devin}/prompts"), "<RUN>"),
+                (format!("{devin}/workspace/call-X"), "<WORKDIR>"),
             ]
             .into_iter()
             .map(|(from, to)| (from, to.to_string()))
@@ -355,6 +379,9 @@ fn none_profile_matches_the_golden_command_line() {
             let mut ours: Vec<(String, String)> = vec![
                 (format!("{run}/answer-schema.json"), "<SCHEMA>".into()),
                 (format!("{run}/answer.txt"), "<ANSWER>".into()),
+                (format!("{run}/prompt.txt"), "<PROMPT>".into()),
+                (format!("{run}/export.json"), "<EXPORT>".into()),
+                (run.clone(), "<RUN>".into()),
             ];
             let codex_home = env_lines(&got["env"])
                 .into_iter()
@@ -363,8 +390,18 @@ fn none_profile_matches_the_golden_command_line() {
                 ours.push((format!("{codex_home}/home"), "<RUN_HOME>".into()));
                 ours.push((codex_home, "<CODEX_HOME>".into()));
             }
+            // Devin's isolated home is the run's home itself.
+            let home = env_lines(&got["env"])
+                .into_iter()
+                .find_map(|l| l.strip_prefix("HOME=").map(str::to_string));
+            if let Some(home) =
+                home.filter(|h| provider == "devin" && h.starts_with("<TMP>/eevee-home-"))
+            {
+                ours.push((home, "<RUN_HOME>".into()));
+            }
             ours.push(("<TMP>/work".into(), "<WORKDIR>".into()));
             theirs.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+            ours.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
 
             assert_eq!(got["name"], want["name"], "{at}: name");
             // The stand-in writes each argument NUL-terminated; the record lists them.
@@ -395,6 +432,16 @@ fn none_profile_matches_the_golden_command_line() {
                 want.get("schema").map(|s| json_text(s)),
                 "{at}: schema file"
             );
+            assert_eq!(
+                got.get("prompt").map(|p| mapped(p, &ours)),
+                want.get("prompt").map(|p| mapped(p, &theirs)),
+                "{at}: prompt file"
+            );
+            assert_eq!(
+                got.get("config").map(|c| json_text(&mapped(c, &ours))),
+                want.get("config").map(|c| json_text(&mapped(c, &theirs))),
+                "{at}: config file"
+            );
             let mut want_home = lines(&want["home"]);
             // The record's own state in the user's home.
             want_home.retain(|entry| !entry.contains(".codex-judge"));
@@ -414,6 +461,6 @@ fn none_profile_matches_the_golden_command_line() {
         assert!(left.is_empty(), "{name}: {left:?} left");
         compared.push(name.to_string());
     }
-    // Every Claude and Codex scenario ran.
-    assert_eq!(compared.len(), 8, "{compared:?}");
+    // Every Claude, Codex, and Devin scenario ran.
+    assert_eq!(compared.len(), 10, "{compared:?}");
 }

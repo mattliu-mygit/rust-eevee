@@ -1,9 +1,10 @@
 //! One print-mode run of an agent CLI: [`run_once`].
 //!
 //! The CLI runs as a process on this machine, in a process group of its own, with the run's
-//! minimal environment ([`crate::env`]) and its prompt on stdin. Its stream is read as it comes:
-//! each line goes to the run's raw transcript, the events it says go to the events transcript
-//! and to the caller's channel. A timeout or a cancel stops the whole group: `SIGTERM`, then
+//! minimal environment ([`crate::env`]) and its prompt on stdin (Devin's in a file). Its stream
+//! is read as it comes: each line goes to the run's raw transcript, the events it says go to the
+//! events transcript and to the caller's channel; Devin's events come from the session it
+//! exports, read once it exits. A timeout or a cancel stops the whole group: `SIGTERM`, then
 //! `SIGKILL` after a short grace. When the CLI exits, whatever it left running in its group is
 //! killed too.
 
@@ -27,9 +28,11 @@ use crate::spec::{Agent, RunSpec, Settings};
 use crate::streams::Stream;
 use crate::streams::claude::ClaudeStream;
 use crate::streams::codex::CodexStream;
+use crate::streams::devin::DevinStream;
 
 mod claude;
 mod codex;
+mod devin;
 
 /// A CLI's command line after the binary, the variables it sets on top of the run's
 /// environment, and the file it writes its answer to, when it writes one.
@@ -66,6 +69,8 @@ pub struct Transcript {
     pub events: PathBuf,
     /// What the CLI wrote to stderr.
     pub stderr: PathBuf,
+    /// Devin's export of the session (ATIF), as Devin wrote it; `None` for the other CLIs.
+    pub export: Option<PathBuf>,
 }
 
 /// Tokens a run used, and their cost when the CLI reports it.
@@ -110,20 +115,25 @@ pub fn run_once(
         })?),
         None => None,
     };
-    // Claude's command line is whole before the run's folder exists; Codex's names files in it.
-    let (cli, claude_line, stream): (Cli, Option<CommandLine>, Box<dyn Stream>) = match &spec.agent
-    {
+    // Claude's command line is whole before the run's folder exists; Codex's and Devin's name
+    // files in it.
+    let (cli, claude_line): (Cli, Option<CommandLine>) = match &spec.agent {
         Agent::Claude { model, options } => (
             Cli::Claude,
             Some(claude::command_line(spec, model.as_deref(), options)?),
-            Box::new(ClaudeStream::new()),
         ),
         Agent::Codex { .. } => {
             codex::refuse(spec)?;
-            (Cli::Codex, None, Box::new(CodexStream::new()))
+            (Cli::Codex, None)
         }
-        Agent::Devin { .. } | Agent::Cursor { .. } | Agent::Acp { .. } => {
-            return Err(refused("run_once runs only Claude and Codex so far".into()));
+        Agent::Devin { .. } => {
+            devin::refuse(spec)?;
+            (Cli::Devin, None)
+        }
+        Agent::Cursor { .. } | Agent::Acp { .. } => {
+            return Err(refused(
+                "run_once runs only Claude, Codex, and Devin so far".into(),
+            ));
         }
     };
     if cancel.load(Ordering::SeqCst) {
@@ -133,10 +143,10 @@ pub fn run_once(
         });
     }
 
-    // Claude always runs in the user's home; Codex without the user's settings in an isolated
-    // one, removed when the run ends, on every path.
+    // Claude always runs in the user's home; Codex and Devin without the user's settings in an
+    // isolated one, removed when the run ends, on every path.
     let home = match (cli, spec.profile.settings) {
-        (Cli::Codex, Settings::None) => RunHome::isolated(cli, &spec.workdir)?,
+        (Cli::Codex | Cli::Devin, Settings::None) => RunHome::isolated(cli, &spec.workdir)?,
         _ => RunHome::user(),
     };
     let mut env = run_env(&home, cli, &spec.additions);
@@ -155,18 +165,54 @@ pub fn run_once(
             }
             line
         }
+        (Agent::Devin { model, options }, None) => {
+            // The user's config is the one in the home the run gets.
+            let user_home = PathBuf::from(env.get("HOME").cloned().unwrap_or_default());
+            devin::command_line(
+                spec,
+                model.as_deref(),
+                options,
+                prompt,
+                &folder,
+                &home,
+                &user_home,
+            )?
+        }
         _ => unreachable!("every other agent was refused above"),
     };
     env.extend(line.env);
-    let stdin = match cli {
-        Cli::Codex => codex::stdin(spec, prompt),
-        _ => prompt.to_string(),
+    let (stdin, stream): (String, Box<dyn Stream>) = match cli {
+        Cli::Claude => (prompt.to_string(), Box::new(ClaudeStream::new())),
+        Cli::Codex => (codex::stdin(spec, prompt), Box::new(CodexStream::new())),
+        // Devin's prompt is a file; it prints only its answer, the answer unless the prompt
+        // names a file for it.
+        Cli::Devin => (
+            String::new(),
+            Box::new(DevinStream::new(
+                folder.join(devin::EXPORT_FILE),
+                line.answer_file.is_none(),
+            )),
+        ),
+        Cli::Cursor => unreachable!("refused above"),
     };
     let transcript = Transcript {
-        raw: folder.join("stream.jsonl"),
+        raw: folder.join(if cli == Cli::Devin {
+            "stdout.log"
+        } else {
+            "stream.jsonl"
+        }),
         events: folder.join("events.jsonl"),
         stderr: folder.join("stderr.log"),
+        export: (cli == Cli::Devin).then(|| folder.join(devin::EXPORT_FILE)),
     };
+    // Devin keeps every session: a run that doesn't keep its own deletes it once it ends, on
+    // every path, while its home is still there.
+    let forget = (cli == Cli::Devin && !spec.profile.keep_session).then(|| {
+        let (binary, env) = (binary.clone(), env.clone());
+        let (folder, workdir) = (folder.clone(), spec.workdir.clone());
+        let listed = home.is_isolated();
+        move || devin::forget_session(&binary, &env, &folder, &workdir, listed)
+    });
     let process = Process {
         binary,
         args: line.args,
@@ -181,13 +227,30 @@ pub fn run_once(
         spec.timeout,
         cancel,
         events.cloned(),
-    )?;
+    );
+    let ran = match ran {
+        Ok(ran) => ran,
+        Err(e) => {
+            if let Some(forget) = forget {
+                forget();
+            }
+            return Err(e);
+        }
+    };
     let Ran {
         ended,
         shared,
         stderr,
     } = ran;
     let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ended::Exited(status) = &ended {
+        for event in shared.stream.exited(status.success()) {
+            shared.send(event);
+        }
+    }
+    if let Some(forget) = forget {
+        forget();
+    }
     let name = cli.binary();
     let place = format!("transcript in {}", folder.display());
     let status = match ended {
@@ -249,6 +312,10 @@ pub fn run_once(
                         codex::drop_optional_nulls(&mut answer, schema);
                         answer
                     });
+        }
+        // Devin's is its answer's JSON, which it often fences.
+        if let (Cli::Devin, Some(_)) = (cli, &spec.answer_schema) {
+            finished.structured = serde_json::from_str(devin::unfenced(&finished.answer)).ok();
         }
     }
     // Without a schema, whose own check says what's missing, a run must answer something.
