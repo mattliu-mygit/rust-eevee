@@ -1126,3 +1126,37 @@ fn an_interrupt_while_a_steer_lands_drops_the_steer() {
     assert_eq!(prompts.len(), 1, "{prompts:?}");
     session.stop().unwrap();
 }
+
+#[test]
+fn an_interrupt_right_after_a_steers_turn_ended_stops_the_steered_turn() {
+    // The steered prompt goes out under the lock that ends the first turn, so an interrupt
+    // from the first turn's end on finds the steered turn running.
+    for round in 0..20 {
+        let setup = Setup::new(&format!("session-steer-end-interrupt-{round}"));
+        let session = Session::start(&setup.devin()).unwrap();
+        let turn = session.turn("Take it slow").unwrap();
+        next(&turn);
+        setup.wait_logged("prompt", |_| true);
+        turn.steer("Take it slow, steered").unwrap();
+        until(&turn, ended);
+        turn.interrupt().unwrap();
+        let mut end = None;
+        while let Ok(event) = turn.events().recv_timeout(Duration::from_secs(4)) {
+            if ended(&event) {
+                end = Some(event);
+                break;
+            }
+        }
+        assert!(
+            matches!(
+                end,
+                Some(Event::TurnEnded {
+                    reason: EndReason::Interrupted,
+                    ..
+                })
+            ),
+            "round {round}: {end:?}"
+        );
+        session.stop().unwrap();
+    }
+}

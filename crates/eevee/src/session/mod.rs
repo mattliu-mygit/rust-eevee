@@ -469,21 +469,34 @@ impl Turn {
         if self.done.is_set() {
             return Ok(());
         }
-        if let Link::Claude(host) = &self.link {
-            host.interrupt_starting();
-        }
-        if let Some(conn) = self.link.conn() {
-            let mut state = conn.lock();
-            if let Some(active) = state
-                .turn
-                .as_mut()
-                .filter(|a| Arc::ptr_eq(&a.done, &self.done))
-            {
-                // A steer not yet sent is dropped: the steer already cancelled the turn, so the
-                // cancel below changes nothing, and the turn then ends interrupted.
-                active.steer = None;
-                conn.cancel(&mut state);
+        let cancel_running = || {
+            if let Some(conn) = self.link.conn() {
+                let mut state = conn.lock();
+                if let Some(active) = state
+                    .turn
+                    .as_mut()
+                    .filter(|a| Arc::ptr_eq(&a.done, &self.done))
+                {
+                    // A steer not yet sent is dropped: the steer already cancelled the turn, so
+                    // the cancel below changes nothing, and the turn then ends interrupted.
+                    active.steer = None;
+                    conn.cancel(&mut state);
+                }
             }
+        };
+        match &self.link {
+            // A steered Claude turn passes from the old process, whose reader ends the turn and
+            // then marks the steered start while holding that process's lock, to a new process.
+            // Checked once before the old process's turn, the start could be marked only after;
+            // checked again after it, the mark is seen. A turn its start already sent is then
+            // running in the latest process, where the second cancel finds it.
+            Link::Claude(host) => {
+                host.interrupt_starting();
+                cancel_running();
+                host.interrupt_starting();
+                cancel_running();
+            }
+            _ => cancel_running(),
         }
         Ok(())
     }

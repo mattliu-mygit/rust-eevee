@@ -1652,3 +1652,71 @@ fn an_interrupt_while_a_steer_lands_drops_the_steer() {
     session.stop().unwrap();
     assert_none_run(&setup);
 }
+
+#[test]
+fn an_interrupt_right_after_a_steers_turn_ended_stops_the_steered_turn() {
+    // The product reads the steered-from turn's end and interrupts at once: the steered turn,
+    // whose Claude may not have started yet, still ends interrupted.
+    let mut lost = Vec::new();
+    for round in 0..40 {
+        let setup = Setup::new(&format!("claude-session-steer-end-interrupt-{round}"));
+        let session = Session::start(&setup.spec()).unwrap();
+        let turn = session.turn("Take it slow").unwrap();
+        next(&turn);
+        setup.wait_read(|m| m["type"] == "user");
+        turn.steer("Take it slow, steered").unwrap();
+        until(&turn, ended);
+        turn.interrupt().unwrap();
+        let mut end = None;
+        while let Ok(event) = turn.events().recv_timeout(Duration::from_secs(4)) {
+            if ended(&event) {
+                end = Some(event);
+                break;
+            }
+        }
+        match end {
+            Some(event) => assert!(
+                matches!(
+                    event,
+                    Event::TurnEnded {
+                        reason: EndReason::Interrupted,
+                        ..
+                    }
+                ),
+                "round {round}: {event:?}"
+            ),
+            None => lost.push(round),
+        }
+        drop(turn);
+        session.stop().unwrap();
+    }
+    assert_eq!(
+        lost,
+        Vec::<i32>::new(),
+        "rounds whose steered turn kept running"
+    );
+}
+
+#[test]
+fn a_turn_dropped_right_after_a_steers_turn_ended_stops_the_steered_turn() {
+    for round in 0..10 {
+        let setup = Setup::new(&format!("claude-session-steer-end-drop-{round}"));
+        let session = Session::start(&setup.spec()).unwrap();
+        let turn = session.turn("Take it slow").unwrap();
+        next(&turn);
+        setup.wait_read(|m| m["type"] == "user");
+        turn.steer("Take it slow, steered").unwrap();
+        until(&turn, ended);
+        drop(turn);
+        // The steered turn is cancelled, so the next turn needn't wait for it to run out.
+        let started = Instant::now();
+        let next_turn = session.turn("Hello?");
+        assert!(
+            next_turn.is_ok() && started.elapsed() < Duration::from_secs(10),
+            "round {round}: {:?} after {:?}",
+            next_turn.err(),
+            started.elapsed()
+        );
+        session.stop().unwrap();
+    }
+}
