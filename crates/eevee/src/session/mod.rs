@@ -50,7 +50,8 @@
 //! The session keeps its transcript in a folder of its own in the spec's `transcript_dir`:
 //! every JSON-RPC line both ways (`stream.jsonl`), the turns' events (`events.jsonl`), and the
 //! agent's stderr. [`Session::stop`], or dropping the session, stops the agent and everything it
-//! started: `SIGTERM` to its process group, `SIGKILL` after a 2 s grace.
+//! started: `SIGTERM` to its process group, `SIGKILL` after a 2 s grace to that group and every
+//! group below it, such as a command the agent detached with `setsid`.
 //!
 //! With `settings: user` the agent runs in the user's home with the user's own config. Devin's
 //! [`crate::spec::DevinOptions::allow`] and `deny` rules, when given, go in a copy of the user's
@@ -80,7 +81,7 @@ use crate::events::{AgentInfo, EndReason, Event};
 use crate::home::{RunHome, user_home_in};
 use crate::once::Transcript;
 use crate::once::devin;
-use crate::process::{self, GRACE, POLL, exited, signal_group, tail};
+use crate::process::{self, GRACE, POLL, exited, kill_tree, tail};
 use crate::registry::{Cli, which};
 use crate::spec::{Agent, Level, Placement, RunSpec, Settings};
 
@@ -686,7 +687,8 @@ struct State {
     /// Why the agent takes no more requests: it exited, or was stopped mid-turn.
     closed: Option<String>,
     stopped: bool,
-    /// Whether what the agent left running in its group has been killed since it exited.
+    /// Whether what the agent left running in its group, and below it, has been killed since it
+    /// exited.
     swept: bool,
     /// What a new session's first prompt opens with.
     preamble: Vec<Value>,
@@ -1385,7 +1387,7 @@ impl Conn {
         // Unreaped until the session stops (which sets `stopped` first), so the group is its.
         if !state.swept && exited(self.pid) {
             state.swept = true;
-            signal_group(self.pid, libc::SIGKILL);
+            kill_tree(self.pid);
         }
         // An interrupt Codex had to confirm and didn't: it is stopped.
         if self.wire == Wire::Codex && self.codex_overdue(&mut state) {
@@ -1414,7 +1416,7 @@ impl Conn {
         );
         state.closed = Some(why.clone());
         state.calls.clear();
-        signal_group(self.pid, libc::SIGKILL);
+        kill_tree(self.pid);
         let result = if timed_out {
             Err(Error::new(
                 Kind::Timeout,
@@ -1450,12 +1452,15 @@ impl Conn {
                 Ok(EndReason::Interrupted),
             );
         }
+        // What the agent started itself is found before closing its stdin can end it.
+        let child = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let groups = child.as_ref().map(|_| process::tree(self.pid));
         self.outgoing
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            process::stop(self.pid, &mut child);
+        if let (Some(mut child), Some(groups)) = (child, groups) {
+            process::stop(self.pid, &mut child, groups);
         }
         let session_id = self.lock().session_id.clone();
         if let Some(cleanup) = self

@@ -23,7 +23,7 @@ use eevee::spec::{
     Settings,
 };
 use serde_json::{Value, json};
-use support::{Folder, stand_in};
+use support::{Folder, assert_ends_soon, detached_sleeper, sleeper_pid, stand_in};
 
 /// How long a test waits for an event before it fails.
 const WAIT: Duration = Duration::from_secs(15);
@@ -789,6 +789,37 @@ fn stop_kills_the_agent_and_its_children() {
     drop(session);
     assert_gone([agent, child]);
     assert_eq!(removed(), [json!(["rm", "session-1", "--force"])]);
+}
+
+#[test]
+fn stop_ends_the_commands_the_agent_and_its_cleanup_detached() {
+    // A Devin that starts a sleeper in a session of its own, as a detached command does, and
+    // whose `devin rm` leaves one running below its group.
+    let setup = Setup::new("session-stop-detached");
+    let (agent_pid, rm_pid) = (
+        setup.folder.path().join("agent-sleeper.pid"),
+        setup.folder.path().join("rm-sleeper.pid"),
+    );
+    stand_in(
+        &setup.folder.bin(),
+        "devin",
+        &format!(
+            "case \"$1\" in\nrm)\n{}  ;;\n*)\n{}  ;;\nesac\nexec '{}' '{}' \"$@\"",
+            detached_sleeper(&rm_pid, true),
+            detached_sleeper(&agent_pid, false),
+            python().display(),
+            fixture().display()
+        ),
+    );
+    let mut spec = setup.devin();
+    spec.profile.keep_session = false;
+    let session = Session::start(&spec).unwrap();
+    let turn = session.turn("Hello").unwrap();
+    until(&turn, ended);
+    drop(turn);
+    session.stop().unwrap();
+    assert_ends_soon(sleeper_pid(&agent_pid), "the agent's, after the stop");
+    assert_ends_soon(sleeper_pid(&rm_pid), "devin rm's, after the stop");
 }
 
 #[test]

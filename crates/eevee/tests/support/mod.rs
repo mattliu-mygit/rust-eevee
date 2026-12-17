@@ -250,3 +250,56 @@ pub fn assert_ends(
         })
     );
 }
+
+/// Shell that starts a sleeper in a session of its own, as an agent's detached command (a
+/// `setsid` dev server) runs, and waits until it has written its pid to `pid_file`. With
+/// `lingering`, the sleeper's parent is a process that stays in the CLI's process group, as a
+/// tool's shell does, so it can be found after the CLI exits; without, its parent is the shell
+/// running this. Its input and output are `/dev/null`, so it holds none of the CLI's pipes.
+pub fn detached_sleeper(pid_file: &Path, lingering: bool) -> String {
+    let start = "POSIX::setsid() or die \"setsid: $!\"; \
+                 open(my $f, \">\", \"$ARGV[0].tmp\") or die; print $f $$; close $f; \
+                 rename(\"$ARGV[0].tmp\", $ARGV[0]) or die; exec \"/bin/sleep\", \"300\";";
+    let script = if lingering {
+        format!("my $p = fork() // die; if ($p) {{ sleep 300; exit 0; }} {start}")
+    } else {
+        start.to_string()
+    };
+    let file = shell_quote(&pid_file.display().to_string());
+    format!(
+        "/usr/bin/perl -MPOSIX -e {} {file} </dev/null >/dev/null 2>&1 &\n\
+         while [ ! -f {file} ]; do /bin/sleep 0.05; done\n",
+        shell_quote(&script)
+    )
+}
+
+/// The pid a [`detached_sleeper`] wrote.
+pub fn sleeper_pid(pid_file: &Path) -> i32 {
+    std::fs::read_to_string(pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// Asserts the process `pid` ends within 5 seconds (a zombie counts as ended); kills it before
+/// failing, so a failed test leaves nothing running.
+#[track_caller]
+pub fn assert_ends_soon(pid: i32, what: &str) {
+    let running = || {
+        let out = std::process::Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout);
+        !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+    };
+    let start = std::time::Instant::now();
+    while running() {
+        if start.elapsed() > std::time::Duration::from_secs(5) {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            panic!("{what}: process {pid} still runs");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}

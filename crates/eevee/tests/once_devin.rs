@@ -817,6 +817,10 @@ fn a_setting_devin_cant_enforce_is_refused() {
             with(&none, &|s| s.profile.effort = Some(Effort::High)),
             strings(&["devin", "effort"]),
         ),
+        (
+            with(&none, &|s| s.profile.effort = Some(Effort::Minimal)),
+            strings(&["devin", "effort"]),
+        ),
         // An isolated home, where Devin keeps its sessions, is removed when the run ends.
         (
             with(&none, &|s| s.profile.keep_session = true),

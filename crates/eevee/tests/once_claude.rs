@@ -716,6 +716,11 @@ fn a_setting_claude_cant_enforce_is_refused() {
             }),
             &["claude", "auto", "settings: none"],
         ),
+        // Claude's lowest effort is low.
+        (
+            with(&|s| s.profile.effort = Some(Effort::Minimal)),
+            &["claude", "effort", "minimal"],
+        ),
         // A spending limit Claude can't hold.
         (
             with(&|s| options(s).budget_usd = Some(-1.0)),

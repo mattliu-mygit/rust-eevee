@@ -381,9 +381,7 @@ pub(crate) fn quietly(
         std::thread::sleep(Duration::from_millis(20));
     };
     // Whatever it left running goes with it.
-    unsafe {
-        libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-    }
+    crate::process::kill_tree(pid);
     let status = child.wait().ok().filter(|_| in_time);
     let out = reader.join().unwrap_or_default();
     status.filter(|s| s.success()).map(|_| out)

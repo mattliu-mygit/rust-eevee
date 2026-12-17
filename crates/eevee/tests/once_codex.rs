@@ -22,7 +22,10 @@ use eevee::spec::{
     Additions, Agent, CodexOptions, Effort, Level, Login, Placement, Profile, RunSpec, Settings,
 };
 use serde_json::{Value, json};
-use support::{Folder, Recorded, assert_same_command_line, recording_stand_in, stand_in};
+use support::{
+    Folder, Recorded, assert_ends_soon, assert_same_command_line, bare_stand_in, detached_sleeper,
+    recording_stand_in, sleeper_pid, stand_in,
+};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -604,6 +607,7 @@ fn the_system_prompt_opens_the_prompt() {
 
     // Each effort is the value Codex's `model_reasoning_effort` takes.
     for (effort, value) in [
+        (Effort::Minimal, "minimal"),
         (Effort::Low, "low"),
         (Effort::Medium, "medium"),
         (Effort::High, "high"),
@@ -1256,6 +1260,77 @@ fn timeout_and_cancel_end_it_and_clean_its_session() {
             reason: EndReason::Interrupted,
             error: Some("cancelled".into())
         }
+    );
+}
+
+/// A stand-in that starts a detached sleeper (`sleeper.pid`), `lingering` as
+/// [`support::detached_sleeper`] says, then runs `then`.
+fn detaching(name: &str, lingering: bool, then: &str) -> Setup {
+    let setup = Setup::bare(name);
+    let sleeper = detached_sleeper(&setup.path().join("sleeper.pid"), lingering);
+    stand_in(&setup.folder.bin(), "codex", &format!("{sleeper}{then}"));
+    setup
+}
+
+#[test]
+fn commands_it_detached_end_with_the_run() {
+    // A run that ends normally: what the CLI left running below its group goes with it.
+    let setup = detaching(
+        "codex-detached-end",
+        true,
+        &format!("/bin/cat '{}'", fixture("answer.jsonl").display()),
+    );
+    let _ = run(&setup.spec(), "Go.");
+    assert_ends_soon(
+        sleeper_pid(&setup.path().join("sleeper.pid")),
+        "after the run ended",
+    );
+
+    // A timeout: the sleeper's parent is the CLI itself, which the stop ends first.
+    let hang = "printf '%s\\n' '{\"type\":\"turn.started\"}'\nwait";
+    let setup = detaching("codex-detached-timeout", false, hang);
+    let mut spec = setup.spec();
+    spec.timeout = Duration::from_millis(1500);
+    assert_eq!(run(&spec, "Go.").unwrap_err().kind, Kind::Timeout);
+    assert_ends_soon(
+        sleeper_pid(&setup.path().join("sleeper.pid")),
+        "after a timeout",
+    );
+
+    // A cancel.
+    let setup = detaching("codex-detached-cancel", false, hang);
+    let cancel = AtomicBool::new(false);
+    let pid_file = setup.path().join("sleeper.pid");
+    let error = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let start = Instant::now();
+            while !pid_file.exists() {
+                assert!(start.elapsed() < Duration::from_secs(10), "codex never ran");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            cancel.store(true, Ordering::SeqCst);
+        });
+        run_once(&setup.spec(), "Go.", &cancel, None).unwrap_err()
+    });
+    assert_eq!(error.kind, Kind::Cancelled, "{error}");
+    assert_ends_soon(sleeper_pid(&pid_file), "after a cancel");
+
+    // The version check before the run.
+    let setup = Setup::bare("codex-detached-version");
+    let sleeper = detached_sleeper(&setup.path().join("sleeper.pid"), true);
+    bare_stand_in(
+        &setup.folder.bin(),
+        "codex",
+        &format!(
+            "if [ \"$1\" = --version ]; then\n{sleeper}echo 'codex-cli 0.162.1'; exit 0; fi\n\
+             /bin/cat '{}'",
+            fixture("answer.jsonl").display()
+        ),
+    );
+    let _ = run(&setup.spec(), "Go.");
+    assert_ends_soon(
+        sleeper_pid(&setup.path().join("sleeper.pid")),
+        "after the version check",
     );
 }
 

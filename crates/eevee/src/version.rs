@@ -31,7 +31,7 @@ use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::error::{Error, Kind};
-use crate::process::{POLL, exited, signal_group};
+use crate::process::{POLL, exited, kill_tree};
 use crate::registry::Cli;
 
 /// The longest `--version` may run.
@@ -237,8 +237,8 @@ fn run(
         }
         std::thread::sleep(POLL);
     };
-    // Whatever it left running in its group goes with it.
-    signal_group(pid, libc::SIGKILL);
+    // Whatever it left running in its group, and below it, goes with it.
+    kill_tree(pid);
     let status = child.wait();
     match stopped {
         None => {}

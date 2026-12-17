@@ -488,6 +488,10 @@ fn a_setting_cursor_cant_enforce_is_refused() {
             with(&|s| s.profile.effort = Some(Effort::High)),
             strings(&["cursor", "effort"]),
         ),
+        (
+            with(&|s| s.profile.effort = Some(Effort::Minimal)),
+            strings(&["cursor", "effort"]),
+        ),
         // Cursor's reading tools are off only by its settings, so it starts in an empty folder.
         (
             with(&|s| s.workdir = full_workdir.clone()),

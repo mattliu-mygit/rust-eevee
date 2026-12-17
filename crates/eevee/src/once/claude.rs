@@ -62,7 +62,7 @@ pub(crate) fn command_line(
         args.extend(["--model".into(), model.to_string()]);
     }
     if let Some(effort) = profile.effort {
-        args.extend(["--effort".into(), effort_value(effort).into()]);
+        args.extend(["--effort".into(), effort_value(effort)?.into()]);
     }
 
     let tools = |default: Vec<&str>| -> String {
@@ -212,15 +212,19 @@ fn refuse_project_settings(workdir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// The value Claude's `--effort` takes for `effort`; Claude Code 2.1.314 takes all five.
-pub(crate) fn effort_value(effort: Effort) -> &'static str {
-    match effort {
+/// The value Claude's `--effort` takes for `effort`; Claude Code 2.1.314 takes all but
+/// `minimal`, which [`crate::spec::RunSpec::check`] refuses.
+pub(crate) fn effort_value(effort: Effort) -> Result<&'static str, Error> {
+    Ok(match effort {
+        Effort::Minimal => {
+            return Err(refused("claude takes no effort minimal; its lowest is low"));
+        }
         Effort::Low => "low",
         Effort::Medium => "medium",
         Effort::High => "high",
         Effort::XHigh => "xhigh",
         Effort::Max => "max",
-    }
+    })
 }
 
 fn refused(message: &str) -> Error {

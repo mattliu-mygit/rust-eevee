@@ -390,8 +390,10 @@ fn check_mounts(placement: &ProviderPlacement) -> Result<(), Error> {
 
 /// The variables that say where a CLI keeps its login, settings, and sessions: an isolated
 /// home sets `HOME` (and Codex's `CODEX_HOME`) and leaves the others unset, so any of them in
-/// `additions.env` would point the CLI back at the user's files.
-const ISOLATED_HOME_ENV: [&str; 5] = [
+/// `additions.env` would point the CLI back at the user's files. [`RunSpec::check`] refuses
+/// them there for Codex, Devin, and Cursor with `settings: none`; a product passing its own
+/// environment on takes them out first.
+pub const ISOLATED_HOME_ENV: [&str; 5] = [
     "HOME",
     "CODEX_HOME",
     "DEVIN_SESSIONS_DIR",
@@ -550,6 +552,11 @@ fn check_claude(profile: &Profile, options: &ClaudeOptions, provider: bool) -> R
     if profile.level == Level::None && tools.is_some() {
         return Err(refused(
             "claude: level none has no tools, but options.tools names some".into(),
+        ));
+    }
+    if profile.effort == Some(Effort::Minimal) {
+        return Err(refused(
+            "claude takes no effort minimal; its lowest is low".into(),
         ));
     }
     if profile.level == Level::ReadOnly && profile.settings == Settings::User {
@@ -1248,6 +1255,8 @@ pub enum Settings {
 /// The model's reasoning effort.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effort {
+    /// Codex's lowest; only Codex takes it.
+    Minimal,
     Low,
     Medium,
     High,

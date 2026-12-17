@@ -57,7 +57,7 @@
 //!
 //! One Claude process runs each turn, as the source runs it: the turn starts it, initializes
 //! it, and sends its message; once the turn has ended (after its sub-agents) it is stopped, its
-//! process group killed, and between turns no Claude runs, so nothing Claude does on its own
+//! process group and every group below it killed, and between turns no Claude runs, so nothing Claude does on its own
 //! after a turn reaches any turn. A turn opens the session with its id (`--session-id`) until a
 //! message has been sent to it, which saves it, and resumes it (`--resume`) after; a steered
 //! turn's message starts the next turn's process once the interrupted turn has ended. Each
@@ -84,8 +84,8 @@ use crate::events::{
 use crate::home::{RunHome, user_home_in};
 use crate::once::claude::effort_value;
 use crate::once::{CommandLine, Transcript};
+use crate::process::kill_tree;
 use crate::process::run_folder;
-use crate::process::signal_group;
 use crate::registry::Cli;
 use crate::spec::{CLAUDE_WEB_TOOLS, ClaudeOptions, Level, RunSpec, Settings};
 use crate::streams::Stream;
@@ -539,7 +539,7 @@ pub(super) fn command_line(
     if let Some(effort) = profile.effort {
         env.insert(
             "CLAUDE_CODE_EFFORT_LEVEL".into(),
-            effort_value(effort).into(),
+            effort_value(effort)?.into(),
         );
     }
     if options.disable_auto_memory {
@@ -1052,7 +1052,7 @@ impl Conn {
     fn claude_failed(&self, state: &mut State, why: String) {
         state.closed = Some(why.clone());
         state.calls.clear();
-        signal_group(self.pid, libc::SIGKILL);
+        kill_tree(self.pid);
         self.end_turn(
             state,
             EndReason::Failed,

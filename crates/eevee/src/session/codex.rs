@@ -113,7 +113,7 @@ use crate::events::{
     AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, FileChange, FileChangeKind,
     Question, StepStatus, ToolCall, ToolKind, labelled,
 };
-use crate::process::{GRACE, exited, signal_group};
+use crate::process::{GRACE, exited, kill_tree};
 use crate::registry::Cli;
 use crate::spec::{Agent, CodexOptions, Effort, Level, RunSpec, Settings};
 use crate::streams::result_text;
@@ -238,6 +238,7 @@ fn policy(level: Level) -> (&'static str, &'static str) {
 /// Codex's `effort` for `effort`; `max` was refused by [`RunSpec::check`].
 fn effort_value(effort: Effort) -> &'static str {
     match effort {
+        Effort::Minimal => "minimal",
         Effort::Low => "low",
         Effort::Medium => "medium",
         Effort::High => "high",
@@ -947,7 +948,7 @@ impl Conn {
             // Codex is still unreaped here and its group is still its own.
             let state = conn.lock();
             if !state.stopped && !exited(pid) {
-                signal_group(pid, libc::SIGKILL);
+                kill_tree(pid);
             }
         });
     }
@@ -971,7 +972,7 @@ impl Conn {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        signal_group(self.pid, libc::SIGKILL);
+        kill_tree(self.pid);
     }
 
     /// The turn fails because of a request or item it can't take, `why`; Codex's turn is

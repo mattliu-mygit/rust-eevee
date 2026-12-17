@@ -220,6 +220,7 @@ pub(crate) fn stdin(spec: &RunSpec, prompt: &str) -> String {
 /// [`crate::spec::RunSpec::check`] refuses.
 fn effort_value(effort: Effort) -> Result<&'static str, Error> {
     Ok(match effort {
+        Effort::Minimal => "minimal",
         Effort::Low => "low",
         Effort::Medium => "medium",
         Effort::High => "high",

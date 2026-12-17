@@ -26,7 +26,8 @@
 //! own, with a minimal environment ([`crate::env`]) and, for Codex, Devin, and Cursor without the
 //! user's settings, an isolated home linking only the CLI's stored login ([`crate::home`]);
 //! Claude never gets one, and runs in the user's home with its settings turned off by flags.
-//! Every path out of a run stops that group. `run_once` also runs in a provider's environment
+//! Every path out of a run stops that group and every process group below it, such as a command
+//! the agent detached with `setsid`. `run_once` also runs in a provider's environment
 //! ([`spec::Placement::Provider`]), signing in from a provider secret, with a home of the
 //! environment's own; what it reads back comes only through a step there that removes the login,
 //! and the environment is deleted on every path.

@@ -1478,6 +1478,9 @@ fn each_level_and_setting_maps_to_the_app_server_and_its_thread() {
         json!({"threadId": "thread-1", "input": [{"type": "text", "text": "Hello?"}],
                "effort": "high"})
     );
+    // Codex's lowest effort, which only Codex takes.
+    let (_, _, _, turn) = started_with(&with(&|s| s.profile.effort = Some(Effort::Minimal)));
+    assert_eq!(turn["effort"], "minimal");
 
     // No settings: web search live, and an isolated home: Codex's own (its login) outside the
     // run's empty home.

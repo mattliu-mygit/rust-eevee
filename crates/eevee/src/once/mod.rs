@@ -9,8 +9,9 @@
 //! when the run ends, on every path. Its stream is read as it comes: each line goes to the run's
 //! raw transcript, the events it says go to the events transcript and to the caller's channel;
 //! Devin's events come from the session it exports, read once it exits. A timeout or a cancel
-//! stops the whole group: `SIGTERM`, then `SIGKILL` after a short grace. When the CLI exits,
-//! whatever it left running in its group is killed too.
+//! stops the whole group: `SIGTERM`, then `SIGKILL` after a short grace, to it and to every
+//! group below it, such as a command the agent detached with `setsid`. When the CLI exits,
+//! whatever it left running in its group, and below it, is killed too.
 //!
 //! On a provider ([`Placement::Provider`]) the same command line runs in an environment of the
 //! run's own, created from the placement's image for the run and deleted when it ends, on every
@@ -36,7 +37,7 @@ use crate::env::{parent_of, run_env_from};
 use crate::error::{Error, Kind};
 use crate::events::{AgentInfo, EndReason, Event};
 use crate::home::{RunHome, user_home_in};
-use crate::process::{GRACE, POLL, exited, run_folder, signal_group, stop, tail};
+use crate::process::{GRACE, POLL, exited, kill_tree, run_folder, stop, tail, tree};
 use crate::registry::Cli;
 use crate::spec::{Agent, Placement, RunSpec, Settings};
 use crate::streams::Stream;
@@ -813,18 +814,18 @@ impl Process {
         let deadline = Instant::now().checked_add(timeout);
         let ended = loop {
             if exited(pid) {
-                // Whatever the CLI left running in its group goes with it.
-                signal_group(pid, libc::SIGKILL);
+                // Whatever the CLI left running in its group, and below it, goes with it.
+                kill_tree(pid);
                 break Ended::Exited(child.wait().map_err(|e| {
                     failed(format!("can't wait for {name}: {e}")).with_transcript(transcript)
                 })?);
             }
             if cancel.load(Ordering::SeqCst) {
-                stop(pid, &mut child);
+                stop(pid, &mut child, tree(pid));
                 break Ended::Cancelled;
             }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                stop(pid, &mut child);
+                stop(pid, &mut child, tree(pid));
                 break Ended::TimedOut;
             }
             std::thread::sleep(POLL);
