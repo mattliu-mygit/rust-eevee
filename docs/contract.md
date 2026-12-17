@@ -100,9 +100,10 @@ The environment definition holds:
   The provider creates it when the image lacks it.
 - `resources`: `cpu` and `memory` as Kubernetes quantities, such as `"2"` and `"4Gi"`.
 - `lifetime_seconds`: how long the environment may live, at least 1. The provider ends the
-  environment when that time has passed since `create`, even if the client has crashed, so a lost
-  environment costs at most its lifetime. An environment whose lifetime has ended behaves as
-  deleted. A lifetime above `max_lifetime_seconds` is `invalid`.
+  environment within 30 seconds after that time has passed since `create`, even if the client
+  has crashed, so a lost environment costs at most its lifetime and 30 seconds. An environment
+  whose lifetime has ended behaves as deleted. A lifetime above `max_lifetime_seconds` is
+  `invalid`.
 - `network`: which hosts commands may reach: `{"mode": "off"}` for none, `{"mode": "allow",
   "hosts": [...]}` for only those DNS names, or `{"mode": "open"}` for any.
 - `secrets`: the names of secrets every command in the environment receives as environment
@@ -167,7 +168,8 @@ notifications while it runs and answers the request with its exit code when it e
 - `env`: environment variables added to the command's, on top of the environment's secrets. A key
   naming one of the environment's secrets is `invalid`, and the error names the key.
 - `timeout_seconds`: at least 1. When the command runs longer, the provider stops it and
-  everything it started and fails the request with `command_timeout`.
+  everything it started and fails the request with `command_timeout`, within 20 seconds after the
+  timeout.
 - `stdin`: when `true`, the command's stdin stays open for `exec/stdin` notifications until one
   closes it; when `false`, the command's stdin is empty.
 
@@ -225,8 +227,9 @@ these bytes, which may be empty. The provider drops a notification for a command
 
 Stops the running command of the `exec` request whose id is `request_id`, and everything it
 started. That `exec` request then fails with kind `provider` and message `cancelled`, and `cancel`
-answers `{}` once the command has stopped. Cancelling a command that has already ended, or an id
-the provider doesn't know, answers `{}` too.
+answers `{}` once the command has stopped, both within 20 seconds after the provider reads the
+`cancel`. Cancelling a command that has already ended, or an id the provider doesn't know,
+answers `{}` too.
 
 ```json contract-example cancel_params
 {"request_id": 3}
@@ -266,9 +269,9 @@ file as one entry named by the file's name. Nothing at `path` is `not_found`.
 
 #### The 64 MiB limit
 
-One message's decoded tar is at most 64 MiB (67,108,864 bytes), in `put` and in `get`. A larger
+One message's decoded tar is at most 64 MiB (67108864 bytes), in `put` and in `get`. A larger
 `put`, or a `get` whose tar would be larger, fails with `invalid` and a message naming the
-limit, as `64 MiB` or as 67108864 bytes. To move more, split it across several calls.
+limit as `64 MiB` or `67108864`. To move more, split it across several calls.
 
 ### `snapshot`
 
@@ -313,6 +316,10 @@ whose lifetime has ended, or that was never created, succeeds, so cleanup never 
 
 Lists the environments that carry every given label, for cleanup. `state` is the provider's own
 word for the environment's state, such as `running`, for people to read.
+
+`list` may lag: it reflects a `create` or a `delete` within 60 seconds after the provider answers
+it. Until then a new environment may be missing from the list, and a deleted one, or one whose
+lifetime has ended, may still be listed, with any `state`.
 
 ```json contract-example list_params
 {"labels": {"owner": "a1b2", "product": "golem"}}

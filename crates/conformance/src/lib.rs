@@ -3,13 +3,14 @@
 //! checks, and reports each case as passed, failed with a reason, or skipped with a reason.
 //!
 //! Each case starts a provider process of its own, so a case that crashes the provider fails
-//! alone. `a_lifetime_ends_the_environment` waits 90 seconds, so it runs on its own thread beside
-//! the others. Every environment the suite creates carries the label `conformance=<random>`; at
-//! the end, pass or fail, the suite deletes the snapshots it made and every environment with that
-//! label.
+//! alone, and runs on a thread of its own with a 15-minute deadline, so a provider that stops
+//! answering still gets a report. The slow cases, which wait 60 or 90 seconds for `list` or a
+//! lifetime, run beside the others. Every environment the suite creates carries the label
+//! `conformance=<random>`; at the end, pass or fail, the suite deletes the snapshots it made and
+//! every environment it created or `list` finds with that label.
 //!
-//! The commands use `sh`, `cat`, `sleep`, `test`, `printf`, and `cksum`, which the image must
-//! have, and paths relative to their folder, so they mean the same on the fake provider, whose
+//! The commands use `sh`, `cat`, `sleep`, `test`, `printf`, `wc`, and `cksum`, which the image
+//! must have, and paths relative to their folder, so they mean the same on the fake provider, whose
 //! commands see the Mac's paths, and in a real sandbox.
 
 mod raw;
@@ -19,8 +20,9 @@ use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use execution_provider::client::Provider;
@@ -36,10 +38,11 @@ usage: conformance [flags] [--] <provider command...>
 Runs the conformance suite against `<provider command...> serve` and exits 1 when any case fails.
 
   --image IMAGE           the image environments run (default python:3.12-slim); it needs sh,
-                          cat, sleep, test, printf, and cksum, and python3 for the network case
+                          cat, sleep, test, printf, wc, and cksum, python3 for the network
+                          case, and sha256sum, shasum, or python3 for --secret without VALUE
   --options JSON          the provider's options for initialize (default {})
-  --secret NAME[=VALUE]   a secret the provider can resolve; with VALUE, the suite also checks
-                          commands get that value and that it never appears in what the
+  --secret NAME[=VALUE]   a secret the provider can resolve; the suite checks commands get it
+                          (and VALUE, when given) and that its value never appears in what the
                           provider writes
   --allowed-host HOST     a host the network case's allowlist names, which it must reach
   --blocked-host HOST     a host outside that allowlist, which it must not reach
@@ -55,6 +58,14 @@ const CREATE_WAIT: Duration = Duration::from_secs(600);
 /// The timeout of the cases' short commands, and how long the raw connection waits for them.
 const COMMAND_TIMEOUT: u64 = 60;
 const COMMAND_WAIT: Duration = Duration::from_secs(120);
+/// How long one case, or cleanup, may take before the suite reports it and goes on without it.
+const DEADLINE: Duration = Duration::from_secs(15 * 60);
+/// How long the contract gives `list` to reflect a create or a delete.
+const LIST_DELAY: Duration = Duration::from_secs(60);
+const LIST_POLL: Duration = Duration::from_secs(1);
+/// How long after its deadline, or a cancel, the contract gives a provider to answer a stopped
+/// command.
+const STOP_DELAY: Duration = Duration::from_secs(20);
 /// The contract's limit on one message's decoded tar. The 64 MiB case puts a file this size,
 /// whose tar's headers take it over.
 const TAR_LIMIT: usize = 64 * 1024 * 1024;
@@ -73,6 +84,9 @@ pub struct Settings {
     pub blocked_host: Option<String>,
     /// The names of cases to skip.
     pub skip: Vec<String>,
+    /// How long each case, and cleanup, may take: 15 minutes. One past it is reported as failed
+    /// and left running on its own thread.
+    pub deadline: Duration,
 }
 
 impl Settings {
@@ -87,6 +101,7 @@ impl Settings {
             allowed_host: None,
             blocked_host: None,
             skip: Vec::new(),
+            deadline: DEADLINE,
         };
         let mut args = args.iter();
         while let Some(arg) = args.next() {
@@ -211,47 +226,109 @@ impl fmt::Display for Report {
     }
 }
 
+/// The names of the cases, in the suite's order.
+pub fn case_names() -> Vec<&'static str> {
+    CASES.iter().map(|case| case.name).collect()
+}
+
 /// Runs every case not skipped against the provider, then deletes what they created.
+///
+/// Each case runs on a thread of its own, and the slow ones start first and run beside the
+/// others. A case, or cleanup, that hasn't finished by `settings.deadline` is reported as failed
+/// and its thread is left running, so a provider that stops answering still gets a report.
 pub fn run(settings: &Settings) -> Report {
-    let run = Run {
-        settings,
+    let run = Arc::new(Run {
+        settings: settings.clone(),
         label: random_label(),
         snapshots: Mutex::new(Vec::new()),
+        environments: Mutex::new(Vec::new()),
         keys: AtomicU64::new(0),
-    };
-    let mut reports: Vec<Option<CaseReport>> = CASES.iter().map(|_| None).collect();
-    std::thread::scope(|scope| {
-        let slow: Vec<_> = CASES
-            .iter()
-            .enumerate()
-            .filter(|(_, case)| case.slow)
-            .map(|(i, case)| (i, scope.spawn(|| run.case(case))))
-            .collect();
-        for (i, case) in CASES.iter().enumerate().filter(|(_, case)| !case.slow) {
-            reports[i] = Some(run.case(case));
-        }
-        for (i, thread) in slow {
-            reports[i] = Some(thread.join().expect("run.case catches a case's panic"));
-        }
     });
+    let deadline = settings.deadline;
+    let slow: Vec<_> = CASES
+        .iter()
+        .enumerate()
+        .filter(|(_, case)| case.slow)
+        .map(|(i, case)| (i, Instant::now() + deadline, start_case(&run, case)))
+        .collect();
+    let mut reports: Vec<Option<CaseReport>> = CASES.iter().map(|_| None).collect();
+    for (i, case) in CASES.iter().enumerate().filter(|(_, case)| !case.slow) {
+        reports[i] = Some(finish_case(
+            case,
+            start_case(&run, case),
+            deadline,
+            deadline,
+        ));
+    }
+    for (i, until, report) in slow {
+        let remaining = until.saturating_duration_since(Instant::now());
+        reports[i] = Some(finish_case(&CASES[i], report, remaining, deadline));
+    }
+
+    let (sender, cleanup) = channel();
+    std::thread::spawn({
+        let run = run.clone();
+        move || sender.send(run.clean_up())
+    });
+    let cleanup = cleanup
+        .recv_timeout(deadline)
+        .unwrap_or_else(|_| vec![format!("cleanup: no answer within {}", describe(deadline))]);
     Report {
         cases: reports.into_iter().map(Option::unwrap).collect(),
-        cleanup: run.clean_up(),
+        cleanup,
+    }
+}
+
+/// Starts a case on a thread of its own; its report comes on the channel.
+fn start_case(run: &Arc<Run>, case: &'static Case) -> std::sync::mpsc::Receiver<CaseReport> {
+    let (sender, report) = channel();
+    let run = run.clone();
+    std::thread::spawn(move || sender.send(run.case(case)));
+    report
+}
+
+/// The case's report, or a failure when none comes within `wait`, the rest of its `deadline`.
+fn finish_case(
+    case: &Case,
+    report: std::sync::mpsc::Receiver<CaseReport>,
+    wait: Duration,
+    deadline: Duration,
+) -> CaseReport {
+    let reason = match report.recv_timeout(wait) {
+        Ok(report) => return report,
+        Err(RecvTimeoutError::Timeout) => format!("no answer within {}", describe(deadline)),
+        Err(RecvTimeoutError::Disconnected) => "the case's thread ended without a report".into(),
+    };
+    eprintln!("conformance: {}: FAILED: {reason}", case.name);
+    CaseReport {
+        name: case.name,
+        outcome: Outcome::Failed(reason),
+        duration: deadline,
+    }
+}
+
+/// A duration as people say it: "15 minutes", or "2 seconds".
+fn describe(duration: Duration) -> String {
+    match duration.as_secs() {
+        seconds if seconds > 0 && seconds % 60 == 0 => format!("{} minutes", seconds / 60),
+        seconds => format!("{seconds} seconds"),
     }
 }
 
 /// What every case of one run shares.
-struct Run<'a> {
-    settings: &'a Settings,
+struct Run {
+    settings: Settings,
     /// The value of the label `conformance` on every environment this run creates.
     label: String,
     /// Every snapshot this run made, deleted at the end.
     snapshots: Mutex<Vec<SnapshotId>>,
+    /// Every environment a create answered, deleted at the end even if `list` doesn't show it yet.
+    environments: Mutex<Vec<EnvironmentId>>,
     /// For idempotency keys no other create in this run uses.
     keys: AtomicU64,
 }
 
-impl Run<'_> {
+impl Run {
     fn case(&self, case: &Case) -> CaseReport {
         let started = Instant::now();
         let outcome = if self.settings.skip.iter().any(|name| name == case.name) {
@@ -290,10 +367,13 @@ impl Run<'_> {
         report
     }
 
-    /// Deletes this run's snapshots and every environment with its label, and returns what
-    /// failed.
+    /// Deletes this run's snapshots, every environment a create answered, and every
+    /// environment `list` finds with its label, and returns what failed. It lists until nothing is
+    /// left, for up to 60 seconds after its last delete, the time the contract gives `list` to
+    /// reflect one. An environment whose create answer was lost, and that `list` doesn't show yet,
+    /// is missed; its 10-minute lifetime ends it.
     fn clean_up(&self) -> Vec<String> {
-        let settings = self.settings;
+        let settings = &self.settings;
         let provider = match Provider::spawn(&settings.command, &settings.options, &[]) {
             Ok(provider) => provider,
             Err(e) => {
@@ -309,24 +389,45 @@ impl Run<'_> {
                 errors.push(format!("deleting snapshot {} failed: {e}", snapshot.0));
             }
         }
+        let mut deleted = BTreeSet::new();
+        // Deletes `id` unless it was deleted already, and says whether it was new.
+        let mut delete = |id: &EnvironmentId, errors: &mut Vec<String>| {
+            let new = deleted.insert(id.clone());
+            if new && let Err(e) = provider.delete(id) {
+                errors.push(format!("deleting {} failed: {e}", id.0));
+            }
+            new
+        };
+        let known = self.environments.lock().unwrap().clone();
+        for id in &known {
+            delete(id, &mut errors);
+        }
         let labels = BTreeMap::from([("conformance".to_string(), self.label.clone())]);
-        match provider.list(&labels) {
-            Ok(environments) => {
-                for environment in environments {
-                    if let Err(e) = provider.delete(&environment.id) {
-                        errors.push(format!("deleting {} failed: {e}", environment.id.0));
-                    }
+        let mut until = Instant::now() + LIST_DELAY;
+        loop {
+            let listed = match provider.list(&labels) {
+                Ok(listed) => listed,
+                Err(e) => {
+                    errors.push(format!("listing conformance={} failed: {e}", self.label));
+                    break;
+                }
+            };
+            if listed.is_empty() {
+                break;
+            }
+            for environment in &listed {
+                if delete(&environment.id, &mut errors) {
+                    until = Instant::now() + LIST_DELAY;
                 }
             }
-            Err(e) => errors.push(format!("listing conformance={} failed: {e}", self.label)),
-        }
-        match provider.list(&labels) {
-            Ok(left) if !left.is_empty() => errors.push(format!(
-                "after deleting them, list still finds {:?}",
-                ids(&left)
-            )),
-            Ok(_) => {}
-            Err(e) => errors.push(format!("listing conformance={} failed: {e}", self.label)),
+            if Instant::now() >= until {
+                errors.push(format!(
+                    "60 seconds after deleting them, list still finds {:?}",
+                    ids(&listed)
+                ));
+                break;
+            }
+            std::thread::sleep(LIST_POLL);
         }
         errors
     }
@@ -431,21 +532,21 @@ const CASES: &[Case] = &[
     case!(deleting_twice_or_a_never_created_id_succeeds),
     case!(an_unknown_id_is_not_found),
     case!(a_secret_reaches_commands_and_never_the_messages),
-    case!(an_unknown_secret_is_invalid_and_creates_nothing),
-    case!(the_same_idempotency_key_returns_the_same_environment),
+    case!(an_unknown_secret_is_invalid_and_creates_nothing, slow),
+    case!(the_same_idempotency_key_returns_the_same_environment, slow),
     case!(the_network_allowlist_reaches_only_allowed_hosts),
     case!(a_lifetime_ends_the_environment, slow),
 ];
 
 /// What a case runs with.
 struct Context<'a> {
-    run: &'a Run<'a>,
+    run: &'a Run,
     name: &'static str,
 }
 
 impl Context<'_> {
     fn settings(&self) -> &Settings {
-        self.run.settings
+        &self.run.settings
     }
 
     /// Starts a provider process for this case.
@@ -497,7 +598,18 @@ impl Context<'_> {
     }
 
     fn create(&self, provider: &Provider) -> Result<EnvironmentId, Fail> {
-        provider.create(&self.request()).must("create")
+        self.create_from(provider, &self.request()).must("create")
+    }
+
+    /// Creates an environment, noting it for cleanup.
+    fn create_from(
+        &self,
+        provider: &Provider,
+        request: &CreateRequest,
+    ) -> Result<EnvironmentId, Error> {
+        let id = provider.create(request)?;
+        self.run.environments.lock().unwrap().push(id.clone());
+        Ok(id)
     }
 
     /// Creates an environment over the raw connection.
@@ -508,6 +620,7 @@ impl Context<'_> {
             .map_err(|e| format!("create failed: {e}"))?;
         let CreateResult { id } = serde_json::from_value(result)
             .map_err(|e| format!("create's answer doesn't fit the contract: {e}"))?;
+        self.run.environments.lock().unwrap().push(id.clone());
         Ok(id)
     }
 
@@ -619,6 +732,43 @@ fn exit_code(answer: Result<Value, Error>, what: &str) -> Result<i64, Fail> {
 
 fn ids(environments: &[Listed]) -> Vec<&str> {
     environments.iter().map(|e| e.id.0.as_str()).collect()
+}
+
+/// Lists `labels` until `done` holds for the list, for up to 60 seconds, the time the contract
+/// gives `list` to reflect a create or a delete, and returns the last list.
+fn list_until(
+    provider: &Provider,
+    labels: &BTreeMap<String, String>,
+    done: impl Fn(&[Listed]) -> bool,
+) -> Result<Vec<Listed>, Fail> {
+    let until = Instant::now() + LIST_DELAY;
+    loop {
+        let listed = provider.list(labels).must("list")?;
+        if done(&listed) || Instant::now() >= until {
+            return Ok(listed);
+        }
+        std::thread::sleep(LIST_POLL);
+    }
+}
+
+/// Lists `labels` for 60 seconds, the time the contract gives `list` to reflect a create, and
+/// returns the first list `wrong` holds for, if any.
+fn list_never(
+    provider: &Provider,
+    labels: &BTreeMap<String, String>,
+    wrong: impl Fn(&[Listed]) -> bool,
+) -> Result<Option<Vec<Listed>>, Fail> {
+    let until = Instant::now() + LIST_DELAY;
+    loop {
+        let listed = provider.list(labels).must("list")?;
+        if wrong(&listed) {
+            return Ok(Some(listed));
+        }
+        if Instant::now() >= until {
+            return Ok(None);
+        }
+        std::thread::sleep(LIST_POLL);
+    }
 }
 
 /// A tar of regular files: each name, mode, and contents.
@@ -749,8 +899,9 @@ fn a_command_past_its_timeout_is_command_timeout(context: &Context) -> CaseResul
     )?;
     let took = started.elapsed();
     ensure!(
-        took < Duration::from_secs(20),
-        "the timed-out command's answer took {took:?}"
+        took < Duration::from_secs(1) + STOP_DELAY,
+        "the command's answer came {took:?} after it started; the contract allows 20 seconds \
+         after its 1-second timeout"
     );
     std::thread::sleep(Duration::from_secs(5));
     sh(
@@ -827,7 +978,11 @@ fn cancel_stops_a_command(context: &Context) -> CaseResult {
         "cancel answered {answer:?}; want {{}}"
     );
     let took = started.elapsed();
-    ensure!(took < Duration::from_secs(20), "the cancel took {took:?}");
+    ensure!(
+        took < STOP_DELAY,
+        "the cancelled command's answer came {took:?} after the cancel; the contract allows 20 \
+         seconds"
+    );
 
     let answer = raw.call("cancel", json!({"request_id": 999_999_999}), COMMAND_WAIT)?;
     ensure!(
@@ -947,12 +1102,12 @@ fn put_past_64_mib_is_invalid_naming_the_limit(context: &Context) -> CaseResult 
         ErrorKind::Invalid,
         &format!("put of a {}-byte tar", tar.len()),
     )?;
-    let names_limit = ["64 MiB", "67108864", "67,108,864"]
+    let names_limit = ["64 MiB", "67108864"]
         .iter()
         .any(|limit| error.message.contains(limit));
     ensure!(
         names_limit,
-        "the error doesn't name the limit as 64 MiB or 67108864 bytes: {error}"
+        "the error doesn't name the limit as 64 MiB or 67108864: {error}"
     );
     provider.delete(&id).must("delete")
 }
@@ -986,8 +1141,8 @@ fn a_snapshot_restores_only_the_workdir(context: &Context) -> CaseResult {
     // The snapshot outlives the environment it came from.
     let mut request = context.request();
     request.from_snapshot = Some(snapshot.clone());
-    let second = provider
-        .create(&request)
+    let second = context
+        .create_from(&provider, &request)
         .must("create from the snapshot of a deleted environment")?;
     let got = untar(
         &provider
@@ -1015,7 +1170,7 @@ fn a_snapshot_restores_only_the_workdir(context: &Context) -> CaseResult {
     let mut request = context.request();
     request.from_snapshot = Some(snapshot);
     must_fail(
-        provider.create(&request),
+        context.create_from(&provider, &request),
         ErrorKind::NotFound,
         "create from a deleted snapshot",
     )?;
@@ -1032,14 +1187,14 @@ fn list_finds_by_labels_and_forgets_after_delete(context: &Context) -> CaseResul
         request
     };
     let (request_a, request_b) = (labelled("a"), labelled("b"));
-    let a = provider.create(&request_a).must("create")?;
-    let b = provider.create(&request_b).must("create")?;
-    let list = |labels: &BTreeMap<String, String>| provider.list(labels).must("list");
+    let a = context.create_from(&provider, &request_a).must("create")?;
+    let b = context.create_from(&provider, &request_b).must("create")?;
+    let both = BTreeSet::from([a.clone(), b.clone()]);
+    let found = |listed: &[Listed]| listed.iter().map(|e| e.id.clone()).collect::<BTreeSet<_>>();
 
-    let listed = list(&context.labels())?;
-    let found: BTreeSet<_> = listed.iter().map(|e| &e.id).collect();
+    let listed = list_until(&provider, &context.labels(), |l| found(l) == both)?;
     ensure!(
-        found == BTreeSet::from([&a, &b]),
+        found(&listed) == both,
         "list of this case's labels found {:?}; want {} and {}",
         ids(&listed),
         a.0,
@@ -1060,7 +1215,7 @@ fn list_finds_by_labels_and_forgets_after_delete(context: &Context) -> CaseResul
         );
     }
 
-    let only_a = list(&request_a.labels)?;
+    let only_a = list_until(&provider, &request_a.labels, |l| ids(l) == [a.0.as_str()])?;
     ensure!(
         ids(&only_a) == [a.0.as_str()],
         "list of which=a found {:?}; want only {}",
@@ -1068,20 +1223,21 @@ fn list_finds_by_labels_and_forgets_after_delete(context: &Context) -> CaseResul
         a.0
     );
 
+    // A deleted environment may stay listed for up to 60 seconds.
     provider.delete(&a).must("delete")?;
-    let left = list(&context.labels())?;
+    let left = list_until(&provider, &context.labels(), |l| ids(l) == [b.0.as_str()])?;
     ensure!(
         ids(&left) == [b.0.as_str()],
-        "after deleting {}, list found {:?}; want only {}",
+        "60 seconds after deleting {}, list found {:?}; want only {}",
         a.0,
         ids(&left),
         b.0
     );
     provider.delete(&b).must("delete")?;
-    let left = list(&context.labels())?;
+    let left = list_until(&provider, &context.labels(), <[Listed]>::is_empty)?;
     ensure!(
         left.is_empty(),
-        "after deleting both, list found {:?}",
+        "60 seconds after deleting both, list found {:?}",
         ids(&left)
     );
     Ok(())
@@ -1134,7 +1290,7 @@ fn an_unknown_id_is_not_found(context: &Context) -> CaseResult {
         let mut request = context.request();
         request.from_snapshot = Some(SnapshotId(context.never_created()));
         must_fail(
-            provider.create(&request),
+            context.create_from(&provider, &request),
             ErrorKind::NotFound,
             "create from a snapshot never made",
         )?;
@@ -1161,23 +1317,51 @@ fn a_secret_reaches_commands_and_never_the_messages(context: &Context) -> CaseRe
     request.definition.secrets = vec![name.clone()];
     let id = context.raw_create(&mut raw, &request)?;
 
-    let run = |raw: &mut Raw, script: &str| -> Result<i64, Fail> {
+    // Runs a script in the workdir and returns its exit code and stdout.
+    let run = |raw: &mut Raw, script: &str| -> Result<(i64, Vec<u8>), Fail> {
         let params = exec_params(&id, &["sh", "-c", script], json!({}), COMMAND_TIMEOUT);
-        let answer = raw.call("exec", params, COMMAND_WAIT)?;
-        exit_code(answer, &format!("exec of sh -c {script:?}"))
+        let exec = raw.send("exec", params)?;
+        let answer = raw.answer(exec, COMMAND_WAIT)?;
+        let code = exit_code(answer, &format!("exec of sh -c {script:?}"))?;
+        Ok((code, raw.output(exec, "stdout")))
     };
-    let code = run(&mut raw, &format!("test -n \"${name}\""))?;
+    let (code, _) = run(&mut raw, &format!("test -n \"${name}\""))?;
     ensure!(code == 0, "commands don't receive {name}");
-    if let Some(value) = value {
-        let (crc, length) = cksum(value.as_bytes());
-        let script =
-            format!("set -- $(printf %s \"${name}\" | cksum); test \"$1 $2\" = \"{crc} {length}\"");
-        let code = run(&mut raw, &script)?;
-        ensure!(
-            code == 0,
-            "commands receive {name}, but not the value --secret gave (compared by cksum)"
-        );
-    }
+    let needle = match value {
+        Some(value) => {
+            let (crc, length) = cksum(value.as_bytes());
+            let script = format!(
+                "set -- $(printf %s \"${name}\" | cksum); test \"$1 $2\" = \"{crc} {length}\""
+            );
+            let (code, _) = run(&mut raw, &script)?;
+            ensure!(
+                code == 0,
+                "commands receive {name}, but not the value --secret gave (compared by cksum)"
+            );
+            Needle::Known(value.as_bytes().to_vec())
+        }
+        None => {
+            let (code, stdout) = run(&mut raw, &hash_script(name))?;
+            if code == 3 {
+                return Err(Fail::Skipped(format!(
+                    "commands receive {name}, but the image has none of sha256sum, shasum, or \
+                     python3, which the case needs to look for a value it isn't given in what the \
+                     provider writes"
+                )));
+            }
+            let stdout = String::from_utf8_lossy(&stdout);
+            let mut words = stdout.split_whitespace();
+            let length = words.next().and_then(|n| n.parse().ok());
+            let sha256 = words.next().and_then(from_hex);
+            let (Some(length), Some(sha256)) = (length, sha256) else {
+                return Err(Fail::Failed(format!(
+                    "the script hashing {name} gave exit code {code} and stdout {stdout:?}; want \
+                     its length and SHA-256"
+                )));
+            };
+            Needle::Hashed { length, sha256 }
+        }
+    };
 
     let params = exec_params(
         &id,
@@ -1198,23 +1382,136 @@ fn a_secret_reaches_commands_and_never_the_messages(context: &Context) -> CaseRe
     raw.call("delete", json!({"id": id}), COMMAND_WAIT)?
         .must("delete")?;
 
-    if let Some(value) = value.as_deref().filter(|value| !value.is_empty()) {
-        let value = value.as_bytes();
-        let contains = |data: &[u8]| data.windows(value.len()).any(|w| w == value);
+    raw.finish();
+    if needle.length() < 4 {
+        return Err(Fail::Skipped(format!(
+            "commands receive {name}, but its value is under 4 bytes, too short to look for in \
+             what the provider writes"
+        )));
+    }
+    for (place, data) in raw.everything_written() {
         ensure!(
-            !raw.stdout.iter().any(|line| contains(line.as_bytes())),
-            "the secret's value appears in a message on the provider's stdout"
-        );
-        ensure!(
-            !raw.all_output().iter().any(|data| contains(data)),
-            "the secret's value appears in a command's output, though no command printed it"
-        );
-        ensure!(
-            !contains(&raw.stderr()),
-            "the secret's value appears in the provider's stderr"
+            !needle.found_in(&data),
+            "the secret's value appears in {place}"
         );
     }
     Ok(())
+}
+
+/// A script printing the length of secret `name`'s value and its SHA-256 in hex, or exiting 3
+/// when the image has nothing to hash with.
+fn hash_script(name: &str) -> String {
+    format!(
+        r#"n=$(printf %s "${name}" | wc -c)
+if command -v sha256sum >/dev/null 2>&1; then h=$(printf %s "${name}" | sha256sum)
+elif command -v shasum >/dev/null 2>&1; then h=$(printf %s "${name}" | shasum -a 256)
+elif command -v python3 >/dev/null 2>&1; then
+  h=$(python3 -c 'import hashlib, os, sys; print(hashlib.sha256(os.environb[sys.argv[1].encode()]).hexdigest())' {name})
+else exit 3
+fi
+echo $n $h"#
+    )
+}
+
+/// A secret's value to look for in what the provider writes: the value itself, when the suite
+/// was given it, or its length and SHA-256, when only the environment knows it.
+enum Needle {
+    Known(Vec<u8>),
+    Hashed { length: usize, sha256: [u8; 32] },
+}
+
+impl Needle {
+    fn length(&self) -> usize {
+        match self {
+            Needle::Known(value) => value.len(),
+            Needle::Hashed { length, .. } => *length,
+        }
+    }
+
+    /// Whether some run of `length` bytes in `data` is the value. Needs a length of at least 1.
+    fn found_in(&self, data: &[u8]) -> bool {
+        match self {
+            Needle::Known(value) => data.windows(value.len()).any(|w| w == value),
+            Needle::Hashed {
+                length,
+                sha256: want,
+            } => data.windows(*length).any(|w| sha256(w) == *want),
+        }
+    }
+}
+
+fn from_hex(hex: &str) -> Option<[u8; 32]> {
+    let mut bytes = [0; 32];
+    if hex.len() != 64 {
+        return None;
+    }
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(bytes)
+}
+
+/// SHA-256 (FIPS 180-4), to match the hash a command prints of a secret's value; the scans it
+/// serves hash a few kilobytes, so this plain version is fast enough.
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut message = data.to_vec();
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend((data.len() as u64 * 8).to_be_bytes());
+    for block in message.chunks(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in block.chunks(4).enumerate() {
+            w[i] = u32::from_be_bytes(word.try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let choice = (e & f) ^ (!e & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(choice)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let majority = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(majority);
+            (h, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
+        }
+        for (word, add) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *word = word.wrapping_add(add);
+        }
+    }
+    let mut digest = [0; 32];
+    for (bytes, word) in digest.chunks_mut(4).zip(state) {
+        bytes.copy_from_slice(&word.to_be_bytes());
+    }
+    digest
 }
 
 fn an_unknown_secret_is_invalid_and_creates_nothing(context: &Context) -> CaseResult {
@@ -1223,7 +1520,7 @@ fn an_unknown_secret_is_invalid_and_creates_nothing(context: &Context) -> CaseRe
     let mut request = context.request();
     request.definition.secrets = vec![name.clone()];
     let error = must_fail(
-        provider.create(&request),
+        context.create_from(&provider, &request),
         ErrorKind::Invalid,
         &format!("create with the secret {name}, which the provider can't resolve"),
     )?;
@@ -1231,27 +1528,28 @@ fn an_unknown_secret_is_invalid_and_creates_nothing(context: &Context) -> CaseRe
         error.message.contains(&name),
         "the error doesn't name {name}: {error}"
     );
-    let left = provider.list(&context.labels()).must("list")?;
-    ensure!(
-        left.is_empty(),
-        "the refused create left environments {:?}",
-        ids(&left)
-    );
+    // A create shows in `list` within 60 seconds, so the case watches that long.
+    if let Some(left) = list_never(&provider, &context.labels(), |l| !l.is_empty())? {
+        return Err(Fail::Failed(format!(
+            "the refused create left environments {:?}",
+            ids(&left)
+        )));
+    }
     Ok(())
 }
 
 fn the_same_idempotency_key_returns_the_same_environment(context: &Context) -> CaseResult {
     let provider = context.provider()?;
     let first = context.request();
-    let id = provider.create(&first).must("create")?;
+    let id = context.create_from(&provider, &first).must("create")?;
 
     let mut changed = first.clone();
     changed.definition.lifetime_seconds = LIFETIME_SECONDS / 2;
     changed
         .labels
         .insert("attempt".to_string(), "second".to_string());
-    let again = provider
-        .create(&changed)
+    let again = context
+        .create_from(&provider, &changed)
         .must("a second create with the same key and another definition")?;
     ensure!(
         again == id,
@@ -1262,8 +1560,8 @@ fn the_same_idempotency_key_returns_the_same_environment(context: &Context) -> C
 
     let mut refusable = first.clone();
     refusable.definition.lifetime_seconds = 0;
-    let again = provider
-        .create(&refusable)
+    let again = context
+        .create_from(&provider, &refusable)
         .must("a create with the same key and lifetime_seconds 0")?;
     ensure!(
         again == id,
@@ -1272,10 +1570,20 @@ fn the_same_idempotency_key_returns_the_same_environment(context: &Context) -> C
         id.0
     );
 
-    let listed = provider.list(&context.labels()).must("list")?;
+    // A create shows in `list` within 60 seconds, so the case watches that long for a second
+    // environment.
+    let other = |l: &[Listed]| l.iter().any(|e| e.id != id);
+    if let Some(listed) = list_never(&provider, &context.labels(), other)? {
+        return Err(Fail::Failed(format!(
+            "list found {:?}; want only {}",
+            ids(&listed),
+            id.0
+        )));
+    }
+    let listed = list_until(&provider, &context.labels(), |l| ids(l) == [id.0.as_str()])?;
     ensure!(
         ids(&listed) == [id.0.as_str()],
-        "list found {:?}; want only {}",
+        "60 seconds after the creates, list found {:?}; want only {}",
         ids(&listed),
         id.0
     );
@@ -1299,7 +1607,7 @@ fn the_network_allowlist_reaches_only_allowed_hosts(context: &Context) -> CaseRe
     request.definition.network = Network::Allow {
         hosts: vec![allowed.clone()],
     };
-    let id = provider.create(&request).must("create")?;
+    let id = context.create_from(&provider, &request).must("create")?;
     // An HTTP error status still means the host was reached.
     let script = "import sys, urllib.request, urllib.error\n\
         try:\n    urllib.request.urlopen('https://' + sys.argv[1], timeout=20)\n\
@@ -1335,13 +1643,14 @@ fn a_lifetime_ends_the_environment(context: &Context) -> CaseResult {
     let provider = context.provider()?;
     let mut request = context.request();
     request.definition.lifetime_seconds = 60;
-    let id = provider
-        .create(&request)
+    let id = context
+        .create_from(&provider, &request)
         .must("create with lifetime_seconds 60")?;
     let created = Instant::now();
     let ran = exec(&provider, &id, &["true"], &[], COMMAND_TIMEOUT).must("exec of true")?;
     ensure!(ran.exit_code == 0, "true gave {}", ran.describe());
-    std::thread::sleep(Duration::from_secs(90).saturating_sub(created.elapsed()));
+    // The contract gives a provider 30 seconds after the lifetime to end the environment.
+    std::thread::sleep(Duration::from_secs(60 + 30).saturating_sub(created.elapsed()));
     must_fail(
         exec(&provider, &id, &["true"], &[], COMMAND_TIMEOUT),
         ErrorKind::NotFound,
@@ -1392,6 +1701,26 @@ mod tests {
         ] {
             assert!(Settings::from_args(&args(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn sha256_matches_fips_180() {
+        let hex =
+            |data: &[u8]| -> String { sha256(data).iter().map(|b| format!("{b:02x}")).collect() };
+        assert_eq!(
+            hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // Two blocks, from `printf %s s3cret... | sha256sum`.
+        assert_eq!(
+            hex(&b"s3cret".repeat(20)),
+            "f9001e59f96e03c2e5934bc7a7da9f78f633b3c4845dbcfddc4b664d71210d46"
+        );
+        assert_eq!(from_hex(&hex(b"abc")), Some(sha256(b"abc")));
     }
 
     #[test]

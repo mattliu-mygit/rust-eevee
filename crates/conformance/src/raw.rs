@@ -16,6 +16,10 @@ use serde_json::{Value, json};
 const STDERR_QUOTE: usize = 2048;
 /// How long a provider may take to exit after its stdin closes before it is killed.
 const EXIT_GRACE: Duration = Duration::from_secs(5);
+/// How long [`Raw::finish`] waits for the rest of the provider's stdout and stderr once it has
+/// exited. A process started at the same moment can inherit the pipes on macOS and hold them open,
+/// so their end can't be waited for without a limit.
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 /// A provider process started as `<command> serve`, with everything it has written so far.
 pub(crate) struct Raw {
@@ -24,6 +28,8 @@ pub(crate) struct Raw {
     stdin: Option<ChildStdin>,
     lines: Receiver<String>,
     stderr: Arc<Mutex<Vec<u8>>>,
+    /// Closes when the provider's stderr has ended and all of it is read.
+    stderr_ended: Receiver<()>,
     /// Every line the provider wrote to stdout, in order.
     pub(crate) stdout: Vec<String>,
     /// The lines that are JSON-RPC 2.0 messages, decoded.
@@ -60,9 +66,11 @@ impl Raw {
         });
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let mut pipe = child.stderr.take().expect("stderr is piped");
+        let (ended, stderr_ended) = channel::<()>();
         std::thread::spawn({
             let stderr = stderr.clone();
             move || {
+                let _ended = ended;
                 let mut buffer = [0; 8192];
                 while let Ok(n @ 1..) = pipe.read(&mut buffer) {
                     stderr.lock().unwrap().extend_from_slice(&buffer[..n]);
@@ -74,6 +82,7 @@ impl Raw {
             child,
             lines,
             stderr,
+            stderr_ended,
             stdout: Vec::new(),
             messages: Vec::new(),
             bad_lines: Vec::new(),
@@ -158,13 +167,63 @@ impl Raw {
             .collect()
     }
 
-    /// Every `exec/output` chunk so far, decoded.
-    pub(crate) fn all_output(&self) -> Vec<Vec<u8>> {
-        self.messages
+    /// Closes the provider's stdin, waits for it to exit (killing it after 5 seconds), and reads
+    /// the rest of its stdout and stderr, so a scan of what it wrote sees its last lines.
+    pub(crate) fn finish(&mut self) {
+        self.close();
+        let until = Instant::now() + DRAIN_GRACE;
+        while let Ok(line) = self
+            .lines
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+        {
+            self.keep(line);
+        }
+        let _ = self
+            .stderr_ended
+            .recv_timeout(until.saturating_duration_since(Instant::now()));
+    }
+
+    /// Everything the provider wrote, each with where it was: every stdout line as written,
+    /// every string in its messages unescaped, each command's output per stream, and its stderr.
+    pub(crate) fn everything_written(&self) -> Vec<(String, Vec<u8>)> {
+        let mut written: Vec<_> = self
+            .stdout
+            .iter()
+            .map(|line| {
+                (
+                    "a line on its stdout".to_string(),
+                    line.clone().into_bytes(),
+                )
+            })
+            .collect();
+        let mut strings = Vec::new();
+        for message in &self.messages {
+            collect_strings(message, &mut strings);
+        }
+        written.extend(
+            strings
+                .into_iter()
+                .map(|text| ("a string in a message".to_string(), text.into_bytes())),
+        );
+        let mut outputs = std::collections::BTreeSet::new();
+        for message in self
+            .messages
             .iter()
             .filter(|m| m["method"] == "exec/output")
-            .filter_map(|m| BASE64.decode(m["params"]["data_base64"].as_str()?).ok())
-            .collect()
+        {
+            let params = &message["params"];
+            if let (Some(id), Some(stream)) =
+                (params["request_id"].as_u64(), params["stream"].as_str())
+            {
+                outputs.insert((id, stream.to_string()));
+            }
+        }
+        for (id, stream) in outputs {
+            let place = format!("the {stream} of the command of request {id}");
+            written.push((place, self.output(id, &stream)));
+        }
+        written.push(("its stderr".to_string(), self.stderr()));
+        written
     }
 
     /// Everything the provider wrote to stderr so far.
@@ -197,11 +256,7 @@ impl Raw {
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         {
             Ok(line) => {
-                match serde_json::from_str::<Value>(&line) {
-                    Ok(message) if message["jsonrpc"] == "2.0" => self.messages.push(message),
-                    _ => self.bad_lines.push(line.clone()),
-                }
-                self.stdout.push(line);
+                self.keep(line);
                 Ok(())
             }
             Err(RecvTimeoutError::Timeout) => Err(timed_out()),
@@ -210,6 +265,29 @@ impl Raw {
                 self.stderr_tail()
             )),
         }
+    }
+
+    fn keep(&mut self, line: String) {
+        match serde_json::from_str::<Value>(&line) {
+            Ok(message) if message["jsonrpc"] == "2.0" => self.messages.push(message),
+            _ => self.bad_lines.push(line.clone()),
+        }
+        self.stdout.push(line);
+    }
+
+    /// Closes the provider's stdin, waits up to 5 seconds for it to exit, and kills it if it
+    /// hasn't.
+    fn close(&mut self) {
+        drop(self.stdin.take());
+        let deadline = Instant::now() + EXIT_GRACE;
+        while Instant::now() < deadline {
+            match self.child.try_wait() {
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Ok(Some(_)) | Err(_) => return,
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 
     fn stderr_tail(&self) -> String {
@@ -223,18 +301,22 @@ impl Raw {
 }
 
 impl Drop for Raw {
-    /// Closes the provider's stdin, waits up to 5 seconds for it to exit, and kills it if it
-    /// hasn't.
     fn drop(&mut self) {
-        drop(self.stdin.take());
-        let deadline = Instant::now() + EXIT_GRACE;
-        while Instant::now() < deadline {
-            match self.child.try_wait() {
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-                Ok(Some(_)) | Err(_) => return,
+        self.close();
+    }
+}
+
+/// Every string in `value`, object keys included.
+fn collect_strings(value: &Value, strings: &mut Vec<String>) {
+    match value {
+        Value::String(text) => strings.push(text.clone()),
+        Value::Array(items) => items.iter().for_each(|item| collect_strings(item, strings)),
+        Value::Object(fields) => {
+            for (key, field) in fields {
+                strings.push(key.clone());
+                collect_strings(field, strings);
             }
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        _ => {}
     }
 }
