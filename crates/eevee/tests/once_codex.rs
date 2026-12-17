@@ -608,21 +608,33 @@ fn the_system_prompt_opens_the_prompt() {
 #[test]
 fn settings_none_runs_in_an_isolated_home_and_settings_user_in_the_users() {
     let setup = Setup::bare("codex-homes");
-    // What the run's home and Codex's home hold while it runs.
     let record = setup.record();
+    // The user's home is a temporary one holding Codex's login, and the parent sets no
+    // CODEX_HOME, so nothing here reads the real home.
+    let user_home = setup.path().join("user-home");
+    let login = user_home.join(".codex/auth.json");
+    std::fs::create_dir_all(login.parent().unwrap()).unwrap();
+    std::fs::write(&login, "{}").unwrap();
+    let parent = BTreeMap::from([
+        ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+        ("HOME".to_string(), user_home.display().to_string()),
+    ]);
+    let mut spec = setup.spec();
+    spec.parent_env = Some(parent.clone());
+    // What the run's home and Codex's home hold while it runs, and where the login links.
     let then = format!(
         "/bin/ls -A \"$HOME\" > '{r}/home-entries'\n\
          /bin/ls -A \"$CODEX_HOME\" > '{r}/codex-home-entries'\n\
+         /usr/bin/readlink \"$CODEX_HOME/auth.json\" > '{r}/login-link'\n\
          /bin/cat '{}'",
         fixture("answer.jsonl").display(),
         r = record.display(),
     );
     recording_stand_in(&setup.folder.bin(), "codex", &record, &then);
-    let spec = setup.spec();
     let _ = run(&spec, "Go.").unwrap();
     let seen = setup.recorded();
     let home = PathBuf::from(&seen.env["HOME"]);
-    assert_ne!(home, PathBuf::from(std::env::var("HOME").unwrap()));
+    assert_ne!(home, user_home);
     assert!(
         home.canonicalize().is_err(),
         "the isolated home {} outlived its run",
@@ -635,13 +647,8 @@ fn settings_none_runs_in_an_isolated_home_and_settings_user_in_the_users() {
     assert!(codex_home.canonicalize().is_err());
     let read = |name: &str| std::fs::read_to_string(record.join(name)).unwrap();
     assert_eq!(read("home-entries"), "");
-    let login = Path::new(&std::env::var("HOME").unwrap()).join(".codex/auth.json");
-    let expected = if login.exists() {
-        "auth.json\nhome\n"
-    } else {
-        "home\n"
-    };
-    assert_eq!(read("codex-home-entries"), expected);
+    assert_eq!(read("codex-home-entries"), "auth.json\nhome\n");
+    assert_eq!(read("login-link"), format!("{}\n", login.display()));
     // Nothing of the parent's but the platform essentials, the home, and Codex's login.
     let allowed = [
         "PATH",
@@ -672,14 +679,16 @@ fn settings_none_runs_in_an_isolated_home_and_settings_user_in_the_users() {
     user.profile.network = true;
     let _ = run(&user, "Go.").unwrap();
     let seen = setup.recorded();
-    assert_eq!(seen.env["HOME"], std::env::var("HOME").unwrap());
-    assert_eq!(
-        seen.env.get("CODEX_HOME"),
-        std::env::var("CODEX_HOME")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .as_ref()
-    );
+    assert_eq!(seen.env["HOME"], user_home.display().to_string());
+    assert_eq!(seen.env.get("CODEX_HOME"), None);
+    let codex_home = setup.path().join("users-codex-home");
+    let mut parent = parent.clone();
+    parent.insert("CODEX_HOME".into(), codex_home.display().to_string());
+    user.parent_env = Some(parent);
+    let _ = run(&user, "Go.").unwrap();
+    let seen = setup.recorded();
+    assert_eq!(seen.env["HOME"], user_home.display().to_string());
+    assert_eq!(seen.env["CODEX_HOME"], codex_home.display().to_string());
 }
 
 #[test]
