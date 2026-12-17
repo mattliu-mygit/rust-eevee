@@ -395,3 +395,45 @@ fn a_provider_that_exits_while_another_process_holds_its_stdout_fails_calls_with
         started.elapsed()
     );
 }
+
+#[test]
+fn a_check_the_provider_never_answers_fails_with_no_response_at_its_deadline() {
+    // It reads the first check, request 1, and doesn't answer; answers it late, after the second
+    // check, request 2; then exits at the third.
+    let provider = sh_provider(
+        r#"
+read -r line
+read -r line
+echo '{"jsonrpc":"2.0","id":1,"result":{}}'
+echo '{"jsonrpc":"2.0","id":2,"result":{}}'
+read -r line
+"#,
+    );
+    let started = Instant::now();
+    let error = provider
+        .check_within(Duration::from_millis(300))
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NoResponse, "{error}");
+    assert!(
+        error
+            .message
+            .contains("didn't answer check within 0.3 seconds"),
+        "{error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        started.elapsed()
+    );
+
+    // The late answer goes to no call; the next check gets its own.
+    provider.check().unwrap();
+    let error = provider.check().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NoResponse, "{error}");
+    assert!(
+        error
+            .message
+            .contains("ignored the provider's answer to unknown request 1"),
+        "the late answer is noted: {error}"
+    );
+}

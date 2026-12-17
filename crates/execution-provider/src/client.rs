@@ -39,6 +39,9 @@ const CANCEL_POLL: Duration = Duration::from_millis(200);
 /// How long a provider may take to answer `initialize`, so a command that isn't a provider
 /// doesn't hang `spawn`.
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a provider may take to answer `check`, so a provider that never does can't hang its
+/// caller.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a dropped provider may take to exit after its stdin closes before it is killed.
 const EXIT_GRACE: Duration = Duration::from_secs(5);
 /// How long the client waits for the rest of a provider's stderr after its stdout closes, so the
@@ -140,8 +143,17 @@ impl Provider {
     }
 
     /// Checks that the provider's credentials work and that it has capacity for an environment.
+    /// A provider that doesn't answer within 60 seconds fails it with `no_response`.
     pub fn check(&self) -> Result<(), Error> {
-        let Empty {} = self.process.connection.call("check", Empty {})?;
+        self.check_within(CHECK_TIMEOUT)
+    }
+
+    /// `check`, failing with `no_response` when the provider doesn't answer within `deadline`.
+    pub fn check_within(&self, deadline: Duration) -> Result<(), Error> {
+        let Empty {} = self
+            .process
+            .connection
+            .call_within("check", Empty {}, deadline)?;
         Ok(())
     }
 
@@ -334,20 +346,8 @@ fn initialize(connection: &Connection, options: &Value) -> Result<Capabilities, 
         contract_versions: CONTRACT_VERSIONS.to_vec(),
         options: options.clone(),
     };
-    let (_, events) = connection.send("initialize", params)?;
-    let result: InitializeResult = loop {
-        match events.recv_timeout(INITIALIZE_TIMEOUT) {
-            Ok(Event::Answer(answer)) => break decode("initialize", answer?)?,
-            Ok(Event::Output(..)) => {}
-            Err(RecvTimeoutError::Timeout) => {
-                return Err(connection.lost(&format!(
-                    "the provider didn't answer initialize within {} seconds",
-                    INITIALIZE_TIMEOUT.as_secs()
-                )));
-            }
-            Err(RecvTimeoutError::Disconnected) => return Err(connection.no_response()),
-        }
-    };
+    let result: InitializeResult =
+        connection.call_within("initialize", params, INITIALIZE_TIMEOUT)?;
     if !result
         .contract_versions
         .iter()
@@ -528,6 +528,32 @@ impl Connection {
                 Ok(Event::Answer(answer)) => return decode(method, answer?),
                 Ok(Event::Output(..)) => {}
                 Err(_) => return Err(self.no_response()),
+            }
+        }
+    }
+
+    /// `call`, failing with `no_response` when no answer comes within `deadline`. The request
+    /// stops waiting then, so a late answer is noted and ignored.
+    fn call_within<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: impl Serialize,
+        deadline: Duration,
+    ) -> Result<T, Error> {
+        let (id, events) = self.send(method, params)?;
+        let end = Instant::now() + deadline;
+        loop {
+            match events.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                Ok(Event::Answer(answer)) => return decode(method, answer?),
+                Ok(Event::Output(..)) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    self.calls.lock().unwrap().waiting.remove(&id);
+                    return Err(self.lost(&format!(
+                        "the provider didn't answer {method} within {} seconds",
+                        deadline.as_secs_f64()
+                    )));
+                }
+                Err(RecvTimeoutError::Disconnected) => return Err(self.no_response()),
             }
         }
     }
