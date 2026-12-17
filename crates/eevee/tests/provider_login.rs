@@ -1,0 +1,342 @@
+//! Provider placements and secret logins: each CLI's provider secret, the hosts its environment
+//! may reach, the script that writes its login from the secret, and the refusals of a login that
+//! doesn't fit its placement.
+
+mod support;
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use eevee::error::Kind;
+use eevee::once::run_once;
+use eevee::registry::Cli;
+use eevee::session::Session;
+use eevee::spec::{
+    Additions, Agent, ClaudeOptions, Level, Login, Placement, Profile, ProviderPlacement, RunSpec,
+    Settings,
+};
+use eevee_sandbox::client::Provider;
+use support::{Folder, stand_in};
+
+const ALL: [Cli; 4] = [Cli::Claude, Cli::Codex, Cli::Devin, Cli::Cursor];
+
+#[test]
+fn each_cli_names_its_secret_and_hosts() {
+    let secrets: Vec<&str> = ALL.iter().map(|cli| cli.secret()).collect();
+    assert_eq!(
+        secrets,
+        [
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CODEX_AUTH_JSON",
+            "DEVIN_CREDS",
+            "CURSOR_API_KEY"
+        ]
+    );
+
+    // A home with no stored logins: each CLI's own hosts only.
+    let home = Folder::new("hosts-home");
+    let hosts = |cli: Cli| cli.hosts(home.path());
+    assert_eq!(hosts(Cli::Claude), ["api.anthropic.com"]);
+    assert_eq!(hosts(Cli::Codex), ["api.openai.com", "chatgpt.com"]);
+    assert_eq!(hosts(Cli::Devin), ["api.devin.ai", "app.devin.ai"]);
+    assert_eq!(
+        hosts(Cli::Cursor),
+        ["api2.cursor.sh", "api2direct.cursor.sh"]
+    );
+}
+
+#[test]
+fn devin_hosts_include_its_logins_servers() {
+    let home = Folder::new("devin-login-home");
+    let login = home.path().join(".local/share/devin");
+    std::fs::create_dir_all(&login).unwrap();
+    std::fs::write(
+        login.join("credentials.toml"),
+        "[auth]\n\
+         token = \"https://ignored.example.net/not-a-real-token\"\n\
+         api_server_url = \"https://devin.example.com/api/v1\"\n\
+         devin_webapp_host = app.example.com\n\
+         devin_api_url = 'https://API.example.org:8443/path?x=1'\n\
+         api_server_url = \"https://api.devin.ai\"\n\
+         devin_api_url = \"not a host\"\n\
+         other_url = \"https://other.example.com\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        Cli::Devin.hosts(home.path()),
+        [
+            "api.devin.ai",
+            "app.devin.ai",
+            "devin.example.com",
+            "app.example.com",
+            "api.example.org",
+        ]
+    );
+    // Only Devin's login names servers; the other CLIs' hosts don't read it.
+    assert_eq!(
+        Cli::Codex.hosts(home.path()),
+        ["api.openai.com", "chatgpt.com"]
+    );
+    assert_eq!(Cli::Claude.hosts(home.path()), ["api.anthropic.com"]);
+}
+
+/// A stand-in provider: answers `initialize`, then waits for its stdin to close. Nothing else is
+/// called in these tests.
+fn stand_in_provider(folder: &Folder) -> Arc<Provider> {
+    let script = stand_in(
+        &folder.bin(),
+        "provider",
+        r#"read -r line
+id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+printf '{"jsonrpc":"2.0","id":%s,"result":{"contract_versions":[1],"capabilities":{"snapshots":false,"network_allowlist":true,"services":false,"stdin":true,"max_lifetime_seconds":3600,"max_cpu":null,"max_memory":null}}}\n' "$id"
+cat >/dev/null"#,
+    );
+    let command = [script.display().to_string()];
+    Arc::new(Provider::spawn(&command, &serde_json::json!({}), &[]).unwrap())
+}
+
+fn placement(provider: &Arc<Provider>, labels: &[(&str, &str)]) -> Placement {
+    Placement::Provider(ProviderPlacement {
+        provider: Arc::clone(provider),
+        image: "registry.example.com/agents:1".into(),
+        labels: labels
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        cpu: "2".into(),
+        memory: "4Gi".into(),
+    })
+}
+
+fn spec(workdir: &Path, level: Level, placement: Placement, login: Login) -> RunSpec {
+    RunSpec {
+        agent: Agent::Claude {
+            model: None,
+            options: ClaudeOptions::default(),
+        },
+        profile: Profile {
+            level,
+            settings: match level {
+                Level::Ask | Level::Auto | Level::Full => Settings::User,
+                _ => Settings::None,
+            },
+            folders: Vec::new(),
+            network: true,
+            web: false,
+            effort: None,
+            keep_session: level == Level::Ask,
+        },
+        workdir: workdir.to_path_buf(),
+        placement,
+        login,
+        additions: Additions::default(),
+        system_prompt: None,
+        answer_schema: None,
+        resume: None,
+        timeout: Duration::from_secs(60),
+        transcript_dir: PathBuf::new(),
+        allow_full_locally: false,
+    }
+}
+
+fn refusal(spec: &RunSpec) -> String {
+    let error = spec.check().unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    error.message
+}
+
+#[test]
+fn mismatched_login_and_placement_are_refused() {
+    let folder = Folder::new("placements");
+    let workdir = folder.path().join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let provider = stand_in_provider(&folder);
+    let on_provider = || placement(&provider, &[("team", "agents")]);
+
+    // A secret login exists only in a provider's environment.
+    let message = refusal(&spec(
+        &workdir,
+        Level::None,
+        Placement::Local,
+        Login::Secret,
+    ));
+    assert!(
+        message.contains("secret login needs a provider placement"),
+        "{message}"
+    );
+
+    // A provider's environment can't reach the login stored on this machine.
+    let message = refusal(&spec(&workdir, Level::None, on_provider(), Login::Stored));
+    assert!(
+        message.contains("provider placement needs a secret login"),
+        "{message}"
+    );
+
+    // Matched: both pass, and level full needs no opt-in on a provider.
+    spec(&workdir, Level::None, Placement::Local, Login::Stored)
+        .check()
+        .unwrap();
+    spec(&workdir, Level::None, on_provider(), Login::Secret)
+        .check()
+        .unwrap();
+    spec(&workdir, Level::Full, on_provider(), Login::Secret)
+        .check()
+        .unwrap();
+
+    // A label that breaks the contract's rule is refused, naming it.
+    for (key, value) in [("team", "agents-"), ("te am", "agents"), ("team", "")] {
+        let bad = spec(
+            &workdir,
+            Level::None,
+            placement(&provider, &[("job", "rate"), (key, value)]),
+            Login::Secret,
+        );
+        let message = refusal(&bad);
+        assert!(message.contains(&format!("{key:?}")), "{message}");
+    }
+
+    // Hosts are added to a provider environment's allowlist; a local run has none to add to.
+    let mut local = spec(&workdir, Level::None, Placement::Local, Login::Stored);
+    local.additions.hosts = vec!["pypi.org".into()];
+    let message = refusal(&local);
+    assert!(message.contains("additions.hosts"), "{message}");
+    let mut remote = spec(&workdir, Level::None, on_provider(), Login::Secret);
+    remote.additions.hosts = vec!["pypi.org".into()];
+    remote.check().unwrap();
+
+    // A custom ACP agent has no secret to sign in with.
+    let mut acp = spec(&workdir, Level::Ask, on_provider(), Login::Secret);
+    acp.agent = Agent::Acp {
+        command: vec!["my-agent".into()],
+        env: BTreeMap::new(),
+    };
+    acp.profile.web = true;
+    let message = refusal(&acp);
+    assert!(message.contains("ACP agent"), "{message}");
+}
+
+#[test]
+fn provider_runs_are_refused_until_built_and_sessions_stay_local() {
+    let folder = Folder::new("provider-runs");
+    let workdir = folder.path().join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let provider = stand_in_provider(&folder);
+
+    // Never silently run on this machine instead.
+    let once = spec(
+        &workdir,
+        Level::None,
+        placement(&provider, &[]),
+        Login::Secret,
+    );
+    let error = run_once(&once, "hello", &AtomicBool::new(false), None).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(
+        error.message.contains("provider runs aren't built yet"),
+        "{error}"
+    );
+
+    let session = spec(
+        &workdir,
+        Level::Ask,
+        placement(&provider, &[]),
+        Login::Secret,
+    );
+    let error = Session::start(&session).err().unwrap();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(
+        error.message.contains("sessions run only on this machine"),
+        "{error}"
+    );
+}
+
+/// The variables a script reads: every `$NAME` and `${NAME...}`.
+fn variables(script: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut rest = script;
+    while let Some(at) = rest.find('$') {
+        rest = &rest[at + 1..];
+        let name: String = rest
+            .trim_start_matches('{')
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+#[test]
+fn login_scripts_read_only_the_environment_variable() {
+    assert_eq!(Cli::Claude.login_script(), None);
+    assert_eq!(Cli::Cursor.login_script(), None);
+
+    // A value with what a careless script would mangle: quotes, a newline, `%`, a backslash.
+    let fake = "{\"token\": \"fake-'value' %s \\n\"}\nsecond line";
+    for (cli, home_var, file) in [
+        (Cli::Codex, "CODEX_HOME", "codex/auth.json"),
+        (
+            Cli::Devin,
+            "HOME",
+            "home/.local/share/devin/credentials.toml",
+        ),
+    ] {
+        let script = cli.login_script().unwrap();
+        // It reads its secret by name and where the file goes, nothing else, and holds no
+        // literal secret of any CLI's.
+        let mut read = variables(script);
+        read.sort();
+        let mut expected = vec![cli.secret().to_string(), home_var.to_string()];
+        expected.sort();
+        assert_eq!(read, expected, "{cli:?}: {script}");
+        assert!(!script.contains(fake));
+        for other in ALL.iter().filter(|other| **other != cli) {
+            assert!(!script.contains(other.secret()), "{cli:?}: {script}");
+        }
+
+        let folder = Folder::new("login-script");
+        let root = folder.path();
+        let output = Command::new("sh")
+            .args(["-c", script])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", root.join("home"))
+            .env("CODEX_HOME", root.join("codex"))
+            .env(cli.secret(), fake)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{cli:?}: {output:?}");
+        let printed = [output.stdout, output.stderr].concat();
+        assert!(
+            printed.is_empty(),
+            "{cli:?}: {}",
+            String::from_utf8_lossy(&printed)
+        );
+
+        let written = root.join(file);
+        assert_eq!(std::fs::read_to_string(&written).unwrap(), fake, "{cli:?}");
+        let mode = std::fs::metadata(&written).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{cli:?}: {mode:o}");
+
+        // Without its secret it fails rather than write an empty login.
+        let missing = Folder::new("login-script-missing");
+        let output = Command::new("sh")
+            .args(["-c", script])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", missing.path().join("home"))
+            .env("CODEX_HOME", missing.path().join("codex"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{cli:?}");
+        assert!(!missing.path().join(file).exists(), "{cli:?}");
+    }
+}

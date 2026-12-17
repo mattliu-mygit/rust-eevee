@@ -156,6 +156,7 @@ pub mod events;
 pub mod home;
 pub mod once;
 mod process;
+mod provider;
 pub mod registry;
 pub mod session;
 pub mod spec;

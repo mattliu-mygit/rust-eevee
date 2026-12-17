@@ -26,7 +26,7 @@ use crate::events::{EndReason, Event};
 use crate::home::{RunHome, user_home};
 use crate::process::{GRACE, POLL, exited, run_folder, signal_group, stop, tail};
 use crate::registry::Cli;
-use crate::spec::{Agent, RunSpec, Settings};
+use crate::spec::{Agent, Placement, RunSpec, Settings};
 use crate::streams::Stream;
 use crate::streams::claude::ClaudeStream;
 use crate::streams::codex::CodexStream;
@@ -109,9 +109,10 @@ pub struct Usage {
 
 /// Runs `spec`'s agent once on `prompt`, until it ends, `spec.timeout` passes, or `cancel` is
 /// set. Events go to `events` as they are read. Checks the spec first ([`RunSpec::check`]), and
-/// refuses what this run can't do. A structured answer that doesn't fit `answer_schema` is
-/// `AnswerInvalid`. A run whose CLI exits non-zero, or that completes with no answer, ends
-/// `Failed`, with the reason in [`Outcome::error`].
+/// refuses what this run can't do, a provider placement included until provider runs are
+/// built. A structured answer that doesn't fit `answer_schema` is `AnswerInvalid`. A run whose
+/// CLI exits non-zero, or that completes with no answer, ends `Failed`, with the reason in
+/// [`Outcome::error`].
 pub fn run_once(
     spec: &RunSpec,
     prompt: &str,
@@ -119,6 +120,12 @@ pub fn run_once(
     events: Option<&mpsc::Sender<Event>>,
 ) -> Result<Outcome, Error> {
     spec.check()?;
+    // Never run a provider placement on this machine instead.
+    if let Placement::Provider(_) = spec.placement {
+        return Err(refused(
+            "provider runs aren't built yet: run_once runs only on this machine for now".into(),
+        ));
+    }
     if !spec.additions.files.is_empty() || !spec.additions.mcp_servers.is_empty() {
         return Err(refused(
             "run_once doesn't write additions.files or start additions.mcp_servers yet".into(),

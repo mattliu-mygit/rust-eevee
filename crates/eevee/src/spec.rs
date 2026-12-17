@@ -1,8 +1,13 @@
 //! The run spec: everything a product says about one run of an agent CLI.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
+
+use eevee_sandbox::client::Provider;
+use eevee_sandbox::types::labels_problem;
 
 use crate::error::{Error, Kind};
 
@@ -35,10 +40,14 @@ pub struct RunSpec {
 
 impl RunSpec {
     /// Refuses what the spec's placement doesn't allow (level `Full` runs only on a provider,
-    /// unless [`RunSpec::allow_full_locally`] says the user chose it on this machine), and any
-    /// setting the chosen CLI can't enforce, naming the CLI and the setting, rather than running
-    /// with a weaker restriction than the spec asks for.
+    /// unless [`RunSpec::allow_full_locally`] says the user chose it on this machine; a provider
+    /// needs [`Login::Secret`] and labels that fit the contract's rule, and this machine
+    /// [`Login::Stored`] and no `additions.hosts`), and any setting the chosen CLI can't enforce,
+    /// naming the CLI and the setting, rather than running with a weaker restriction than the
+    /// spec asks for. Its workdir checks read the local workdir, which a provider run puts in
+    /// its environment.
     pub fn check(&self) -> Result<(), Error> {
+        check_placement(self)?;
         if let (Level::Full, Placement::Local) = (self.profile.level, &self.placement)
             && !self.allow_full_locally
         {
@@ -58,6 +67,41 @@ impl RunSpec {
             Agent::Acp { .. } => check_acp(&self.profile),
         }?;
         check_isolated_env(self)
+    }
+}
+
+/// A login fits its placement: a secret exists only in a provider's environment, which can't
+/// reach the login stored on this machine; a custom ACP agent has no secret to sign in with; a
+/// provider's labels fit the contract's rule; and `additions.hosts` extends a provider's
+/// allowlist, which a local run doesn't have.
+fn check_placement(spec: &RunSpec) -> Result<(), Error> {
+    match (&spec.placement, &spec.login) {
+        (Placement::Local, Login::Secret) => Err(refused(
+            "a secret login needs a provider placement: the provider holds the secret, and this \
+             machine has none to give the CLI"
+                .into(),
+        )),
+        (Placement::Provider(_), Login::Stored) => Err(refused(
+            "a provider placement needs a secret login: the login stored on this machine doesn't \
+             reach a provider's environment"
+                .into(),
+        )),
+        (Placement::Local, _) if !spec.additions.hosts.is_empty() => Err(refused(
+            "additions.hosts adds hosts to a provider environment's allowlist; a run on this \
+             machine has no allowlist to add them to"
+                .into(),
+        )),
+        (Placement::Provider(_), Login::Secret) if matches!(spec.agent, Agent::Acp { .. }) => {
+            Err(refused(
+                "an ACP agent has no provider secret to sign in with; it runs only on this machine"
+                    .into(),
+            ))
+        }
+        (Placement::Provider(placement), _) => match labels_problem(&placement.labels) {
+            Some(problem) => Err(refused(format!("placement.labels: {problem}"))),
+            None => Ok(()),
+        },
+        _ => Ok(()),
     }
 }
 
@@ -840,22 +884,74 @@ pub struct CursorOptions {
     pub extra_args_unchecked: Vec<String>,
 }
 
-/// Where the run happens. More placements are coming (a provider's environment), so a `match`
-/// on it needs a `_` arm.
+/// Where the run happens. More placements may come, so a `match` on it needs a `_` arm.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Placement {
     /// A process on this machine.
     Local,
+    /// An environment a provider creates for the run, which is deleted when the run ends. Runs
+    /// with [`Login::Secret`]. `run_once` refuses it until provider runs are built; sessions run
+    /// only on this machine.
+    Provider(ProviderPlacement),
 }
 
-/// Which login the CLI uses. More logins are coming (a secret the provider holds), so a `match`
-/// on it needs a `_` arm.
+/// A provider's environment: the started provider, the image the environment comes from, the
+/// labels it carries, and its resources.
+#[derive(Clone)]
+pub struct ProviderPlacement {
+    /// The provider, started by the product, which may share it between runs.
+    pub provider: Arc<Provider>,
+    /// A registry reference holding the CLI, such as `registry.example.com/agents:1`.
+    pub image: String,
+    /// The environment's labels, such as the product and the job, so a product can list and
+    /// clean up its environments. Each must fit the contract's label rule
+    /// (`eevee_sandbox::types::label_problem`); [`RunSpec::check`] refuses one that doesn't.
+    pub labels: BTreeMap<String, String>,
+    /// CPU as a Kubernetes quantity, such as `"2"`.
+    pub cpu: String,
+    /// Memory as a Kubernetes quantity, such as `"4Gi"`.
+    pub memory: String,
+}
+
+/// Two placements are equal when they name the same started provider (the same `Arc`) and the
+/// same image, labels, and resources.
+impl PartialEq for ProviderPlacement {
+    fn eq(&self, other: &ProviderPlacement) -> bool {
+        Arc::ptr_eq(&self.provider, &other.provider)
+            && self.image == other.image
+            && self.labels == other.labels
+            && self.cpu == other.cpu
+            && self.memory == other.memory
+    }
+}
+
+impl Eq for ProviderPlacement {}
+
+/// Shows the provider by its process id, since a started provider has nothing else to show.
+impl fmt::Debug for ProviderPlacement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderPlacement")
+            .field("provider_pid", &self.provider.pid())
+            .field("image", &self.image)
+            .field("labels", &self.labels)
+            .field("cpu", &self.cpu)
+            .field("memory", &self.memory)
+            .finish()
+    }
+}
+
+/// Which login the CLI uses. More logins may come, so a `match` on it needs a `_` arm.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Login {
-    /// The CLI's login stored on this machine.
+    /// The CLI's login stored on this machine. Only with [`Placement::Local`].
     Stored,
+    /// The provider secret the CLI's [`crate::registry::Cli::secret`] names, which the provider
+    /// resolves when it creates the environment, so its value never reaches eevee: Claude and
+    /// Cursor read their variable themselves, and Codex's and Devin's login file is written from
+    /// it ([`crate::registry::Cli::login_script`]). Only with [`Placement::Provider`].
+    Secret,
 }
 
 /// What the product adds to the run's minimal environment.
@@ -869,6 +965,10 @@ pub struct Additions {
     /// Files written before the run: path, contents, and Unix mode (such as `0o644`).
     pub files: Vec<(PathBuf, Vec<u8>, u32)>,
     pub mcp_servers: Vec<McpServer>,
+    /// Hosts a provider's environment may reach besides its CLI's own
+    /// ([`crate::registry::Cli::hosts`]), such as a package registry. Only with
+    /// [`Placement::Provider`]; a run on this machine refuses them.
+    pub hosts: Vec<String>,
 }
 
 /// An MCP server the agent may use: its name, command line, and variables.

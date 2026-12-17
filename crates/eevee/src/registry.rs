@@ -2,9 +2,10 @@
 
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Kind};
+use crate::provider::login;
 
 /// A coding-agent CLI eevee knows how to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -37,6 +38,48 @@ impl Cli {
                 format!("`{}` isn't on PATH", self.binary()),
             )
         })
+    }
+
+    /// The provider secret holding the CLI's login on a provider ([`crate::spec::Login::Secret`]):
+    /// Claude's `CLAUDE_CODE_OAUTH_TOKEN`, Codex's `CODEX_AUTH_JSON` (the text of its
+    /// `auth.json`), Devin's `DEVIN_CREDS` (the text of its `credentials.toml`), and Cursor's
+    /// `CURSOR_API_KEY`.
+    pub fn secret(self) -> &'static str {
+        match self {
+            Cli::Claude => login::CLAUDE_SECRET,
+            Cli::Codex => login::CODEX_SECRET,
+            Cli::Devin => login::DEVIN_SECRET,
+            Cli::Cursor => login::CURSOR_SECRET,
+        }
+    }
+
+    /// The hosts the CLI's provider environment may reach, before the spec's `additions.hosts`:
+    /// Claude `api.anthropic.com`; Codex `api.openai.com` and `chatgpt.com`; Devin `api.devin.ai`
+    /// and `app.devin.ai`, then each server its stored login in `home` names in
+    /// `api_server_url`, `devin_webapp_host`, or `devin_api_url` (an enterprise account's Devin
+    /// fails without them); Cursor `api2.cursor.sh` and `api2direct.cursor.sh`. Only Devin reads
+    /// `home`.
+    pub fn hosts(self, home: &Path) -> Vec<String> {
+        let own: &[&str] = match self {
+            Cli::Claude => &login::CLAUDE_HOSTS,
+            Cli::Codex => &login::CODEX_HOSTS,
+            Cli::Devin => return login::devin_hosts(home),
+            Cli::Cursor => &login::CURSOR_HOSTS,
+        };
+        own.iter().map(|host| host.to_string()).collect()
+    }
+
+    /// The `sh` script that writes the CLI's login into place from its [`Cli::secret`] in a
+    /// provider's environment: Codex's `$CODEX_HOME/auth.json` and Devin's
+    /// `$HOME/.local/share/devin/credentials.toml`, readable only by their owner. `None` for
+    /// Claude and Cursor, which read their variable themselves. A script fails when its secret is
+    /// unset or empty, and holds no secret itself.
+    pub fn login_script(self) -> Option<&'static str> {
+        match self {
+            Cli::Codex => Some(login::CODEX_LOGIN_SCRIPT),
+            Cli::Devin => Some(login::DEVIN_LOGIN_SCRIPT),
+            Cli::Claude | Cli::Cursor => None,
+        }
     }
 }
 

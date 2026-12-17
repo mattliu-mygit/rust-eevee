@@ -1,0 +1,77 @@
+//! Each CLI's login on a provider: the secret carrying it, the hosts its environment may reach,
+//! and the script writing the login into place from the secret.
+//!
+//! The scripts are POSIX `sh`. Each reads only its secret, by name, and the variable saying where
+//! the CLI keeps its login (`CODEX_HOME` for Codex, `HOME` for Devin), holds no secret itself,
+//! prints nothing, and writes the file only for its owner to read (`umask 077`). Ported from the
+//! login preambles of the experiment calls' secret mode, with one difference on purpose: a script
+//! whose secret is unset or empty fails (`${NAME:?}`) rather than write an empty login.
+
+use std::path::Path;
+
+/// The provider secret holding each CLI's login.
+pub(crate) const CLAUDE_SECRET: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+/// The text of Codex's `auth.json`.
+pub(crate) const CODEX_SECRET: &str = "CODEX_AUTH_JSON";
+/// The text of Devin's `credentials.toml`.
+pub(crate) const DEVIN_SECRET: &str = "DEVIN_CREDS";
+pub(crate) const CURSOR_SECRET: &str = "CURSOR_API_KEY";
+
+pub(crate) const CLAUDE_HOSTS: [&str; 1] = ["api.anthropic.com"];
+pub(crate) const CODEX_HOSTS: [&str; 2] = ["api.openai.com", "chatgpt.com"];
+/// Devin's API host, and its login and session service.
+pub(crate) const DEVIN_HOSTS: [&str; 2] = ["api.devin.ai", "app.devin.ai"];
+pub(crate) const CURSOR_HOSTS: [&str; 2] = ["api2.cursor.sh", "api2direct.cursor.sh"];
+
+/// Writes Codex's `auth.json` in `$CODEX_HOME` from `CODEX_AUTH_JSON`.
+pub(crate) const CODEX_LOGIN_SCRIPT: &str = "set -e; umask 077; : \"${CODEX_AUTH_JSON:?}\"; \
+mkdir -p \"$CODEX_HOME\"; printf %s \"$CODEX_AUTH_JSON\" > \"$CODEX_HOME/auth.json\"";
+
+/// Writes Devin's `credentials.toml` in `$HOME/.local/share/devin` from `DEVIN_CREDS`.
+pub(crate) const DEVIN_LOGIN_SCRIPT: &str = "set -e; umask 077; : \"${DEVIN_CREDS:?}\"; \
+mkdir -p \"$HOME/.local/share/devin\"; \
+printf %s \"$DEVIN_CREDS\" > \"$HOME/.local/share/devin/credentials.toml\"";
+
+/// Devin's stored login, under a home.
+pub(crate) const DEVIN_LOGIN: &str = ".local/share/devin/credentials.toml";
+
+/// The keys of Devin's stored login that name the servers an enterprise account's Devin talks to
+/// (its model list included), which fails without them. Only these: the allowed hosts are where a
+/// run can send what it read, so a login key added later stays out until it is named here.
+const LOGIN_SERVER_KEYS: [&str; 3] = ["api_server_url", "devin_webapp_host", "devin_api_url"];
+
+/// Devin's hosts: its own, then each server its stored login in `home` names in a
+/// [`LOGIN_SERVER_KEYS`] value. A home without Devin's login adds none.
+pub(crate) fn devin_hosts(home: &Path) -> Vec<String> {
+    let login = std::fs::read_to_string(home.join(DEVIN_LOGIN)).unwrap_or_default();
+    allowed_hosts(&DEVIN_HOSTS, &login)
+}
+
+/// `own`, then each plain host name (letters, digits, `.`, and `-`, with a dot) a
+/// [`LOGIN_SERVER_KEYS`] line of `login` names, lowercased, as a URL or a bare host.
+fn allowed_hosts(own: &[&str], login: &str) -> Vec<String> {
+    let mut hosts: Vec<String> = own.iter().map(|host| host.to_string()).collect();
+    for line in login.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if !LOGIN_SERVER_KEYS.contains(&key.trim()) {
+            continue;
+        }
+        let value = value.trim().trim_matches(['"', '\'']);
+        let address = value.split_once("://").map_or(value, |(_, rest)| rest);
+        let host = address
+            .split(['/', ':', '?', '#'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let plain = host.contains('.')
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+        if plain && !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    hosts
+}

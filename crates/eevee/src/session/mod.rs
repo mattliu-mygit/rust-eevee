@@ -79,7 +79,7 @@ use crate::once::Transcript;
 use crate::once::devin;
 use crate::process::{self, GRACE, POLL, exited, signal_group, tail};
 use crate::registry::{Cli, which};
-use crate::spec::{Agent, Level, RunSpec, Settings};
+use crate::spec::{Agent, Level, Placement, RunSpec, Settings};
 
 /// How long `initialize`, `session/new`, `session/load`, and setting the mode may take: the
 /// agent connects the user's MCP servers first.
@@ -140,7 +140,8 @@ impl Link {
 
 impl Session {
     /// Starts `spec`'s agent and opens a new session, or resumes `spec.resume` when it names
-    /// one. Claude starts only for each turn (`session/claude.rs`).
+    /// one. Claude starts only for each turn (`session/claude.rs`). Sessions run only on this
+    /// machine: a provider placement is refused.
     pub fn start(spec: &RunSpec) -> Result<Session, Error> {
         Session::open(spec)
     }
@@ -258,6 +259,11 @@ impl Session {
 
     fn open(spec: &RunSpec) -> Result<Session, Error> {
         spec.check()?;
+        if let Placement::Provider(_) = spec.placement {
+            return Err(refused(
+                "sessions run only on this machine: a provider placement is for run_once".into(),
+            ));
+        }
         let preset = refuse(spec)?;
         if preset == Some(Cli::Claude) {
             return claude::open(spec, spec.resume.as_deref());
