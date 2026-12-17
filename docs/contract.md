@@ -1,0 +1,360 @@
+# Execution provider contract, version 1
+
+An execution provider is a program that creates environments (containers or sandboxes, locally
+or on a cloud), runs commands in them, and moves files in and out. Golem, Whooper, and Prompting
+Time start a provider and call it through this contract when a job is configured to run somewhere
+other than the Mac. `schema/contract-v1.json` validates every message below, and the test
+`crates/execution-provider/tests/schema.rs` checks that every example in this document decodes into
+its Rust type, encodes back unchanged, and fits the schema.
+
+## Transport
+
+The client starts the provider once as `<provider> serve` and speaks
+[JSON-RPC 2.0](https://www.jsonrpc.org/specification) over the provider's stdin and stdout, one
+JSON message per line, for as long as it needs the provider. The provider never writes anything
+but these messages to stdout; stderr is its log, which the client may show to people. One provider
+process serves many calls at once: the client may send a request before earlier ones are
+answered, and the provider answers each when it finishes, in any order.
+
+Request ids are non-negative integers. An `exec` request's id is also the handle for its
+command: `exec/output` and `exec/stdin` notifications and `cancel` name it as `request_id`.
+
+Every path in a message is an absolute path inside the environment, such as `/workspace/src`.
+
+## Versioning
+
+The contract has one number, its major version, now `1`. The client lists the versions it speaks
+in `initialize`'s params, and the provider lists the versions it speaks in the result. A client
+refuses a provider that speaks none of its versions, with a message naming both lists, such as
+"the provider speaks contract versions [2]; this client speaks [1]".
+
+## Methods
+
+### `initialize`
+
+The client's first request. `options` is the provider's table from the client's config file,
+minus `command`, as a JSON object; the provider decides which keys it reads.
+
+```json contract-example initialize_params
+{
+  "contract_versions": [1],
+  "options": {"team": "my-forge-team"}
+}
+```
+
+The result lists the versions the provider speaks and what it can do. A client checks the
+capabilities a job needs before it starts work and refuses a job the provider can't run, rather
+than failing halfway.
+
+- `snapshots`: `snapshot`, `delete_snapshot`, and `create` with `from_snapshot` work.
+- `network_allowlist`: a definition's `network` may be `allow`.
+- `services`: a definition's `services` may be set.
+- `stdin`: an `exec` may set `stdin: true`.
+- `max_lifetime_seconds`: the largest `lifetime_seconds` a definition may ask for.
+- `max_cpu`, `max_memory`: the largest `resources` one environment may ask for, as Kubernetes
+  quantities, or `null` when the provider doesn't know its limit.
+
+A request that needs a capability the provider reports `false` fails with `unsupported`.
+
+```json contract-example initialize_result
+{
+  "contract_versions": [1],
+  "capabilities": {
+    "snapshots": true,
+    "network_allowlist": true,
+    "services": true,
+    "stdin": true,
+    "max_lifetime_seconds": 2592000,
+    "max_cpu": null,
+    "max_memory": null
+  }
+}
+```
+
+### `check`
+
+Checks that the provider's credentials work and that it has capacity for an environment. It
+answers `{}` when they do, and otherwise an error saying why, such as `auth` for a rejected key or
+`quota` when no environment can start now.
+
+```json contract-example check_params
+{}
+```
+
+```json contract-example check_result
+{}
+```
+
+### `create`
+
+Creates an environment and answers its `id` once commands can run in it.
+
+The environment definition holds:
+
+- `image`: a registry reference. Building from a Dockerfile is deferred until a product needs it;
+  until then images are built and pushed to a registry by hand.
+- `install`: a script to run once after the environment is created, which must be safe to run
+  again. The client runs it, as an `exec` of `["sh", "-c", <install>]` in `workdir`, not the
+  provider; a provider ignores this field.
+- `workdir`: the absolute folder commands start in, and the only folder `snapshot` captures.
+- `resources`: `cpu` and `memory` as Kubernetes quantities, such as `"2"` and `"4Gi"`.
+- `lifetime_seconds`: how long the environment may live, at least 1. The provider ends the
+  environment when that time has passed since `create`, even if the client has crashed, so a lost
+  environment costs at most its lifetime. An environment whose lifetime has ended behaves as
+  deleted. A lifetime above `max_lifetime_seconds` is `invalid`.
+- `network`: which hosts commands may reach: `{"mode": "off"}` for none, `{"mode": "allow",
+  "hosts": [...]}` for only those DNS names, or `{"mode": "open"}` for any.
+- `secrets`: the names of secrets every command in the environment receives as environment
+  variables of the same names. See [Secrets](#secrets).
+- `services`: the text of a Docker Compose file describing extra containers, such as MySQL, for a
+  provider with `services`; `null` for none.
+
+The three network modes:
+
+```json contract-example network
+{"mode": "off"}
+```
+
+```json contract-example network
+{"mode": "allow", "hosts": ["api.devin.ai", "pypi.org"]}
+```
+
+```json contract-example network
+{"mode": "open"}
+```
+
+The params also hold:
+
+- `labels`: string pairs the environment carries, which `list` matches. Products label every
+  environment with at least `owner`, `product`, and `job`, so each can find and delete its own
+  leftovers.
+- `idempotency_key`: a second `create` with the same key answers the first one's environment
+  instead of creating another, so a client can retry a `create` whose answer it lost.
+- `from_snapshot`: a snapshot whose files the provider restores into `workdir`, or `null`.
+
+```json contract-example create_params
+{
+  "definition": {
+    "image": "python:3.12-slim",
+    "install": "pip install -r requirements.txt",
+    "workdir": "/workspace",
+    "resources": {"cpu": "2", "memory": "4Gi"},
+    "lifetime_seconds": 3600,
+    "network": {"mode": "allow", "hosts": ["pypi.org", "files.pythonhosted.org"]},
+    "secrets": ["DEVIN_TOKEN"],
+    "services": null
+  },
+  "labels": {"owner": "a1b2", "product": "golem", "job": "draft_calls"},
+  "idempotency_key": "golem-3f9c2e7a",
+  "from_snapshot": null
+}
+```
+
+```json contract-example create_result
+{"id": "env-7d41"}
+```
+
+### `exec`
+
+Runs a command in an environment. The provider streams the command's output as `exec/output`
+notifications while it runs and answers the request with its exit code when it ends.
+
+- `argv`: the program and its arguments, run without a shell.
+- `cwd`: the folder to run in, or `null` for the definition's `workdir`.
+- `env`: environment variables added to the command's, on top of the environment's secrets.
+- `timeout_seconds`: at least 1. When the command runs longer, the provider stops it and
+  everything it started and fails the request with `command_timeout`.
+- `stdin`: when `true`, the command's stdin stays open for `exec/stdin` notifications until one
+  closes it; when `false`, the command's stdin is empty.
+
+```json contract-example exec_params
+{
+  "id": "env-7d41",
+  "argv": ["sh", "-c", "echo out; echo err >&2; exit 3"],
+  "cwd": null,
+  "env": {"PYTHONUNBUFFERED": "1"},
+  "timeout_seconds": 600,
+  "stdin": false
+}
+```
+
+The result comes after every `exec/output` notification for the command. A command killed by a
+signal it didn't get from `cancel` or a timeout exits with 128 plus the signal's number, as in a
+shell.
+
+```json contract-example exec_result
+{"exit_code": 3}
+```
+
+### `exec/output` (notification, provider to client)
+
+A chunk of a running command's output, in base64 because output may be binary. Chunks of one
+stream arrive in order; the order between stdout and stderr chunks isn't kept.
+
+```json contract-example exec_output
+{"request_id": 3, "stream": "stdout", "data_base64": "b3V0Cg=="}
+```
+
+```json contract-example exec_output
+{"request_id": 3, "stream": "stderr", "data_base64": "ZXJyCg=="}
+```
+
+### `exec/stdin` (notification, client to provider)
+
+Bytes for the stdin of a command started with `stdin: true`. `close: true` closes its stdin after
+these bytes, which may be empty. The provider drops a notification for a command that has ended.
+
+```json contract-example exec_stdin
+{"request_id": 4, "data_base64": "aGVsbG8K", "close": false}
+```
+
+```json contract-example exec_stdin
+{"request_id": 4, "data_base64": "", "close": true}
+```
+
+### `cancel`
+
+Stops the running command of the `exec` request whose id is `request_id`, and everything it
+started. That `exec` request then fails with kind `provider` and message `cancelled`, and `cancel`
+answers `{}` once the command has stopped. Cancelling a command that has already ended, or an id
+the provider doesn't know, answers `{}` too.
+
+```json contract-example cancel_params
+{"request_id": 3}
+```
+
+```json contract-example cancel_result
+{}
+```
+
+### `put`
+
+Unpacks a tar into the folder `path`, creating the folder when it's missing and keeping each
+entry's file mode.
+
+```json contract-example put_params
+{"id": "env-7d41", "path": "/workspace", "tar_base64": "YS50eHQAAAAAAAAAAAAA"}
+```
+
+(The tars in these examples are shortened.)
+
+```json contract-example put_result
+{}
+```
+
+### `get`
+
+Packs `path` into a tar: a folder's contents, with entry names relative to the folder, or a single
+file as one entry named by the file's name.
+
+```json contract-example get_params
+{"id": "env-7d41", "path": "/workspace/out"}
+```
+
+```json contract-example get_result
+{"tar_base64": "YS50eHQAAAAAAAAAAAAA"}
+```
+
+#### The 64 MiB limit
+
+One message's decoded tar is at most 64 MiB (67,108,864 bytes), in `put` and in `get`. A larger
+`put`, or a `get` whose tar would be larger, fails with `invalid` and a message naming the
+limit. To move more, split it across several calls.
+
+### `snapshot`
+
+Captures the files in the environment's `workdir`, and nothing outside it, for `create` with
+`from_snapshot` to restore into the new environment's `workdir`. A snapshot outlives the
+environment it came from until `delete_snapshot`.
+
+```json contract-example snapshot_params
+{"id": "env-7d41"}
+```
+
+```json contract-example snapshot_result
+{"snapshot_id": "snap-19c0"}
+```
+
+### `delete_snapshot`
+
+Deletes a snapshot. Deleting one that's already gone, or was never made, succeeds.
+
+```json contract-example delete_snapshot_params
+{"snapshot_id": "snap-19c0"}
+```
+
+```json contract-example delete_snapshot_result
+{}
+```
+
+### `delete`
+
+Stops an environment and removes it, with its running commands. Deleting one that's already gone,
+whose lifetime has ended, or that was never created, succeeds, so cleanup never fails.
+
+```json contract-example delete_params
+{"id": "env-7d41"}
+```
+
+```json contract-example delete_result
+{}
+```
+
+### `list`
+
+Lists the environments that carry every given label, for cleanup. `state` is the provider's own
+word for the environment's state, such as `running`, for people to read.
+
+```json contract-example list_params
+{"labels": {"owner": "a1b2", "product": "golem"}}
+```
+
+```json contract-example list_result
+{
+  "environments": [
+    {
+      "id": "env-7d41",
+      "labels": {"owner": "a1b2", "product": "golem", "job": "draft_calls"},
+      "state": "running"
+    }
+  ]
+}
+```
+
+## Errors
+
+Every error a provider returns is a JSON-RPC error object with code `-32000`, a message for
+people, and `data` holding the error's `kind` and `retry_after_seconds`, a number of seconds to
+wait before retrying, or `null`. This includes a method the provider doesn't know (`unsupported`)
+and params it can't read (`invalid`).
+
+```json contract-example error
+{
+  "code": -32000,
+  "message": "the team's occupancy quota is exhausted",
+  "data": {"kind": "quota", "retry_after_seconds": 5}
+}
+```
+
+The kinds, and when each applies:
+
+| Kind | When |
+| --- | --- |
+| `command_timeout` | A command ran past its `timeout_seconds`, and the provider stopped it. |
+| `no_response` | The provider lost contact with the platform running the environment, so the command may still be running. The client also uses this kind for every pending and later call when the provider process exits. |
+| `quota` | The platform refused for lack of capacity or quota. `retry_after_seconds` says when to retry, when the platform says. |
+| `auth` | The provider's own credentials are missing or rejected. |
+| `not_found` | The environment, or the snapshot in `from_snapshot`, doesn't exist or its lifetime has ended. `delete` and `delete_snapshot` never fail this way. |
+| `unsupported` | The request needs a capability the provider lacks, or names a method it doesn't know. |
+| `invalid` | The request is malformed or breaks a limit: an unknown secret name, a lifetime over the maximum, a tar over 64 MiB, a path outside the environment. |
+| `provider` | Anything else, and a cancelled `exec`. |
+
+## Secrets
+
+A job names secrets in its definition and never carries their values. The provider resolves each
+name at `create`, from wherever it keeps secrets, and every command in that environment receives
+it as an environment variable. A name the provider can't resolve fails `create` with `invalid`
+naming the secret, and leaves no environment behind.
+
+A secret's value never appears in a command's arguments, in a message of this contract, in the
+provider's log, or in a file the environment's commands can read.

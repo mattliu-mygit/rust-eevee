@@ -1,0 +1,609 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Execution provider contract, version 1",
+  "description": "The messages of contract version 1 (docs/contract.md). Each method's params and result, each notification's params, and the JSON-RPC error object is a definition named <method>_params, <method>_result, exec_output, exec_stdin, or error; validate a message against the definition its method names.",
+  "$defs": {
+    "environment_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "request_id": {
+      "description": "The JSON-RPC id of an exec request.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "labels": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "base64": {
+      "description": "Standard base64 with padding.",
+      "type": "string",
+      "contentEncoding": "base64",
+      "pattern": "^[A-Za-z0-9+/]*={0,2}$"
+    },
+    "tar_base64": {
+      "description": "A tar archive in base64; the decoded tar is at most 64 MiB (67108864 bytes).",
+      "allOf": [
+        {
+          "$ref": "#/$defs/base64"
+        }
+      ],
+      "maxLength": 89478488
+    },
+    "path": {
+      "description": "An absolute path inside the environment.",
+      "type": "string",
+      "pattern": "^/"
+    },
+    "contract_versions": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "minItems": 1
+    },
+    "empty": {
+      "type": "object",
+      "additionalProperties": false
+    },
+    "capabilities": {
+      "type": "object",
+      "properties": {
+        "snapshots": {
+          "type": "boolean"
+        },
+        "network_allowlist": {
+          "type": "boolean"
+        },
+        "services": {
+          "type": "boolean"
+        },
+        "stdin": {
+          "type": "boolean"
+        },
+        "max_lifetime_seconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_cpu": {
+          "description": "A Kubernetes quantity, or null when the provider doesn't know.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_memory": {
+          "description": "A Kubernetes quantity, or null when the provider doesn't know.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "snapshots",
+        "network_allowlist",
+        "services",
+        "stdin",
+        "max_lifetime_seconds"
+      ],
+      "additionalProperties": false
+    },
+    "resources": {
+      "type": "object",
+      "properties": {
+        "cpu": {
+          "type": "string",
+          "minLength": 1
+        },
+        "memory": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "cpu",
+        "memory"
+      ],
+      "additionalProperties": false
+    },
+    "network": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "const": "off"
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "const": "allow"
+            },
+            "hosts": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "required": [
+            "mode",
+            "hosts"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "const": "open"
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "environment_definition": {
+      "type": "object",
+      "properties": {
+        "image": {
+          "description": "A registry reference.",
+          "type": "string",
+          "minLength": 1
+        },
+        "install": {
+          "description": "A script the client runs after create; the provider doesn't run it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workdir": {
+          "$ref": "#/$defs/path"
+        },
+        "resources": {
+          "$ref": "#/$defs/resources"
+        },
+        "lifetime_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "network": {
+          "$ref": "#/$defs/network"
+        },
+        "secrets": {
+          "description": "Secret names, never values.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "services": {
+          "description": "A Docker Compose file's text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "image",
+        "workdir",
+        "resources",
+        "lifetime_seconds",
+        "network",
+        "secrets"
+      ],
+      "additionalProperties": false
+    },
+    "initialize_params": {
+      "type": "object",
+      "properties": {
+        "contract_versions": {
+          "$ref": "#/$defs/contract_versions"
+        },
+        "options": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "contract_versions",
+        "options"
+      ],
+      "additionalProperties": false
+    },
+    "initialize_result": {
+      "type": "object",
+      "properties": {
+        "contract_versions": {
+          "$ref": "#/$defs/contract_versions"
+        },
+        "capabilities": {
+          "$ref": "#/$defs/capabilities"
+        }
+      },
+      "required": [
+        "contract_versions",
+        "capabilities"
+      ],
+      "additionalProperties": false
+    },
+    "check_params": {
+      "$ref": "#/$defs/empty"
+    },
+    "check_result": {
+      "$ref": "#/$defs/empty"
+    },
+    "create_params": {
+      "type": "object",
+      "properties": {
+        "definition": {
+          "$ref": "#/$defs/environment_definition"
+        },
+        "labels": {
+          "$ref": "#/$defs/labels"
+        },
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1
+        },
+        "from_snapshot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/snapshot_id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "definition",
+        "labels",
+        "idempotency_key"
+      ],
+      "additionalProperties": false
+    },
+    "create_result": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/environment_id"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "exec_params": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/environment_id"
+        },
+        "argv": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        },
+        "cwd": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/path"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "env": {
+          "$ref": "#/$defs/labels"
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "stdin": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "argv",
+        "env",
+        "timeout_seconds",
+        "stdin"
+      ],
+      "additionalProperties": false
+    },
+    "exec_result": {
+      "type": "object",
+      "properties": {
+        "exit_code": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "exit_code"
+      ],
+      "additionalProperties": false
+    },
+    "exec_output": {
+      "type": "object",
+      "properties": {
+        "request_id": {
+          "$ref": "#/$defs/request_id"
+        },
+        "stream": {
+          "enum": [
+            "stdout",
+            "stderr"
+          ]
+        },
+        "data_base64": {
+          "$ref": "#/$defs/base64"
+        }
+      },
+      "required": [
+        "request_id",
+        "stream",
+        "data_base64"
+      ],
+      "additionalProperties": false
+    },
+    "exec_stdin": {
+      "type": "object",
+      "properties": {
+        "request_id": {
+          "$ref": "#/$defs/request_id"
+        },
+        "data_base64": {
+          "$ref": "#/$defs/base64"
+        },
+        "close": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "request_id",
+        "data_base64",
+        "close"
+      ],
+      "additionalProperties": false
+    },
+    "cancel_params": {
+      "type": "object",
+      "properties": {
+        "request_id": {
+          "$ref": "#/$defs/request_id"
+        }
+      },
+      "required": [
+        "request_id"
+      ],
+      "additionalProperties": false
+    },
+    "cancel_result": {
+      "$ref": "#/$defs/empty"
+    },
+    "put_params": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/environment_id"
+        },
+        "path": {
+          "$ref": "#/$defs/path"
+        },
+        "tar_base64": {
+          "$ref": "#/$defs/tar_base64"
+        }
+      },
+      "required": [
+        "id",
+        "path",
+        "tar_base64"
+      ],
+      "additionalProperties": false
+    },
+    "put_result": {
+      "$ref": "#/$defs/empty"
+    },
+    "get_params": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/environment_id"
+        },
+        "path": {
+          "$ref": "#/$defs/path"
+        }
+      },
+      "required": [
+        "id",
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "get_result": {
+      "type": "object",
+      "properties": {
+        "tar_base64": {
+          "$ref": "#/$defs/tar_base64"
+        }
+      },
+      "required": [
+        "tar_base64"
+      ],
+      "additionalProperties": false
+    },
+    "snapshot_params": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/environment_id"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "snapshot_result": {
+      "type": "object",
+      "properties": {
+        "snapshot_id": {
+          "$ref": "#/$defs/snapshot_id"
+        }
+      },
+      "required": [
+        "snapshot_id"
+      ],
+      "additionalProperties": false
+    },
+    "delete_snapshot_params": {
+      "type": "object",
+      "properties": {
+        "snapshot_id": {
+          "$ref": "#/$defs/snapshot_id"
+        }
+      },
+      "required": [
+        "snapshot_id"
+      ],
+      "additionalProperties": false
+    },
+    "delete_snapshot_result": {
+      "$ref": "#/$defs/empty"
+    },
+    "delete_params": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/environment_id"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "delete_result": {
+      "$ref": "#/$defs/empty"
+    },
+    "list_params": {
+      "type": "object",
+      "properties": {
+        "labels": {
+          "$ref": "#/$defs/labels"
+        }
+      },
+      "required": [
+        "labels"
+      ],
+      "additionalProperties": false
+    },
+    "list_result": {
+      "type": "object",
+      "properties": {
+        "environments": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/environment_id"
+              },
+              "labels": {
+                "$ref": "#/$defs/labels"
+              },
+              "state": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "labels",
+              "state"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "environments"
+      ],
+      "additionalProperties": false
+    },
+    "error": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "const": -32000
+        },
+        "message": {
+          "type": "string"
+        },
+        "data": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "command_timeout",
+                "no_response",
+                "quota",
+                "auth",
+                "not_found",
+                "unsupported",
+                "invalid",
+                "provider"
+              ]
+            },
+            "retry_after_seconds": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "data"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

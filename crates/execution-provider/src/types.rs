@@ -1,0 +1,224 @@
+//! The contract's messages. Each method's params and result is one type here; `docs/contract.md`
+//! shows an example of each.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+/// A provider's name for an environment, returned by `create`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EnvironmentId(pub String);
+
+/// A provider's name for a snapshot of an environment's `workdir`, returned by `snapshot`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SnapshotId(pub String);
+
+/// The params or result of a method that carries nothing, written `{}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Empty {}
+
+/// `initialize` params: the contract versions the client speaks, and the provider's options from
+/// the client's config.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InitializeParams {
+    pub contract_versions: Vec<u32>,
+    pub options: serde_json::Value,
+}
+
+/// `initialize` result: the contract versions the provider speaks, and what it can do.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitializeResult {
+    pub contract_versions: Vec<u32>,
+    pub capabilities: Capabilities,
+}
+
+/// What a provider can do, so a client refuses a job the provider can't run before starting it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub snapshots: bool,
+    pub network_allowlist: bool,
+    pub services: bool,
+    pub stdin: bool,
+    pub max_lifetime_seconds: u64,
+    /// The most CPU one environment may ask for, as a Kubernetes quantity such as `"8"`; `None`
+    /// when the provider doesn't know.
+    pub max_cpu: Option<String>,
+    /// The most memory one environment may ask for, such as `"32Gi"`; `None` when unknown.
+    pub max_memory: Option<String>,
+}
+
+/// What a job asks a provider to create.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentDefinition {
+    /// A registry reference, such as `python:3.12-slim`.
+    pub image: String,
+    /// A script the client runs once after `create`; the provider doesn't run it.
+    pub install: Option<String>,
+    /// The absolute folder commands start in, and the one `snapshot` captures.
+    pub workdir: String,
+    pub resources: Resources,
+    /// How long the environment may live; the provider ends it then even if the client is gone.
+    pub lifetime_seconds: u64,
+    pub network: Network,
+    /// Names of secrets the provider resolves at `create`; never their values.
+    pub secrets: Vec<String>,
+    /// The text of a Docker Compose file for extra containers, for a provider with `services`.
+    pub services: Option<String>,
+}
+
+/// CPU and memory as Kubernetes quantities, such as `"2"` and `"4Gi"`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resources {
+    pub cpu: String,
+    pub memory: String,
+}
+
+/// Which hosts commands in the environment may reach.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum Network {
+    /// No network.
+    Off,
+    /// Only these DNS names.
+    Allow { hosts: Vec<String> },
+    /// Any host.
+    Open,
+}
+
+/// `create` params.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateRequest {
+    pub definition: EnvironmentDefinition,
+    pub labels: BTreeMap<String, String>,
+    /// A second `create` with the same key returns the first one's environment.
+    pub idempotency_key: String,
+    /// A snapshot whose files the provider restores into `definition.workdir`.
+    pub from_snapshot: Option<SnapshotId>,
+}
+
+/// `create` result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateResult {
+    pub id: EnvironmentId,
+}
+
+/// A command to run in an environment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecRequest {
+    pub argv: Vec<String>,
+    /// The absolute folder to run in; `None` is the definition's `workdir`.
+    pub cwd: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub timeout_seconds: u64,
+    /// Keep the command's stdin open for `exec/stdin` notifications.
+    pub stdin: bool,
+}
+
+/// `exec` params: the environment and the command.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecParams {
+    pub id: EnvironmentId,
+    #[serde(flatten)]
+    pub request: ExecRequest,
+}
+
+/// `exec` result, sent when the command ends.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecResult {
+    pub exit_code: i32,
+}
+
+/// Which of a command's output streams a chunk came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stream {
+    Stdout,
+    Stderr,
+}
+
+/// The `exec/output` notification, provider to client: a chunk of a running command's output.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecOutput {
+    /// The JSON-RPC id of the `exec` request.
+    pub request_id: u64,
+    pub stream: Stream,
+    pub data_base64: String,
+}
+
+/// The `exec/stdin` notification, client to provider: bytes for a running command's stdin, and
+/// whether to close it after them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecStdin {
+    /// The JSON-RPC id of the `exec` request.
+    pub request_id: u64,
+    pub data_base64: String,
+    pub close: bool,
+}
+
+/// `cancel` params: the JSON-RPC id of the `exec` request to stop.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelParams {
+    pub request_id: u64,
+}
+
+/// `put` params: a tar to unpack into the folder `path`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PutParams {
+    pub id: EnvironmentId,
+    pub path: String,
+    pub tar_base64: String,
+}
+
+/// `get` params: the file or folder to pack.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetParams {
+    pub id: EnvironmentId,
+    pub path: String,
+}
+
+/// `get` result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetResult {
+    pub tar_base64: String,
+}
+
+/// `snapshot` and `delete` params: the environment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentParams {
+    pub id: EnvironmentId,
+}
+
+/// `snapshot` result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotResult {
+    pub snapshot_id: SnapshotId,
+}
+
+/// `delete_snapshot` params.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteSnapshotParams {
+    pub snapshot_id: SnapshotId,
+}
+
+/// `list` params: the labels every listed environment carries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListParams {
+    pub labels: BTreeMap<String, String>,
+}
+
+/// `list` result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListResult {
+    pub environments: Vec<Listed>,
+}
+
+/// One environment `list` found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listed {
+    pub id: EnvironmentId,
+    pub labels: BTreeMap<String, String>,
+    /// The provider's word for the environment's state, such as `running`, for people to read.
+    pub state: String,
+}

@@ -1,0 +1,6 @@
+[package]
+name = "conformance"
+description = "The conformance suite every execution provider must pass"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
