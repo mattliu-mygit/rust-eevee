@@ -527,7 +527,8 @@ fn every_path_deletes_the_environment() {
     assert!(world.environments().is_empty());
 
     // An environment that dies mid-run: the provider answers the CLI's command with
-    // `no_response`; the run is retried in a new environment, and both are deleted.
+    // `no_response`; the run fails as the provider's, since the CLI had started, and its
+    // environment is deleted.
     let world = World::new("deleted-dies");
     world.stand_in("claude", &replay);
     let provider = world.provider_with(
@@ -536,10 +537,10 @@ fn every_path_deletes_the_environment() {
         json!({}),
     );
     let spec = world.spec(claude(), Level::None, &provider);
-    let outcome = run(&spec, "Go.").0.unwrap();
-    assert_eq!(outcome.answer, "First part.\n\nSecond part.");
-    assert_eq!(world.sent("create").len(), 2);
-    assert_eq!(world.sent("delete").len(), 2);
+    let error = run(&spec, "Go.").0.unwrap_err();
+    assert_eq!(error.kind, Kind::Sandbox(ErrorKind::NoResponse), "{error}");
+    assert_eq!(world.sent("create").len(), 1);
+    assert_eq!(world.sent("delete").len(), 1);
     assert!(world.environments().is_empty());
 
     // A provider process that dies mid-run: nothing can delete its environment any more, which
@@ -905,43 +906,34 @@ fn codex_and_devin_run_without_their_logins_variable() {
 
 #[test]
 fn a_retry_gets_only_what_is_left_of_the_timeout() {
-    // The first attempt's CLI runs 2 seconds before its environment dies; the retry's CLI gets
-    // what is left of the run's 5 seconds, not 5 more.
+    // The first create takes 2 seconds before the provider answers it `no_response`; the
+    // retry's CLI gets what is left of the run's 5 seconds, not 5 more.
     let world = World::new("retry-timeout");
-    world.stand_in(
-        "claude",
-        &format!(
-            "cat >/dev/null\nif [ ! -e \"$dir/ran\" ]; then touch \"$dir/ran\"; sleep 2; fi\n\
-             cat '{}'",
-            fixture("claude/text-blocks.jsonl").display()
-        ),
-    );
+    world.stand_in("claude", &counting_replay());
     let provider = world.provider_with(
-        json!([{"method": "exec", "argv": "claude", "kind": "no_response",
-                "after_forwarding": true}]),
+        json!([{"method": "create", "kind": "no_response", "delay": 2}]),
         json!({}),
     );
     let mut spec = world.spec(claude(), Level::None, &provider);
     spec.timeout = Duration::from_secs(5);
     let outcome = run(&spec, "Go.").0.unwrap();
     assert_eq!(outcome.answer, "First part.\n\nSecond part.");
+    assert_eq!(world.sent("create").len(), 2);
     let timeouts: Vec<u64> = world
         .sent("exec")
         .iter()
         .filter(|exec| exec["argv"].as_array().unwrap().contains(&json!("claude")))
         .map(|exec| exec["timeout_seconds"].as_u64().unwrap())
         .collect();
-    assert_eq!(timeouts.len(), 2, "{timeouts:?}");
-    assert!(timeouts[0] <= 5, "{timeouts:?}");
-    assert!(timeouts[1] <= 3, "{timeouts:?}");
+    assert_eq!(timeouts.len(), 1, "{timeouts:?}");
+    assert!(timeouts[0] <= 3, "{timeouts:?}");
 
-    // A first attempt that uses the whole timeout leaves none to retry with: the run times out
+    // A create that takes the whole timeout leaves none to retry with: the run times out
     // without starting another environment.
     let world = World::new("retry-no-time");
-    world.stand_in("claude", "cat >/dev/null\nsleep 3");
+    world.stand_in("claude", &counting_replay());
     let provider = world.provider_with(
-        json!([{"method": "exec", "argv": "claude", "kind": "no_response",
-                "after_forwarding": true}]),
+        json!([{"method": "create", "kind": "no_response", "delay": 3}]),
         json!({}),
     );
     let mut spec = world.spec(claude(), Level::None, &provider);
@@ -949,15 +941,28 @@ fn a_retry_gets_only_what_is_left_of_the_timeout() {
     let started = Instant::now();
     let error = run(&spec, "Go.").0.unwrap_err();
     assert_eq!(error.kind, Kind::Timeout, "{error}");
-    // The provider's error that found no time left stays in the message.
+    assert!(error.transcript.is_some());
+    assert_eq!(world.sent("create").len(), 1);
+    assert_eq!(cli_runs(&world), 0);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(world.environments().is_empty());
+
+    // A login step whose provider error comes once the time is up: the timeout names it.
+    let world = World::new("retry-no-time-login");
+    let provider = world.provider_with(
+        json!([{"method": "exec", "argv": "sh", "kind": "no_response", "delay": 3}]),
+        json!({}),
+    );
+    let mut spec = world.spec(codex(), Level::None, &provider);
+    spec.timeout = Duration::from_secs(2);
+    let error = run(&spec, "Go.").0.unwrap_err();
+    assert_eq!(error.kind, Kind::Timeout, "{error}");
     assert!(
         error.message.contains("no_response")
             && error.message.contains("injected by the provider double"),
         "{error}"
     );
-    assert!(error.transcript.is_some());
     assert_eq!(world.sent("create").len(), 1);
-    assert!(started.elapsed() < Duration::from_secs(10));
     assert!(world.environments().is_empty());
 }
 
@@ -1328,4 +1333,242 @@ fn a_huge_workdir_or_mount_is_refused_before_it_is_read() {
             started.elapsed()
         );
     }
+}
+
+/// A Claude stand-in that notes each run in `$dir/runs`, then replays a recorded stream.
+fn counting_replay() -> String {
+    format!(
+        "cat >/dev/null\necho ran >>\"$dir/runs\"\ncat '{}'",
+        fixture("claude/text-blocks.jsonl").display()
+    )
+}
+
+/// How many times the stand-in from [`counting_replay`] ran.
+fn cli_runs(world: &World) -> usize {
+    std::fs::read_to_string(world.path().join("runs"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+/// The texts of the run's `retrying:` statuses.
+fn retries(events: &[Event]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Status { text } if text.starts_with("retrying") => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_provider_error_once_the_cli_started_fails_the_run_without_a_retry() {
+    // On the CLI's own command, and on the redaction after it: the CLI acted once, and no other
+    // environment runs it again.
+    for (name, level, argv) in [
+        ("cli", Level::None, "claude"),
+        ("redaction", Level::ReadOnly, "perl"),
+    ] {
+        let world = World::new(&format!("no-retry-{name}"));
+        world.stand_in("claude", &counting_replay());
+        let provider = world.provider_with(
+            json!([{"method": "exec", "argv": argv, "kind": "no_response",
+                    "after_forwarding": true}]),
+            json!({}),
+        );
+        let spec = world.spec(claude(), level, &provider);
+        let (result, events) = run(&spec, "Go.");
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.kind,
+            Kind::Sandbox(ErrorKind::NoResponse),
+            "{name}: {error}"
+        );
+        assert!(
+            error.message.contains("injected by the provider double"),
+            "{name}: {error}"
+        );
+        assert_eq!(cli_runs(&world), 1, "{name}");
+        assert_eq!(retries(&events), Vec::<&str>::new(), "{name}");
+        assert_eq!(world.sent("create").len(), 1, "{name}");
+        assert_eq!(world.sent("delete").len(), 1, "{name}");
+        assert!(world.sent("get").is_empty(), "{name}");
+        assert!(world.environments().is_empty(), "{name}");
+        world.assert_no_secret();
+    }
+
+    // Before the CLI starts, the same error is retried in a new environment.
+    let world = World::new("retry-before-cli");
+    world.stand_in("claude", &counting_replay());
+    let provider = world.provider_with(
+        json!([{"method": "create", "kind": "no_response"}]),
+        json!({}),
+    );
+    let spec = world.spec(claude(), Level::None, &provider);
+    let (result, events) = run(&spec, "Go.");
+    result.unwrap();
+    assert_eq!(cli_runs(&world), 1);
+    assert_eq!(retries(&events).len(), 1, "{events:?}");
+    assert_eq!(world.sent("create").len(), 2);
+}
+
+/// Runs `spec` on `prompt` on a thread of its own, with `cancel` set after `cancel_at`, and
+/// returns its result and how long it took, or panics after 60 seconds, leaving it running.
+fn run_bounded(
+    spec: RunSpec,
+    prompt: String,
+    cancel_at: Option<Duration>,
+) -> (Result<Outcome, eevee::error::Error>, Duration) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Some(after) = cancel_at {
+        let cancel = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            cancel.store(true, Ordering::SeqCst);
+        });
+    }
+    let (send, done) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        let _ = send.send(run_cancelled(&spec, &prompt, &cancel).0);
+    });
+    let result = done
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the run should end within 60 seconds");
+    (result, started.elapsed())
+}
+
+#[test]
+fn a_provider_that_stops_reading_a_large_prompt_ends_by_the_timeout_and_the_cancel() {
+    // The provider passes the CLI's command on, then reads nothing more: the 1 MiB prompt can't
+    // all be written.
+    for cancelled in [false, true] {
+        let world = World::new("stalled-prompt");
+        world.stand_in("claude", &counting_replay());
+        let provider = world.provider_with(
+            json!([{"method": "exec", "argv": "claude", "stall": true}]),
+            json!({}),
+        );
+        let mut spec = world.spec(claude(), Level::None, &provider);
+        let (expected, cancel_at, close) = match cancelled {
+            false => {
+                spec.timeout = Duration::from_secs(3);
+                (Kind::Timeout, None, Duration::from_secs(3))
+            }
+            true => (
+                Kind::Cancelled,
+                Some(Duration::from_secs(1)),
+                Duration::from_secs(1),
+            ),
+        };
+        let (result, took) = run_bounded(spec, "x".repeat(1024 * 1024), cancel_at);
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, expected, "{error}");
+        assert!(
+            took < close + Duration::from_secs(5),
+            "{expected:?} after {took:?}"
+        );
+    }
+}
+
+#[test]
+fn a_slow_create_or_put_holds_off_neither_the_timeout_nor_the_cancel() {
+    for (method, cancelled) in [
+        ("create", true),
+        ("create", false),
+        ("put", true),
+        ("put", false),
+    ] {
+        let name = format!("{method} {}", if cancelled { "cancel" } else { "timeout" });
+        let world = World::new("slow-step");
+        world.stand_in("claude", &counting_replay());
+        // The provider holds the request back 8 seconds, then does it.
+        let provider = world.provider_with(json!([{"method": method, "delay": 8}]), json!({}));
+        let mut spec = world.spec(claude(), Level::None, &provider);
+        let (expected, cancel_at, close) = match cancelled {
+            true => (
+                Kind::Cancelled,
+                Some(Duration::from_secs(1)),
+                Duration::from_secs(1),
+            ),
+            false => {
+                spec.timeout = Duration::from_secs(2);
+                (Kind::Timeout, None, Duration::from_secs(2))
+            }
+        };
+        let (result, took) = run_bounded(spec, "Go.".into(), cancel_at);
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, expected, "{name}: {error}");
+        assert!(
+            took < close + Duration::from_secs(3),
+            "{name}: {expected:?} after {took:?}"
+        );
+        assert_eq!(cli_runs(&world), 0, "{name}");
+        // A create given up on deletes its environment once its id comes.
+        let since = Instant::now();
+        while !(world.environments().is_empty() && world.sent("delete").len() == 1) {
+            assert!(
+                since.elapsed() < Duration::from_secs(15),
+                "{name}: {:?} left, {} deletes",
+                world.environments(),
+                world.sent("delete").len()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+#[test]
+fn output_after_an_unanswered_cancel_never_reaches_the_run() {
+    // The provider drops the cancel, so the CLI goes on, until its environment is deleted,
+    // which the provider holds back 6 seconds; it prints again only once the run has stopped
+    // waiting for the cancel's answer, while the delete waits.
+    let world = World::new("late-output");
+    world.stand_in(
+        "claude",
+        "cat >/dev/null\necho '{\"type\":\"early-line\"}'\n\
+         while [ ! -e \"$dir/late\" ]; do sleep 0.1; done\n\
+         while :; do echo '{\"type\":\"late-line\"}'; sleep 0.05; done",
+    );
+    let provider = world.provider_with(
+        json!([{"method": "cancel", "drop": true}, {"method": "delete", "delay": 6}]),
+        json!({}),
+    );
+    let spec = world.spec(claude(), Level::None, &provider);
+    let late = world.path().join("late");
+    // The run stops waiting for the cancel's answer 30 seconds after it: from then on, what
+    // the CLI prints is late.
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1 + 30 + 2));
+        std::fs::write(late, "").unwrap();
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let canceller = {
+        let cancel = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            cancel.store(true, Ordering::SeqCst);
+        })
+    };
+    let (result, events) = run_cancelled(&spec, "Go.", &cancel);
+    canceller.join().unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, Kind::Cancelled, "{error}");
+    assert!(
+        world.path().join("late").exists(),
+        "the delete came too soon"
+    );
+    assert!(
+        format!("{events:?}").contains("early-line"),
+        "the CLI's output streamed: {events:?}"
+    );
+    assert!(
+        !format!("{events:?}").contains("late-line"),
+        "late output reached the events"
+    );
+    assert!(
+        !world.transcripts().contains("late-line"),
+        "late output reached the transcript"
+    );
 }

@@ -46,16 +46,27 @@
 //! the stderr transcript. Every output file comes back only through the redaction; a redaction
 //! that fails fails the run, saying why and never what. eevee never `get`s anything.
 //!
-//! A provider's `no_response` and `quota` are retried, up to 3 times, each in a new environment,
-//! after 1, 2, then 4 seconds or the provider's `retry_after_seconds`, whichever is longer (a
-//! wait over 10 minutes fails the run instead). Before each retry the run sends a
-//! [`Event::Status`] saying `retrying: <kind>: …`; the events the failed attempt sent stay, in
-//! the events file and on the channel, and the new attempt's follow, while the raw and stderr
-//! transcripts start again. Other kinds fail the run; `command_timeout` is a timeout. The run's
-//! timeout covers all its attempts but not the waits between them: each attempt's CLI gets what
-//! is left of it once create, login, put, and earlier attempts have run, and a run with none
-//! left ends as a timeout rather than retry, its message naming the provider's error. So the CLI's last command ends by the run's timeout
-//! plus its waits; the redaction and the delete after it take their own time.
+//! A provider's `no_response` and `quota` on a step before the CLI's command starts (create,
+//! the login step, put) are retried, up to 3 times, each in a new environment, after 1, 2, then 4
+//! seconds or the provider's `retry_after_seconds`, whichever is longer (a wait over 10 minutes
+//! fails the run instead). Before each retry the run sends a [`Event::Status`] saying
+//! `retrying: <kind>: …, before it started; …`; the events the failed attempt sent stay, in the
+//! events file and on the channel, and the new attempt's follow, while the raw and stderr
+//! transcripts start again. Once the CLI's command has been started, a provider error (on it, or
+//! on the redaction after it) fails the run with that error's kind and is never retried: the CLI
+//! may have acted, and after a `no_response` may still be running, so a second environment
+//! would run it twice. The environment is still deleted, and nothing is read back but through
+//! the redaction. Other kinds fail the run; `command_timeout` is a timeout.
+//!
+//! The run's timeout covers all its attempts but not the waits between them: each attempt's CLI
+//! gets what is left of it once create, login, put, and earlier attempts have run, and a run with
+//! none left ends as a timeout rather than retry, its message naming the provider's error. So
+//! the CLI's last command ends by the run's timeout plus its waits; the redaction and the delete
+//! after it take their own time. Create and each put stop at the run's timeout and its cancel,
+//! not the client's 10-minute deadlines: a create given up on goes on in a thread of its own,
+//! which deletes the environment once its id comes ([`Job::create`]). The CLI's stdin is written
+//! on a thread of its own, so a provider that stops reading it holds off neither the timeout nor
+//! the cancel ([`run_command`]).
 //!
 //! An environment is deleted when its run ends, on every path. A provider that can't answer the
 //! delete, as one whose process died mid-run, leaves the environment to its lifetime, the run's
@@ -150,7 +161,7 @@ pub(crate) fn run_once(
     claude_line: Option<CommandLine>,
     validator: Option<&jsonschema::Validator>,
 ) -> Result<Outcome, Error> {
-    let provider = placement.provider.as_ref();
+    let provider = &placement.provider;
     refuse(spec, provider, cli)?;
     let layout = Layout::new()?;
     let line = match (&spec.agent, claude_line) {
@@ -252,12 +263,15 @@ pub(crate) fn run_once(
                 doing,
                 error,
                 exited,
+                cli_started,
             } => {
                 let wait = BACKOFF * 2u32.pow(attempt);
                 let wait = wait.max(Duration::from_secs(error.retry_after_seconds.unwrap_or(0)));
                 let passing = matches!(error.kind, ErrorKind::NoResponse | ErrorKind::Quota);
                 let message = provider_message(cli, &doing, &error);
-                if !passing || attempt >= RETRIES || wait > MAX_RETRY_WAIT {
+                // Once the CLI's command started, the CLI may have acted (pushed, paid for its
+                // model), and a `no_response` may leave it running: never again elsewhere.
+                if !passing || cli_started || attempt >= RETRIES || wait > MAX_RETRY_WAIT {
                     lock(&shared).ended(EndReason::Failed, Some(message.clone()));
                     return Err(Error::new(Kind::Sandbox(error.kind), message)
                         .with_transcript(&transcript)
@@ -282,8 +296,8 @@ pub(crate) fn run_once(
                 }
                 lock(&shared).send(Event::Status {
                     text: format!(
-                        "retrying: {}: {} couldn't {doing} on the provider; attempt {} of {} in \
-                         {}s",
+                        "retrying: {}: {} couldn't {doing} on the provider, before it started; \
+                         attempt {} of {} in {}s",
                         error.kind,
                         cli.binary(),
                         attempt + 2,
@@ -663,7 +677,8 @@ impl Layout {
 /// What every attempt of one run shares.
 struct Job<'a> {
     spec: &'a RunSpec,
-    provider: &'a Provider,
+    /// Shared with a create given up on, which deletes its environment once its id comes.
+    provider: &'a Arc<Provider>,
     cli: Cli,
     layout: &'a Layout,
     /// The CLI's environment.
@@ -681,12 +696,14 @@ struct Job<'a> {
 
 /// Why an attempt has no outcome.
 enum Failure {
-    /// A provider's error, which may be retried; `doing` says what eevee couldn't do, and
-    /// `exited` is the CLI's exit status when it had exited by then.
+    /// A provider's error; `doing` says what eevee couldn't do, `exited` is the CLI's exit
+    /// status when it had exited by then, and `cli_started` whether the CLI's command had been
+    /// started, after which it is never retried.
     Provider {
         doing: String,
         error: SandboxError,
         exited: Option<ExitStatus>,
+        cli_started: bool,
     },
     /// A failure no retry helps, such as a redaction that fails.
     Final(Error),
@@ -734,16 +751,19 @@ impl Job<'_> {
                 doing,
                 error,
                 exited: None,
+                cli_started: false,
             }
         };
         let ended = |ended| Ok((self.ran(shared, ended), BTreeMap::new()));
         if self.cancelled() {
             return ended(Ended::Cancelled);
         }
-        let id = self
-            .provider
-            .create(request)
-            .map_err(provider_failure("create the run's environment"))?;
+        let id = match self.create(request, deadline, shared) {
+            Ok(Some(id)) => id,
+            Ok(None) if self.cancelled() => return ended(Ended::Cancelled),
+            Ok(None) => return ended(Ended::TimedOut),
+            Err(error) => return Err(provider_failure("create the run's environment")(error)),
+        };
         *created = true;
         let environment = Environment {
             provider: self.provider,
@@ -765,7 +785,7 @@ impl Job<'_> {
                 timeout_seconds: STEP_TIMEOUT_SECONDS,
                 stdin: false,
             };
-            match self.command(id, &step, &[], |_, _| {}) {
+            match self.command(id, &step, Vec::new(), |_, _| {}) {
                 Ok(Command::Exited(0)) => {}
                 Ok(Command::Exited(code)) => {
                     return Err(Failure::Final(
@@ -783,26 +803,44 @@ impl Job<'_> {
                         doing: format!("{step} the login step"),
                         error,
                         exited: None,
+                        cli_started: false,
                     });
                 }
             }
         }
-        if self.cancelled() {
-            return ended(Ended::Cancelled);
-        }
-        self.provider
-            .put(id, &path_text(&self.layout.root), &self.tar)
-            .map_err(provider_failure("put the run's files"))?;
-        if self.cancelled() {
-            return ended(Ended::Cancelled);
-        }
+        // Each put stops at the run's timeout or its cancel; the environment, deleted then, takes
+        // whatever the provider still unpacks with it.
+        let mut puts = vec![(
+            "put the run's files",
+            path_text(&self.layout.root),
+            &self.tar,
+        )];
         if let Some(mounts) = &self.mounts {
-            self.provider
-                .put(id, "/", mounts)
-                .map_err(provider_failure("put the run's mounts"))?;
+            puts.push(("put the run's mounts", "/".to_string(), mounts));
+        }
+        for (doing, path, tar) in puts {
             if self.cancelled() {
                 return ended(Ended::Cancelled);
             }
+            let wait = self.provider.deadlines().transfer;
+            let wait = match deadline {
+                Some(deadline) => wait.min(deadline.saturating_duration_since(Instant::now())),
+                None => wait,
+            };
+            let put = self
+                .provider
+                .put_within(id, &path, tar, wait, &|| self.cancelled());
+            match put {
+                Ok(()) => {}
+                Err(_) if self.cancelled() => return ended(Ended::Cancelled),
+                Err(_) if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
+                    return ended(Ended::TimedOut);
+                }
+                Err(error) => return Err(provider_failure(doing)(error)),
+            }
+        }
+        if self.cancelled() {
+            return ended(Ended::Cancelled);
         }
 
         // The CLI, its output written to files there ([`through_files`]), else streamed back.
@@ -858,10 +896,11 @@ impl Job<'_> {
             stderr_file,
             stderr: Vec::new(),
             dropped: 0,
+            ended: false,
         }));
         let command = {
             let sink = Arc::clone(&sink);
-            self.command(id, &run, stdin.as_bytes(), move |stream, data| {
+            self.command(id, &run, stdin.as_bytes().to_vec(), move |stream, data| {
                 let mut sink = sink.lock().unwrap_or_else(|e| e.into_inner());
                 match (to_files, stream) {
                     // Then the CLI's output goes to its files, read only through the redaction: anything that comes back on the command itself, such as what an
@@ -881,6 +920,7 @@ impl Job<'_> {
                     doing: format!("{step} the CLI"),
                     error,
                     exited: None,
+                    cli_started: true,
                 });
             }
         };
@@ -920,6 +960,7 @@ impl Job<'_> {
                         doing,
                         error,
                         exited,
+                        cli_started: true,
                     });
                 }
             }
@@ -931,7 +972,6 @@ impl Job<'_> {
         if let Some(Some(stderr)) = outputs.remove(&stderr_path) {
             sink.stderr(&stderr);
         }
-        sink.end();
         if sink.dropped > 0 {
             let note = format!(
                 "eevee: dropped {} bytes the provider sent back on {}'s command, outside its \
@@ -941,6 +981,7 @@ impl Job<'_> {
             );
             sink.stderr(note.as_bytes());
         }
+        sink.end();
         self.keep_outputs(&outputs)?;
         let stderr = std::mem::take(&mut sink.stderr);
         drop(environment);
@@ -978,7 +1019,7 @@ impl Job<'_> {
         let stdout = Arc::new(Mutex::new(Vec::new()));
         let command = {
             let stdout = Arc::clone(&stdout);
-            self.command(id, &step, &[], move |stream, data| {
+            self.command(id, &step, Vec::new(), move |stream, data| {
                 if stream == Stream::Stdout {
                     stdout
                         .lock()
@@ -1025,6 +1066,7 @@ impl Job<'_> {
                     doing: format!("{step} the redaction"),
                     error,
                     exited: None,
+                    cli_started: true,
                 });
             }
         }
@@ -1089,12 +1131,73 @@ impl Job<'_> {
         )
     }
 
+    /// Creates the run's environment on a thread of its own, holding the provider, and waits
+    /// for it until `deadline` or a cancel: `None` when it stopped waiting first. A create
+    /// given up on goes on there, and its environment is deleted once its id comes; one the
+    /// provider never answers (it has `create`'s deadline, 10 minutes by default) leaves any
+    /// environment it made to its lifetime.
+    fn create(
+        &self,
+        request: &CreateRequest,
+        deadline: Option<Instant>,
+        shared: &Arc<Mutex<Shared>>,
+    ) -> Result<Option<EnvironmentId>, SandboxError> {
+        // Set, under its lock, once the run stops waiting: the thread then deletes what comes.
+        let abandoned = Arc::new(Mutex::new(false));
+        let (send, created) = mpsc::channel();
+        std::thread::spawn({
+            let provider = Arc::clone(self.provider);
+            let request = request.clone();
+            let abandoned = Arc::clone(&abandoned);
+            move || {
+                let result = provider.create(&request);
+                let abandoned = abandoned.lock().unwrap_or_else(|e| e.into_inner());
+                match (*abandoned, result) {
+                    (false, result) => {
+                        let _ = send.send(result);
+                    }
+                    (true, Ok(id)) => {
+                        drop(abandoned);
+                        let _ = provider.delete(&id);
+                    }
+                    (true, Err(_)) => {}
+                }
+            }
+        });
+        loop {
+            match created.recv_timeout(POLL) {
+                Ok(result) => return result.map(Some),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(SandboxError {
+                        kind: ErrorKind::Provider,
+                        message: "the thread waiting for create ended without its answer".into(),
+                        retry_after_seconds: None,
+                    });
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            let late = deadline.is_some_and(|deadline| Instant::now() >= deadline);
+            if self.cancelled() || late {
+                *abandoned.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                // An answer that came just before is this run's to delete.
+                if let Ok(Ok(id)) = created.try_recv() {
+                    drop(Environment {
+                        provider: self.provider,
+                        id,
+                        shared,
+                    });
+                }
+                return Ok(None);
+            }
+        }
+    }
+
     /// Runs `request` in environment `id` with this run's cancel.
     fn command(
         &self,
         id: &EnvironmentId,
         request: &ExecRequest,
-        stdin: &[u8],
+        stdin: Vec<u8>,
         output: impl FnMut(Stream, Vec<u8>) + Send + 'static,
     ) -> Result<Command, (&'static str, SandboxError)> {
         let cancel = || self.cancelled();
@@ -1113,10 +1216,16 @@ struct Sink {
     stderr: Vec<u8>,
     /// How many bytes came back on a command whose output goes to its files: dropped unread.
     dropped: usize,
+    /// Set by [`Sink::end`]: what a reader eevee stopped waiting for still hands over, after a
+    /// cancel the provider never answered, goes nowhere, though the run hasn't ended yet.
+    ended: bool,
 }
 
 impl Sink {
     fn stdout(&mut self, data: &[u8]) {
+        if self.ended {
+            return;
+        }
         self.pending.extend_from_slice(data);
         while let Some(at) = self.pending.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = self.pending.drain(..=at).collect();
@@ -1125,18 +1234,22 @@ impl Sink {
     }
 
     fn stderr(&mut self, data: &[u8]) {
+        if self.ended {
+            return;
+        }
         let _ = self.stderr_file.write_all(data);
         self.stderr.extend_from_slice(data);
         let excess = self.stderr.len().saturating_sub(64 * 1024);
         self.stderr.drain(..excess);
     }
 
-    /// The stream's last line, which has no newline.
+    /// The stream's last line, which has no newline; nothing goes out after it.
     fn end(&mut self) {
         if !self.pending.is_empty() {
             let line = std::mem::take(&mut self.pending);
             lock(&self.shared).line(&line);
         }
+        self.ended = true;
     }
 }
 
@@ -1149,26 +1262,32 @@ enum Command {
 }
 
 /// Runs `request` in environment `id` to its end, its timeout, or a cancel, which `cancelled`
-/// reports and is polled every 50 ms; `stdin` is written and closed first when the request asks
-/// for stdin; `output` gets each chunk of output as it comes. If the provider overruns the
-/// timeout by a minute, eevee cancels the command itself; if a cancel goes unanswered for 30
-/// seconds, eevee stops waiting. An error says which step failed (`start`, `send stdin to`, or
-/// `run`) and the provider's error.
+/// reports and is polled every 50 ms; `stdin` is written and closed, when the request asks for
+/// stdin, on a thread of its own, so a provider that stops reading it holds off neither the
+/// timeout nor the cancel; `output` gets each chunk of output as it comes. If the provider
+/// overruns the timeout by a minute, eevee cancels the command itself; if a cancel goes
+/// unanswered for 30 seconds, eevee stops waiting. Once the command ends, or eevee stops it,
+/// the stdin's write stops as soon as the provider has read none of it for a second (which
+/// closes the provider's connection when part of it was written: the client's docs say why). An
+/// error says which step failed (`start`, `send stdin to`, or `run`) and the provider's error.
 fn run_command(
     provider: &Provider,
     id: &EnvironmentId,
     request: &ExecRequest,
-    stdin: &[u8],
+    stdin: Vec<u8>,
     cancelled: &dyn Fn() -> bool,
     mut output: impl FnMut(Stream, Vec<u8>) + Send + 'static,
 ) -> Result<Command, (&'static str, SandboxError)> {
     let running = Arc::new(provider.start(id, request).map_err(|e| ("start", e))?);
-    if request.stdin {
-        running
-            .write(stdin)
-            .and_then(|()| running.close_stdin())
-            .map_err(|e| ("send stdin to", e))?;
-    }
+    // Set when the command ends or eevee stops it: the stdin's write then gives up.
+    let stop_writing = Arc::new(AtomicBool::new(false));
+    let writer = request.stdin.then(|| {
+        let running = Arc::clone(&running);
+        let stop = Arc::clone(&stop_writing);
+        std::thread::spawn(move || {
+            running.write_stdin(&stdin, true, &|| stop.load(Ordering::SeqCst))
+        })
+    });
     let reader = std::thread::spawn({
         let running = Arc::clone(&running);
         move || {
@@ -1184,16 +1303,21 @@ fn run_command(
     // When eevee asked the provider to stop it, and whether for a cancel.
     let mut stopped: Option<(Instant, bool)> = None;
     while !reader.is_finished() {
+        // The cancel waits for the provider's stdin, which the stdin's write holds until it
+        // gives up.
         match stopped {
             None if cancelled() => {
+                stop_writing.store(true, Ordering::SeqCst);
                 let _ = running.cancel();
                 stopped = Some((Instant::now(), true));
             }
             None if overdue.is_some_and(|overdue| Instant::now() > overdue) => {
+                stop_writing.store(true, Ordering::SeqCst);
                 let _ = running.cancel();
                 stopped = Some((Instant::now(), false));
             }
-            // The provider doesn't answer; its reader ends when the provider does.
+            // The provider doesn't answer; its reader, and the stdin's writer, end when the
+            // provider does, or once the writer gives up.
             Some((at, by_cancel)) if at.elapsed() > CANCEL_GRACE => {
                 return Ok(match by_cancel {
                     true => Command::Cancelled,
@@ -1205,16 +1329,21 @@ fn run_command(
         std::thread::sleep(POLL);
     }
     let _ = reader.join();
+    // The command has ended: what it didn't read of its stdin needn't be written.
+    stop_writing.store(true, Ordering::SeqCst);
+    let wrote = writer.map(|writer| writer.join().unwrap_or(Ok(())));
     let ended = match Arc::try_unwrap(running) {
         Ok(running) => running.wait(),
-        Err(_) => unreachable!("the reader, which held the other reference, has ended"),
+        Err(_) => unreachable!("the reader and the writer, which held the others, have ended"),
     };
-    match (stopped, ended) {
-        (Some((_, true)), _) => Ok(Command::Cancelled),
-        (Some((_, false)), _) => Ok(Command::TimedOut),
-        (None, Ok(code)) => Ok(Command::Exited(code)),
-        (None, Err(e)) if e.kind == ErrorKind::CommandTimeout => Ok(Command::TimedOut),
-        (None, Err(e)) => Err(("run", e)),
+    match (stopped, ended, wrote) {
+        (Some((_, true)), _, _) => Ok(Command::Cancelled),
+        (Some((_, false)), _, _) => Ok(Command::TimedOut),
+        (None, Ok(code), _) => Ok(Command::Exited(code)),
+        (None, Err(e), _) if e.kind == ErrorKind::CommandTimeout => Ok(Command::TimedOut),
+        // The provider's error that kept the stdin from being written says more.
+        (None, Err(_), Some(Err(e))) => Err(("send stdin to", e)),
+        (None, Err(e), _) => Err(("run", e)),
     }
 }
 
@@ -1309,4 +1438,50 @@ fn random_hex() -> Result<String, Error> {
 
 fn refused(message: String) -> Error {
     Error::new(Kind::Refused, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::once::Transcript;
+    use crate::streams::claude::ClaudeStream;
+
+    #[test]
+    fn nothing_reaches_the_run_after_the_sinks_end() {
+        // A reader eevee stopped waiting for, after a cancel the provider never answered, may
+        // still hand over output while the environment is deleted, before the run has ended:
+        // once its sink has ended it goes nowhere.
+        let folder = std::env::temp_dir().join(format!("eevee-sink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let transcript = Transcript {
+            raw: folder.join("raw"),
+            events: folder.join("events"),
+            stderr: folder.join("stderr"),
+            export: None,
+        };
+        let (sender, receiver) = mpsc::channel();
+        let (shared, stderr_file) =
+            Shared::create(Box::new(ClaudeStream::new()), &transcript, Some(sender)).unwrap();
+        let mut sink = Sink {
+            shared,
+            pending: Vec::new(),
+            stderr_file,
+            stderr: Vec::new(),
+            dropped: 0,
+            ended: false,
+        };
+        sink.stdout(br#"{"type":"system","subtype":"init","session_id":"s1","model":"m"}"#);
+        sink.stderr(b"before\n");
+        sink.end();
+        sink.stdout(b"\n{\"type\":\"late\"}\n");
+        sink.stderr(b"after\n");
+        let sent: Vec<Event> = receiver.try_iter().collect();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let raw = std::fs::read_to_string(&transcript.raw).unwrap();
+        assert!(!raw.contains("late"), "{raw}");
+        assert_eq!(std::fs::read(&transcript.stderr).unwrap(), b"before\n");
+        assert_eq!(sink.stderr, b"before\n");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }

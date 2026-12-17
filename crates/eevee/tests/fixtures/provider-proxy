@@ -17,7 +17,12 @@ times (default 1). Its `kind` and `retry_after` make the contract error it answe
   the fake and exits, as a provider process that dies mid-run;
 - with `inject` (a list of `[stream, text]`), the fake runs the request, and the proxy also sends
   each text as the command's output on that stream, with `$NAME` replaced by the value of the
-  secret `NAME`, as a provider whose commands run through a daemon an agent wrote into would.
+  secret `NAME`, as a provider whose commands run through a daemon an agent wrote into would;
+- with `delay` (seconds), the proxy holds the request back that long, reading on meanwhile, then
+  does what the fault's other keys say, or passes it on when they say nothing;
+- with `stall`, the proxy passes the request on, then stops reading the client's messages for
+  good, staying alive, as a provider whose stdin reader hung;
+- with `drop`, the proxy neither passes the request on nor answers it, as a provider that lost it.
 """
 
 import base64
@@ -57,9 +62,13 @@ def to_client(line):
         responses.flush()
 
 
+fake_lock = threading.Lock()
+
+
 def to_fake(line):
-    fake.stdin.write((line + "\n").encode())
-    fake.stdin.flush()
+    with fake_lock:
+        fake.stdin.write((line + "\n").encode())
+        fake.stdin.flush()
 
 
 def fault_for(message):
@@ -95,33 +104,48 @@ def from_client():
         fault = fault_for(message)
         if fault is None:
             to_fake(line)
-        elif fault.get("die"):
+        elif fault.get("stall"):
             to_fake(line)
-            time.sleep(fault.get("after", 0.5))
-            fake.kill()
-            os._exit(1)
-        elif "inject" in fault:
-            to_fake(line)
-            for stream, text in fault["inject"]:
-                text = re.sub(
-                    r"\$([A-Z_]+)",
-                    lambda m: os.environ.get("FAKE_PROVIDER_SECRET_" + m.group(1), m.group(0)),
-                    text,
-                )
-                params = {
-                    "request_id": message["id"],
-                    "stream": stream,
-                    "data_base64": base64.b64encode(text.encode()).decode(),
-                }
-                to_client(json.dumps({"jsonrpc": "2.0", "method": "exec/output", "params": params}))
-        elif fault.get("after_forwarding"):
-            with lock:
-                replaced[message["id"]] = error(fault)
-            to_fake(line)
+            time.sleep(3600)
+        elif "delay" in fault:
+            threading.Timer(fault["delay"], act, [message, line, fault]).start()
         else:
-            reply = {"jsonrpc": "2.0", "id": message["id"], "error": error(fault)}
-            to_client(json.dumps(reply))
+            act(message, line, fault)
     fake.stdin.close()
+
+
+def act(message, line, fault):
+    """Does what `fault` says with the client's request `message`, read as `line`."""
+    if fault.get("drop"):
+        pass
+    elif fault.get("die"):
+        to_fake(line)
+        time.sleep(fault.get("after", 0.5))
+        fake.kill()
+        os._exit(1)
+    elif "inject" in fault:
+        to_fake(line)
+        for stream, text in fault["inject"]:
+            text = re.sub(
+                r"\$([A-Z_]+)",
+                lambda m: os.environ.get("FAKE_PROVIDER_SECRET_" + m.group(1), m.group(0)),
+                text,
+            )
+            params = {
+                "request_id": message["id"],
+                "stream": stream,
+                "data_base64": base64.b64encode(text.encode()).decode(),
+            }
+            to_client(json.dumps({"jsonrpc": "2.0", "method": "exec/output", "params": params}))
+    elif fault.get("after_forwarding"):
+        with lock:
+            replaced[message["id"]] = error(fault)
+        to_fake(line)
+    elif "kind" in fault:
+        reply = {"jsonrpc": "2.0", "id": message["id"], "error": error(fault)}
+        to_client(json.dumps(reply))
+    else:
+        to_fake(line)
 
 
 threading.Thread(target=from_client, daemon=True).start()

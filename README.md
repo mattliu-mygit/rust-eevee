@@ -616,24 +616,41 @@ Its limits: a login written in another form (base64, URL-encoded, or split acros
 values under 8 characters pass through. Redaction keeps the login
 out of what eevee keeps when an agent prints it by accident; it can't stop an agent at a level
 with tools that sets out to disguise it. It also over-redacts: any token-like value in the login,
-such as an account id, is replaced wherever it appears in the output.
+such as an account id, is replaced wherever it appears in the output. The redaction runs `perl`
+from the image's `PATH`, so an agent at level `full` that puts its own `perl` ahead there can
+print anything as the output; that reveals no more than the agent could already print disguised.
+A Codex login the CLI refreshed escapes it when the agent removes or replaces `auth.json` before
+the redaction reads it: only the secret's own value, which no longer holds the refreshed tokens,
+is replaced then.
 
 ### Retries
 
-A provider's `no_response` and `quota` errors are passing: the run tries again, up to 3 times, each
-time in a new environment, after 1, 2, then 4 seconds or the provider's `retry_after_seconds`,
-whichever is longer; a wait over 10 minutes fails the run instead. Before each retry the run sends
-`Event::Status` with text `retrying: <kind>: <cli> couldn't <step> on the provider; attempt <n> of
-4 in <s>s`. The failed attempt's events stay, in the events file and on the channel, and the new
-attempt's follow; the raw stream and stderr transcripts start again. Any other kind fails the run
-with `Kind::Sandbox(kind)`, except `command_timeout`, which is a timeout. A login step or a
-redaction that fails on its own, rather than through a provider error, fails the run at once.
+A provider's `no_response` and `quota` errors on the steps before the CLI's command starts
+(creating the environment, the login step, and the puts) are passing: the run tries again, up to
+3 times, each time in a new environment, after 1, 2, then 4 seconds or the provider's
+`retry_after_seconds`, whichever is longer; a wait over 10 minutes fails the run instead. Before
+each retry the run sends `Event::Status` with text `retrying: <kind>: <cli> couldn't <step> on the
+provider, before it started; attempt <n> of 4 in <s>s`. The failed attempt's events stay, in the
+events file and on the channel, and the new attempt's follow; the raw stream and stderr
+transcripts start again. Once the CLI's command has been started, a provider error, on it or on
+the redaction after it, fails the run with `Kind::Sandbox(kind)` and no retry: the CLI may
+already have acted (pushed a branch, paid for its model), and after a `no_response` it may still
+be running. Its environment is still deleted, and nothing comes back but through the redaction.
+Any other kind fails the run with `Kind::Sandbox(kind)`, except `command_timeout`, which is a
+timeout. A login step or a redaction that fails on its own, rather than through a provider error,
+fails the run at once.
 
 The run's `timeout` covers all its attempts but not the waits between them: each attempt's CLI
 gets what is left of it once creating, signing in, putting, and earlier attempts have taken
 theirs, and a run with nothing left ends as a timeout instead of retrying. With a 5-minute
-timeout, an attempt that died after 2 minutes leaves its retry 3; the run's CLI is done by 5
-minutes plus the waits, and only the redaction and the delete follow.
+timeout, a create that took 2 minutes before failing leaves its retry 3; the run's CLI is done by
+5 minutes plus the waits, and only the redaction and the delete follow. Creating the environment
+and each put stop at the run's timeout and at its cancel too, rather than at the provider's
+10-minute deadlines for them; the login step has its own minute. The CLI's prompt goes to its
+stdin as the command runs, so a provider that stops reading its stdin holds off neither; once the
+run stops waiting, a message the provider read part of leaves the provider's connection unusable,
+so every later call on that `Provider` fails with `no_response` (`eevee_sandbox`'s client docs
+say more).
 
 ### Cleanup
 
@@ -649,7 +666,9 @@ A `create` the provider answers with `no_response` may still have made an enviro
 never learns the id of. A retry sends the same idempotency key, so a provider that made one hands
 it back and it is deleted with the run; but when no retry follows (the retries ran out, the run
 was cancelled, or its time was up), only the environment's lifetime and the product's sweep by
-its labels end it.
+its labels end it. A `create` the run stopped waiting for, at its cancel or its timeout, goes on
+in the background: once the provider answers with an id, eevee deletes that environment; one the
+provider never answers, within `create`'s 10 minutes, is left to its lifetime and the sweep.
 
 ### Levels on a provider
 
