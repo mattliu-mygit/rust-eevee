@@ -252,7 +252,6 @@ fn sub(agent_id: &str, event: Event) -> Event {
     }
 }
 
-/// An approval's options, as the source answers them: `accept` or `decline`.
 /// An option a CLI names by its label alone, which is its id.
 fn qo(label: &str) -> QuestionOption {
     QuestionOption {
@@ -261,6 +260,7 @@ fn qo(label: &str) -> QuestionOption {
     }
 }
 
+/// An approval's options, as the source answers them: `accept` or `decline`.
 fn options() -> Vec<ApprovalOption> {
     vec![
         ApprovalOption {

@@ -651,10 +651,15 @@ impl Updates {
                 })
             })
             .collect();
+        // An empty title is none: the call an earlier update told may name it.
         let title = call["title"]
             .as_str()
+            .filter(|title| !title.is_empty())
             .map(str::to_string)
-            .or_else(|| told.and_then(|tool| tool.title.clone()))
+            .or_else(|| {
+                told.and_then(|tool| tool.title.clone())
+                    .filter(|title| !title.is_empty())
+            })
             .unwrap_or_else(|| "The agent asks for permission".into());
         let detail = call
             .get("rawInput")
@@ -682,8 +687,10 @@ fn raw(value: Value) -> Event {
 }
 
 /// A `cursor/ask_question` request. Guessed shape: `{toolCallId, title, questions: [{id, prompt,
-/// options: [{id, label}], allowMultiple}]}`, or one question's fields at the top. `None` when
-/// a question has no options eevee could read, which nobody could answer.
+/// options: [{id, label}], allowMultiple}]}`, or one question's fields at the top. The first
+/// question's text falls back to the request's `title`. `None` when the first question has no
+/// options eevee could read, which nobody could answer; a later question without any is kept
+/// with none, and an answer can leave it out (fewer answers answer the first questions).
 fn question(request_id: String, params: &Value) -> Option<(Event, Asked)> {
     let list: Vec<&Value> = match params["questions"].as_array() {
         Some(list) => list.iter().collect(),
@@ -691,7 +698,7 @@ fn question(request_id: String, params: &Value) -> Option<(Event, Asked)> {
     };
     let mut questions = Vec::new();
     let mut asked = Vec::new();
-    for item in list {
+    for (index, item) in list.into_iter().enumerate() {
         let options: Vec<(String, String)> = item["options"]
             .as_array()
             .into_iter()
@@ -703,11 +710,15 @@ fn question(request_id: String, params: &Value) -> Option<(Event, Asked)> {
                 Some((id, label))
             })
             .collect();
-        if options.is_empty() {
+        if index == 0 && options.is_empty() {
             return None;
         }
+        let mut text = first_text(item, &["prompt", "question", "title"]);
+        if index == 0 {
+            text = text.or_else(|| first_text(params, &["title"]));
+        }
         questions.push(Question {
-            question: first_text(item, &["prompt", "question", "title"]).unwrap_or_default(),
+            question: text.unwrap_or_default(),
             options: options
                 .iter()
                 .map(|(id, label)| QuestionOption {
@@ -1052,5 +1063,79 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(event, Event::ApprovalRequested { plan: None, .. }));
+    }
+
+    #[test]
+    fn only_the_first_question_needs_options_and_its_text_falls_back_to_the_title() {
+        let mut updates = Updates::default();
+        let params = json!({"title": "Pick a split", "questions": [
+            {"id": "q1", "options": [{"id": "dev", "label": "Dev"}]},
+            {"id": "q2", "prompt": "Anything else?"},
+        ]});
+        let (event, pending) = updates.asked(&json!(1), ASK_QUESTION, &params).unwrap();
+        let Event::QuestionAsked { questions, .. } = event else {
+            panic!("{event:?}")
+        };
+        assert_eq!(questions.len(), 2);
+        assert_eq!(questions[0].question, "Pick a split");
+        assert_eq!(
+            (questions[1].question.as_str(), questions[1].options.len()),
+            ("Anything else?", 0)
+        );
+        // The first question answered alone; the later one has nothing to choose.
+        assert!(pending.answer(&Answer::Text(vec!["dev".into()])).is_ok());
+        assert!(
+            pending
+                .answer(&Answer::Text(vec!["dev".into(), "x".into()]))
+                .is_err()
+        );
+        // Without options on the first question, nobody could answer it.
+        let first_bare = json!({"questions": [
+            {"id": "q1", "prompt": "Why?"},
+            {"id": "q2", "prompt": "Which?", "options": [{"id": "a"}]},
+        ]});
+        assert!(
+            updates
+                .asked(&json!(2), ASK_QUESTION, &first_bare)
+                .is_none()
+        );
+        // A question's own text wins over the request's title.
+        let own = json!({"title": "T", "question": "Go on?", "options": [{"optionId": "yes"}]});
+        let (event, _) = updates.asked(&json!(3), ASK_QUESTION, &own).unwrap();
+        assert!(
+            matches!(&event, Event::QuestionAsked { questions, .. } if questions[0].question == "Go on?")
+        );
+    }
+
+    #[test]
+    fn a_permission_with_an_empty_title_takes_its_calls_title_else_a_default() {
+        let mut updates = Updates::default();
+        updates.update(&json!({"sessionId": "s", "update": {
+            "sessionUpdate": "tool_call", "toolCallId": "c1", "title": "Run gh api",
+            "kind": "execute", "status": "pending"}}));
+        let title = |updates: &mut Updates, call: Value| {
+            let options = json!([{"optionId": "allow", "kind": "allow_once"}]);
+            let params = json!({"toolCall": call, "options": options});
+            match updates.asked(&json!(1), PERMISSION, &params).unwrap().0 {
+                Event::ApprovalRequested { title, .. } => title,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(
+            title(&mut updates, json!({"toolCallId": "c1", "title": ""})),
+            "Run gh api"
+        );
+        assert_eq!(
+            title(&mut updates, json!({"toolCallId": "c1"})),
+            "Run gh api"
+        );
+        assert_eq!(
+            title(&mut updates, json!({"toolCallId": "c1", "title": "Own"})),
+            "Own"
+        );
+        assert_eq!(
+            title(&mut updates, json!({"toolCallId": "c9", "title": ""})),
+            "The agent asks for permission"
+        );
     }
 }
