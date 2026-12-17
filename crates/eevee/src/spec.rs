@@ -393,25 +393,64 @@ pub(crate) const CLAUDE_WEB_TOOLS: [&str; 2] = ["WebFetch", "WebSearch"];
 /// shell and web tools.
 const CLAUDE_DEFAULT_TOOLS: [&str; 4] = ["Bash", "PowerShell", "WebFetch", "WebSearch"];
 
-/// The tool names Claude reads from `tools`, which eevee joins with commas into one `--tools`:
-/// each entry split on commas and trimmed, and `default` (in any case) as Claude's default set,
-/// which holds its shell and web tools. An empty name in a comma list is refused, so nothing
-/// the check can't read reaches Claude; a list that is empty altogether is no tools.
+/// The tool names Claude reads from `tools`, which eevee joins with commas into one `--tools`,
+/// as Claude 2.1.314 parses it: split on commas and on spaces outside parentheses, each name
+/// the part before any `(` (a rule such as `Bash(git *)` names `Bash`), and `default` or
+/// `preset:default` (in any case) as Claude's default set, which holds its shell and web tools.
+/// Fails closed: an empty name between commas, another `preset:`, and parentheses that don't
+/// balance are refused, so nothing the check can't read reaches Claude. A list that is empty
+/// altogether is no tools.
 fn claude_tool_names(tools: &[String]) -> Result<Vec<String>, Error> {
     let joined = tools.join(",");
     if joined.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let mut names = Vec::new();
-    for name in joined.split(',').map(str::trim) {
-        if name.is_empty() {
-            return Err(refused(format!(
-                "claude: options.tools holds an empty name in {joined:?}"
-            )));
+    let unreadable = |why: &str| refused(format!("claude: options.tools {joined:?} {why}"));
+    // The comma-separated parts, then each one's space-separated words, outside parentheses.
+    let mut parts: Vec<Vec<String>> = vec![Vec::new()];
+    let mut word = String::new();
+    let mut depth = 0usize;
+    for c in joined.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return Err(unreadable("has parentheses that don't balance")),
+            ')' => depth -= 1,
+            _ => {}
         }
-        match name.eq_ignore_ascii_case("default") {
-            true => names.extend(CLAUDE_DEFAULT_TOOLS.map(String::from)),
-            false => names.push(name.to_string()),
+        let parted = depth == 0 && (c == ',' || c.is_whitespace());
+        if !parted {
+            word.push(c);
+            continue;
+        }
+        let part = parts.last_mut().expect("one part at least");
+        if !word.is_empty() {
+            part.push(std::mem::take(&mut word));
+        }
+        if c == ',' {
+            parts.push(Vec::new());
+        }
+    }
+    if depth != 0 {
+        return Err(unreadable("has parentheses that don't balance"));
+    }
+    if !word.is_empty() {
+        parts.last_mut().expect("one part at least").push(word);
+    }
+    if parts.iter().any(Vec::is_empty) {
+        return Err(unreadable("holds an empty name between commas"));
+    }
+    let mut names = Vec::new();
+    for word in parts.into_iter().flatten() {
+        let name = word.split('(').next().unwrap_or_default().to_string();
+        let lower = name.to_ascii_lowercase();
+        match lower.as_str() {
+            "default" | "preset:default" => names.extend(CLAUDE_DEFAULT_TOOLS.map(String::from)),
+            _ if lower.starts_with("preset:") => {
+                return Err(unreadable(&format!(
+                    "names the preset {name}, which eevee can't check; name the tools instead"
+                )));
+            }
+            _ => names.push(name),
         }
     }
     Ok(names)
@@ -721,6 +760,37 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
     // absolute one is in the environment, where only a mount could have put it.
     if let Some(file) = &options.answer_file {
         let path = spec.workdir.join(file);
+        // `..` would reach outside the workdir, here or there: from a provider's workdir
+        // (`/tmp/eevee-run-…/work`) eevee's own files and every mount.
+        if file
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err(refused(format!(
+                "devin's answer file {} must not hold `..`",
+                file.display()
+            )));
+        }
+        // A relative one is in the environment's workdir there: the mounts are checked at that
+        // path, though none may be put in the run's folder, which holds the workdir.
+        let there = match (&spec.placement, file.is_absolute()) {
+            (Placement::Provider(_), false) => Some(
+                Path::new(&format!("{}0", crate::provider::run::ROOT_PREFIX))
+                    .join("work")
+                    .join(file),
+            ),
+            _ => None,
+        };
+        if let (Placement::Provider(placement), Some(there)) = (&spec.placement, &there)
+            && let Some(mount) = mount_putting(placement, there)
+        {
+            return Err(refused(format!(
+                "devin's answer file {} is put by the mount at {}: what it put could become \
+                 this run's answer",
+                file.display(),
+                mount.at.display()
+            )));
+        }
         if let (Placement::Provider(placement), true) = (&spec.placement, file.is_absolute()) {
             if !plain_absolute(file) || holds_or_in_run_folder(file) {
                 return Err(refused(format!(
@@ -1107,9 +1177,10 @@ pub enum Effort {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClaudeOptions {
     /// The built-in tools the run has (`--tools`, the entries joined with commas), replacing
-    /// the level's list. [`RunSpec::check`] reads it as Claude does: each entry split on commas,
-    /// and `default` as Claude's default set, shell and web tools included; an empty name in a
-    /// comma list is refused.
+    /// the level's list. [`RunSpec::check`] reads it as Claude does: split on commas and on
+    /// spaces outside parentheses, and `default` or `preset:default` as Claude's default set,
+    /// shell and web tools included; an empty name between commas, another preset, and
+    /// parentheses that don't balance are refused.
     pub tools: Option<Vec<String>>,
     /// Tool rules allowed without asking (`--allowedTools`), such as `Bash(my-tool read *)`.
     pub allowed_tools: Vec<String>,
@@ -1175,7 +1246,8 @@ pub struct DevinOptions {
     /// exists when the run starts is refused, since it could become the run's answer. On a
     /// provider an absolute one is a path in the environment, read back through the redaction
     /// like [`ProviderPlacement::outputs`], and refused, as they are, in the run's folder or
-    /// where a mount puts something.
+    /// where a mount puts something. One holding `..`, relative or absolute, is refused
+    /// everywhere.
     pub answer_file: Option<PathBuf>,
     /// Where Devin keeps the run's session (`DEVIN_SESSIONS_DIR`: its session store at
     /// `<dir>/cli/sessions.db`, the login and plugins staying where they are); `None` is the

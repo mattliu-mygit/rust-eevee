@@ -864,10 +864,14 @@ fn mounts_and_outputs_that_dont_fit_are_refused() {
         }
         assert!(!error.message.contains("  "), "{label}: {error:?}");
     }
-    // Devin's absolute answer file, when a mount puts it or it is in the run's folder.
+    // Devin's answer file, when a mount puts it or it is in the run's folder, or it holds `..`,
+    // which from the environment's workdir (/tmp/eevee-run-X/work) reaches either.
     for (answer, word) in [
         ("/in/answer.txt", "put by the mount at /in"),
         ("/tmp/eevee-run-x/answer.txt", "outside the run's folder"),
+        ("../../../in/answer.txt", "`..`"),
+        ("../run/prompt.txt", "`..`"),
+        ("/out/../in/answer.txt", "`..`"),
     ] {
         let mut spec = full(&world, devin(), &provider);
         with_mounts(&mut spec, vec![mount(&inputs, "/in", true)], Vec::new());

@@ -549,8 +549,9 @@ fn each_source_form_keeps_its_command_line() {
 
 #[test]
 fn a_tools_entry_that_hides_commands_or_the_web_is_refused() {
-    // Claude's `--tools` splits on commas and reads `default` as its default set, which holds
-    // the shell and the web tools: a list eevee joins can't hide either from the check.
+    // Claude's `--tools` splits on commas and on spaces outside parentheses, and reads `default`
+    // and `preset:default` as its default set, which holds the shell and the web tools: a list
+    // eevee joins can't hide either from the check.
     let setup = Setup::replaying("claude-tools-hidden", "resumed.jsonl");
     let base = setup.spec();
     let mut cases: Vec<(String, RunSpec, &str)> = Vec::new();
@@ -559,6 +560,9 @@ fn a_tools_entry_that_hides_commands_or_the_web_is_refused() {
         &["default"],
         &[" Read , Bash "],
         &["Read", "Default"],
+        &["Read Bash"],
+        &["Read,preset:default"],
+        &["Read Bash(git log *)"],
     ] {
         for level in [Level::ReadOnly, Level::Auto] {
             let mut spec = base.clone();
@@ -571,7 +575,12 @@ fn a_tools_entry_that_hides_commands_or_the_web_is_refused() {
             cases.push((format!("{tools:?} at {level:?}"), spec, "network: false"));
         }
     }
-    for tools in [&["Read,WebFetch"][..], &["default"]] {
+    for tools in [
+        &["Read,WebFetch"][..],
+        &["default"],
+        &["Read WebFetch"],
+        &["Read,preset:default"],
+    ] {
         for level in [Level::ReadOnly, Level::Auto] {
             let mut spec = base.clone();
             spec.profile.level = level;
@@ -587,12 +596,19 @@ fn a_tools_entry_that_hides_commands_or_the_web_is_refused() {
             ));
         }
     }
-    // An empty name in a comma list.
-    for tools in [&["Read,,Grep"][..], &["Read,"], &["", "Read"]] {
+    // An empty name in a comma list, a preset other than the default, and a list that can't be
+    // split.
+    for (tools, word) in [
+        (&["Read,,Grep"][..], "empty"),
+        (&["Read,"], "empty"),
+        (&["", "Read"], "empty"),
+        (&["preset:minimal"], "preset"),
+        (&["Read Bash(git"], "parenthes"),
+    ] {
         let mut spec = base.clone();
         spec.profile.level = Level::ReadOnly;
         options(&mut spec).tools = Some(strings(tools));
-        cases.push((format!("{tools:?}"), spec, "empty"));
+        cases.push((format!("{tools:?}"), spec, word));
     }
     for (name, spec, word) in cases {
         let error = spec.check().unwrap_err();
@@ -605,7 +621,7 @@ fn a_tools_entry_that_hides_commands_or_the_web_is_refused() {
     // A list without them still runs.
     let mut spec = base.clone();
     spec.profile.level = Level::ReadOnly;
-    options(&mut spec).tools = Some(strings(&["Read,Grep", "Glob"]));
+    options(&mut spec).tools = Some(strings(&["Read,Grep", "Glob LS", " Read(src/**) "]));
     assert_eq!(spec.check(), Ok(()));
 }
 

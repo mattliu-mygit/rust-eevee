@@ -739,6 +739,20 @@ fn a_setting_devin_cant_enforce_is_refused() {
             }),
             strings(&["devin", "none", "answer_file"]),
         ),
+        // An answer file with `..`, relative or absolute, could name a file outside the
+        // workdir that an earlier run left.
+        (
+            with(&user(Level::Auto), &|s| {
+                options(s).answer_file = Some("../answer.md".into())
+            }),
+            strings(&["devin", "answer file", "`..`"]),
+        ),
+        (
+            with(&user(Level::Auto), &|s| {
+                options(s).answer_file = Some("/tmp/a/../answer.md".into())
+            }),
+            strings(&["devin", "answer file", "`..`"]),
+        ),
         // Devin can't turn its tools off, so none starts in an empty folder; read_only edits
         // its workdir, where it writes its answer.
         (
