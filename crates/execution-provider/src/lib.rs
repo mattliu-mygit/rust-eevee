@@ -3,6 +3,7 @@
 //! client products use to start a provider and call it.
 
 pub mod client;
+pub mod config;
 pub mod error;
 #[cfg(feature = "fake")]
 pub mod fake;
