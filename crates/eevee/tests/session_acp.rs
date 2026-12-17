@@ -786,15 +786,6 @@ fn each_preset_sets_the_mode_its_level_needs_and_refuses_one_it_lacks() {
     );
     refused(
         &with(&devin, &|s| {
-            s.agent = Agent::Codex {
-                model: None,
-                options: Default::default(),
-            }
-        }),
-        &["codex"],
-    );
-    refused(
-        &with(&devin, &|s| {
             s.answer_schema = Some(json!({"type": "object"}))
         }),
         &["answer_schema"],

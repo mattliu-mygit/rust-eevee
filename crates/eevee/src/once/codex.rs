@@ -40,7 +40,7 @@ use serde_json::{Map, Value, json};
 
 use super::CommandLine;
 use crate::error::{Error, Kind};
-use crate::spec::{CodexOptions, Effort, Level, RunSpec, Settings};
+use crate::spec::{Agent, CodexOptions, Effort, Level, RunSpec, Settings};
 
 /// Level `none`'s deny-by-default permission profile: commands may read only the workdir and
 /// the minimal OS runtime paths; `CODEX_HOME` is outside what they may read.
@@ -67,6 +67,14 @@ pub(crate) const SCHEMA_FILE: &str = "answer-schema.json";
 
 /// Refuses what a one-shot Codex run can't do, before anything is written.
 pub(crate) fn refuse(spec: &RunSpec) -> Result<(), Error> {
+    if let Agent::Codex { options, .. } = &spec.agent
+        && options.context_budget.is_some()
+    {
+        return Err(refused(
+            "codex: run_once takes no context_budget; a thread's auto-compaction limit needs a \
+             session",
+        ));
+    }
     match spec.profile.level {
         Level::Ask => Err(refused(
             "codex: level ask needs someone to answer approvals, which run_once hasn't; use a \

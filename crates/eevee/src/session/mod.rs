@@ -1,11 +1,16 @@
 //! Sessions: an agent that stays up between turns, over ACP (the Agent Client Protocol), for
 //! Devin (`devin [--model M] acp`), Cursor (`agent [--model M] acp`), and any ACP command
-//! ([`Agent::Acp`]), and over Claude Code's interactive print mode (`claude --print
+//! ([`Agent::Acp`]); over Claude Code's interactive print mode (`claude --print
 //! --input-format stream-json ...`) for Claude, which `session/claude.rs` describes, with its
-//! command line per level. Both protocols share everything below but the messages on the wire
-//! and how the agent's lines become events; on Claude a `can_use_tool` permission prompt is the
-//! request the user answers, `interrupt` is the cancel, a request left unanswered is denied, and
-//! each turn runs a Claude process of its own, stopped once the turn has ended.
+//! command line per level; and over `codex app-server` for Codex, which `session/codex.rs`
+//! describes, with its thread's policy per level. The protocols share everything below but the
+//! messages on the wire and how the agent's lines become events. On Claude a `can_use_tool`
+//! permission prompt is the request the user answers, `interrupt` is the cancel, a request left
+//! unanswered is denied, and each turn runs a Claude process of its own, stopped once the turn
+//! has ended. On Codex one app-server runs the session, its requests (approvals and user input)
+//! are the requests the user answers, `turn/interrupt` is the cancel, a request left unanswered
+//! gets an error, and [`Turn::steer`] is Codex's own `turn/steer`, which adds to the running turn
+//! rather than cancelling it.
 //!
 //! [`Session::start`] checks the spec ([`RunSpec::check`]), starts the agent in its workdir, in
 //! a process group of its own, with the run's minimal environment ([`crate::env`]), and opens a
@@ -52,6 +57,7 @@
 
 mod acp;
 mod claude;
+mod codex;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -106,10 +112,11 @@ pub struct Turn {
     done: Arc<Done>,
 }
 
-/// What a session's turns run on: an ACP agent's one process, or Claude's process per turn.
+/// What a session's turns run on: one process for the session (an ACP agent's, or Codex's
+/// app-server), or Claude's process per turn.
 #[derive(Clone)]
 enum Link {
-    Acp(Arc<Conn>),
+    Agent(Arc<Conn>),
     Claude(Arc<claude::Host>),
 }
 
@@ -118,7 +125,7 @@ impl Link {
     /// stopped once that turn ended); `None` before a Claude session's first turn.
     fn conn(&self) -> Option<Arc<Conn>> {
         match self {
-            Link::Acp(conn) => Some(Arc::clone(conn)),
+            Link::Agent(conn) => Some(Arc::clone(conn)),
             Link::Claude(host) => host.current(),
         }
     }
@@ -155,12 +162,13 @@ impl Session {
 
     /// Sends `input` as the next turn's prompt. A new session's first prompt opens with the
     /// spec's system prompt. Refused while another turn runs or after the session stopped;
-    /// `Failed` once an ACP agent has exited. A Claude turn starts its own Claude, resuming the
-    /// session once a message was sent to it (`--resume`), as its source does; `Failed` when
-    /// Claude can't start or open the session.
+    /// `Failed` once an ACP agent or Codex has exited. A Claude turn starts its own Claude,
+    /// resuming the session once a message was sent to it (`--resume`), as its source does;
+    /// `Failed` when Claude can't start or open the session. A Codex turn returns once Codex has
+    /// named it (`turn/start`'s result), as its source waits; a turn Codex refuses ends failed.
     pub fn turn(&self, input: &str) -> Result<Turn, Error> {
         let conn = match &self.link {
-            Link::Acp(conn) => conn,
+            Link::Agent(conn) => conn,
             Link::Claude(host) => {
                 let (events, done) = host.turn(input)?;
                 return Ok(Turn {
@@ -170,6 +178,14 @@ impl Session {
                 });
             }
         };
+        if conn.wire == Wire::Codex {
+            let (events, done) = codex::turn(conn, input)?;
+            return Ok(Turn {
+                link: self.link.clone(),
+                events,
+                done,
+            });
+        }
         let mut state = conn.lock();
         if state.stopped {
             return Err(refused("the session has stopped".into()));
@@ -203,7 +219,7 @@ impl Session {
 
     fn halt(&self) {
         match &self.link {
-            Link::Acp(conn) => conn.shutdown(),
+            Link::Agent(conn) => conn.shutdown(),
             Link::Claude(host) => host.stop(),
         }
     }
@@ -214,11 +230,14 @@ impl Session {
         if preset == Some(Cli::Claude) {
             return claude::open(spec, resume);
         }
+        if preset == Some(Cli::Codex) {
+            return codex::open(spec, resume);
+        }
         let workdir = spec.workdir.display().to_string();
         let (conn, transcript) = Conn::spawn(spec, preset, None, None)?;
         // From here on, dropping the session stops the agent.
         let mut session = Session {
-            link: Link::Acp(Arc::clone(&conn)),
+            link: Link::Agent(Arc::clone(&conn)),
             id: String::new(),
             transcript,
         };
@@ -318,10 +337,15 @@ impl Turn {
     /// Cancels the turn and sends `text` as the next turn's prompt once the cancel lands; the
     /// next turn's events follow on this turn's channel. Text steered twice before then is
     /// sent together. Refused once the turn has ended or timed out, when nothing would send it,
-    /// and while a steered Claude turn's process starts.
+    /// and while a steered Claude turn's process starts. On Codex, `text` goes into the running
+    /// turn instead (`turn/steer`), which goes on: this waits for Codex to take it, and is
+    /// refused while the turn is being interrupted; `Failed` when Codex doesn't take it.
     pub fn steer(&self, text: &str) -> Result<(), Error> {
         let ended = || refused("the turn has ended; start the next one with Session::turn".into());
         let conn = self.link.conn().ok_or_else(ended)?;
+        if conn.wire == Wire::Codex {
+            return conn.codex_steer(&self.done, text);
+        }
         let mut state = conn.lock();
         let Some(active) = state
             .turn
@@ -477,12 +501,15 @@ enum Wire {
     Acp,
     /// Claude Code's interactive print mode.
     Claude,
+    /// Codex's app-server.
+    Codex,
 }
 
 /// What reads the agent's lines into events, for its protocol.
 enum Reader {
     Acp(acp::Updates),
     Claude(Box<claude::Reader>),
+    Codex(Box<codex::Reader>),
 }
 
 impl Reader {
@@ -490,7 +517,7 @@ impl Reader {
     fn acp(&mut self) -> &mut acp::Updates {
         match self {
             Reader::Acp(updates) => updates,
-            Reader::Claude(_) => unreachable!("an ACP message on a Claude session"),
+            _ => unreachable!("an ACP message on another session"),
         }
     }
 
@@ -499,6 +526,7 @@ impl Reader {
         match self {
             Reader::Acp(updates) => updates.finish(),
             Reader::Claude(reader) => reader.finish(),
+            Reader::Codex(reader) => reader.finish(),
         }
     }
 }
@@ -508,6 +536,7 @@ impl Reader {
 enum Pending {
     Acp(acp::Pending),
     Claude(claude::Pending),
+    Codex(codex::Pending),
 }
 
 impl Pending {
@@ -519,6 +548,7 @@ impl Pending {
                 Ok(json!({"jsonrpc": "2.0", "id": pending.rpc_id, "result": result}))
             }
             Pending::Claude(pending) => pending.reply(answer),
+            Pending::Codex(pending) => pending.reply(answer),
         }
     }
 
@@ -530,6 +560,7 @@ impl Pending {
                 json!({"jsonrpc": "2.0", "id": pending.rpc_id, "result": acp::cancelled()})
             }
             Pending::Claude(pending) => pending.denied(),
+            Pending::Codex(pending) => pending.cancelled(),
         }
     }
 }
@@ -688,7 +719,9 @@ impl Conn {
                 args = line.args;
                 env.extend(line.env);
             }
-            Agent::Codex { .. } => unreachable!("refused before"),
+            Agent::Codex { model, options } => {
+                args = codex::command_line(spec, model.as_deref(), options);
+            }
         }
         let transcript = transcript_in(&folder);
         let create = |path: &Path| {
@@ -749,7 +782,8 @@ impl Conn {
         });
         let conn = Arc::new_cyclic(|me| Conn {
             state: Mutex::new(State {
-                next_id: 1,
+                // Codex's requests count from 0, as the source's do.
+                next_id: if preset == Some(Cli::Codex) { 0 } else { 1 },
                 calls: HashMap::new(),
                 session_id: String::new(),
                 agent: AgentInfo {
@@ -759,6 +793,7 @@ impl Conn {
                 dispatched: false,
                 reader: match preset {
                     Some(Cli::Claude) => Reader::Claude(Box::default()),
+                    Some(Cli::Codex) => Reader::Codex(Box::default()),
                     _ => Reader::Acp(acp::Updates::default()),
                 },
                 events,
@@ -777,10 +812,10 @@ impl Conn {
             stderr,
             stderr_done: Mutex::new(stderr_done),
             name,
-            wire: if preset == Some(Cli::Claude) {
-                Wire::Claude
-            } else {
-                Wire::Acp
+            wire: match preset {
+                Some(Cli::Claude) => Wire::Claude,
+                Some(Cli::Codex) => Wire::Codex,
+                _ => Wire::Acp,
             },
             timeout: spec.timeout,
             cleanup: Mutex::new(cleanup),
@@ -938,6 +973,7 @@ impl Conn {
             Wire::Acp => json!({"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt",
                                 "params": {"sessionId": state.session_id, "prompt": blocks}}),
             Wire::Claude => claude::user_message(&state.session_id, blocks),
+            Wire::Codex => codex::turn_start(state, prompt_id, blocks),
         };
         self.send(message);
     }
@@ -945,6 +981,10 @@ impl Conn {
     /// Cancels the running turn once: `session/cancel` (Claude's `interrupt`), and the requests
     /// still waiting answered cancelled (denied).
     fn cancel(&self, state: &mut State) {
+        if self.wire == Wire::Codex {
+            self.codex_cancel(state);
+            return;
+        }
         let Some(active) = state.turn.as_mut() else {
             return;
         };
@@ -961,6 +1001,7 @@ impl Conn {
                 state.next_id += 1;
                 self.send(claude::interrupt(id));
             }
+            Wire::Codex => unreachable!("cancelled above"),
         }
         for (_, asked) in pending {
             self.send(asked.cancelled());
@@ -985,6 +1026,10 @@ impl Conn {
         let mut state = self.lock();
         if self.wire == Wire::Claude {
             self.claude_line(&mut state, text);
+            return;
+        }
+        if self.wire == Wire::Codex {
+            self.codex_line(&mut state, text);
             return;
         }
         let Some(message) = acp::parse_line(text) else {
@@ -1148,6 +1193,9 @@ impl Conn {
             state.emit(usage);
         }
         state.emit(Event::TurnEnded { reason, error });
+        if self.wire == Wire::Codex {
+            self.codex_turn_closed(state);
+        }
         // A Claude process runs one turn: it stops once the turn has ended.
         if self.wire == Wire::Claude && !state.stopped {
             let me = self.me.clone();
@@ -1328,10 +1376,8 @@ fn refuse(spec: &RunSpec) -> Result<Option<Cli>, Error> {
         }
         Agent::Claude { .. } => Some(Cli::Claude),
         Agent::Codex { .. } => {
-            return Err(refused(
-                "codex has no session yet: sessions run Claude, Devin, Cursor, and ACP agents"
-                    .into(),
-            ));
+            codex::refuse(spec)?;
+            Some(Cli::Codex)
         }
     };
     if matches!(spec.profile.level, Level::None | Level::ReadOnly) {

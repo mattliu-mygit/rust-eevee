@@ -756,6 +756,11 @@ fn a_setting_codex_cant_enforce_is_refused() {
             }),
             &["full"],
         ),
+        // A context budget is a session's.
+        (
+            with(&|s| options(s).context_budget = Some(200_000)),
+            &["codex", "context_budget", "session"],
+        ),
     ];
     for (spec, words) in cases {
         let error = run(&spec, "Go.").unwrap_err();

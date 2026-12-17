@@ -1,0 +1,1560 @@
+//! Sessions on `codex app-server`: each level starts the app-server and opens its thread as the
+//! session it is ported from does, a turn's notifications become events, approval and
+//! user-input requests wait for the user's answer, a turn can be steered (Codex's own
+//! `turn/steer`) and interrupted, a thread resumes, sub-agents and compaction are reported, and
+//! stopping the session stops Codex with everything it started. The `codex` here is a stand-in
+//! (`tests/fixtures/codex-app-server`) on a temporary `PATH`, which logs what it read to
+//! `agent-log.jsonl` in its working folder.
+
+mod support;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use eevee::error::Kind;
+use eevee::events::{
+    AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, FileChange, FileChangeKind,
+    Question, StepStatus, ToolCall, ToolKind,
+};
+use eevee::session::{Answer, Session, Turn};
+use eevee::spec::{
+    Additions, Agent, CodexOptions, Effort, Level, Login, McpServer, Placement, Profile, RunSpec,
+    Settings,
+};
+use serde_json::{Value, json};
+use support::{Folder, stand_in};
+
+/// How long a test waits for an event before it fails.
+const WAIT: Duration = Duration::from_secs(15);
+
+fn fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex-app-server")
+}
+
+fn recording() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex-app/session.jsonl")
+}
+
+/// The `python3` on this process's `PATH`, which runs the stand-in.
+fn python() -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|folder| folder.join("python3"))
+        .find(|candidate| candidate.is_file())
+        .expect("python3 on PATH")
+}
+
+/// A temporary folder with the stand-in on its `bin/` as `codex`, an empty workdir, and a
+/// transcripts folder beside it.
+struct Setup {
+    folder: Folder,
+}
+
+impl Setup {
+    fn new(name: &str) -> Setup {
+        let folder = Folder::new(name);
+        let setup = Setup { folder };
+        std::fs::create_dir_all(setup.workdir()).unwrap();
+        stand_in(
+            &setup.folder.bin(),
+            "codex",
+            &format!(
+                "exec '{}' '{}' \"$@\"",
+                python().display(),
+                fixture().display()
+            ),
+        );
+        setup
+    }
+
+    fn workdir(&self) -> PathBuf {
+        self.folder.path().join("work")
+    }
+
+    /// The workdir as the spec names it, which eevee gives Codex.
+    fn cwd(&self) -> String {
+        self.workdir().display().to_string()
+    }
+
+    /// The workdir with its links resolved, as the stand-in reports it in its items.
+    fn real(&self) -> String {
+        self.workdir().canonicalize().unwrap().display().to_string()
+    }
+
+    /// Codex as the session it is ported from runs it: level auto (`on-request` approvals in
+    /// the workspace-write sandbox), the user's settings, the session kept.
+    fn spec(&self) -> RunSpec {
+        RunSpec {
+            agent: Agent::Codex {
+                model: None,
+                options: CodexOptions::default(),
+            },
+            profile: Profile {
+                level: Level::Auto,
+                settings: Settings::User,
+                folders: Vec::new(),
+                network: true,
+                web: true,
+                effort: None,
+                keep_session: true,
+            },
+            workdir: self.workdir(),
+            placement: Placement::Local,
+            login: Login::Stored,
+            additions: Additions {
+                env: BTreeMap::from([(
+                    "PATH".to_string(),
+                    format!("{}:/usr/bin:/bin", self.folder.bin().display()),
+                )]),
+                ..Additions::default()
+            },
+            system_prompt: None,
+            answer_schema: None,
+            resume: None,
+            timeout: Duration::from_secs(60),
+            transcript_dir: self.folder.path().join("transcripts"),
+            allow_full_locally: false,
+        }
+    }
+
+    /// What the stand-in logged, in order.
+    fn log(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.workdir().join("agent-log.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// The last start the stand-in logged, and the messages it read since.
+    fn last_run(&self) -> (Value, Vec<Value>) {
+        let log = self.log();
+        let at = log.iter().rposition(|e| e["event"] == "started").unwrap();
+        let read = log[at + 1..]
+            .iter()
+            .filter(|e| e["event"] == "read")
+            .map(|e| e["message"].clone())
+            .collect();
+        (log[at].clone(), read)
+    }
+
+    /// The messages the stand-in read, in order.
+    fn read(&self) -> Vec<Value> {
+        self.log()
+            .into_iter()
+            .filter(|entry| entry["event"] == "read")
+            .map(|entry| entry["message"].clone())
+            .collect()
+    }
+
+    /// The client's answers to the stand-in's request `id`.
+    fn answers_to(&self, id: Value) -> Vec<Value> {
+        self.read()
+            .into_iter()
+            .filter(|m| m.get("method").is_none() && m["id"] == id)
+            .collect()
+    }
+
+    /// Waits until the stand-in has read a message for which `matches` holds.
+    fn wait_read(&self, matches: impl Fn(&Value) -> bool) -> Value {
+        let since = Instant::now();
+        loop {
+            if let Some(message) = self.read().into_iter().find(|m| matches(m)) {
+                return message;
+            }
+            assert!(since.elapsed() < WAIT, "not read: {:?}", self.log());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// The turn's next event.
+#[track_caller]
+fn next(turn: &Turn) -> Event {
+    turn.events().recv_timeout(WAIT).expect("an event")
+}
+
+/// The turn's events up to and including the first for which `stop` holds.
+#[track_caller]
+fn until(turn: &Turn, stop: impl Fn(&Event) -> bool) -> Vec<Event> {
+    let mut events = Vec::new();
+    loop {
+        let event = next(turn);
+        let done = stop(&event);
+        events.push(event);
+        if done {
+            return events;
+        }
+    }
+}
+
+fn ended(event: &Event) -> bool {
+    matches!(event, Event::TurnEnded { .. })
+}
+
+fn asked(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::ApprovalRequested { .. } | Event::QuestionAsked { .. }
+    ) || matches!(event, Event::SubAgentEvent { event, .. } if asked(event))
+}
+
+fn agent() -> Option<AgentInfo> {
+    Some(AgentInfo {
+        name: "codex".into(),
+        version: Some("0.144.1".into()),
+    })
+}
+
+fn started(turn_id: &str, thread: &str) -> Event {
+    Event::TurnStarted {
+        turn_id: turn_id.into(),
+        session_id: Some(thread.into()),
+        agent: agent(),
+    }
+}
+
+fn end(reason: EndReason, error: Option<&str>) -> Event {
+    Event::TurnEnded {
+        reason,
+        error: error.map(str::to_string),
+    }
+}
+
+fn delta(id: &str, text: &str) -> Event {
+    Event::MessageDelta {
+        message_id: id.into(),
+        text: text.into(),
+    }
+}
+
+fn message(id: &str, text: &str) -> Event {
+    Event::Message {
+        message_id: id.into(),
+        text: text.into(),
+    }
+}
+
+fn raw(value: Value) -> Event {
+    Event::Raw {
+        source: "codex".into(),
+        value,
+    }
+}
+
+fn sub(agent_id: &str, event: Event) -> Event {
+    Event::SubAgentEvent {
+        agent_id: agent_id.into(),
+        event: Box::new(event),
+    }
+}
+
+/// An approval's options, as the source answers them: `accept` or `decline`.
+fn options() -> Vec<ApprovalOption> {
+    vec![
+        ApprovalOption {
+            option_id: "accept".into(),
+            label: "Allow".into(),
+            kind: ApprovalKind::AllowOnce,
+        },
+        ApprovalOption {
+            option_id: "decline".into(),
+            label: "Deny".into(),
+            kind: ApprovalKind::RejectOnce,
+        },
+    ]
+}
+
+fn pretty(value: Value) -> Option<String> {
+    Some(serde_json::to_string_pretty(&value).unwrap())
+}
+
+fn command_approval(request_id: &str, command: &str, cwd: &str, reason: Option<&str>) -> Event {
+    let mut detail = json!({"command": command, "cwd": cwd});
+    if let Some(reason) = reason {
+        detail["reason"] = json!(reason);
+    }
+    Event::ApprovalRequested {
+        request_id: request_id.into(),
+        title: format!("Run {command}"),
+        detail: pretty(detail),
+        options: options(),
+    }
+}
+
+fn read_events(path: &Path) -> Vec<Event> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn gone(pid: i32) -> bool {
+    unsafe { libc::kill(pid, 0) == -1 }
+}
+
+#[track_caller]
+fn assert_gone(pids: [i32; 2]) {
+    let since = Instant::now();
+    while !pids.iter().all(|pid| gone(*pid)) {
+        assert!(since.elapsed() < WAIT, "{pids:?} still run");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_turn_streams_messages_and_tool_steps() {
+    let setup = Setup::new("codex-session-stream");
+    let session = Session::start(&setup.spec()).unwrap();
+    // The session is Codex's thread.
+    assert_eq!(session.id(), "thread-1");
+    let cwd = setup.cwd();
+
+    let turn = session.turn("Hello?").unwrap();
+    let events = until(&turn, ended);
+    assert_eq!(turn.wait(), Ok(EndReason::Completed));
+
+    // One app-server for the session, in the workdir, with the run's environment: initialized,
+    // its thread started as the source starts it (level auto), then the turn.
+    let (start, read) = setup.last_run();
+    assert_eq!(
+        start["argv"],
+        json!([
+            "app-server",
+            "-c",
+            "sandbox_workspace_write.network_access=true"
+        ])
+    );
+    assert_eq!(
+        Path::new(start["cwd"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        setup.workdir().canonicalize().unwrap()
+    );
+    assert!(
+        !start["env"]
+            .as_object()
+            .unwrap()
+            .contains_key("CARGO_MANIFEST_DIR")
+    );
+    assert_eq!(
+        read,
+        [
+            json!({"method": "initialize", "id": 0, "params": {"clientInfo": {
+                "name": "eevee", "title": "eevee", "version": env!("CARGO_PKG_VERSION")}}}),
+            json!({"method": "initialized", "params": {}}),
+            json!({"method": "thread/start", "id": 1, "params": {
+                "cwd": cwd, "approvalPolicy": "on-request", "sandbox": "workspace-write"}}),
+            json!({"method": "turn/start", "id": 2, "params": {
+                "threadId": "thread-1", "input": [{"type": "text", "text": "Hello?"}]}}),
+        ]
+    );
+
+    let command = json!({"command": "/bin/zsh -lc 'ls'", "cwd": setup.real(),
+                         "commandActions": [{"type": "listFiles", "command": "ls", "path": null}]});
+    let list = |status, output: Option<&str>, outcome: Option<Value>| Event::ToolStep {
+        step_id: "cmd-1".into(),
+        kind: ToolKind::Read,
+        title: "List files".into(),
+        status,
+        detail: None,
+        files_changed: Vec::new(),
+        call: Some(ToolCall {
+            message_id: None,
+            name: "commandExecution".into(),
+            input: command.clone(),
+            output: output.map(str::to_string),
+            outcome,
+        }),
+    };
+    let changes = json!([{"path": "notes.txt", "kind": {"type": "add"}, "diff": "+hi\n"}]);
+    let edit = |status, output: Option<&str>, outcome: Option<Value>| Event::ToolStep {
+        step_id: "edit-1".into(),
+        kind: ToolKind::Edit,
+        title: "Add notes.txt".into(),
+        status,
+        detail: None,
+        files_changed: vec![FileChange {
+            path: "notes.txt".into(),
+            kind: FileChangeKind::Added,
+        }],
+        call: Some(ToolCall {
+            message_id: None,
+            name: "fileChange".into(),
+            input: json!({"changes": changes}),
+            output: output.map(str::to_string),
+            outcome,
+        }),
+    };
+    assert_eq!(
+        events,
+        [
+            started("turn-1", "thread-1"),
+            Event::Thinking {
+                text: "Looking around.".into(),
+                message_id: None,
+            },
+            delta("msg-1", "Hel"),
+            delta("msg-1", "lo."),
+            message("msg-1", "Hello."),
+            list(StepStatus::Running, None, None),
+            list(
+                StepStatus::Completed,
+                Some("notes.txt\n"),
+                Some(json!({"status": "completed", "exitCode": 0, "durationMs": 5}))
+            ),
+            edit(StepStatus::Running, None, None),
+            edit(
+                StepStatus::Completed,
+                Some(""),
+                Some(json!({"status": "completed"}))
+            ),
+            // The turn's usage, each model call's summed, its input less its cache reads.
+            Event::Usage {
+                input_tokens: 120,
+                output_tokens: 40,
+                cache_read_tokens: 80,
+                cache_write_tokens: 0,
+                cost_usd: None,
+            },
+            Event::TurnEnded {
+                reason: EndReason::Completed,
+                error: None,
+            },
+        ]
+    );
+
+    // The transcript: every line both ways, and the events as the channel had them.
+    let transcript = session.transcript().clone();
+    let raw_lines = std::fs::read_to_string(&transcript.raw).unwrap();
+    assert!(
+        raw_lines.contains(r#""method":"turn/start""#),
+        "{raw_lines}"
+    );
+    assert!(
+        raw_lines.contains("item/commandExecution/outputDelta"),
+        "{raw_lines}"
+    );
+    assert_eq!(read_events(&transcript.events), events);
+
+    // The next turn runs on the same app-server.
+    let turn = session.turn("Hello again").unwrap();
+    assert_eq!(next(&turn), started("turn-2", "thread-1"));
+    until(&turn, ended);
+    assert_eq!(
+        setup
+            .log()
+            .iter()
+            .filter(|e| e["event"] == "started")
+            .count(),
+        1
+    );
+
+    // A failed turn fails, saying why.
+    let turn = session.turn("fail").unwrap();
+    assert_eq!(
+        until(&turn, ended),
+        [
+            started("turn-3", "thread-1"),
+            Event::Status {
+                text: "the model is unavailable".into()
+            },
+            end(EndReason::Failed, Some("the model is unavailable")),
+        ]
+    );
+    assert_eq!(turn.wait(), Ok(EndReason::Failed));
+}
+
+#[test]
+fn the_recorded_session_replays() {
+    // The recording: level auto, no settings, a thread nobody keeps.
+    let setup = Setup::new("codex-session-replay");
+    let mut spec = setup.spec();
+    spec.profile.settings = Settings::None;
+    spec.profile.keep_session = false;
+    let session = Session::start(&spec).unwrap();
+    let turn = session.turn("replay session").unwrap();
+    let mut events = Vec::new();
+    let respond = |event: &Event| match event {
+        Event::QuestionAsked { request_id, .. } => turn
+            .respond(
+                request_id,
+                Answer::Text(vec!["alpha".into(), "invented".into()]),
+            )
+            .unwrap(),
+        Event::ApprovalRequested { request_id, .. } => turn
+            .respond(request_id, Answer::Option("accept".into()))
+            .unwrap(),
+        _ => {}
+    };
+    loop {
+        let event = next(&turn);
+        respond(&event);
+        let done = ended(&event);
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+
+    // What the client wrote is what the recording has, but for the workdir and the prompt.
+    let cwd = setup.cwd();
+    let expected: Vec<Value> = std::fs::read_to_string(recording())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|entry| entry["direction"] == "client")
+        .map(|entry| {
+            let text = entry["message"]
+                .to_string()
+                .replace("/invented/project", &cwd)
+                .replace("thread-invented-1", "thread-1")
+                .replace("Inspect the invented fixture.", "replay session");
+            serde_json::from_str(&text).unwrap()
+        })
+        .collect();
+    let (_, read) = setup.last_run();
+    assert_eq!(read, expected);
+
+    let request = |id: &str| {
+        events
+            .iter()
+            .find(|e| {
+                matches!(e, Event::ApprovalRequested { request_id, .. } | Event::QuestionAsked { request_id, .. } if request_id == id)
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("no {id} in {events:?}"))
+    };
+    assert_eq!(
+        request("string:command-approval-invented-1"),
+        command_approval(
+            "string:command-approval-invented-1",
+            "printf READY",
+            "/invented/project",
+            Some("Run the invented command.")
+        )
+    );
+    assert_eq!(
+        request("string:file-approval-invented-1"),
+        Event::ApprovalRequested {
+            request_id: "string:file-approval-invented-1".into(),
+            title: "Update /invented/project/old.txt".into(),
+            detail: pretty(json!({
+                "changes": [{"path": "/invented/project/old.txt",
+                             "kind": {"type": "update", "move_path": "/invented/project/new.txt"}}],
+                "grantRoot": "/invented/project",
+                "reason": "Move the invented file.",
+            })),
+            options: options(),
+        }
+    );
+    assert_eq!(
+        request("string:permission-approval-invented-1"),
+        Event::ApprovalRequested {
+            request_id: "string:permission-approval-invented-1".into(),
+            title: "Grant permissions: Allow invented network access.".into(),
+            detail: pretty(json!({"permissions": {"network": {"enabled": true}},
+                                  "cwd": "/invented/project"})),
+            options: options(),
+        }
+    );
+    assert_eq!(
+        request("string:input-invented-1"),
+        Event::QuestionAsked {
+            request_id: "string:input-invented-1".into(),
+            questions: vec![
+                Question {
+                    question: "Which invented option?".into(),
+                    options: vec!["Alpha".into()],
+                    multiple: false,
+                },
+                Question {
+                    question: "Supply invented text?".into(),
+                    options: Vec::new(),
+                    multiple: false,
+                },
+            ],
+        }
+    );
+    // The moved file is a rename.
+    assert!(events.iter().any(|e| matches!(e,
+    Event::ToolStep { step_id, files_changed, .. }
+        if step_id == "file-invented-1"
+            && files_changed == &[FileChange {
+                path: "/invented/project/old.txt".into(),
+                kind: FileChangeKind::Renamed,
+            }])));
+    // The spawned child and its activity are sub-agents; the streamed message gets its final
+    // message at the turn's end.
+    let tail = &events[events.len() - 4..];
+    assert_eq!(
+        tail[0],
+        Event::SubAgent {
+            agent_id: "thread-invented-child-1".into(),
+            title: "spawnAgent".into(),
+            status: StepStatus::Running,
+            call: Some(ToolCall {
+                message_id: None,
+                name: "spawnAgent".into(),
+                input: json!({"tool": "spawnAgent", "senderThreadId": "thread-1",
+                              "receiverThreadIds": ["thread-invented-child-1"]}),
+                output: None,
+                outcome: None,
+            }),
+        }
+    );
+    assert_eq!(
+        &tail[1..],
+        [
+            Event::SubAgent {
+                agent_id: "thread-invented-child-1".into(),
+                title: "researcher".into(),
+                status: StepStatus::Running,
+                call: None,
+            },
+            message("message-invented-1", "READY"),
+            end(EndReason::Completed, None),
+        ]
+    );
+    assert_eq!(events[1], delta("message-invented-1", "READY"));
+}
+
+#[test]
+fn an_approval_waits_for_respond() {
+    let setup = Setup::new("codex-session-approval");
+    let session = Session::start(&setup.spec()).unwrap();
+    let cwd = setup.real();
+    let command = json!({"command": "touch notes.txt", "cwd": cwd, "commandActions": []});
+    let step = |status, outcome: Option<Value>| Event::ToolStep {
+        step_id: "cmd-approve".into(),
+        kind: ToolKind::Execute,
+        title: "Run touch notes.txt".into(),
+        status,
+        detail: None,
+        files_changed: Vec::new(),
+        call: Some(ToolCall {
+            message_id: None,
+            name: "commandExecution".into(),
+            input: command.clone(),
+            output: outcome.as_ref().map(|_| String::new()),
+            outcome,
+        }),
+    };
+    let approval = command_approval(
+        "string:approval-1",
+        "touch notes.txt",
+        &cwd,
+        Some("Run it."),
+    );
+
+    let turn = session.turn("Please approve").unwrap();
+    assert_eq!(
+        until(&turn, asked),
+        [
+            started("turn-1", "thread-1"),
+            step(StepStatus::Running, None),
+            approval.clone(),
+        ]
+    );
+    // The turn waits for the answer.
+    assert_eq!(
+        turn.events().recv_timeout(Duration::from_millis(300)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    assert!(setup.answers_to(json!("approval-1")).is_empty());
+    // An option the request doesn't offer, a text answer, and a request nobody made are refused.
+    for (request, answer) in [
+        (
+            "string:approval-1",
+            Answer::Option("acceptForSession".into()),
+        ),
+        ("string:approval-1", Answer::Text(vec!["yes".into()])),
+        ("approval-1", Answer::Option("accept".into())),
+        ("string:approval-9", Answer::Option("accept".into())),
+    ] {
+        let error = turn.respond(request, answer).unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+    }
+    turn.respond("string:approval-1", Answer::Option("accept".into()))
+        .unwrap();
+    assert_eq!(
+        until(&turn, ended),
+        [
+            step(
+                StepStatus::Completed,
+                Some(json!({"status": "completed", "exitCode": 0}))
+            ),
+            message("msg-answer", "accept"),
+            end(EndReason::Completed, None),
+        ]
+    );
+    assert_eq!(
+        setup.answers_to(json!("approval-1")),
+        [json!({"id": "approval-1", "result": {"decision": "accept"}})]
+    );
+    // Answered once, it can't be answered again.
+    let error = turn
+        .respond("string:approval-1", Answer::Option("accept".into()))
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+
+    // Declining; a numeric request id stays distinct from a string one.
+    let turn = session.turn("Please approve, number").unwrap();
+    let events = until(&turn, asked);
+    assert!(matches!(events.last(),
+        Some(Event::ApprovalRequested { request_id, .. }) if request_id == "number:7"));
+    turn.respond("number:7", Answer::Option("decline".into()))
+        .unwrap();
+    assert_eq!(
+        until(&turn, ended)[1..],
+        [
+            message("msg-answer", "decline"),
+            end(EndReason::Completed, None)
+        ]
+    );
+    assert_eq!(
+        setup.answers_to(json!(7)),
+        [json!({"id": 7, "result": {"decision": "decline"}})]
+    );
+
+    // An explicit cancel declines too.
+    let turn = session.turn("Please approve").unwrap();
+    until(&turn, asked);
+    turn.respond("string:approval-3", Answer::Cancel).unwrap();
+    until(&turn, ended);
+    assert_eq!(
+        setup.answers_to(json!("approval-3")),
+        [json!({"id": "approval-3", "result": {"decision": "decline"}})]
+    );
+
+    // A file change names its files; permissions grant only what was asked, for the turn.
+    let turn = session.turn("Please change a file").unwrap();
+    let events = until(&turn, asked);
+    assert_eq!(
+        events.last().unwrap(),
+        &Event::ApprovalRequested {
+            request_id: "string:file-4".into(),
+            title: "Change files".into(),
+            detail: pretty(json!({
+                "changes": [{"path": "old.txt", "kind": {"type": "update", "move_path": "new.txt"}},
+                            {"path": "gone.txt", "kind": {"type": "delete"}}],
+                "grantRoot": cwd,
+                "reason": "Move it.",
+            })),
+            options: options(),
+        }
+    );
+    turn.respond("string:file-4", Answer::Option("decline".into()))
+        .unwrap();
+    until(&turn, ended);
+    assert_eq!(
+        setup.answers_to(json!("file-4")),
+        [json!({"id": "file-4", "result": {"decision": "decline"}})]
+    );
+    for (n, answer, result) in [
+        (
+            5,
+            "accept",
+            json!({"permissions": {"network": {"enabled": true}}, "scope": "turn"}),
+        ),
+        (6, "decline", json!({"permissions": {}, "scope": "turn"})),
+    ] {
+        let turn = session.turn("Please grant permissions").unwrap();
+        until(&turn, asked);
+        let id = format!("permissions-{n}");
+        turn.respond(&format!("string:{id}"), Answer::Option(answer.into()))
+            .unwrap();
+        until(&turn, ended);
+        assert_eq!(
+            setup.answers_to(json!(id)),
+            [json!({"id": id, "result": result})]
+        );
+    }
+}
+
+#[test]
+fn a_question_waits_for_respond_text() {
+    let setup = Setup::new("codex-session-question");
+    let session = Session::start(&setup.spec()).unwrap();
+    let turn = session.turn("A question").unwrap();
+    assert_eq!(
+        until(&turn, asked),
+        [
+            started("turn-1", "thread-1"),
+            Event::QuestionAsked {
+                request_id: "string:question-1".into(),
+                questions: vec![
+                    Question {
+                        question: "Which colour?".into(),
+                        options: vec!["Blue".into(), "Red".into()],
+                        multiple: false,
+                    },
+                    Question {
+                        question: "What name?".into(),
+                        options: Vec::new(),
+                        multiple: false,
+                    },
+                ],
+            },
+        ]
+    );
+    // One answer per question, none empty; an option answer is refused.
+    for answer in [
+        Answer::Text(vec!["Blue".into()]),
+        Answer::Text(vec!["Blue".into(), " ".into()]),
+        Answer::Option("accept".into()),
+    ] {
+        let error = turn.respond("string:question-1", answer).unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+    }
+    turn.respond(
+        "string:question-1",
+        Answer::Text(vec!["Blue".into(), "Ada".into()]),
+    )
+    .unwrap();
+    until(&turn, ended);
+    assert_eq!(
+        setup.answers_to(json!("question-1")),
+        [json!({"id": "question-1", "result": {"answers": {
+            "colour": {"answers": ["Blue"]}, "name": {"answers": ["Ada"]}}}})]
+    );
+
+    // A cancelled question is answered with an error, never an answer.
+    let turn = session.turn("A question").unwrap();
+    until(&turn, asked);
+    turn.respond("string:question-2", Answer::Cancel).unwrap();
+    until(&turn, ended);
+    assert_eq!(
+        setup.answers_to(json!("question-2")),
+        [json!({"id": "question-2",
+                "error": {"code": -32004, "message": "The user cancelled the request"}})]
+    );
+}
+
+#[test]
+fn steer_goes_into_the_running_turn() {
+    let setup = Setup::new("codex-session-steer");
+    let session = Session::start(&setup.spec()).unwrap();
+    let turn = session.turn("Take it slow").unwrap();
+    assert_eq!(next(&turn), started("turn-1", "thread-1"));
+    assert_eq!(next(&turn), delta("msg-slow", "Work"));
+    turn.steer("and more").unwrap();
+    // Codex's own steer: the text goes into the running turn, which goes on and ends once.
+    assert_eq!(
+        until(&turn, ended),
+        [
+            delta("msg-steered", "steered: and more"),
+            message("msg-steered", "steered: and more"),
+            message("msg-slow", "Work"),
+            end(EndReason::Completed, None),
+        ]
+    );
+    assert_eq!(turn.wait(), Ok(EndReason::Completed));
+    let steer = setup.wait_read(|m| m["method"] == "turn/steer");
+    assert_eq!(
+        steer["params"],
+        json!({"threadId": "thread-1", "expectedTurnId": "turn-1",
+               "input": [{"type": "text", "text": "and more"}]})
+    );
+    // Steering an ended turn is refused.
+    let error = turn.steer("too late").unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    // No turn/start went out for the steer.
+    assert_eq!(
+        setup
+            .read()
+            .iter()
+            .filter(|m| m["method"] == "turn/start")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn interrupt_ends_the_turn_interrupted() {
+    let setup = Setup::new("codex-session-interrupt");
+    let session = Session::start(&setup.spec()).unwrap();
+    let turn = session.turn("Take it slow approval").unwrap();
+    let events = until(&turn, asked);
+    assert_eq!(events[0], started("turn-1", "thread-1"));
+    turn.interrupt().unwrap();
+    assert_eq!(until(&turn, ended), [end(EndReason::Interrupted, None)]);
+    assert_eq!(turn.wait(), Ok(EndReason::Interrupted));
+    // The interrupt names the turn; the approval still waiting is answered with an error,
+    // never approved.
+    let interrupt = setup.wait_read(|m| m["method"] == "turn/interrupt");
+    assert_eq!(
+        interrupt["params"],
+        json!({"threadId": "thread-1", "turnId": "turn-1"})
+    );
+    setup.wait_read(|m| m["id"] == "approval-slow");
+    assert_eq!(
+        setup.answers_to(json!("approval-slow")),
+        [json!({"id": "approval-slow",
+                "error": {"code": -32004, "message": "Turn was cancelled"}})]
+    );
+    let error = turn
+        .respond("string:approval-slow", Answer::Option("accept".into()))
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    // An interrupt once the turn has ended does nothing; the next turn runs.
+    turn.interrupt().unwrap();
+    let turn = session.turn("Hello?").unwrap();
+    assert_eq!(
+        until(&turn, ended).last(),
+        Some(&end(EndReason::Completed, None))
+    );
+
+    // A turn that completes while a request waits answers it with an error.
+    let turn = session.turn("early end").unwrap();
+    assert_eq!(
+        until(&turn, ended)[1..],
+        [
+            command_approval(
+                "string:approval-early",
+                "make",
+                &setup.real(),
+                Some("Run it.")
+            ),
+            end(EndReason::Completed, None),
+        ]
+    );
+    setup.wait_read(|m| m["id"] == "approval-early");
+    assert_eq!(
+        setup.answers_to(json!("approval-early")),
+        [json!({"id": "approval-early",
+                "error": {"code": -32004, "message": "Turn completed before a response"}})]
+    );
+}
+
+#[test]
+fn resume_loads_the_session() {
+    let setup = Setup::new("codex-session-resume");
+    let session = Session::resume(&setup.spec(), "thread-existing").unwrap();
+    assert_eq!(session.id(), "thread-existing");
+    let turn = session.turn("Hello?").unwrap();
+    assert_eq!(next(&turn), started("turn-1", "thread-existing"));
+    until(&turn, ended);
+    let (_, read) = setup.last_run();
+    assert_eq!(
+        read[2],
+        json!({"method": "thread/resume", "id": 1, "params": {
+            "threadId": "thread-existing", "cwd": setup.cwd(),
+            "approvalPolicy": "on-request", "sandbox": "workspace-write"}})
+    );
+    assert_eq!(read[3]["params"]["threadId"], "thread-existing");
+    session.stop().unwrap();
+
+    // `Session::start` with `resume` set resumes too.
+    let mut spec = setup.spec();
+    spec.resume = Some("thread-existing".into());
+    assert_eq!(Session::start(&spec).unwrap().id(), "thread-existing");
+
+    // A thread Codex doesn't have fails, saying so, and stops Codex.
+    let error = match Session::resume(&setup.spec(), "missing-thread") {
+        Err(error) => error,
+        Ok(_) => panic!("resumed a missing thread"),
+    };
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+    assert!(error.message.contains("no rollout found"), "{error}");
+    assert!(error.message.contains("missing-thread"), "{error}");
+    let (start, _) = setup.last_run();
+    let pid = start["pid"].as_i64().unwrap() as i32;
+    assert_gone([pid, pid]);
+}
+
+fn agent_and_child(setup: &Setup, session: &Session) -> (Turn, i32, i32) {
+    let turn = session.turn("Start processes").unwrap();
+    let pids = setup.workdir().join("pids.json");
+    let since = Instant::now();
+    let pids: Value = loop {
+        if let Some(pids) = std::fs::read_to_string(&pids)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+        {
+            break pids;
+        }
+        assert!(since.elapsed() < WAIT, "no pids.json");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let pid = |key: &str| pids[key].as_i64().unwrap() as i32;
+    std::fs::remove_file(setup.workdir().join("pids.json")).unwrap();
+    (turn, pid("agent"), pid("child"))
+}
+
+#[test]
+fn stop_kills_the_agent_and_its_children() {
+    let setup = Setup::new("codex-session-stop");
+    let session = Session::start(&setup.spec()).unwrap();
+    let (turn, agent, child) = agent_and_child(&setup, &session);
+    assert!(!gone(agent) && !gone(child));
+    let since = Instant::now();
+    session.stop().unwrap();
+    assert!(
+        since.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        since.elapsed()
+    );
+    assert_gone([agent, child]);
+    assert_eq!(
+        until(&turn, ended).last(),
+        Some(&end(EndReason::Interrupted, Some("the session stopped")))
+    );
+    assert_eq!(turn.wait(), Ok(EndReason::Interrupted));
+
+    // Dropping a session stops it too.
+    let session = Session::start(&setup.spec()).unwrap();
+    let (_turn, agent, child) = agent_and_child(&setup, &session);
+    drop(session);
+    assert_gone([agent, child]);
+}
+
+#[test]
+fn an_agent_exiting_mid_turn_fails_the_turn() {
+    let setup = Setup::new("codex-session-crash");
+    let session = Session::start(&setup.spec()).unwrap();
+    let turn = session.turn("crash").unwrap();
+    match until(&turn, ended).last() {
+        Some(Event::TurnEnded {
+            reason: EndReason::Failed,
+            error: Some(error),
+        }) => assert!(error.contains("crashed on purpose"), "{error}"),
+        other => panic!("{other:?}"),
+    }
+    let error = turn.wait().unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+    // The session's app-server is gone: the next turn fails.
+    let error = session.turn("Hello?").map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+}
+
+#[test]
+fn a_turn_past_its_timeout_ends_interrupted() {
+    let setup = Setup::new("codex-session-timeout");
+    let mut spec = setup.spec();
+    spec.timeout = Duration::from_secs(1);
+    let session = Session::start(&spec).unwrap();
+    let turn = session.turn("Take it slow").unwrap();
+    assert_eq!(next(&turn), started("turn-1", "thread-1"));
+    setup.wait_read(|m| m["method"] == "turn/interrupt");
+    let error = turn.steer("Hello again").unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert_eq!(
+        until(&turn, ended)[1..],
+        [
+            message("msg-slow", "Work"),
+            end(EndReason::Interrupted, Some("timed out after 1s"))
+        ]
+    );
+    let error = turn.wait().unwrap_err();
+    assert_eq!(error.kind, Kind::Timeout, "{error}");
+    let turn = session.turn("Hello?").unwrap();
+    assert_eq!(
+        until(&turn, ended).last(),
+        Some(&end(EndReason::Completed, None))
+    );
+}
+
+#[test]
+fn codex_child_agents_become_sub_agent_events() {
+    let setup = Setup::new("codex-session-children");
+    let session = Session::start(&setup.spec()).unwrap();
+    let cwd = setup.real();
+    let turn = session.turn("Ask the children").unwrap();
+    let spawn = |status| Event::SubAgent {
+        agent_id: "thread-child".into(),
+        title: "Look around.".into(),
+        status,
+        call: Some(ToolCall {
+            message_id: None,
+            name: "spawnAgent".into(),
+            input: json!({"tool": "spawnAgent", "senderThreadId": "thread-1",
+                          "receiverThreadIds": ["thread-child"], "prompt": "Look around."}),
+            output: None,
+            outcome: None,
+        }),
+    };
+    let child_started = sub(
+        "thread-child",
+        Event::TurnStarted {
+            turn_id: "child-turn".into(),
+            session_id: Some("thread-child".into()),
+            agent: agent(),
+        },
+    );
+    let approval = sub(
+        "thread-child",
+        command_approval("string:child-approval", "ls", &cwd, None),
+    );
+    assert_eq!(
+        until(&turn, asked),
+        [
+            started("turn-1", "thread-1"),
+            spawn(StepStatus::Running),
+            child_started,
+            spawn(StepStatus::Running),
+            sub(
+                "thread-child",
+                Event::UserMessage {
+                    text: "Look around.".into()
+                }
+            ),
+            sub("thread-child", message("child-msg", "Looking.")),
+            approval,
+        ]
+    );
+    // A child's request is answered like any other, by its id.
+    turn.respond("string:child-approval", Answer::Option("accept".into()))
+        .unwrap();
+    assert_eq!(
+        until(&turn, ended),
+        [
+            sub("thread-child", message("child-said", "accept")),
+            sub(
+                "thread-child",
+                Event::SubAgent {
+                    agent_id: "thread-grandchild".into(),
+                    title: "Dig.".into(),
+                    status: StepStatus::Running,
+                    call: Some(ToolCall {
+                        message_id: None,
+                        name: "spawnAgent".into(),
+                        input: json!({"tool": "spawnAgent", "senderThreadId": "thread-child",
+                                      "receiverThreadIds": ["thread-grandchild"],
+                                      "prompt": "Dig."}),
+                        output: None,
+                        outcome: None,
+                    }),
+                }
+            ),
+            sub(
+                "thread-grandchild",
+                Event::TurnStarted {
+                    turn_id: "grand-turn".into(),
+                    session_id: Some("thread-grandchild".into()),
+                    agent: agent(),
+                }
+            ),
+            sub("thread-grandchild", message("grand-msg", "Dug.")),
+            sub("thread-grandchild", end(EndReason::Completed, None)),
+            sub("thread-child", end(EndReason::Completed, None)),
+            Event::SubAgent {
+                agent_id: "thread-child".into(),
+                title: "researcher".into(),
+                status: StepStatus::Completed,
+                call: None,
+            },
+            message("msg-root", "All done."),
+            end(EndReason::Completed, None),
+        ]
+    );
+    assert_eq!(
+        setup.answers_to(json!("child-approval")),
+        [json!({"id": "child-approval", "result": {"decision": "accept"}})]
+    );
+}
+
+#[test]
+fn interrupting_a_turn_rejects_its_childrens_requests_and_interrupts_them() {
+    let setup = Setup::new("codex-session-children-cancel");
+    let session = Session::start(&setup.spec()).unwrap();
+    let turn = session.turn("children cancel").unwrap();
+    let events = until(&turn, asked);
+    assert_eq!(
+        events[1],
+        Event::SubAgent {
+            agent_id: "thread-child".into(),
+            title: "sub-agent".into(),
+            status: StepStatus::Running,
+            call: None,
+        }
+    );
+    turn.interrupt().unwrap();
+    assert_eq!(until(&turn, ended), [end(EndReason::Interrupted, None)]);
+    // As the source: the child's request is rejected, then the root is interrupted, and once it
+    // has ended, its still-running child.
+    setup.wait_read(|m| {
+        m["method"] == "turn/interrupt" && m["params"]["threadId"] == "thread-child"
+    });
+    let read = setup.read();
+    let order: Vec<Value> = read
+        .iter()
+        .filter(|m| m["id"] == "child-approval" || m["method"] == "turn/interrupt")
+        .map(|m| match m.get("method") {
+            Some(_) => m["params"].clone(),
+            None => m.clone(),
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            json!({"id": "child-approval",
+                   "error": {"code": -32004, "message": "Owning root was cancelled"}}),
+            json!({"threadId": "thread-1", "turnId": "turn-1"}),
+            json!({"threadId": "thread-child", "turnId": "child-turn"}),
+        ]
+    );
+}
+
+#[test]
+fn codex_compaction_becomes_compacted() {
+    let setup = Setup::new("codex-session-compact");
+    let session = Session::start(&setup.spec()).unwrap();
+    let turn = session.turn("Please compact").unwrap();
+    let compacting = || Event::Status {
+        text: "compacting".into(),
+    };
+    // The stale turn's item and the deprecated thread/compacted add nothing.
+    assert_eq!(
+        until(&turn, ended),
+        [
+            started("turn-1", "thread-1"),
+            compacting(),
+            Event::Compacted { summary: None },
+            Event::SubAgent {
+                agent_id: "child".into(),
+                title: "sub-agent".into(),
+                status: StepStatus::Running,
+                call: None,
+            },
+            sub(
+                "child",
+                Event::TurnStarted {
+                    turn_id: "child-turn".into(),
+                    session_id: Some("child".into()),
+                    agent: agent(),
+                }
+            ),
+            sub("child", compacting()),
+            sub("child", Event::Compacted { summary: None }),
+            sub("child", end(EndReason::Completed, None)),
+            end(EndReason::Completed, None),
+        ]
+    );
+}
+
+#[test]
+fn unknown_notifications_become_raw() {
+    let setup = Setup::new("codex-session-unknown");
+    let session = Session::start(&setup.spec()).unwrap();
+    let turn = session.turn("unknown").unwrap();
+    assert_eq!(
+        until(&turn, ended),
+        [
+            started("turn-1", "thread-1"),
+            raw(json!({"method": "future/inventedNotification", "params": {
+                "threadId": "thread-1", "turnId": "turn-1", "detail": "invented"}})),
+            raw(json!({"method": "account/rateLimits/updated", "params": {"rateLimits": {}}})),
+            message("msg-1", "Still here."),
+            end(EndReason::Completed, None),
+        ]
+    );
+}
+
+#[test]
+fn requests_eevee_cant_take_fail_the_turn() {
+    let setup = Setup::new("codex-session-unsupported");
+    let session = Session::start(&setup.spec()).unwrap();
+
+    // A request the client doesn't offer is refused, and the turn fails and is interrupted.
+    let turn = session.turn("unsupported").unwrap();
+    let events = until(&turn, ended);
+    assert!(
+        matches!(events.last(), Some(Event::TurnEnded { reason: EndReason::Failed, error: Some(e) }) if e.contains("item/tool/call")),
+        "{events:?}"
+    );
+    assert_eq!(turn.wait().unwrap_err().kind, Kind::Protocol);
+    setup.wait_read(|m| m["method"] == "turn/interrupt");
+    assert_eq!(
+        setup.answers_to(json!("tool-call-1")),
+        [json!({"id": "tool-call-1",
+                "error": {"code": -32601, "message": "Unsupported server request"}})]
+    );
+
+    // A permissions request asking for more than eevee can read is refused, never granted.
+    let turn = session.turn("permissions, broaden").unwrap();
+    let events = until(&turn, ended);
+    assert!(
+        matches!(
+            events.last(),
+            Some(Event::TurnEnded {
+                reason: EndReason::Failed,
+                ..
+            })
+        ),
+        "{events:?}"
+    );
+    setup.wait_read(|m| m["id"] == "permissions-2");
+    assert_eq!(
+        setup.answers_to(json!("permissions-2")),
+        [json!({"id": "permissions-2",
+                "error": {"code": -32602, "message": "Invalid request payload"}})]
+    );
+
+    // A request id used twice breaks the protocol: the turn fails and Codex is stopped.
+    let turn = session.turn("duplicate").unwrap();
+    let events = until(&turn, ended);
+    assert!(
+        matches!(events.last(), Some(Event::TurnEnded { reason: EndReason::Failed, error: Some(e) }) if e.contains("dup-1")),
+        "{events:?}"
+    );
+    assert_eq!(turn.wait().unwrap_err().kind, Kind::Protocol);
+    setup.wait_read(|m| m["id"] == "dup-1" && m.get("method").is_none());
+    assert_eq!(
+        setup.answers_to(json!("dup-1")),
+        [json!({"id": "dup-1",
+                "error": {"code": -32600, "message": "Duplicate server request ID"}})]
+    );
+    let error = session.turn("Hello?").map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+}
+
+#[test]
+fn each_level_and_setting_maps_to_the_app_server_and_its_thread() {
+    let setup = Setup::new("codex-session-levels");
+    let base = setup.spec();
+    let cwd = setup.cwd();
+    let with = |change: &dyn Fn(&mut RunSpec)| {
+        let mut spec = base.clone();
+        change(&mut spec);
+        spec
+    };
+    // The command line, environment, and thread/start and first turn/start a spec starts.
+    let started_with = |spec: &RunSpec| -> (Vec<String>, BTreeMap<String, String>, Value, Value) {
+        let session = Session::start(spec).unwrap();
+        until(&session.turn("Hello?").unwrap(), ended);
+        session.stop().unwrap();
+        let (start, read) = setup.last_run();
+        let argv = serde_json::from_value(start["argv"].clone()).unwrap();
+        let env = serde_json::from_value(start["env"].clone()).unwrap();
+        (
+            argv,
+            env,
+            read[2]["params"].clone(),
+            read[3]["params"].clone(),
+        )
+    };
+    let strs = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    let thread = |policy: &str, sandbox: &str| json!({"cwd": cwd, "approvalPolicy": policy, "sandbox": sandbox});
+
+    // auto: the source's own, on-request approvals in the workspace-write sandbox.
+    let (argv, _, start, _) = started_with(&base);
+    assert_eq!(
+        argv,
+        strs(&[
+            "app-server",
+            "-c",
+            "sandbox_workspace_write.network_access=true"
+        ])
+    );
+    assert_eq!(start, thread("on-request", "workspace-write"));
+
+    // ask: Codex asks before anything but its trusted reads, edits included.
+    let (argv, _, start, _) = started_with(&with(&|s| s.profile.level = Level::Ask));
+    assert_eq!(
+        argv,
+        strs(&[
+            "app-server",
+            "-c",
+            "sandbox_workspace_write.network_access=true"
+        ])
+    );
+    assert_eq!(start, thread("untrusted", "workspace-write"));
+
+    // full, only when the user allowed it on this machine: no approvals, no sandbox.
+    let full = with(&|s| {
+        s.profile.level = Level::Full;
+        s.allow_full_locally = true;
+    });
+    let (argv, _, start, _) = started_with(&full);
+    assert_eq!(argv, strs(&["app-server"]));
+    assert_eq!(start, thread("never", "danger-full-access"));
+
+    // The shared settings and Codex's options: the model, effort per turn, the network,
+    // folders, web search, MCP servers turned off, a thread nobody keeps, extra arguments.
+    let (argv, _, start, turn) = started_with(&with(&|s| {
+        s.agent = Agent::Codex {
+            model: Some("gpt-stand-in".into()),
+            options: CodexOptions {
+                disabled_mcp_servers: vec!["slack".into()],
+                extra_args_unchecked: vec!["--enable".into(), "something".into()],
+                ..CodexOptions::default()
+            },
+        };
+        s.profile.effort = Some(Effort::High);
+        s.profile.network = false;
+        s.profile.web = false;
+        s.profile.folders = vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")];
+        s.profile.keep_session = false;
+    }));
+    assert_eq!(
+        argv,
+        strs(&[
+            "app-server",
+            "-c",
+            "model=\"gpt-stand-in\"",
+            "-c",
+            "sandbox_workspace_write.network_access=false",
+            "-c",
+            "sandbox_workspace_write.writable_roots=[\"/tmp/a\",\"/tmp/b\"]",
+            "-c",
+            "mcp_servers.slack.enabled=false",
+            "-c",
+            "web_search=\"disabled\"",
+            "--enable",
+            "something",
+        ])
+    );
+    assert_eq!(
+        start,
+        json!({"cwd": cwd, "approvalPolicy": "on-request", "sandbox": "workspace-write",
+               "ephemeral": true})
+    );
+    assert_eq!(
+        turn,
+        json!({"threadId": "thread-1", "input": [{"type": "text", "text": "Hello?"}],
+               "effort": "high"})
+    );
+
+    // No settings: web search live, and an isolated home: Codex's own (its login) outside the
+    // run's empty home.
+    let (argv, env, _, _) = started_with(&with(&|s| {
+        s.profile.settings = Settings::None;
+        s.profile.keep_session = false;
+    }));
+    assert_eq!(
+        argv,
+        strs(&[
+            "app-server",
+            "-c",
+            "sandbox_workspace_write.network_access=true",
+            "-c",
+            "web_search=\"live\"",
+        ])
+    );
+    let home = PathBuf::from(&env["HOME"]);
+    let codex_home = PathBuf::from(&env["CODEX_HOME"]);
+    assert_ne!(home, PathBuf::from(std::env::var("HOME").unwrap()));
+    assert!(
+        home.starts_with(&codex_home) && home != codex_home,
+        "{env:?}"
+    );
+    // The isolated home is removed once the session stops.
+    assert!(!codex_home.exists());
+
+    // A system prompt opens a new thread's first prompt only.
+    let session = Session::start(&with(&|s| s.system_prompt = Some("Be brief.".into()))).unwrap();
+    until(&session.turn("Hello?").unwrap(), ended);
+    until(&session.turn("Again?").unwrap(), ended);
+    session.stop().unwrap();
+    let (_, read) = setup.last_run();
+    let texts: Vec<&Value> = read
+        .iter()
+        .filter(|m| m["method"] == "turn/start")
+        .map(|m| &m["params"]["input"][0]["text"])
+        .collect();
+    assert_eq!(texts, [&json!("Be brief.\n\nHello?"), &json!("Again?")]);
+
+    // A context budget goes into the thread's config on the one Codex version the source
+    // supports it on.
+    let budget = |version: &str| {
+        with(&|s| {
+            s.agent = Agent::Codex {
+                model: None,
+                options: CodexOptions {
+                    context_budget: Some(200_000),
+                    ..CodexOptions::default()
+                },
+            };
+            s.additions
+                .env
+                .insert("STAND_IN_USER_AGENT".into(), version.into());
+        })
+    };
+    let (_, _, start, _) = started_with(&budget("codex-cli/0.153.4"));
+    assert_eq!(
+        start["config"],
+        json!({"model_auto_compact_token_limit": 200000})
+    );
+    let error = Session::start(&budget("codex-cli/0.144.1"))
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("context_budget"), "{error}");
+}
+
+#[test]
+fn settings_a_session_cant_keep_are_refused() {
+    let setup = Setup::new("codex-session-refused");
+    let base = setup.spec();
+    let refused = |change: &dyn Fn(&mut RunSpec), says: &str| {
+        let mut spec = base.clone();
+        change(&mut spec);
+        let error = Session::start(&spec).map(|_| ()).unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+        assert!(error.message.contains(says), "{says}: {error}");
+    };
+    refused(&|s| s.profile.level = Level::None, "none");
+    refused(
+        &|s| {
+            s.profile.level = Level::ReadOnly;
+            s.profile.settings = Settings::None;
+            s.profile.keep_session = false;
+            s.profile.network = false;
+        },
+        "read_only",
+    );
+    refused(&|s| s.profile.level = Level::Full, "full");
+    refused(
+        &|s| {
+            s.profile.level = Level::Full;
+            s.allow_full_locally = true;
+            s.profile.network = false;
+        },
+        "network",
+    );
+    refused(
+        &|s| s.answer_schema = Some(json!({"type": "object"})),
+        "answer_schema",
+    );
+    refused(
+        &|s| {
+            s.additions.files = vec![(PathBuf::from("a"), Vec::new(), 0o644)];
+        },
+        "additions.files",
+    );
+    refused(
+        &|s| {
+            s.additions.mcp_servers = vec![McpServer {
+                name: "chat".into(),
+                command: vec!["chat-server".into()],
+                env: BTreeMap::new(),
+            }]
+        },
+        "mcp_servers",
+    );
+    refused(
+        &|s| {
+            s.profile.keep_session = false;
+            s.resume = Some("thread-existing".into());
+        },
+        "keep_session",
+    );
+    refused(
+        &|s| {
+            s.agent = Agent::Codex {
+                model: None,
+                options: CodexOptions {
+                    context_budget: Some(123),
+                    ..CodexOptions::default()
+                },
+            }
+        },
+        "context_budget",
+    );
+    // Nothing started.
+    assert!(setup.log().is_empty(), "{:?}", setup.log());
+}

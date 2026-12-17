@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""A stand-in for `codex app-server`, for eevee's session tests, run as
+`python3 codex-app-server [args]` with the arguments eevee gives `codex`.
+
+It speaks what the app-server does on stdio, one JSON-RPC object per line without a `jsonrpc`
+field, as the recorded protocol of the session it is ported from has it (tests/fixtures/codex-app):
+`initialize` (answered with a `userAgent`, STAND_IN_USER_AGENT when set), the `initialized`
+notification, `thread/start` (thread-1, thread-2, ...) and `thread/resume` (the thread
+`missing-thread` fails), `turn/start` (turn-1, turn-2, ...; `turn/started` comes before its
+response, as in the recording), `turn/steer` and `turn/interrupt` while a turn holds, and the
+client's answers to its own requests. What a turn does depends on its text:
+
+- "replay NAME": replays the server's side of tests/fixtures/codex-app/NAME.jsonl after its
+  `turn/start`, reading one client message for each of the recording's client lines.
+- "approve": a command (cmd-approve) and its approval request (string id approval-N, N the
+  turn's number, or the number 7 with "number"); the item completes, or is declined, as
+  answered, and a message says what the answer was. Codex never uses a request id twice in a
+  connection, so the ids below that a test asks for more than once carry the turn's number.
+- "file": a file change (edit-1) and its approval request (file-N).
+- "permissions": a permissions request (permissions-N) for the network and an unknown field
+  with "broaden", which can't be read.
+- "question": a user-input request (question-N) with two questions.
+- "slow": a message delta, then holds the turn: a steer adds to it and completes it; an
+  interrupt ends it interrupted. "slow approval" asks for an approval (approval-slow) first.
+- "early end": an approval request (approval-early), then completes the turn at once.
+- "duplicate": the same request id (dup-1) twice, then holds.
+- "unsupported": a server request the client doesn't offer (item/tool/call), then holds.
+- "unknown": an unknown notification (the recording), one without a turn, then a message.
+- "children cancel": a sub-agent thread, its turn, and its approval request (child-approval);
+  holds until the root is interrupted, then reads the child's interrupt.
+- "children": a sub-agent spawned (collabAgentToolCall), its thread and turn, a message, an
+  approval request (child-approval) it waits for, a grandchild it spawns, its end, and the root's.
+- "compact": the root and a sub-agent compact (contextCompaction), as the source's stand-in
+  does, with a stale item and the deprecated thread/compacted.
+- "processes": starts a child that sleeps, writes its own and the child's ids to pids.json, and
+  holds, ignoring SIGTERM and its stdin closing, so only SIGKILL stops it.
+- "crash": writes "crashed on purpose" to stderr and exits 3 mid-turn.
+- "fail": ends the turn failed with an error.
+- anything else: reasoning, a streamed message, a command, a file change, token usage, done.
+
+It appends what it saw to agent-log.jsonl in its working folder: its start (argv, the folder,
+the environment, its pid), and every message it read.
+"""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "codex-app")
+args = sys.argv[1:]
+LINGER = False
+THREAD = None
+TURN = None
+TURNS = 0
+THREADS = 0
+
+
+def log(entry):
+    with open("agent-log.jsonl", "a") as out:
+        out.write(json.dumps(entry) + "\n")
+
+
+log({"event": "started", "argv": args, "cwd": os.getcwd(), "env": dict(os.environ),
+     "pid": os.getpid()})
+
+
+def emit(value):
+    sys.stdout.write(json.dumps(value) + "\n")
+    sys.stdout.flush()
+
+
+def read():
+    line = sys.stdin.readline()
+    if not line:
+        while LINGER:
+            time.sleep(60)
+        sys.exit(0)
+    message = json.loads(line)
+    log({"event": "read", "message": message})
+    return message
+
+
+def wait():
+    """The next message with an id: a request of the client's or an answer to one of ours."""
+    while True:
+        message = read()
+        if "id" in message:
+            return message
+
+
+def answer(message, result):
+    emit({"id": message["id"], "result": result})
+
+
+def notify(method, params):
+    emit({"method": method, "params": params})
+
+
+def item(phase, value, thread=None, turn=None):
+    notify("item/" + phase, {"threadId": thread or THREAD, "turnId": turn or TURN,
+                             "startedAtMs": 1000, "item": value})
+
+
+def delta(item_id, text, thread=None, turn=None):
+    notify("item/agentMessage/delta", {"threadId": thread or THREAD, "turnId": turn or TURN,
+                                       "itemId": item_id, "delta": text})
+
+
+def message(item_id, text, thread=None, turn=None):
+    item("completed", {"type": "agentMessage", "id": item_id, "text": text}, thread, turn)
+
+
+def completed(status="completed", error=None, thread=None, turn=None):
+    notify("turn/completed", {"threadId": thread or THREAD, "turn": {
+        "id": turn or TURN, "items": [], "status": status, "error": error}})
+
+
+def request(rid, method, params):
+    params = dict(params)
+    params.setdefault("threadId", THREAD)
+    params.setdefault("turnId", TURN)
+    emit({"id": rid, "method": method, "params": params})
+
+
+def approval(rid, item_id, command):
+    request(rid, "item/commandExecution/requestApproval", {
+        "itemId": item_id, "startedAtMs": 1001, "command": command, "cwd": os.getcwd(),
+        "reason": "Run it."})
+
+
+def hold():
+    """Holds the turn until it is steered (then completes) or interrupted."""
+    while True:
+        got = wait()
+        method = got.get("method")
+        if method == "turn/steer":
+            if got["params"].get("expectedTurnId") != TURN:
+                emit({"id": got["id"], "error": {"code": -32600,
+                                                 "message": "expected turn mismatch"}})
+                continue
+            answer(got, {"turnId": TURN})
+            words = got["params"]["input"][0]["text"]
+            delta("msg-steered", "steered: " + words)
+            message("msg-steered", "steered: " + words)
+            completed()
+            return
+        if method == "turn/interrupt":
+            answer(got, {})
+            completed("interrupted")
+            return
+
+
+def replay(name, start):
+    lines = [json.loads(line) for line in open(os.path.join(FIXTURES, name + ".jsonl"))]
+    index = next(i for i, entry in enumerate(lines)
+                 if entry["direction"] == "client" and entry["message"].get("method") == "turn/start")
+    for entry in lines[index + 1:]:
+        if entry["direction"] == "client":
+            wait()
+            continue
+        text = json.dumps(entry["message"]).replace("thread-invented-1", THREAD)
+        value = json.loads(text)
+        if "method" not in value and "id" in value:
+            value["id"] = start["id"]
+        emit(value)
+
+
+def default_turn():
+    reasoning = {"type": "reasoning", "id": "reasoning-1", "summary": [], "content": []}
+    item("started", reasoning)
+    item("completed", dict(reasoning, summary=["Looking around."]))
+    delta("msg-1", "Hel")
+    delta("msg-1", "lo.")
+    message("msg-1", "Hello.")
+    command = {"type": "commandExecution", "id": "cmd-1", "command": "/bin/zsh -lc 'ls'",
+               "cwd": os.getcwd(), "status": "inProgress",
+               "commandActions": [{"type": "listFiles", "command": "ls", "path": None}]}
+    item("started", command)
+    notify("item/commandExecution/outputDelta", {"threadId": THREAD, "turnId": TURN,
+                                                 "itemId": "cmd-1", "delta": "notes.txt\n"})
+    item("completed", dict(command, status="completed", aggregatedOutput="notes.txt\n",
+                           exitCode=0, durationMs=5))
+    edit = {"type": "fileChange", "id": "edit-1", "status": "inProgress",
+            "changes": [{"path": "notes.txt", "kind": {"type": "add"}, "diff": "+hi\n"}]}
+    item("started", edit)
+    item("completed", dict(edit, status="completed"))
+    for _ in range(2):
+        notify("thread/tokenUsage/updated", {"threadId": THREAD, "turnId": TURN, "tokenUsage": {
+            "total": {"inputTokens": 1000, "cachedInputTokens": 400, "outputTokens": 200,
+                      "reasoningOutputTokens": 50, "totalTokens": 1200},
+            "last": {"inputTokens": 100, "cachedInputTokens": 40, "outputTokens": 20,
+                     "reasoningOutputTokens": 5, "totalTokens": 120}}})
+    completed()
+
+
+def approve(words):
+    rid = 7 if "number" in words else "approval-%d" % TURNS
+    command = {"type": "commandExecution", "id": "cmd-approve", "command": "touch notes.txt",
+               "cwd": os.getcwd(), "status": "inProgress", "commandActions": []}
+    item("started", command)
+    approval(rid, "cmd-approve", "touch notes.txt")
+    reply = wait()
+    if "error" in reply:
+        said = "errored: " + reply["error"]["message"]
+        status = "declined"
+    else:
+        said = reply["result"]["decision"]
+        status = "completed" if said == "accept" else "declined"
+    item("completed", dict(command, status=status, exitCode=0 if status == "completed" else None))
+    message("msg-answer", said)
+    completed()
+
+
+def file_turn():
+    edit = {"type": "fileChange", "id": "edit-1", "status": "inProgress",
+            "changes": [{"path": "old.txt", "kind": {"type": "update", "move_path": "new.txt"},
+                         "diff": ""}, {"path": "gone.txt", "kind": {"type": "delete"},
+                                       "diff": ""}]}
+    item("started", edit)
+    request("file-%d" % TURNS, "item/fileChange/requestApproval", {
+        "itemId": "edit-1", "startedAtMs": 1003, "grantRoot": os.getcwd(),
+        "reason": "Move it."})
+    reply = wait()
+    message("msg-answer", json.dumps(reply.get("result") or reply.get("error")))
+    completed()
+
+
+def permissions_turn(words):
+    wanted = {"network": {"enabled": True}}
+    if "broaden" in words:
+        wanted["danger"] = True
+    request("permissions-%d" % TURNS, "item/permissions/requestApproval", {
+        "itemId": "permission-item-1", "startedAtMs": 1004, "cwd": os.getcwd(),
+        "reason": "Reach the network.", "permissions": wanted})
+    reply = wait()
+    message("msg-answer", json.dumps(reply.get("result") or reply.get("error")))
+    if "broaden" in words:
+        hold()
+        return
+    completed()
+
+
+def question_turn():
+    request("question-%d" % TURNS, "item/tool/requestUserInput", {
+        "itemId": "input-1", "questions": [
+            {"id": "colour", "header": "Colour", "question": "Which colour?",
+             "options": [{"label": "Blue", "description": "The sky"},
+                         {"label": "Red", "description": "A rose"}]},
+            {"id": "name", "header": "Name", "question": "What name?", "options": None,
+             "isOther": False, "isSecret": False}]})
+    reply = wait()
+    message("msg-answer", json.dumps(reply.get("result") or reply.get("error")))
+    completed()
+
+
+def children_turn(cancel):
+    root = THREAD
+    child, grandchild = "thread-child", "thread-grandchild"
+    spawn = {"type": "collabAgentToolCall", "id": "spawn-1", "tool": "spawnAgent",
+             "status": "inProgress", "senderThreadId": root, "receiverThreadIds": [child],
+             "prompt": "Look around.", "agentsStates": {child: {"status": "pendingInit"}}}
+    if not cancel:
+        item("started", spawn)
+    notify("thread/started", {"thread": {"id": child, "parentThreadId": root, "source": {
+        "subAgent": {"thread_spawn": {"parent_thread_id": root, "depth": 1}}}}})
+    notify("turn/started", {"threadId": child, "turn": {"id": "child-turn", "items": [],
+                                                        "status": "inProgress"}})
+    if cancel:
+        request("child-approval", "item/commandExecution/requestApproval", {
+            "threadId": child, "turnId": "child-turn", "itemId": "child-cmd",
+            "startedAtMs": 1, "command": "rm -rf build", "cwd": os.getcwd()})
+        # The child's request is answered, then the root's interrupt comes.
+        while True:
+            message_in = wait()
+            if message_in.get("method") == "turn/interrupt":
+                answer(message_in, {})
+                completed("interrupted")
+                break
+        while True:
+            message_in = wait()
+            if message_in.get("method") == "turn/interrupt":
+                answer(message_in, {})
+                completed("interrupted", thread=child, turn="child-turn")
+                return
+    item("completed", dict(spawn, status="completed",
+                           agentsStates={child: {"status": "running"}}))
+    item("started", {"type": "userMessage", "id": "child-prompt",
+                     "content": [{"type": "text", "text": "Look around."}]},
+         child, "child-turn")
+    message("child-msg", "Looking.", child, "child-turn")
+    request("child-approval", "item/commandExecution/requestApproval", {
+        "threadId": child, "turnId": "child-turn", "itemId": "child-cmd",
+        "startedAtMs": 1, "command": "ls", "cwd": os.getcwd()})
+    reply = wait()
+    message("child-said", reply["result"]["decision"], child, "child-turn")
+    nested = {"type": "collabAgentToolCall", "id": "spawn-2", "tool": "spawnAgent",
+              "status": "completed", "senderThreadId": child,
+              "receiverThreadIds": [grandchild], "prompt": "Dig.",
+              "agentsStates": {grandchild: {"status": "running"}}}
+    item("completed", nested, child, "child-turn")
+    notify("turn/started", {"threadId": grandchild, "turn": {"id": "grand-turn"}})
+    message("grand-msg", "Dug.", grandchild, "grand-turn")
+    completed(thread=grandchild, turn="grand-turn")
+    completed(thread=child, turn="child-turn")
+    item("completed", {"type": "subAgentActivity", "id": "activity-1",
+                       "agentThreadId": child, "agentPath": "researcher",
+                       "kind": "completed"})
+    message("msg-root", "All done.")
+    completed()
+
+
+def compact_turn():
+    for phase in ["started", "completed"]:
+        item(phase, {"type": "contextCompaction", "id": "boundary"})
+    item("completed", {"type": "contextCompaction", "id": "stale-boundary"}, turn="stale-turn")
+    notify("thread/compacted", {"threadId": THREAD, "turnId": TURN})
+    notify("thread/started", {"thread": {"id": "child", "parentThreadId": THREAD, "source": {
+        "subAgent": {"thread_spawn": {"parent_thread_id": THREAD, "depth": 1}}}}})
+    notify("turn/started", {"threadId": "child", "turn": {"id": "child-turn"}})
+    for phase in ["started", "completed"]:
+        item(phase, {"type": "contextCompaction", "id": "child-boundary"}, "child",
+             "child-turn")
+    completed(thread="child", turn="child-turn")
+    completed()
+
+
+def turn(start):
+    global TURN, TURNS, LINGER
+    TURNS += 1
+    TURN = "turn-%d" % TURNS
+    words = start["params"]["input"][0]["text"]
+    if words.startswith("replay "):
+        replay(words.split(" ", 1)[1], start)
+        return
+    notify("turn/started", {"threadId": THREAD, "turn": {"id": TURN, "items": [],
+                                                         "status": "inProgress"}})
+    answer(start, {"turn": {"id": TURN, "items": [], "status": "inProgress"}})
+    if "crash" in words:
+        sys.stderr.write("crashed on purpose\n")
+        sys.stderr.flush()
+        sys.exit(3)
+    if "processes" in words:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        LINGER = True
+        child = subprocess.Popen(["/bin/sleep", "300"])
+        with open("pids.json", "w") as out:
+            json.dump({"agent": os.getpid(), "child": child.pid}, out)
+        while True:
+            time.sleep(60)
+    if "children cancel" in words:
+        children_turn(True)
+    elif "children" in words:
+        children_turn(False)
+    elif "compact" in words:
+        compact_turn()
+    elif "slow approval" in words:
+        approval("approval-slow", "cmd-slow", "make")
+        hold()
+    elif "slow" in words:
+        delta("msg-slow", "Work")
+        hold()
+    elif "early end" in words:
+        approval("approval-early", "cmd-early", "make")
+        completed()
+    elif "duplicate" in words:
+        approval("dup-1", "cmd-dup", "make")
+        approval("dup-1", "cmd-dup", "make")
+        hold()
+    elif "unsupported" in words:
+        request("tool-call-1", "item/tool/call", {"tool": "lookup", "arguments": {}})
+        hold()
+    elif "unknown" in words:
+        for line in open(os.path.join(FIXTURES, "unknown_notification.jsonl")):
+            value = json.loads(line)["message"]
+            text = json.dumps(value).replace("thread-invented-1", THREAD)
+            emit(json.loads(text.replace("turn-invented-1", TURN)))
+        notify("account/rateLimits/updated", {"rateLimits": {}})
+        message("msg-1", "Still here.")
+        completed()
+    elif "approve" in words:
+        approve(words)
+    elif "file" in words:
+        file_turn()
+    elif "permissions" in words:
+        permissions_turn(words)
+    elif "question" in words:
+        question_turn()
+    elif "fail" in words:
+        notify("error", {"threadId": THREAD, "turnId": TURN, "willRetry": False,
+                         "error": {"message": "the model is unavailable"}})
+        completed("failed", {"message": "the model is unavailable"})
+    else:
+        default_turn()
+
+
+def main():
+    global THREAD, THREADS
+    while True:
+        message_in = read()
+        method = message_in.get("method")
+        if "id" not in message_in or method is None:
+            continue
+        if method == "initialize":
+            agent = os.environ.get("STAND_IN_USER_AGENT", "codex-cli/0.144.1")
+            answer(message_in, {"userAgent": agent, "platformFamily": "unix",
+                                "platformOs": "macos", "codexHome": "/invented/codex-home"})
+        elif method == "thread/start":
+            THREADS += 1
+            THREAD = "thread-%d" % THREADS
+            answer(message_in, {"thread": {"id": THREAD, "sessionId": "session-" + THREAD,
+                                           "status": {"type": "idle"}, "turns": []},
+                                "model": "stand-in-model", "cwd": os.getcwd()})
+        elif method == "thread/resume":
+            THREAD = message_in["params"]["threadId"]
+            if THREAD == "missing-thread":
+                emit({"id": message_in["id"], "error": {
+                    "code": -32600, "message": "no rollout found for thread id missing-thread"}})
+                continue
+            answer(message_in, {"thread": {"id": THREAD, "sessionId": "session-" + THREAD,
+                                           "status": {"type": "idle"}, "turns": []},
+                                "model": "stand-in-model", "cwd": os.getcwd()})
+        elif method == "turn/start":
+            turn(message_in)
+        elif method == "turn/interrupt":
+            answer(message_in, {})
+        else:
+            emit({"id": message_in["id"], "error": {"code": -32601,
+                                                    "message": "unknown method " + method}})
+
+
+main()

@@ -867,7 +867,7 @@ fn questions(input: &Value) -> Option<Vec<Question>> {
 fn reader(state: &mut State) -> &mut Reader {
     match &mut state.reader {
         AnyReader::Claude(reader) => reader,
-        AnyReader::Acp(_) => unreachable!("a Claude line on an ACP session"),
+        _ => unreachable!("a Claude line on another session"),
     }
 }
 

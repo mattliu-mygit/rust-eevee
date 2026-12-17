@@ -242,6 +242,13 @@ fn check_codex(
             "codex takes no effort max; its highest is xhigh".into(),
         ));
     }
+    if let Some(tokens) = options.context_budget
+        && !CLAUDE_CONTEXT_BUDGETS.contains(&tokens)
+    {
+        return Err(refused(format!(
+            "codex: context_budget must be 200000, 300000, 400000, or 500000 tokens, not {tokens}"
+        )));
+    }
     Ok(())
 }
 
@@ -741,7 +748,13 @@ pub struct CodexOptions {
     /// reads as one server; anything else is refused.
     pub disabled_mcp_servers: Vec<String>,
     /// Lets Codex run outside a Git repository (`--skip-git-repo-check`), as in an empty workdir.
+    /// `run_once` only: a session's app-server doesn't check for a repository.
     pub skip_git_repo_check: bool,
+    /// The context window auto-compaction keeps a session within, in tokens: 200 000, 300 000,
+    /// 400 000, or 500 000, as the source offers (the thread's
+    /// `model_auto_compact_token_limit`). Sessions only, and only on Codex 0.153.4, the one
+    /// version the source sets it on; `run_once` refuses it.
+    pub context_budget: Option<u32>,
     /// Appended to the command line as given, for a flag eevee doesn't support yet.
     pub extra_args_unchecked: Vec<String>,
 }

@@ -1,0 +1,1904 @@
+//! Codex's `app-server` as a session speaks it: one `codex app-server` process per session,
+//! JSON-RPC objects one per line on its stdin and stdout, without a `jsonrpc` field, as the
+//! session it is ported from writes them (→ client to Codex, ← Codex to client):
+//!
+//! ```text
+//! → {method: "initialize", id: 0, params: {clientInfo: {name, title, version}}}
+//!                                                       ← {id: 0, result: {userAgent, ...}}
+//! → {method: "initialized", params: {}}
+//! → {method: "thread/start", id, params: {cwd, approvalPolicy, sandbox, [ephemeral], [config]}}
+//!   or {method: "thread/resume", id, params: {threadId, cwd, approvalPolicy, sandbox, [config]}}
+//!                                                       ← {id, result: {thread: {id, ...}, ...}}
+//! → {method: "turn/start", id, params: {threadId, input: [{type: "text", text}], [effort]}}
+//!                       ← turn/started, then {id, result: {turn: {id}}}, the turn's items, ...,
+//!                         turn/completed {threadId, turn: {id, status, error}}
+//! → {method: "turn/steer", id, params: {threadId, expectedTurnId, input}}
+//! → {method: "turn/interrupt", id, params: {threadId, turnId}}
+//! ← {method: "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" |
+//!    "item/permissions/requestApproval" | "item/tool/requestUserInput", id, params}
+//!                                                       → {id, result} or {id, error}
+//! ```
+//!
+//! The session's app-server runs from [`open`] until the session stops, every turn on it; the
+//! source runs one app-server for all of its sessions, which a session of eevee's, owning its
+//! process, can't share. Its command line is `codex app-server`, with `-c model=<JSON string>`
+//! as the source passes the model, and the shared settings as `run_once` maps them onto Codex's
+//! config: the workspace-write sandbox's network (`sandbox_workspace_write.network_access`,
+//! always said at `ask` and `auto`) and writable folders, web search (`web_search="disabled"`
+//! without `web`; `"live"` with `web` and `settings: none`), and
+//! [`CodexOptions::disabled_mcp_servers`]. The thread's policy is per level:
+//!
+//! | Level  | `approvalPolicy` | `sandbox`            |
+//! | ------ | ---------------- | -------------------- |
+//! | `ask`  | `untrusted`      | `workspace-write`    |
+//! | `auto` | `on-request`     | `workspace-write`    |
+//! | `full` | `never`          | `danger-full-access` |
+//!
+//! `auto` is the source's own (every session it starts or resumes): commands and edits run in
+//! the workspace-write sandbox, and Codex asks before what the sandbox doesn't allow. `ask` asks
+//! before anything but the reads Codex trusts, workspace edits included. `full` (only with
+//! [`crate::spec::RunSpec::allow_full_locally`] on this machine) asks for nothing and has no
+//! sandbox. Levels `none` and `read_only` have no session yet. `settings: none` runs in an
+//! isolated home (Codex's own, holding its login, outside the run's), where no config of the
+//! user's loads; `keep_session: false` starts an `ephemeral` thread. Effort goes with each
+//! `turn/start`, as the source sends it; a new thread's first prompt opens with the system
+//! prompt, as `run_once` gives Codex one. [`CodexOptions::context_budget`] goes in the thread's
+//! config (`model_auto_compact_token_limit`), refused, as the source refuses it, on any Codex
+//! but 0.153.4.
+//!
+//! A turn's notifications for the session's thread and the turn Codex named (`turn/started`, or
+//! `turn/start`'s result, which [`super::Session::turn`] waits for) become events; those of other
+//! threads and turns are left in the transcript. Messages stream (`item/agentMessage/delta`) and
+//! end with their item; a completed reasoning item is [`Event::Thinking`]; a context compaction
+//! item is a status, then [`Event::Compacted`]; commands, file changes, MCP and dynamic tool
+//! calls, web searches, and other items are tool steps, titled as the source titles them;
+//! `thread/tokenUsage/updated`'s per-call counts add up to the turn's [`Event::Usage`]; an
+//! `error` notification is a status. Deltas their items repeat (reasoning, command output,
+//! file-change output), the turn's own echoed prompt, `thread/status/changed`, and the
+//! deprecated `thread/compacted` are left out, as the source leaves them out; anything else is
+//! [`Event::Raw`].
+//!
+//! Sub-agents are threads of their own. A thread Codex starts whose parent is the session's
+//! thread or one of its sub-agents (`thread/started` with `parentThreadId`), each receiver of a
+//! `spawnAgent` call (`collabAgentToolCall`), and the agent a `subAgentActivity` item names, is
+//! a sub-agent of the turn: the calls and activity are [`Event::SubAgent`]s, keyed by the
+//! sub-agent's thread, and everything on a sub-agent's thread, its turns and requests included,
+//! comes as an [`Event::SubAgentEvent`] of that thread. A turn's sub-agents are forgotten when the
+//! next turn starts, as the source forgets them. When a turn is interrupted, its sub-agents'
+//! waiting requests are rejected first; once a turn has ended, its sub-agents' turns still
+//! running are interrupted, as the source interrupts them once the turn's owner lets it go.
+//!
+//! Each request of Codex's becomes an [`Event::ApprovalRequested`] (request id `string:<id>` or
+//! `number:<id>`, as the source keeps the two apart) offering `accept` and `decline`, or, for
+//! user input, an [`Event::QuestionAsked`] whose text answers go by question id. Only an
+//! `accept` approves: a permissions request is granted exactly the profile it asked for (read
+//! as the source reads it, so a field it doesn't know makes the request invalid), for the turn.
+//! `decline`, and an explicit cancel, decline; a cancelled question is answered with an error.
+//! Requests a turn's end leaves waiting get JSON-RPC errors, as the source sends them: "Turn
+//! completed before a response", "Turn was cancelled", "Owning root was cancelled", "Child turn
+//! completed before a response"; a request that comes while the turn is cancelled, or names no
+//! running turn, gets one at once. A request eevee doesn't take, or can't read, is refused with
+//! an error and fails the turn (`Protocol`), which is then interrupted; a request id Codex uses
+//! twice, or a broken message, breaks the protocol: the turn fails and the app-server is stopped,
+//! as the source stops it.
+//!
+//! [`super::Turn::steer`] is Codex's own `turn/steer`: the text goes into the running turn,
+//! which goes on, and ends once. [`super::Turn::interrupt`] sends `turn/interrupt` (once
+//! Codex has named the turn), and the turn ends interrupted when Codex answers it, or says the
+//! turn ended.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, mpsc};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use super::{
+    Answer, Conn, Done, Link, Pending as Waiting, Reader as AnyReader, SETUP_TIMEOUT, Session,
+    State, failed, protocol, refused,
+};
+use crate::error::{Error, Kind};
+use crate::events::{
+    AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, FileChange, FileChangeKind,
+    Question, StepStatus, ToolCall, ToolKind,
+};
+use crate::process::{GRACE, exited, signal_group};
+use crate::registry::Cli;
+use crate::spec::{Agent, CodexOptions, Effort, Level, RunSpec, Settings};
+use crate::streams::result_text;
+
+/// Codex's name in events.
+const AGENT: &str = "codex";
+const SOURCE: &str = "codex";
+const ACCEPT: &str = "accept";
+const DECLINE: &str = "decline";
+/// The one Codex version the source sets a context budget on.
+const BUDGET_VERSION: &str = "0.153.4";
+/// How many answered request ids are remembered, so one used again is caught.
+const REMEMBERED: usize = 256;
+/// The requests eevee takes.
+const KNOWN_REQUESTS: [&str; 4] = [
+    "item/commandExecution/requestApproval",
+    "item/fileChange/requestApproval",
+    "item/tool/requestUserInput",
+    "item/permissions/requestApproval",
+];
+/// Notifications whose content their items repeat once completed.
+const REPEATED: [&str; 5] = [
+    "item/reasoning/summaryTextDelta",
+    "item/reasoning/textDelta",
+    "item/reasoning/summaryPartAdded",
+    "item/commandExecution/outputDelta",
+    "item/fileChange/outputDelta",
+];
+/// The notifications the turn's own handling needs whole.
+const RECOGNIZED: [&str; 6] = [
+    "turn/started",
+    "turn/completed",
+    "item/agentMessage/delta",
+    "item/started",
+    "item/completed",
+    "item/fileChange/patchUpdated",
+];
+/// An item's fields that are its result rather than its call.
+const RESULT_FIELDS: [&str; 10] = [
+    "id",
+    "type",
+    "status",
+    "aggregatedOutput",
+    "exitCode",
+    "durationMs",
+    "result",
+    "error",
+    "contentItems",
+    "success",
+];
+
+/// Refuses what a Codex session can't keep, before anything starts.
+pub(super) fn refuse(spec: &RunSpec) -> Result<(), Error> {
+    let profile = &spec.profile;
+    if profile.level == Level::Full && !profile.network {
+        return Err(refused(
+            "codex can't keep network: false at full: its danger-full-access sandbox has the \
+             network"
+                .into(),
+        ));
+    }
+    if !spec.additions.mcp_servers.is_empty() {
+        return Err(refused(
+            "codex: a session doesn't start additions.mcp_servers yet".into(),
+        ));
+    }
+    if spec.resume.is_some() && !profile.keep_session {
+        return Err(refused(
+            "codex can't resume a thread with keep_session: false: a resumed thread is kept".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The app-server's command line for `spec`.
+pub(super) fn command_line(
+    spec: &RunSpec,
+    model: Option<&str>,
+    options: &CodexOptions,
+) -> Vec<String> {
+    let profile = &spec.profile;
+    let mut args = vec!["app-server".to_string()];
+    let mut config = |value: String| args.extend(["-c".into(), value]);
+    if let Some(model) = model {
+        // A JSON string is a TOML basic string, which `-c` parses.
+        config(format!("model={}", Value::String(model.to_string())));
+    }
+    if matches!(profile.level, Level::Ask | Level::Auto) {
+        config(format!(
+            "sandbox_workspace_write.network_access={}",
+            profile.network
+        ));
+        if !profile.folders.is_empty() {
+            config(format!(
+                "sandbox_workspace_write.writable_roots={}",
+                json!(profile.folders)
+            ));
+        }
+    }
+    for name in &options.disabled_mcp_servers {
+        config(format!("mcp_servers.{name}.enabled=false"));
+    }
+    match (profile.web, profile.settings) {
+        (false, _) => config("web_search=\"disabled\"".into()),
+        (true, Settings::None) => config("web_search=\"live\"".into()),
+        // The user's config decides.
+        (true, Settings::User) => {}
+    }
+    args.extend(options.extra_args_unchecked.iter().cloned());
+    args
+}
+
+/// The thread's approval policy and sandbox at `level`.
+fn policy(level: Level) -> (&'static str, &'static str) {
+    match level {
+        Level::Ask => ("untrusted", "workspace-write"),
+        Level::Full => ("never", "danger-full-access"),
+        _ => ("on-request", "workspace-write"),
+    }
+}
+
+/// Codex's `effort` for `effort`; `max` was refused by [`RunSpec::check`].
+fn effort_value(effort: Effort) -> &'static str {
+    match effort {
+        Effort::Low => "low",
+        Effort::Medium => "medium",
+        Effort::High => "high",
+        Effort::XHigh | Effort::Max => "xhigh",
+    }
+}
+
+/// The version in Codex's user agent, such as `0.144.1` in `codex-cli/0.144.1 (...)`.
+fn version(user_agent: &str) -> Option<String> {
+    let mut words = user_agent.split_whitespace();
+    let first = words.next()?;
+    match first.split_once('/') {
+        Some((_, version)) if !version.is_empty() => Some(version.to_string()),
+        _ => words.next().map(str::to_string),
+    }
+}
+
+/// A request of the client's to Codex, from the next id.
+fn call(conn: &Conn, method: &str, params: Value) -> Result<Value, Error> {
+    conn.request(method, |id| {
+        (
+            id.to_string(),
+            json!({"method": method, "id": id, "params": params}),
+        )
+    })
+}
+
+/// Starts Codex's app-server for `spec` and opens its thread: a new one, or `resume`.
+pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Error> {
+    let Agent::Codex { options, .. } = &spec.agent else {
+        unreachable!("a Codex spec");
+    };
+    let (conn, transcript) = Conn::spawn(spec, Some(Cli::Codex), None, None)?;
+    // From here on, dropping the session stops Codex.
+    let mut session = Session {
+        link: Link::Agent(Arc::clone(&conn)),
+        id: String::new(),
+        transcript,
+    };
+    let initialized = call(
+        &conn,
+        "initialize",
+        json!({"clientInfo": {"name": "eevee", "title": "eevee",
+                              "version": env!("CARGO_PKG_VERSION")}}),
+    )?;
+    conn.send(json!({"method": "initialized", "params": {}}));
+    let user_agent = initialized["userAgent"].as_str().unwrap_or_default();
+    let version = version(user_agent);
+    if options.context_budget.is_some() && version.as_deref() != Some(BUDGET_VERSION) {
+        return Err(refused(format!(
+            "codex: context_budget needs Codex {BUDGET_VERSION}, the one version it is set on; \
+             this is {}",
+            if user_agent.is_empty() {
+                "a Codex that doesn't say its version"
+            } else {
+                user_agent
+            }
+        )));
+    }
+    let (approval, sandbox) = policy(spec.profile.level);
+    let cwd = spec.workdir.display().to_string();
+    let mut params = json!({"cwd": cwd, "approvalPolicy": approval, "sandbox": sandbox});
+    let opened = match resume {
+        Some(id) => {
+            params = json!({"threadId": id, "cwd": cwd, "approvalPolicy": approval,
+                            "sandbox": sandbox});
+            if let Some(tokens) = options.context_budget {
+                params["config"] = json!({"model_auto_compact_token_limit": tokens});
+            }
+            call(&conn, "thread/resume", params).map_err(|e| Error {
+                kind: e.kind,
+                message: format!("codex couldn't resume the thread {id}: {}", e.message),
+            })?
+        }
+        None => {
+            if !spec.profile.keep_session {
+                params["ephemeral"] = json!(true);
+            }
+            if let Some(tokens) = options.context_budget {
+                params["config"] = json!({"model_auto_compact_token_limit": tokens});
+            }
+            call(&conn, "thread/start", params)?
+        }
+    };
+    session.id = opened["thread"]["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| protocol("codex opened a thread without an id".into()))?
+        .to_string();
+    let mut state = conn.lock();
+    state.session_id = session.id.clone();
+    state.agent = AgentInfo {
+        name: AGENT.into(),
+        version,
+    };
+    let reader = reader(&mut state);
+    reader.thread = session.id.clone();
+    reader.effort = spec.profile.effort.map(effort_value);
+    if resume.is_none()
+        && let Some(system) = spec.system_prompt.as_deref().filter(|s| !s.is_empty())
+    {
+        reader.system = Some(system.to_string());
+    }
+    drop(state);
+    Ok(session)
+}
+
+/// Starts a turn of `input` on the session's thread, and waits for Codex to name it
+/// (`turn/start`'s result), as the source does before it hands the turn out.
+pub(super) fn turn(
+    conn: &Arc<Conn>,
+    input: &str,
+) -> Result<(mpsc::Receiver<Event>, Arc<Done>), Error> {
+    let (sender, events) = mpsc::channel();
+    let done = Arc::new(Done::default());
+    let (answered, answer) = mpsc::channel();
+    let key = {
+        let mut state = conn.lock();
+        if state.stopped {
+            return Err(refused("the session has stopped".into()));
+        }
+        if let Some(why) = &state.closed {
+            return Err(failed(why.clone()));
+        }
+        if state.turn.is_some() {
+            return Err(refused(
+                "a turn is running; interrupt or steer it, or wait for it to end".into(),
+            ));
+        }
+        let text = match reader(&mut state).system.take() {
+            Some(system) => format!("{system}\n\n{input}"),
+            None => input.to_string(),
+        };
+        reader(&mut state).begin();
+        let key = state.next_id.to_string();
+        state.calls.insert(key.clone(), answered);
+        conn.prompt(
+            &mut state,
+            vec![json!({"type": "text", "text": text})],
+            sender,
+            Arc::clone(&done),
+        );
+        key
+    };
+    match answer.recv_timeout(SETUP_TIMEOUT) {
+        Ok(Ok(result)) => conn.codex_started(&done, &result),
+        Ok(Err(error)) => {
+            let mut state = conn.lock();
+            if owns(&state, &done) {
+                let why = format!(
+                    "codex couldn't start the turn: {}",
+                    super::acp::error_text(&error)
+                );
+                conn.end_turn(
+                    &mut state,
+                    EndReason::Failed,
+                    Some(why.clone()),
+                    None,
+                    Err(failed(why)),
+                );
+            }
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let mut state = conn.lock();
+            state.calls.remove(&key);
+            if owns(&state, &done) {
+                conn.codex_fatal(
+                    &mut state,
+                    Kind::Timeout,
+                    format!(
+                        "codex didn't answer turn/start within {} s",
+                        SETUP_TIMEOUT.as_secs()
+                    ),
+                );
+            }
+        }
+        // The turn ended meanwhile: Codex exited, or the session stopped.
+        Err(mpsc::RecvTimeoutError::Disconnected) => {}
+    }
+    Ok((events, done))
+}
+
+/// Whether the running turn is the one `done` ends.
+fn owns(state: &State, done: &Arc<Done>) -> bool {
+    state
+        .turn
+        .as_ref()
+        .is_some_and(|active| Arc::ptr_eq(&active.done, done))
+}
+
+/// The `turn/start` request sending `input` (text blocks, as Codex takes them) as turn `id`.
+pub(super) fn turn_start(state: &mut State, id: i64, input: Vec<Value>) -> Value {
+    let reader = reader(state);
+    let mut params = json!({"threadId": reader.thread, "input": input});
+    if let Some(effort) = reader.effort {
+        params["effort"] = json!(effort);
+    }
+    json!({"method": "turn/start", "id": id, "params": params})
+}
+
+fn reader(state: &mut State) -> &mut Reader {
+    match &mut state.reader {
+        AnyReader::Codex(reader) => reader,
+        _ => unreachable!("a Codex line on another session"),
+    }
+}
+
+/// What a Codex session keeps between its lines: its thread, and the running turn's state.
+#[derive(Default)]
+pub(crate) struct Reader {
+    /// The session's thread.
+    thread: String,
+    effort: Option<&'static str>,
+    /// What a new thread's first prompt opens with.
+    system: Option<String>,
+    /// The running turn's id, once Codex has named it.
+    turn_id: Option<String>,
+    /// The key of the running turn's `turn/interrupt`, once sent.
+    interrupt: Option<String>,
+    /// Messages streamed but not yet completed, in the order they started.
+    streamed: Vec<(String, String)>,
+    /// The turn's usage, its model calls' summed.
+    usage: Option<[u64; 4]>,
+    /// File changes Codex reported, by thread and item, which its approvals name.
+    changes: HashMap<(String, String), Vec<Value>>,
+    /// The turn's sub-agents, by thread.
+    children: HashMap<String, Child>,
+    /// The `subAgentActivity` items already reported.
+    activities: HashSet<String>,
+    /// The last error Codex reported in the turn.
+    last_error: Option<String>,
+    /// The request ids Codex used lately.
+    seen: VecDeque<String>,
+}
+
+/// A sub-agent's thread: whose it is, and its turn.
+struct Child {
+    /// Its turn, and whether that has ended.
+    turn: Option<(String, bool)>,
+}
+
+impl Reader {
+    /// Forgets the last turn's state as a new turn starts.
+    fn begin(&mut self) {
+        self.turn_id = None;
+        self.interrupt = None;
+        self.streamed.clear();
+        self.usage = None;
+        self.changes.clear();
+        self.children.clear();
+        self.activities.clear();
+        self.last_error = None;
+    }
+
+    /// The final messages of the messages the turn's end cut off.
+    pub(super) fn finish(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.streamed)
+            .into_iter()
+            .filter(|(_, text)| !text.is_empty())
+            .map(|(message_id, text)| Event::Message { message_id, text })
+            .collect()
+    }
+
+    /// The turn's usage, once Codex has said any.
+    fn take_usage(&mut self) -> Option<Event> {
+        self.usage
+            .take()
+            .map(|[input, cached, output, write]| Event::Usage {
+                input_tokens: input.saturating_sub(cached),
+                output_tokens: output,
+                cache_read_tokens: cached,
+                cache_write_tokens: write,
+                cost_usd: None,
+            })
+    }
+
+    /// Whether `thread` is the session's thread or one of the turn's sub-agents.
+    fn knows(&self, thread: &str) -> bool {
+        thread == self.thread || self.children.contains_key(thread)
+    }
+
+    /// Takes `thread` as a sub-agent of the turn; false when it already was one, or is the
+    /// session's own thread.
+    fn adopt(&mut self, thread: &str) -> bool {
+        if self.knows(thread) {
+            return false;
+        }
+        self.children
+            .insert(thread.to_string(), Child { turn: None });
+        true
+    }
+}
+
+/// A request of Codex's waiting for the user's answer.
+#[derive(Debug)]
+pub(crate) struct Pending {
+    /// The request's id as Codex wrote it.
+    id: Value,
+    kind: Asked,
+    /// The sub-agent thread that asked, if not the session's.
+    child: Option<String>,
+    /// The turn it belongs to.
+    turn: String,
+}
+
+#[derive(Debug)]
+enum Asked {
+    Approval,
+    Permissions(Value),
+    Input(Vec<String>),
+}
+
+impl Pending {
+    /// The message that answers the request with `answer`, or why `answer` doesn't fit it.
+    pub(super) fn reply(&self, answer: &Answer) -> Result<Value, String> {
+        let result = match (&self.kind, answer) {
+            (Asked::Approval, Answer::Option(option)) if option == ACCEPT => {
+                json!({"decision": "accept"})
+            }
+            (Asked::Approval, Answer::Option(option)) if option == DECLINE => {
+                json!({"decision": "decline"})
+            }
+            (Asked::Approval, Answer::Cancel) => json!({"decision": "decline"}),
+            (Asked::Permissions(requested), Answer::Option(option)) if option == ACCEPT => {
+                json!({"permissions": requested, "scope": "turn"})
+            }
+            (Asked::Permissions(_), Answer::Option(option)) if option == DECLINE => {
+                json!({"permissions": {}, "scope": "turn"})
+            }
+            (Asked::Permissions(_), Answer::Cancel) => json!({"permissions": {}, "scope": "turn"}),
+            (Asked::Approval | Asked::Permissions(_), Answer::Option(option)) => {
+                return Err(format!(
+                    "the request offers {ACCEPT} and {DECLINE}, not {option}"
+                ));
+            }
+            (Asked::Approval | Asked::Permissions(_), Answer::Text(_)) => {
+                return Err("an approval takes one of its options, not text".into());
+            }
+            (Asked::Input(_), Answer::Cancel) => {
+                return Ok(self.rejected("The user cancelled the request"));
+            }
+            (Asked::Input(_), Answer::Option(_)) => {
+                return Err("questions take text answers, one per question".into());
+            }
+            (Asked::Input(ids), Answer::Text(texts)) => {
+                if texts.len() != ids.len() {
+                    return Err(format!(
+                        "the request asks {} questions, and {} answers came",
+                        ids.len(),
+                        texts.len()
+                    ));
+                }
+                if texts.iter().any(|text| text.trim().is_empty()) {
+                    return Err("an answer can't be empty".into());
+                }
+                let answers: Map<String, Value> = ids
+                    .iter()
+                    .zip(texts)
+                    .map(|(id, text)| (id.clone(), json!({"answers": [text]})))
+                    .collect();
+                json!({"answers": answers})
+            }
+        };
+        Ok(json!({"id": self.id, "result": result}))
+    }
+
+    /// The error that answers the request when nobody did: the turn was cancelled, or, for a
+    /// sub-agent's, the turn that owns it.
+    pub(super) fn cancelled(&self) -> Value {
+        self.rejected(if self.child.is_some() {
+            "Owning root was cancelled"
+        } else {
+            "Turn was cancelled"
+        })
+    }
+
+    fn rejected(&self, message: &str) -> Value {
+        rejection(&self.id, -32004, message)
+    }
+}
+
+fn rejection(id: &Value, code: i64, message: &str) -> Value {
+    json!({"id": id, "error": {"code": code, "message": message}})
+}
+
+/// A request id as the source keys it: `string:<id>` or `number:<id>`; `None` for one that is
+/// neither.
+fn request_key(id: &Value) -> Option<String> {
+    match id {
+        Value::String(text) => Some(format!("string:{text}")),
+        Value::Number(number) => number.as_i64().map(|n| format!("number:{n}")),
+        _ => None,
+    }
+}
+
+impl Conn {
+    /// One line Codex wrote.
+    pub(super) fn codex_line(&self, state: &mut State, text: &str) {
+        let Ok(message) = serde_json::from_str::<Value>(text) else {
+            if state.turn.is_some() && !text.trim().is_empty() {
+                state.emit(raw(Value::String(text.to_string())));
+            }
+            return;
+        };
+        let method = message["method"].as_str().map(str::to_string);
+        let has_id = message.get("id").is_some();
+        match method {
+            Some(method) if has_id || KNOWN_REQUESTS.contains(&method.as_str()) => {
+                self.codex_request(state, &method, &message);
+            }
+            Some(method) => {
+                let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+                self.codex_notification(state, &method, &params);
+            }
+            None if has_id => self.codex_response(state, &message),
+            None => {
+                if state.turn.is_some() {
+                    state.emit(raw(message));
+                }
+            }
+        }
+    }
+
+    /// An answer to one of the client's requests: a call's, or the turn's interrupt's.
+    fn codex_response(&self, state: &mut State, message: &Value) {
+        let id = &message["id"];
+        let key = id.as_str().map_or_else(|| id.to_string(), str::to_string);
+        let outcome = match message.get("error") {
+            Some(error) => Err(error.clone()),
+            None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+        };
+        if let Some(sender) = state.calls.remove(&key) {
+            let _ = sender.send(outcome);
+            return;
+        }
+        if state.turn.is_none() || reader(state).interrupt.as_deref() != Some(key.as_str()) {
+            return;
+        }
+        reader(state).interrupt = None;
+        match outcome {
+            // Codex took the interrupt: the turn is over, as the source ends it.
+            Ok(_) => {
+                self.reject_root(state, "Turn was cancelled");
+                let usage = reader(state).take_usage();
+                self.turn_over(state, EndReason::Interrupted, None, usage);
+            }
+            Err(error) => self.codex_fatal(
+                state,
+                Kind::Protocol,
+                format!(
+                    "codex refused to interrupt the turn: {}",
+                    super::acp::error_text(&error)
+                ),
+            ),
+        }
+    }
+
+    /// Codex named the turn in `turn/start`'s `result`: the turn `done` ends, if it still runs.
+    fn codex_started(&self, done: &Arc<Done>, result: &Value) {
+        let mut state = self.lock();
+        if !owns(&state, done) {
+            return;
+        }
+        let Some(id) = result["turn"]["id"].as_str().filter(|id| !id.is_empty()) else {
+            self.codex_fatal(
+                &mut state,
+                Kind::Protocol,
+                "codex started a turn without an id".into(),
+            );
+            return;
+        };
+        match reader(&mut state).turn_id.clone() {
+            Some(named) if named != id => {
+                self.codex_fatal(
+                    &mut state,
+                    Kind::Protocol,
+                    format!("codex named the turn {named}, then {id}"),
+                );
+                return;
+            }
+            Some(_) => {}
+            None => reader(&mut state).turn_id = Some(id.to_string()),
+        }
+        self.interrupt_if_cancelled(&mut state);
+    }
+
+    /// Sends the running turn's `turn/interrupt` once it was cancelled and Codex has named it.
+    fn interrupt_if_cancelled(&self, state: &mut State) {
+        let cancelled = state
+            .turn
+            .as_ref()
+            .is_some_and(|active| active.cancelled_at.is_some());
+        let codex = reader(state);
+        if !cancelled || codex.interrupt.is_some() {
+            return;
+        }
+        let Some(turn) = codex.turn_id.clone() else {
+            return;
+        };
+        let thread = codex.thread.clone();
+        let id = state.next_id;
+        state.next_id += 1;
+        reader(state).interrupt = Some(id.to_string());
+        self.send(json!({"method": "turn/interrupt", "id": id,
+                         "params": {"threadId": thread, "turnId": turn}}));
+    }
+
+    /// Cancels the running turn once: its sub-agents' waiting requests rejected, then
+    /// `turn/interrupt` (once Codex has named the turn), then its own requests rejected.
+    pub(super) fn codex_cancel(&self, state: &mut State) {
+        let Some(active) = state.turn.as_mut() else {
+            return;
+        };
+        if active.cancelled_at.is_some() {
+            return;
+        }
+        active.cancelled_at = Some(std::time::Instant::now());
+        let keys: Vec<String> = active
+            .pending
+            .iter()
+            .filter(|(_, p)| matches!(p, Waiting::Codex(p) if p.child.is_some()))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            if let Some(asked) = active.pending.remove(&key) {
+                self.send(asked.cancelled());
+            }
+        }
+        self.interrupt_if_cancelled(state);
+        self.reject_root(state, "Turn was cancelled");
+    }
+
+    /// Rejects the running turn's own waiting requests with `message`.
+    fn reject_root(&self, state: &mut State, message: &str) {
+        let Some(active) = state.turn.as_mut() else {
+            return;
+        };
+        let keys: Vec<String> = active
+            .pending
+            .iter()
+            .filter(|(_, p)| matches!(p, Waiting::Codex(p) if p.child.is_none()))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            if let Some(Waiting::Codex(asked)) = active.pending.remove(&key) {
+                self.send(asked.rejected(message));
+            }
+        }
+    }
+
+    /// Once a turn has ended: interrupts its sub-agents' turns still running, as the source
+    /// does once the turn's owner lets it go.
+    pub(super) fn codex_turn_closed(&self, state: &mut State) {
+        let reader = reader(state);
+        let mut running: Vec<(String, String)> = Vec::new();
+        for (thread, child) in reader.children.iter_mut() {
+            if let Some((turn, ended)) = &mut child.turn
+                && !*ended
+            {
+                *ended = true;
+                running.push((thread.clone(), turn.clone()));
+            }
+        }
+        reader.interrupt = None;
+        running.sort();
+        for (thread, turn) in running {
+            let id = state.next_id;
+            state.next_id += 1;
+            self.send(json!({"method": "turn/interrupt", "id": id,
+                             "params": {"threadId": thread, "turnId": turn}}));
+        }
+    }
+
+    /// Codex broke its protocol: the turn fails, and Codex is stopped, as the source stops it
+    /// (once what was written to it has gone).
+    fn codex_fatal(&self, state: &mut State, kind: Kind, why: String) {
+        state.closed = Some(why.clone());
+        state.calls.clear();
+        // Nobody answers the requests still waiting: Codex is going.
+        if let Some(active) = state.turn.as_mut() {
+            active.pending.clear();
+        }
+        self.end_turn(
+            state,
+            EndReason::Failed,
+            Some(why.clone()),
+            None,
+            Err(Error { kind, message: why }),
+        );
+        // Closing its stdin lets the writer finish what is queued; then Codex is stopped.
+        self.outgoing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let pid = self.pid;
+        let me = self.me.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(GRACE);
+            if let Some(conn) = me.upgrade()
+                && !conn.lock().stopped
+                && !exited(pid)
+            {
+                signal_group(pid, libc::SIGKILL);
+            }
+        });
+    }
+
+    /// The turn fails because of a request or item it can't take, `why`; Codex's turn is
+    /// interrupted, as the source's owner interrupts a turn whose stream failed.
+    fn codex_turn_failed(&self, state: &mut State, why: String) {
+        if state.turn.is_none() {
+            return;
+        }
+        if let Some(active) = state.turn.as_mut() {
+            active
+                .cancelled_at
+                .get_or_insert_with(std::time::Instant::now);
+        }
+        self.interrupt_if_cancelled(state);
+        self.end_turn(
+            state,
+            EndReason::Failed,
+            Some(why.clone()),
+            None,
+            Err(protocol(why)),
+        );
+    }
+
+    /// A request of Codex's: one the user answers waits for [`super::Turn::respond`]; any other
+    /// is answered with an error at once, as the source answers it.
+    fn codex_request(&self, state: &mut State, method: &str, message: &Value) {
+        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        let Some(key) = request_key(&id) else {
+            self.send(rejection(&Value::Null, -32600, "Invalid request"));
+            return;
+        };
+        let waiting = state
+            .turn
+            .as_ref()
+            .is_some_and(|active| active.pending.contains_key(&key));
+        if waiting {
+            self.send(rejection(&id, -32600, "Duplicate server request ID"));
+            self.codex_fatal(
+                state,
+                Kind::Protocol,
+                format!("codex sent the request id {key} twice"),
+            );
+            return;
+        }
+        if reader(state).seen.contains(&key) {
+            self.codex_fatal(
+                state,
+                Kind::Protocol,
+                format!("codex used the request id {key} again after it was answered"),
+            );
+            return;
+        }
+        let seen = &mut reader(state).seen;
+        if seen.len() == REMEMBERED {
+            seen.pop_front();
+        }
+        seen.push_back(key.clone());
+        let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+        let thread = params["threadId"].as_str().unwrap_or_default().to_string();
+        let turn = params["turnId"].as_str().unwrap_or_default().to_string();
+        if !KNOWN_REQUESTS.contains(&method) {
+            self.send(rejection(&id, -32601, "Unsupported server request"));
+            let ours = state.turn.is_some()
+                && thread == reader(state).thread
+                && reader(state).turn_id.as_deref() == Some(turn.as_str());
+            if ours {
+                state.emit(raw(message.clone()));
+                self.codex_turn_failed(
+                    state,
+                    format!("codex sent a request eevee doesn't take: {method}"),
+                );
+            }
+            return;
+        }
+        if thread.is_empty() || turn.is_empty() {
+            self.send(rejection(&id, -32602, "Missing request owner"));
+            return;
+        }
+        let child = (thread != reader(state).thread).then(|| thread.clone());
+        let active = state.turn.is_some()
+            && match &child {
+                None => reader(state).turn_id.as_deref() == Some(turn.as_str()),
+                Some(child) => reader(state)
+                    .children
+                    .get(child)
+                    .and_then(|c| c.turn.as_ref())
+                    .is_some_and(|(id, ended)| *id == turn && !ended),
+            };
+        if !active {
+            self.send(rejection(&id, -32003, "Request owner is not active"));
+            return;
+        }
+        if state
+            .turn
+            .as_ref()
+            .is_some_and(|active| active.cancelled_at.is_some())
+        {
+            self.send(rejection(&id, -32004, "Turn is being cancelled"));
+            return;
+        }
+        let parsed = asked(method, &params, &key, reader(state), &thread);
+        let (event, kind) = match parsed {
+            Ok(parsed) => parsed,
+            Err(why) => {
+                self.send(rejection(&id, -32602, "Invalid request payload"));
+                self.codex_turn_failed(state, format!("codex sent an invalid {method}: {why}"));
+                return;
+            }
+        };
+        let event = match &child {
+            Some(child) => sub(child, event),
+            None => event,
+        };
+        state.turn.as_mut().expect("active").pending.insert(
+            key,
+            Waiting::Codex(Pending {
+                id,
+                kind,
+                child,
+                turn,
+            }),
+        );
+        state.emit(event);
+    }
+
+    /// A notification of Codex's: the running turn's events, or nothing outside a turn.
+    fn codex_notification(&self, state: &mut State, method: &str, params: &Value) {
+        if state.turn.is_none() || matches!(method, "thread/compacted" | "thread/status/changed") {
+            return;
+        }
+        if method == "thread/started" {
+            self.codex_thread_started(state, params);
+            return;
+        }
+        let Some(thread) = params["threadId"].as_str().map(str::to_string) else {
+            if RECOGNIZED.contains(&method) {
+                self.codex_fatal(
+                    state,
+                    Kind::Protocol,
+                    format!("codex sent {method} without a thread"),
+                );
+            } else {
+                state.emit(raw(json!({"method": method, "params": params})));
+            }
+            return;
+        };
+        if thread == reader(state).thread {
+            self.codex_root(state, method, params);
+        } else if reader(state).children.contains_key(&thread) {
+            self.codex_child(state, &thread, method, params);
+        }
+    }
+
+    /// A thread Codex started: a sub-agent of the turn when its parent is the session's thread
+    /// or one of the turn's sub-agents.
+    fn codex_thread_started(&self, state: &mut State, params: &Value) {
+        let thread = &params["thread"];
+        let (Some(id), Some(parent)) = (thread["id"].as_str(), thread["parentThreadId"].as_str())
+        else {
+            return;
+        };
+        let reader = reader(state);
+        if !reader.knows(parent) || !reader.adopt(id) {
+            return;
+        }
+        let event = Event::SubAgent {
+            agent_id: id.to_string(),
+            title: "sub-agent".into(),
+            status: StepStatus::Running,
+            call: None,
+        };
+        let event = if parent == reader.thread {
+            event
+        } else {
+            sub(parent, event)
+        };
+        state.emit(event);
+    }
+
+    /// A notification on the session's thread.
+    fn codex_root(&self, state: &mut State, method: &str, params: &Value) {
+        if method == "turn/started" {
+            let Some(id) = params["turn"]["id"].as_str().filter(|id| !id.is_empty()) else {
+                self.codex_fatal(
+                    state,
+                    Kind::Protocol,
+                    "codex started a turn without an id".into(),
+                );
+                return;
+            };
+            match reader(state).turn_id.clone() {
+                Some(named) if named != id => {
+                    self.codex_fatal(
+                        state,
+                        Kind::Protocol,
+                        format!("codex named the turn {named}, then {id}"),
+                    );
+                }
+                Some(_) => {}
+                None => {
+                    reader(state).turn_id = Some(id.to_string());
+                    self.interrupt_if_cancelled(state);
+                }
+            }
+            return;
+        }
+        let turn = if method == "turn/completed" {
+            params["turn"]["id"].as_str()
+        } else {
+            params["turnId"].as_str()
+        };
+        let Some(turn) = turn else {
+            if RECOGNIZED.contains(&method) {
+                self.codex_fatal(
+                    state,
+                    Kind::Protocol,
+                    format!("codex sent {method} without a turn"),
+                );
+            } else {
+                state.emit(raw(json!({"method": method, "params": params})));
+            }
+            return;
+        };
+        // Another turn's, such as one that ended before.
+        if reader(state).turn_id.as_deref() != Some(turn) {
+            return;
+        }
+        let thread = reader(state).thread.clone();
+        match method {
+            "turn/completed" => self.codex_completed(state, params),
+            "thread/tokenUsage/updated" => {
+                let last = &params["tokenUsage"]["last"];
+                let count = |key: &str| last[key].as_u64().unwrap_or(0);
+                let add = [
+                    count("inputTokens"),
+                    count("cachedInputTokens"),
+                    count("outputTokens"),
+                    count("cacheWriteInputTokens"),
+                ];
+                let usage = reader(state).usage.get_or_insert([0; 4]);
+                for (total, more) in usage.iter_mut().zip(add) {
+                    *total += more;
+                }
+            }
+            "error" => {
+                let text = params["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                reader(state).last_error = Some(text.clone());
+                state.emit(Event::Status { text });
+            }
+            _ => match item_events(reader(state), &thread, method, params) {
+                Ok(events) => state.emit_all(events),
+                Err(why) => {
+                    self.codex_turn_failed(state, format!("codex sent an invalid {method}: {why}"))
+                }
+            },
+        }
+    }
+
+    /// `turn/completed` for the running turn: its end, as Codex says it.
+    fn codex_completed(&self, state: &mut State, params: &Value) {
+        let turn = &params["turn"];
+        let (reason, error) = match turn["status"].as_str() {
+            Some("completed") => (EndReason::Completed, None),
+            Some("interrupted") => (EndReason::Interrupted, None),
+            Some("failed") => {
+                let why = turn["error"]["message"]
+                    .as_str()
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| reader(state).last_error.clone())
+                    .unwrap_or_else(|| "the turn failed".into());
+                (EndReason::Failed, Some(why))
+            }
+            other => {
+                self.codex_fatal(
+                    state,
+                    Kind::Protocol,
+                    format!("codex ended the turn with the status {other:?}"),
+                );
+                return;
+            }
+        };
+        self.reject_root(state, "Turn completed before a response");
+        let usage = reader(state).take_usage();
+        self.turn_over(state, reason, error, usage);
+    }
+
+    /// A notification on one of the turn's sub-agents' threads, `thread`.
+    fn codex_child(&self, state: &mut State, thread: &str, method: &str, params: &Value) {
+        let wrap = |events: Vec<Event>| -> Vec<Event> {
+            events.into_iter().map(|e| sub(thread, e)).collect()
+        };
+        if method == "turn/started" {
+            let Some(id) = params["turn"]["id"].as_str().filter(|id| !id.is_empty()) else {
+                return;
+            };
+            let child = reader(state).children.get_mut(thread).expect("a sub-agent");
+            if child
+                .turn
+                .as_ref()
+                .is_some_and(|(turn, ended)| turn == id && !ended)
+            {
+                return;
+            }
+            child.turn = Some((id.to_string(), false));
+            let agent = state.agent.clone();
+            state.emit(sub(
+                thread,
+                Event::TurnStarted {
+                    turn_id: id.to_string(),
+                    session_id: Some(thread.to_string()),
+                    agent: Some(agent),
+                },
+            ));
+            return;
+        }
+        let turn = if method == "turn/completed" {
+            params["turn"]["id"].as_str()
+        } else {
+            params["turnId"].as_str()
+        };
+        let Some(turn) = turn else {
+            state.emit(sub(
+                thread,
+                raw(json!({"method": method, "params": params})),
+            ));
+            return;
+        };
+        let live = reader(state)
+            .children
+            .get(thread)
+            .and_then(|c| c.turn.as_ref())
+            .is_some_and(|(id, ended)| id == turn && !ended);
+        if !live {
+            return;
+        }
+        if method == "turn/completed" {
+            let (reason, error) = match params["turn"]["status"].as_str() {
+                Some("completed") => (EndReason::Completed, None),
+                Some("interrupted") => (EndReason::Interrupted, None),
+                Some("failed") => (
+                    EndReason::Failed,
+                    Some(
+                        params["turn"]["error"]["message"]
+                            .as_str()
+                            .unwrap_or("the sub-agent's turn failed")
+                            .to_string(),
+                    ),
+                ),
+                other => {
+                    self.codex_fatal(
+                        state,
+                        Kind::Protocol,
+                        format!("codex ended a sub-agent's turn with the status {other:?}"),
+                    );
+                    return;
+                }
+            };
+            if let Some(child) = reader(state).children.get_mut(thread) {
+                child.turn = Some((turn.to_string(), true));
+            }
+            if let Some(active) = state.turn.as_mut() {
+                let keys: Vec<String> = active
+                    .pending
+                    .iter()
+                    .filter(|(_, p)| {
+                        matches!(p, Waiting::Codex(p)
+                        if p.child.as_deref() == Some(thread) && p.turn == turn)
+                    })
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                for key in keys {
+                    if let Some(Waiting::Codex(asked)) = active.pending.remove(&key) {
+                        self.send(asked.rejected("Child turn completed before a response"));
+                    }
+                }
+            }
+            state.emit(sub(thread, Event::TurnEnded { reason, error }));
+            return;
+        }
+        match item_events(reader(state), thread, method, params) {
+            Ok(events) => {
+                let events = wrap(events);
+                state.emit_all(events);
+            }
+            Err(why) => self.codex_turn_failed(
+                state,
+                format!("codex sent an invalid {method} for a sub-agent: {why}"),
+            ),
+        }
+    }
+}
+
+/// The events an item notification on `thread` says: `item/started`, `item/completed`, a
+/// message delta, a file change's patch; anything else is [`Event::Raw`].
+fn item_events(
+    reader: &mut Reader,
+    thread: &str,
+    method: &str,
+    params: &Value,
+) -> Result<Vec<Event>, String> {
+    let root = thread == reader.thread;
+    match method {
+        "item/agentMessage/delta" => {
+            let text = string(params, "delta")?;
+            let id = string(params, "itemId")?;
+            if root {
+                match reader.streamed.iter_mut().find(|(m, _)| *m == id) {
+                    Some((_, streamed)) => streamed.push_str(&text),
+                    None => reader.streamed.push((id.clone(), text.clone())),
+                }
+            }
+            Ok(vec![Event::MessageDelta {
+                message_id: id,
+                text,
+            }])
+        }
+        "item/fileChange/patchUpdated" => {
+            let id = string(params, "itemId")?;
+            let changes = file_changes(&params["changes"])?;
+            reader.changes.insert((thread.to_string(), id), changes);
+            Ok(Vec::new())
+        }
+        "item/started" | "item/completed" => {
+            item(reader, thread, params, method == "item/completed")
+        }
+        _ if REPEATED.contains(&method) => Ok(Vec::new()),
+        _ => Ok(vec![raw(json!({"method": method, "params": params}))]),
+    }
+}
+
+/// The events one item says, started or `completed`, on `thread`.
+fn item(
+    reader: &mut Reader,
+    thread: &str,
+    params: &Value,
+    completed: bool,
+) -> Result<Vec<Event>, String> {
+    let item = &params["item"];
+    let id = string(item, "id")?;
+    let kind = string(item, "type")?;
+    let root = thread == reader.thread;
+    Ok(match kind.as_str() {
+        "agentMessage" => {
+            reader.streamed.retain(|(m, _)| *m != id);
+            if completed {
+                vec![Event::Message {
+                    message_id: id,
+                    text: item["text"].as_str().unwrap_or_default().to_string(),
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+        // The turn's own prompt, echoed; a sub-agent's is what it was asked.
+        "userMessage" if root || completed => Vec::new(),
+        "userMessage" => vec![Event::UserMessage {
+            text: texts(&item["content"]),
+        }],
+        "reasoning" => {
+            let mut text = lines(&item["summary"]);
+            if text.is_empty() {
+                text = lines(&item["content"]);
+            }
+            if completed && !text.is_empty() {
+                vec![Event::Thinking {
+                    text,
+                    message_id: None,
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+        "contextCompaction" if completed => vec![Event::Compacted { summary: None }],
+        "contextCompaction" => vec![Event::Status {
+            text: "compacting".into(),
+        }],
+        "collabAgentToolCall" => collab(reader, thread, item)?,
+        "subAgentActivity" => {
+            let agent = string(item, "agentThreadId")?;
+            let path = string(item, "agentPath")?;
+            let status = match string(item, "kind")?.as_str() {
+                "started" | "interacted" => StepStatus::Running,
+                "completed" => StepStatus::Completed,
+                "interrupted" => StepStatus::Failed,
+                other => return Err(format!("a sub-agent activity of kind {other}")),
+            };
+            if agent == reader.thread {
+                return Err("a sub-agent activity names the session's own thread".into());
+            }
+            reader.adopt(&agent);
+            if !reader.activities.insert(id) {
+                return Ok(Vec::new());
+            }
+            vec![Event::SubAgent {
+                agent_id: agent,
+                title: path,
+                status,
+                call: None,
+            }]
+        }
+        _ => {
+            if kind == "fileChange" {
+                let changes = file_changes(&item["changes"])?;
+                reader
+                    .changes
+                    .insert((thread.to_string(), id.clone()), changes);
+            }
+            vec![step(item, &id, &kind, completed)]
+        }
+    })
+}
+
+/// A `collabAgentToolCall` on `thread`: one [`Event::SubAgent`] for each agent it names, which a
+/// `spawnAgent` call makes sub-agents of the turn.
+fn collab(reader: &mut Reader, thread: &str, item: &Value) -> Result<Vec<Event>, String> {
+    let sender = string(item, "senderThreadId")?;
+    if sender != thread {
+        return Err(format!(
+            "a call sent from {sender} reported on the thread {thread}"
+        ));
+    }
+    let tool = string(item, "tool")?;
+    let receivers: Vec<String> = item["receiverThreadIds"]
+        .as_array()
+        .ok_or("a call without receiverThreadIds")?
+        .iter()
+        .map(|id| {
+            id.as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| "a receiver without an id".to_string())
+        })
+        .collect::<Result<_, _>>()?;
+    let mut input = item.as_object().cloned().unwrap_or_default();
+    input.retain(|key, _| !RESULT_FIELDS.contains(&key.as_str()) && key != "agentsStates");
+    let title = item["prompt"]
+        .as_str()
+        .filter(|p| !p.is_empty())
+        .unwrap_or(&tool)
+        .to_string();
+    let mut events = Vec::new();
+    for receiver in receivers {
+        if receiver == reader.thread || receiver == thread {
+            return Err(format!("a call names {receiver} as its own sub-agent"));
+        }
+        if tool == "spawnAgent" {
+            reader.adopt(&receiver);
+        }
+        let status = match item["agentsStates"][&receiver]["status"].as_str() {
+            Some("pendingInit" | "running") => StepStatus::Running,
+            Some("completed" | "shutdown") => StepStatus::Completed,
+            Some("interrupted" | "errored" | "notFound") => StepStatus::Failed,
+            _ => match item["status"].as_str() {
+                Some("completed") => StepStatus::Completed,
+                Some("failed") => StepStatus::Failed,
+                _ => StepStatus::Running,
+            },
+        };
+        events.push(Event::SubAgent {
+            agent_id: receiver,
+            title: title.clone(),
+            status,
+            call: Some(ToolCall {
+                message_id: None,
+                name: tool.clone(),
+                input: Value::Object(input.clone()),
+                output: None,
+                outcome: None,
+            }),
+        });
+    }
+    Ok(events)
+}
+
+/// A tool item as a step, titled as the source titles it.
+fn step(item: &Value, id: &str, kind: &str, completed: bool) -> Event {
+    let label = |prefix: &str, value: Option<&str>| match value.filter(|v| !v.is_empty()) {
+        Some(value) => format!("{prefix} {value}"),
+        None => prefix.to_string(),
+    };
+    let mut files_changed = Vec::new();
+    let (tool, title) = match kind {
+        "commandExecution" => {
+            let actions = item["commandActions"].as_array();
+            let action = actions.filter(|a| a.len() == 1).map(|a| &a[0]);
+            let path = action.and_then(|a| a["path"].as_str());
+            match action.and_then(|a| a["type"].as_str()) {
+                Some("read") => (ToolKind::Read, label("Read", path)),
+                Some("listFiles") => (ToolKind::Read, label("List files", path)),
+                Some("search") if action.is_some_and(|a| a["query"].is_string()) => (
+                    ToolKind::Search,
+                    format!(
+                        "Search \"{}\"",
+                        action.and_then(|a| a["query"].as_str()).unwrap_or_default()
+                    ),
+                ),
+                _ => (ToolKind::Execute, label("Run", item["command"].as_str())),
+            }
+        }
+        "fileChange" => {
+            let changes = item["changes"].as_array().cloned().unwrap_or_default();
+            files_changed = changes
+                .iter()
+                .map(|change| FileChange {
+                    path: change["path"].as_str().unwrap_or_default().to_string(),
+                    kind: change_kind(change),
+                })
+                .collect();
+            let title = match changes.as_slice() {
+                [change] => label(change_action(change), change["path"].as_str()),
+                _ => "Change files".into(),
+            };
+            (ToolKind::Edit, title)
+        }
+        "mcpToolCall" | "dynamicToolCall" => {
+            (ToolKind::Other, label("Tool", item["tool"].as_str()))
+        }
+        "webSearch" => {
+            let action = &item["action"];
+            let title = match action["type"].as_str() {
+                Some("openPage") => label("Open", action["url"].as_str()),
+                Some("findInPage") => label("Find", action["pattern"].as_str()),
+                _ => label("Search", item["query"].as_str()),
+            };
+            (ToolKind::Fetch, title)
+        }
+        other => (ToolKind::Other, label("Tool", Some(other))),
+    };
+    let status = if !completed {
+        StepStatus::Running
+    } else {
+        let failed = matches!(
+            item["status"].as_str(),
+            Some("failed" | "declined" | "interrupted")
+        ) || item["exitCode"].as_i64().is_some_and(|code| code != 0)
+            || item["success"] == json!(false)
+            || item["error"]["message"]
+                .as_str()
+                .is_some_and(|m| !m.is_empty());
+        if failed {
+            StepStatus::Failed
+        } else {
+            StepStatus::Completed
+        }
+    };
+    let mut input = item.as_object().cloned().unwrap_or_default();
+    input.retain(|key, _| !RESULT_FIELDS.contains(&key.as_str()));
+    let output = completed.then(|| {
+        ["aggregatedOutput", "result", "error", "contentItems"]
+            .iter()
+            .find_map(|key| item.get(*key).filter(|v| !v.is_null()))
+            .map(|value| match value.get("content") {
+                Some(content) if content.is_array() => result_text(content),
+                _ => result_text(value),
+            })
+            .unwrap_or_default()
+    });
+    let outcome: Map<String, Value> = ["status", "exitCode", "durationMs", "success"]
+        .iter()
+        .filter_map(|key| Some((key.to_string(), item.get(*key)?.clone())))
+        .filter(|(_, value)| !value.is_null())
+        .collect();
+    Event::ToolStep {
+        step_id: id.to_string(),
+        kind: tool,
+        title,
+        status,
+        detail: None,
+        files_changed,
+        call: Some(ToolCall {
+            message_id: None,
+            name: kind.to_string(),
+            input: Value::Object(input),
+            output,
+            outcome: (completed && !outcome.is_empty()).then_some(Value::Object(outcome)),
+        }),
+    }
+}
+
+fn change_kind(change: &Value) -> FileChangeKind {
+    match change["kind"]["type"].as_str() {
+        Some("add") => FileChangeKind::Added,
+        Some("delete") => FileChangeKind::Deleted,
+        Some("update") if change["kind"]["move_path"].is_string() => FileChangeKind::Renamed,
+        _ => FileChangeKind::Modified,
+    }
+}
+
+fn change_action(change: &Value) -> &'static str {
+    match change["kind"]["type"].as_str() {
+        Some("add") => "Add",
+        Some("delete") => "Delete",
+        Some("update") => "Update",
+        _ => "Change",
+    }
+}
+
+/// A file change's changes as its approval names them, read as the source reads them: each
+/// with its path and a kind of `add`, `delete`, or `update` (with an optional `move_path`).
+fn file_changes(value: &Value) -> Result<Vec<Value>, String> {
+    value
+        .as_array()
+        .ok_or("file changes that aren't a list")?
+        .iter()
+        .map(|change| {
+            let path = string(change, "path")?;
+            let kind = &change["kind"];
+            match kind["type"].as_str() {
+                Some("add" | "delete") => {}
+                Some("update") if kind["move_path"].is_null() || kind["move_path"].is_string() => {}
+                _ => return Err(format!("a change to {path} of an unknown kind")),
+            }
+            Ok(json!({"path": path, "kind": kind}))
+        })
+        .collect()
+}
+
+/// The request `method` as the user sees it, with what its answer needs; or why it can't be
+/// read.
+fn asked(
+    method: &str,
+    params: &Value,
+    key: &str,
+    reader: &Reader,
+    thread: &str,
+) -> Result<(Event, Asked), String> {
+    let option = |id: &str, label: &str, kind| ApprovalOption {
+        option_id: id.into(),
+        label: label.into(),
+        kind,
+    };
+    let options = vec![
+        option(ACCEPT, "Allow", ApprovalKind::AllowOnce),
+        option(DECLINE, "Deny", ApprovalKind::RejectOnce),
+    ];
+    let approval = |title: String, detail: Map<String, Value>, kind: Asked| {
+        (
+            Event::ApprovalRequested {
+                request_id: key.to_string(),
+                title,
+                detail: serde_json::to_string_pretty(&Value::Object(detail)).ok(),
+                options: options.clone(),
+            },
+            kind,
+        )
+    };
+    let reason = optional(params, "reason")?;
+    match method {
+        "item/commandExecution/requestApproval" => {
+            string(params, "itemId")?;
+            number(params, "startedAtMs")?;
+            let command = optional(params, "command")?;
+            let cwd = optional(params, "cwd")?;
+            let context = params
+                .get("networkApprovalContext")
+                .filter(|c| !c.is_null());
+            let title = match (context, params.get("kind").map(Value::as_str)) {
+                (Some(context), _) => format!(
+                    "Allow network access to {} ({})",
+                    string(context, "host")?,
+                    string(context, "protocol")?
+                ),
+                (None, None | Some(Some("command"))) => match &command {
+                    Some(command) => format!("Run {command}"),
+                    None => "Run a command".into(),
+                },
+                (None, Some(Some("writeStdin"))) => match &command {
+                    Some(command) => format!("Send input to the running command {command}"),
+                    None => "Send input to a running command".into(),
+                },
+                (None, _) => return Err("a command approval of an unknown kind".into()),
+            };
+            let mut detail = Map::new();
+            for (name, value) in [("command", &command), ("cwd", &cwd), ("reason", &reason)] {
+                if let Some(value) = value {
+                    detail.insert(name.into(), json!(value));
+                }
+            }
+            if let Some(context) = context {
+                detail.insert("networkApprovalContext".into(), context.clone());
+            }
+            Ok(approval(title, detail, Asked::Approval))
+        }
+        "item/fileChange/requestApproval" => {
+            let item = string(params, "itemId")?;
+            number(params, "startedAtMs")?;
+            let changes = reader
+                .changes
+                .get(&(thread.to_string(), item.clone()))
+                .ok_or_else(|| format!("a file change {item} Codex didn't report"))?;
+            let title = match changes.as_slice() {
+                [change] => format!(
+                    "{} {}",
+                    change_action(change),
+                    change["path"].as_str().unwrap_or_default()
+                ),
+                _ => "Change files".into(),
+            };
+            let mut detail = Map::new();
+            detail.insert("changes".into(), json!(changes));
+            if let Some(root) = optional(params, "grantRoot")? {
+                detail.insert("grantRoot".into(), json!(root));
+            }
+            if let Some(reason) = &reason {
+                detail.insert("reason".into(), json!(reason));
+            }
+            Ok(approval(title, detail, Asked::Approval))
+        }
+        "item/permissions/requestApproval" => {
+            string(params, "itemId")?;
+            number(params, "startedAtMs")?;
+            let requested: PermissionProfile =
+                serde_json::from_value(params.get("permissions").cloned().unwrap_or(Value::Null))
+                    .map_err(|e| format!("permissions eevee can't read: {e}"))?;
+            if requested
+                .file_system
+                .as_ref()
+                .and_then(|f| f.glob_scan_max_depth)
+                == Some(0)
+            {
+                return Err("permissions with a glob scan depth of 0".into());
+            }
+            let requested = serde_json::to_value(&requested).map_err(|e| e.to_string())?;
+            let cwd = string(params, "cwd")?;
+            let title = match &reason {
+                Some(reason) => format!("Grant permissions: {reason}"),
+                None => "Grant permissions".into(),
+            };
+            let mut detail = Map::new();
+            detail.insert("permissions".into(), requested.clone());
+            detail.insert("cwd".into(), json!(cwd));
+            Ok(approval(title, detail, Asked::Permissions(requested)))
+        }
+        "item/tool/requestUserInput" => {
+            string(params, "itemId")?;
+            let (questions, ids) = user_input(params)?;
+            Ok((
+                Event::QuestionAsked {
+                    request_id: key.to_string(),
+                    questions,
+                },
+                Asked::Input(ids),
+            ))
+        }
+        other => Err(format!("an unknown request {other}")),
+    }
+}
+
+/// A user-input request's questions, read as the source reads them, and their ids.
+fn user_input(params: &Value) -> Result<(Vec<Question>, Vec<String>), String> {
+    let list = params["questions"]
+        .as_array()
+        .filter(|list| !list.is_empty())
+        .ok_or("a request without questions")?;
+    let mut questions = Vec::new();
+    let mut ids: Vec<String> = Vec::new();
+    for raw in list {
+        let id = string(raw, "id")?;
+        if ids.contains(&id) {
+            return Err(format!("the question id {id} twice"));
+        }
+        string(raw, "header")?;
+        let question = string(raw, "question")?;
+        let options = match raw.get("options") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(options)) => options
+                .iter()
+                .map(|option| {
+                    string(option, "description")?;
+                    string(option, "label")
+                })
+                .collect::<Result<_, _>>()?,
+            Some(_) => return Err("options that aren't a list".into()),
+        };
+        for flag in ["isOther", "isSecret"] {
+            if raw.get(flag).is_some_and(|v| !v.is_boolean()) {
+                return Err(format!("{flag} that isn't true or false"));
+            }
+        }
+        ids.push(id);
+        questions.push(Question {
+            question,
+            options,
+            multiple: false,
+        });
+    }
+    if params
+        .get("autoResolutionMs")
+        .is_some_and(|v| !v.is_null() && !v.is_u64())
+    {
+        return Err("an autoResolutionMs that isn't a count".into());
+    }
+    Ok((questions, ids))
+}
+
+/// The permissions a request asks for, read as the source reads them: a field it doesn't know
+/// makes the request unreadable, so a grant is never more than this.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PermissionProfile {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_system: Option<FileSystemPermissions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    network: Option<NetworkPermissions>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FileSystemPermissions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entries: Option<Vec<FileSystemEntry>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    glob_scan_max_depth: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    write: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FileSystemEntry {
+    access: FileSystemAccess,
+    path: FileSystemPath,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum FileSystemAccess {
+    Read,
+    Write,
+    Deny,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", tag = "type", deny_unknown_fields)]
+enum FileSystemPath {
+    Path { path: String },
+    GlobPattern { pattern: String },
+    Special { value: SpecialPath },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", tag = "kind", deny_unknown_fields)]
+enum SpecialPath {
+    Root,
+    Minimal,
+    ProjectRoots {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        subpath: Option<String>,
+    },
+    Tmpdir,
+    SlashTmp,
+    Unknown {
+        path: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        subpath: Option<String>,
+    },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NetworkPermissions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enabled: Option<bool>,
+}
+
+/// `value`'s non-empty string field `key`.
+fn string(value: &Value, key: &str) -> Result<String, String> {
+    value[key]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("no {key}"))
+}
+
+/// `value`'s field `key`, a string when present.
+fn optional(value: &Value, key: &str) -> Result<Option<String>, String> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(format!("a {key} that isn't text")),
+    }
+}
+
+fn number(value: &Value, key: &str) -> Result<i64, String> {
+    value[key].as_i64().ok_or_else(|| format!("no {key}"))
+}
+
+/// A list of strings as lines between paragraphs.
+fn lines(value: &Value) -> String {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// The text parts of a message's content, joined by line.
+fn texts(value: &Value) -> String {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn sub(agent_id: &str, event: Event) -> Event {
+    Event::SubAgentEvent {
+        agent_id: agent_id.to_string(),
+        event: Box::new(event),
+    }
+}
+
+fn raw(value: Value) -> Event {
+    Event::Raw {
+        source: SOURCE.into(),
+        value,
+    }
+}
+
+impl Conn {
+    /// Steers the running turn `done` ends with `text`: Codex's `turn/steer`, which adds it to
+    /// the turn as it runs. Refused once the turn has ended or is being cancelled; the error
+    /// Codex gives when it doesn't take it.
+    pub(super) fn codex_steer(&self, done: &Arc<Done>, text: &str) -> Result<(), Error> {
+        let (thread, turn) = {
+            let mut state = self.lock();
+            let Some(active) = state.turn.as_ref().filter(|a| Arc::ptr_eq(&a.done, done)) else {
+                return Err(refused(
+                    "the turn has ended; start the next one with Session::turn".into(),
+                ));
+            };
+            if active.timed_out {
+                return Err(refused(format!(
+                    "the turn timed out after {}s and is ending; start the next one with \
+                     Session::turn once it has",
+                    self.timeout.as_secs_f64()
+                )));
+            }
+            if active.cancelled_at.is_some() {
+                return Err(refused(
+                    "the turn is being interrupted; start the next one with Session::turn once \
+                     it has ended"
+                        .into(),
+                ));
+            }
+            let reader = reader(&mut state);
+            let Some(turn) = reader.turn_id.clone() else {
+                return Err(refused("codex hasn't named the turn yet".into()));
+            };
+            (reader.thread.clone(), turn)
+        };
+        call(
+            self,
+            "turn/steer",
+            json!({"threadId": thread, "expectedTurnId": turn,
+                   "input": [{"type": "text", "text": text}]}),
+        )
+        .map(|_| ())
+    }
+}
