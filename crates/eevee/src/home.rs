@@ -12,13 +12,20 @@ use crate::registry::Cli;
 #[derive(Debug)]
 pub struct RunHome {
     path: PathBuf,
+    /// The folder removed when an isolated home is dropped: the home itself, or for Codex its
+    /// own home, which holds the run's.
+    root: PathBuf,
     isolated: bool,
+    codex_home: Option<PathBuf>,
 }
 
 impl RunHome {
     /// A fresh temporary home linking only `cli`'s stored login under the user's home (`HOME`),
     /// removed when dropped. Refused when it would sit inside `workdir`, where the run could read
     /// its login as part of its workspace, and for Claude, which always runs in the user's home.
+    /// Codex's login goes in a home of Codex's own ([`RunHome::codex_home`], its `CODEX_HOME`),
+    /// and the run's home is an empty folder inside that, so a command that reads the run's home
+    /// can't reach the login.
     pub fn isolated(cli: Cli, workdir: &Path) -> Result<RunHome, Error> {
         RunHome::isolated_from(&user_home(), cli, workdir)
     }
@@ -33,14 +40,16 @@ impl RunHome {
                     .into(),
             });
         }
-        let path = fresh_folder()?;
+        let root = fresh_folder()?;
         // Dropped, and so removed, on any error below.
-        let home = RunHome {
-            path,
+        let mut home = RunHome {
+            path: root.clone(),
+            root,
             isolated: true,
+            codex_home: None,
         };
         let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        if canonical(&home.path).starts_with(canonical(workdir)) {
+        if canonical(&home.root).starts_with(canonical(workdir)) {
             return Err(Error {
                 kind: Kind::Refused,
                 message: format!(
@@ -49,8 +58,17 @@ impl RunHome {
                 ),
             });
         }
-        for login in logins(cli) {
-            link_login(&real.join(login), &home.path.join(login)).map_err(|e| {
+        if cli == Cli::Codex {
+            let path = home.root.join("home");
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .map_err(|e| failed(format!("can't create {}: {e}", path.display())))?;
+            home.path = path;
+            home.codex_home = Some(home.root.clone());
+        }
+        for (login, linked) in logins(cli) {
+            link_login(&real.join(login), &home.root.join(linked)).map_err(|e| {
                 failed(format!(
                     "can't link {}'s login {login} into its home: {e}",
                     cli.binary()
@@ -69,12 +87,20 @@ impl RunHome {
     pub fn user_at(path: &Path) -> RunHome {
         RunHome {
             path: path.to_path_buf(),
+            root: path.to_path_buf(),
             isolated: false,
+            codex_home: None,
         }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Codex's own home in an isolated home, holding its login, for its `CODEX_HOME`; `None` for
+    /// the user's home and the other CLIs'.
+    pub fn codex_home(&self) -> Option<&Path> {
+        self.codex_home.as_deref()
     }
 
     /// Whether this is an isolated home rather than the user's.
@@ -87,21 +113,26 @@ impl Drop for RunHome {
     fn drop(&mut self) {
         // Removes the links, never what they point at.
         if self.isolated {
-            let _ = std::fs::remove_dir_all(&self.path);
+            let _ = std::fs::remove_dir_all(&self.root);
         }
     }
 }
 
-/// Each CLI's stored login, relative to a home, which an isolated home links at the same place.
-/// Codex keeps its login in `~/.codex/auth.json` (the run's `CODEX_HOME` points at the isolated
-/// home's `.codex`), Devin in `~/.local/share/devin/credentials.toml`, and Cursor's `agent`, on a
-/// Mac, in the user's keychain, which it finds under `HOME`. Claude never gets an isolated home.
-fn logins(cli: Cli) -> &'static [&'static str] {
+/// Each CLI's stored login, relative to the user's home, and where an isolated home links it,
+/// relative to the isolated home's root. Codex keeps its login in `~/.codex/auth.json`, linked
+/// at the root of Codex's own home (the run's `CODEX_HOME`); Devin in
+/// `~/.local/share/devin/credentials.toml`, and Cursor's `agent`, on a Mac, in the user's
+/// keychain, which it finds under `HOME`, both linked at the same place. Claude never gets an
+/// isolated home.
+fn logins(cli: Cli) -> &'static [(&'static str, &'static str)] {
     match cli {
         Cli::Claude => &[],
-        Cli::Codex => &[".codex/auth.json"],
-        Cli::Devin => &[".local/share/devin/credentials.toml"],
-        Cli::Cursor => &["Library/Keychains"],
+        Cli::Codex => &[(".codex/auth.json", "auth.json")],
+        Cli::Devin => &[(
+            ".local/share/devin/credentials.toml",
+            ".local/share/devin/credentials.toml",
+        )],
+        Cli::Cursor => &[("Library/Keychains", "Library/Keychains")],
     }
 }
 

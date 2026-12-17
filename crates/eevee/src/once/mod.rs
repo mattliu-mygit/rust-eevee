@@ -71,6 +71,7 @@ pub struct Transcript {
 /// Tokens a run used, and their cost when the CLI reports it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Usage {
+    /// Input tokens, not counting those read from the cache, on every CLI.
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
@@ -87,7 +88,8 @@ const POLL: Duration = Duration::from_millis(20);
 /// Runs `spec`'s agent once on `prompt`, until it ends, `spec.timeout` passes, or `cancel` is
 /// set. Events go to `events` as they are read. Checks the spec first ([`RunSpec::check`]), and
 /// refuses what this run can't do. A structured answer that doesn't fit `answer_schema` is
-/// `AnswerInvalid`.
+/// `AnswerInvalid`. A run whose CLI exits non-zero, or that completes with no answer, ends
+/// `Failed`, with the reason in [`Outcome::error`].
 pub fn run_once(
     spec: &RunSpec,
     prompt: &str,
@@ -218,6 +220,15 @@ pub fn run_once(
             message,
         });
     };
+    // A non-zero exit fails a run even after its stream said the turn completed.
+    if finished.end == EndReason::Completed && !status.success() {
+        finished.end = EndReason::Failed;
+        finished.error = Some(if stderr.iter().all(u8::is_ascii_whitespace) {
+            format!("{name} exited ({status})")
+        } else {
+            tail(&stderr)
+        });
+    }
     if finished.end == EndReason::Completed {
         // The answer file, when the CLI wrote one, is the answer.
         if let Some(text) = line
@@ -239,6 +250,14 @@ pub fn run_once(
                         answer
                     });
         }
+    }
+    // Without a schema, whose own check says what's missing, a run must answer something.
+    if finished.end == EndReason::Completed
+        && spec.answer_schema.is_none()
+        && finished.answer.trim().is_empty()
+    {
+        finished.end = EndReason::Failed;
+        finished.error = Some(format!("{name} gave no answer"));
     }
     if let (Some(validator), EndReason::Completed) = (&validator, finished.end) {
         let Some(structured) = &finished.structured else {

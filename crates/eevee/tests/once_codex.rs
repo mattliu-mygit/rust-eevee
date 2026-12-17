@@ -440,6 +440,106 @@ fn forms(setup: &Setup) -> Vec<Form> {
     ]
 }
 
+#[test]
+fn a_resume_that_keeps_no_session_passes_its_sandbox_as_config() {
+    // `codex exec resume` takes no `--sandbox` or `--add-dir`.
+    let setup = Setup::replaying("codex-resume-ephemeral", "answer.jsonl");
+    let mut spec = setup.spec();
+    set_model(&mut spec, "ask-model");
+    spec.profile = Profile {
+        level: Level::Auto,
+        settings: Settings::User,
+        folders: vec!["/runs/r1".into(), "/trees".into()],
+        network: true,
+        web: true,
+        effort: None,
+        keep_session: false,
+    };
+    spec.resume = Some("s-prev".into());
+    let _ = run(&spec, "And now?");
+    let seen = setup.recorded();
+    let answer = answer_file(&setup, &seen);
+    assert_same_command_line(
+        &seen.argv,
+        &strings(&[
+            "exec",
+            "resume",
+            "--json",
+            "--model",
+            "ask-model",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "-c",
+            "sandbox_mode=\"workspace-write\"",
+            "-c",
+            "approval_policy=\"never\"",
+            "-c",
+            "sandbox_workspace_write.network_access=true",
+            "-c",
+            "sandbox_workspace_write.writable_roots=[\"/runs/r1\",\"/trees\"]",
+            "-o",
+            &answer,
+            "s-prev",
+            "-",
+        ]),
+    );
+}
+
+#[test]
+fn a_workdirs_own_codex_config_is_refused_with_settings_none() {
+    let setup = Setup::replaying("codex-project-config", "answer.jsonl");
+    let mut spec = setup.spec();
+    assert!(spec.check().is_ok());
+    let config = spec.workdir.join(".codex/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "sandbox_mode = \"danger-full-access\"\n").unwrap();
+    for level in [Level::None, Level::ReadOnly, Level::Auto] {
+        spec.profile.level = level;
+        let error = run(&spec, "Go.").unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+        for word in ["codex", "settings: none", &config.display().to_string()] {
+            assert!(error.message.contains(word), "{word:?} in {error}");
+        }
+        assert!(!setup.ran(), "a refused run started codex");
+    }
+
+    // The user's own settings are the user's.
+    spec.profile.settings = Settings::User;
+    spec.profile.network = true;
+    assert!(spec.check().is_ok());
+}
+
+#[test]
+fn a_failed_exit_or_no_answer_fails_the_run() {
+    // A non-zero exit fails the run even after its turn completed, with the end of its stderr.
+    let setup = Setup::bare("codex-exit");
+    recording_stand_in(
+        &setup.folder.bin(),
+        "codex",
+        &setup.record(),
+        &format!(
+            "/bin/cat '{}'\necho 'codex: could not save the session' >&2\nexit 3",
+            fixture("answer.jsonl").display()
+        ),
+    );
+    let outcome = run(&setup.spec(), "Go.").unwrap();
+    assert_eq!(outcome.end, EndReason::Failed);
+    assert_eq!(
+        outcome.error.as_deref(),
+        Some("codex: could not save the session")
+    );
+
+    // A turn that completed with no message and no answer file has no answer.
+    let setup = Setup::replaying("codex-no-answer", "no-answer.jsonl");
+    let outcome = run(&setup.spec(), "Go.").unwrap();
+    assert_eq!(outcome.end, EndReason::Failed);
+    assert!(
+        outcome.error.as_deref().unwrap().contains("no answer"),
+        "{:?}",
+        outcome.error
+    );
+}
+
 /// The answer file the recorded run was given: in the run's own transcript folder.
 fn answer_file(setup: &Setup, recorded: &Recorded) -> String {
     let line = support::CommandLine::read(&recorded.argv);
@@ -503,7 +603,17 @@ fn the_system_prompt_opens_the_prompt() {
 
 #[test]
 fn settings_none_runs_in_an_isolated_home_and_settings_user_in_the_users() {
-    let setup = Setup::replaying("codex-homes", "answer.jsonl");
+    let setup = Setup::bare("codex-homes");
+    // What the run's home and Codex's home hold while it runs.
+    let record = setup.record();
+    let then = format!(
+        "/bin/ls -A \"$HOME\" > '{r}/home-entries'\n\
+         /bin/ls -A \"$CODEX_HOME\" > '{r}/codex-home-entries'\n\
+         /bin/cat '{}'",
+        fixture("answer.jsonl").display(),
+        r = record.display(),
+    );
+    recording_stand_in(&setup.folder.bin(), "codex", &record, &then);
     let spec = setup.spec();
     let _ = run(&spec, "Go.").unwrap();
     let seen = setup.recorded();
@@ -514,10 +624,20 @@ fn settings_none_runs_in_an_isolated_home_and_settings_user_in_the_users() {
         "the isolated home {} outlived its run",
         home.display()
     );
-    assert_eq!(
-        seen.env["CODEX_HOME"],
-        home.join(".codex").display().to_string()
-    );
+    // The login sits in Codex's home, outside the run's empty home, so reading the home can't
+    // reach it.
+    let codex_home = PathBuf::from(&seen.env["CODEX_HOME"]);
+    assert!(!codex_home.starts_with(&home), "{}", codex_home.display());
+    assert!(codex_home.canonicalize().is_err());
+    let read = |name: &str| std::fs::read_to_string(record.join(name)).unwrap();
+    assert_eq!(read("home-entries"), "");
+    let login = Path::new(&std::env::var("HOME").unwrap()).join(".codex/auth.json");
+    let expected = if login.exists() {
+        "auth.json\nhome\n"
+    } else {
+        "home\n"
+    };
+    assert_eq!(read("codex-home-entries"), expected);
     // Nothing of the parent's but the platform essentials, the home, and Codex's login.
     let allowed = [
         "PATH",
@@ -680,8 +800,9 @@ fn a_schema_answer_is_written_to_a_file_and_checked() {
     assert_eq!(outcome.session_id.as_deref(), Some("t-answer"));
     assert_eq!(
         outcome.usage,
+        // Codex's input count holds its cache reads; eevee's doesn't.
         Some(Usage {
-            input_tokens: 300,
+            input_tokens: 290,
             output_tokens: 25,
             cache_read_tokens: 10,
             cache_write_tokens: 0,
@@ -867,7 +988,7 @@ fn the_stream_becomes_events() {
                 text: "{\"reply\":\"hi\"}".into()
             },
             Event::Usage {
-                input_tokens: 47891,
+                input_tokens: 15891,
                 output_tokens: 53,
                 cache_read_tokens: 32000,
                 cache_write_tokens: 12,

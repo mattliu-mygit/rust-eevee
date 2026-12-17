@@ -42,13 +42,12 @@ pub fn run_env_from(
         .or_insert_with(|| DEFAULT_PATH.into());
     env.insert("HOME".into(), home.path().display().to_string());
     match cli {
-        // An isolated home holds Codex's login in its own `.codex`; the user's home keeps the
-        // user's `CODEX_HOME`, if any.
+        // An isolated home holds Codex's login in Codex's own home, outside the run's; the
+        // user's home keeps the user's `CODEX_HOME`, if any.
         Cli::Codex if home.is_isolated() => {
-            env.insert(
-                "CODEX_HOME".into(),
-                home.path().join(".codex").display().to_string(),
-            );
+            if let Some(codex_home) = home.codex_home() {
+                env.insert("CODEX_HOME".into(), codex_home.display().to_string());
+            }
         }
         Cli::Codex => {
             if let Some(dir) = passed("CODEX_HOME") {

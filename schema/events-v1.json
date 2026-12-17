@@ -253,6 +253,7 @@
           "const": "usage"
         },
         "input_tokens": {
+          "description": "Input tokens, not counting those read from the cache (cache_read_tokens), on every CLI.",
           "type": "integer",
           "minimum": 0
         },

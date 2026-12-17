@@ -121,10 +121,10 @@ fn the_environment_holds_only_the_allowlist_and_additions() {
         assert_eq!(env["USER"], "someone");
         assert_eq!(env["MY_TOOL_MODE"], "quiet");
         if cli == Cli::Codex {
-            assert_eq!(
-                env["CODEX_HOME"],
-                isolated.path().join(".codex").display().to_string()
-            );
+            let codex_home = isolated.codex_home().unwrap();
+            assert_eq!(env["CODEX_HOME"], codex_home.display().to_string());
+            // Codex's home, holding its login, is outside the run's.
+            assert!(!codex_home.starts_with(isolated.path()));
         }
     }
 
@@ -230,13 +230,26 @@ fn the_environment_holds_only_the_allowlist_and_additions() {
     assert!(env.keys().all(|k| allowed(k)), "{env:?}");
 }
 
-/// Each CLI's stored login under a home, as its isolated home links it.
-fn logins(cli: Cli) -> &'static [&'static str] {
+/// Each CLI's stored login under the user's home, and where its isolated home links it: under
+/// the folder [`store`] names.
+fn logins(cli: Cli) -> &'static [(&'static str, &'static str)] {
     match cli {
         Cli::Claude => &[],
-        Cli::Codex => &[".codex/auth.json"],
-        Cli::Devin => &[".local/share/devin/credentials.toml"],
-        Cli::Cursor => &["Library/Keychains"],
+        Cli::Codex => &[(".codex/auth.json", "auth.json")],
+        Cli::Devin => &[(
+            ".local/share/devin/credentials.toml",
+            ".local/share/devin/credentials.toml",
+        )],
+        Cli::Cursor => &[("Library/Keychains", "Library/Keychains")],
+    }
+}
+
+/// Where an isolated home keeps `cli`'s login: Codex's own home (`CODEX_HOME`), outside the
+/// run's home, or the run's home.
+fn store(home: &RunHome, cli: Cli) -> PathBuf {
+    match cli {
+        Cli::Codex => home.codex_home().unwrap().to_path_buf(),
+        _ => home.path().to_path_buf(),
     }
 }
 
@@ -266,7 +279,7 @@ fn an_isolated_home_links_only_the_clis_stored_login() {
     std::fs::create_dir_all(&workdir).unwrap();
     let mut files: Vec<&str> = ISOLATED
         .iter()
-        .flat_map(|cli| logins(*cli).to_vec())
+        .flat_map(|cli| logins(*cli).iter().map(|(real, _)| *real))
         .collect();
     // Decoys: each CLI's own settings, and the user's other secrets.
     files.extend([
@@ -298,16 +311,27 @@ fn an_isolated_home_links_only_the_clis_stored_login() {
     for cli in ISOLATED {
         let home = RunHome::isolated_from(&real, cli, &workdir).unwrap();
         let root = home.path().to_path_buf();
-        assert!(
-            !root.starts_with(&workdir),
-            "the home sits outside the workdir"
-        );
-        let expected: BTreeSet<PathBuf> = logins(cli).iter().map(PathBuf::from).collect();
-        assert_eq!(entries(&root), expected, "{cli:?}");
-        for login in logins(cli) {
-            let link = root.join(login);
+        let stored = store(&home, cli);
+        for folder in [&root, &stored] {
+            assert!(
+                !folder.starts_with(&workdir),
+                "the home sits outside the workdir"
+            );
+        }
+        let expected: BTreeSet<PathBuf> = logins(cli)
+            .iter()
+            .map(|(_, linked)| PathBuf::from(linked))
+            .collect();
+        assert_eq!(entries(&stored), expected, "{cli:?}");
+        for (login, linked) in logins(cli) {
+            let link = stored.join(linked);
             assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
             assert_eq!(std::fs::read_link(&link).unwrap(), real.join(login));
+        }
+        if cli == Cli::Codex {
+            // The run's home is empty, so reading it can't reach the login.
+            assert_eq!(entries(&root), BTreeSet::new());
+            assert!(!stored.starts_with(&root));
         }
 
         // A second run gets a home of its own; dropping a home removes it and leaves the
@@ -316,7 +340,8 @@ fn an_isolated_home_links_only_the_clis_stored_login() {
         assert_ne!(other.path(), root);
         drop(home);
         assert!(!root.exists());
-        for login in logins(cli) {
+        assert!(!stored.exists());
+        for (login, _) in logins(cli) {
             assert!(real.join(login).exists());
         }
     }
@@ -326,7 +351,7 @@ fn an_isolated_home_links_only_the_clis_stored_login() {
     std::fs::create_dir_all(&empty).unwrap();
     for cli in ISOLATED {
         let home = RunHome::isolated_from(&empty, cli, &workdir).unwrap();
-        assert_eq!(entries(home.path()), BTreeSet::new(), "{cli:?}");
+        assert_eq!(entries(&store(&home, cli)), BTreeSet::new(), "{cli:?}");
     }
 
     // A home inside the workdir would let the run read its login as workspace: refused.

@@ -736,6 +736,24 @@ fn a_failed_run_returns_its_error_and_keeps_its_stderr() {
         ""
     );
 
+    // A non-zero exit fails a run whose result said it succeeded, with the end of its stderr.
+    let setup = Setup::bare("claude-exit");
+    recording_stand_in(
+        &setup.folder.bin(),
+        "claude",
+        &setup.record(),
+        &format!(
+            "/bin/cat '{}'\necho 'claude: lost the session file' >&2\nexit 2",
+            fixture("resumed.jsonl").display()
+        ),
+    );
+    let outcome = run(&setup.spec(), "Go.").unwrap();
+    assert_eq!(outcome.end, EndReason::Failed);
+    assert_eq!(
+        outcome.error.as_deref(),
+        Some("claude: lost the session file")
+    );
+
     // A CLI that dies without a result fails with the end of its stderr.
     let setup = Setup::running(
         "claude-crashed",

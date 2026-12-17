@@ -4,7 +4,8 @@
 //! - `item.started`, `item.updated`, and `item.completed` carry one item each, whole: a message
 //!   (`agent_message`, once completed), reasoning (thinking), a shell command, a file change, an
 //!   MCP tool call, or a web search, each a step whose status follows the item's.
-//! - `turn.completed` is the turn's usage and its end; its answer is its last message.
+//! - `turn.completed` is the turn's usage (its input count less its cache reads, which Codex
+//!   counts among them) and its end; its answer is its last message.
 //!   `turn.failed` ends it with its error. A top-level `error`, such as a reconnect, is status
 //!   text, and the error a failed run reports when nothing later says why.
 //!
@@ -110,8 +111,9 @@ impl CodexStream {
 
     fn completed(&mut self, line: &Value) -> Vec<Event> {
         let count = |key: &str| line["usage"][key].as_u64().unwrap_or(0);
+        // Codex counts its cache reads among its input tokens; eevee's input excludes them.
         let usage = line["usage"].is_object().then(|| Usage {
-            input_tokens: count("input_tokens"),
+            input_tokens: count("input_tokens").saturating_sub(count("cached_input_tokens")),
             output_tokens: count("output_tokens"),
             cache_read_tokens: count("cached_input_tokens"),
             cache_write_tokens: count("cache_write_input_tokens"),

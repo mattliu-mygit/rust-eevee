@@ -23,10 +23,11 @@
 //! servers, whose tools run outside the sandbox, would load ([`crate::spec::RunSpec::check`]).
 //! `web: false` turns web search off; `web: true` turns it on live with `settings: none` and
 //! leaves it to the user's config with `settings: user`; `none` has none either way.
-//! `keep_session: false` is `--ephemeral`. A kept session passes its sandbox and writable folders
-//! as config (`-c sandbox_mode=...`, `-c sandbox_workspace_write.writable_roots=...`), which
-//! `codex exec resume`, taking no `--sandbox` or `--add-dir`, also takes, so the run that starts a
-//! session and those that resume it run alike.
+//! `keep_session: false` is `--ephemeral`. A run that keeps its session or resumes one passes its
+//! sandbox and writable folders as config (`-c sandbox_mode=...`,
+//! `-c sandbox_workspace_write.writable_roots=...`), which `codex exec resume`, taking no
+//! `--sandbox` or `--add-dir`, also takes, so the run that starts a session and those that resume
+//! it run alike.
 //!
 //! An answer schema goes to Codex as its strict mode takes it ([`strict_schema`]), in a file in the
 //! run's folder (`--output-schema`); the answer is checked against the schema as given, after the
@@ -110,9 +111,11 @@ pub(crate) fn command_line(
     if options.skip_git_repo_check {
         args.push("--skip-git-repo-check".into());
     }
-    // The sandbox, by flag for a run that ends with its session, else as config.
+    // The sandbox and its folders, by flag for a new run that ends with its session, else as
+    // config, which `codex exec resume`, taking no `--sandbox` or `--add-dir`, also takes.
+    let as_config = profile.keep_session || spec.resume.is_some();
     let sandbox = |args: &mut Vec<String>, mode: &str| {
-        if profile.keep_session {
+        if as_config {
             config(args, format!("sandbox_mode=\"{mode}\""));
         } else {
             args.extend(["--sandbox".into(), mode.into()]);
@@ -132,7 +135,7 @@ pub(crate) fn command_line(
                 format!("sandbox_workspace_write.network_access={}", profile.network),
             );
             if !profile.folders.is_empty() {
-                if profile.keep_session {
+                if as_config {
                     config(
                         &mut args,
                         format!(

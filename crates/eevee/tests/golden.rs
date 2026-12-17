@@ -9,13 +9,12 @@
 //!   (`-o`), which the record's calls don't.
 //! - Paths: the record's workdir (`<TMP>/home/.codex-judge/sandbox`) and eevee's (`<TMP>/work`)
 //!   are `<WORKDIR>`; the record's schema file in the workdir and eevee's in the run's folder are
-//!   `<SCHEMA>`; eevee's answer file is `<ANSWER>`. Codex's isolated layout differs: the record
-//!   gives it `HOME=<TMP>/home/.codex-judge/sandbox/home` (empty) and
-//!   `CODEX_HOME=<TMP>/home/.codex-judge` (holding a link to the login); eevee gives it one
-//!   temporary home with the login linked at `.codex/auth.json` and `CODEX_HOME` its `.codex`.
-//!   Both are `<RUN_HOME>` and `<CODEX_HOME>`, and the record's home tree gains eevee's `.codex`.
-//!   The user's home in the record also holds the record's `.codex-judge` state, which eevee
-//!   doesn't keep.
+//!   `<SCHEMA>`; eevee's answer file is `<ANSWER>`. Codex's isolated layout has the record's
+//!   shape at other paths: Codex's home holding a link to the login, with the run's empty home
+//!   inside it, the record's `CODEX_HOME=<TMP>/home/.codex-judge` and
+//!   `HOME=<TMP>/home/.codex-judge/sandbox/home` and eevee's `CODEX_HOME=<TMP>/eevee-home-…` and
+//!   `HOME=<TMP>/eevee-home-…/home`, are `<CODEX_HOME>` and `<RUN_HOME>`. The user's home in the
+//!   record also holds the record's `.codex-judge` state, which eevee doesn't keep.
 //! - JSON schemas, on the command line or in a file, compare as JSON in their own key order:
 //!   the record escapes non-ASCII and spaces its separators, eevee doesn't.
 //!
@@ -357,13 +356,12 @@ fn none_profile_matches_the_golden_command_line() {
                 (format!("{run}/answer-schema.json"), "<SCHEMA>".into()),
                 (format!("{run}/answer.txt"), "<ANSWER>".into()),
             ];
-            let run_home = env_lines(&got["env"])
+            let codex_home = env_lines(&got["env"])
                 .into_iter()
-                .find_map(|l| l.strip_prefix("HOME=").map(str::to_string))
-                .unwrap();
-            if run_home.starts_with("<TMP>/eevee-home-") {
-                ours.push((format!("{run_home}/.codex"), "<CODEX_HOME>".into()));
-                ours.push((run_home.clone(), "<RUN_HOME>".into()));
+                .find_map(|l| l.strip_prefix("CODEX_HOME=").map(str::to_string));
+            if let Some(codex_home) = codex_home.filter(|h| h.starts_with("<TMP>/eevee-home-")) {
+                ours.push((format!("{codex_home}/home"), "<RUN_HOME>".into()));
+                ours.push((codex_home, "<CODEX_HOME>".into()));
             }
             ours.push(("<TMP>/work".into(), "<WORKDIR>".into()));
             theirs.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
@@ -397,17 +395,11 @@ fn none_profile_matches_the_golden_command_line() {
                 want.get("schema").map(|s| json_text(s)),
                 "{at}: schema file"
             );
-            let (mut want_home, mut want_links) = (lines(&want["home"]), lines(&want["links"]));
+            let mut want_home = lines(&want["home"]);
             // The record's own state in the user's home.
             want_home.retain(|entry| !entry.contains(".codex-judge"));
-            if provider == "codex" {
-                // Codex's login, which the record kept beside its empty home.
-                want_home.extend(["./.codex".to_string(), "./.codex/auth.json".to_string()]);
-                want_links.push("./.codex/auth.json -> <TMP>/home/.codex/auth.json".into());
-                want_home.sort();
-            }
             assert_eq!(lines(&got["home"]), want_home, "{at}: home");
-            assert_eq!(lines(&got["links"]), want_links, "{at}: links");
+            assert_eq!(got["links"], want["links"], "{at}: links");
             let parts =
                 |call: &BTreeMap<String, String>| -> Vec<String> { call.keys().cloned().collect() };
             assert_eq!(parts(got), parts(&want), "{at}: parts recorded");

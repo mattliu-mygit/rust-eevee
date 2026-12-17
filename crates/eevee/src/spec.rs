@@ -39,7 +39,7 @@ impl RunSpec {
         match &self.agent {
             Agent::Claude { options, .. } => check_claude(&self.profile, options, &self.workdir),
             Agent::Codex { options, .. } => {
-                check_codex(&self.profile, options, self.resume.is_some())
+                check_codex(&self.profile, options, self.resume.is_some(), &self.workdir)
             }
             _ => Ok(()),
         }
@@ -132,8 +132,25 @@ fn check_claude(profile: &Profile, options: &ClaudeOptions, workdir: &Path) -> R
     Ok(())
 }
 
-fn check_codex(profile: &Profile, options: &CodexOptions, resume: bool) -> Result<(), Error> {
+/// The project config Codex reads from a workdir.
+const CODEX_PROJECT_CONFIG: &str = ".codex/config.toml";
+
+fn check_codex(
+    profile: &Profile,
+    options: &CodexOptions,
+    resume: bool,
+    workdir: &Path,
+) -> Result<(), Error> {
     let settings_user = profile.settings == Settings::User;
+    // Settings off ignore only the user's config; a workdir's own would still load.
+    let project = workdir.join(CODEX_PROJECT_CONFIG);
+    if !settings_user && project.symlink_metadata().is_ok() {
+        return Err(refused(format!(
+            "codex can't keep settings: none in a workdir with a config of its own: {} would \
+             load",
+            project.display()
+        )));
+    }
     // MCP tools run outside Codex's sandbox, and the user's config would load the user's.
     if settings_user && matches!(profile.level, Level::None | Level::ReadOnly) {
         return Err(refused(format!(
@@ -279,7 +296,8 @@ pub enum Settings {
     /// tools needs a workdir without `.claude/settings.json` or `.claude/settings.local.json`
     /// (refused otherwise), and Claude refuses `settings: none` at `auto`. Codex's isolated home,
     /// where it keeps its sessions, goes when the run ends, so Codex refuses `settings: none`
-    /// with `keep_session` or `resume`.
+    /// with `keep_session` or `resume`, and in a workdir holding `.codex/config.toml`, which
+    /// would still load.
     None,
 }
 

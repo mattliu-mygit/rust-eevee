@@ -147,6 +147,9 @@ restriction.
 - `effort`: the model's reasoning effort.
 - `keep_session`: whether the CLI keeps the session so a later run can resume it.
 
+`web`, `network`, and `folders` are upper bounds: a run never gets more than it asks for, but with
+`settings: user` the user's own config may turn web search or the network off.
+
 **Each CLI's own options**, typed, for what the CLIs enforce differently. Claude and Devin allow or
 deny a command by name; Codex can't, and limits every command through its sandbox instead, so a
 shared "allow" list would be enforced on some CLIs and ignored on others. eevee still owns the flag

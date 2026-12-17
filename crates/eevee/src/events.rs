@@ -57,6 +57,8 @@ pub enum Event {
     },
     /// Tokens used so far in the turn, and their cost when the CLI reports it.
     Usage {
+        /// Input tokens, not counting those read from the cache (`cache_read_tokens`), on every
+        /// CLI.
         #[ts(type = "number")]
         input_tokens: u64,
         #[ts(type = "number")]
