@@ -169,13 +169,7 @@ const RESULT_FIELDS: [&str; 10] = [
 /// Refuses what a Codex session can't keep, before anything starts.
 pub(super) fn refuse(spec: &RunSpec) -> Result<(), Error> {
     let profile = &spec.profile;
-    if profile.level == Level::Full && !profile.network {
-        return Err(refused(
-            "codex can't keep network: false at full: its danger-full-access sandbox has the \
-             network"
-                .into(),
-        ));
-    }
+    // `network: false` at full is RunSpec::check's to refuse (`check_codex`).
     if !spec.additions.mcp_servers.is_empty() {
         return Err(refused(
             "codex: a session doesn't start additions.mcp_servers yet".into(),

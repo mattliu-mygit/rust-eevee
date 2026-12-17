@@ -26,9 +26,13 @@
 //! there:
 //!
 //! - Devin's `settings: none` at `read_only`, `auto`, and `full`: its home is the environment's
-//!   own, holding only the login written from the secret and a config of the run's rules; the
-//!   workdir it starts in is what eevee puts, whose own `.devin` config is still refused, and
-//!   at `read_only` it must still be empty, as here.
+//!   own, holding only the login written from the secret and a config of the run's rules. The
+//!   workdir it starts in is what eevee puts, so it may hold project config: its own `.devin`
+//!   config is still refused, and at `read_only` it must still be empty, as here. Other tools'
+//!   config there, which Devin imports by default and could start MCP servers or hooks from
+//!   (`.mcp.json`, `.claude/settings.json`, `.cursor/mcp.json`, `opencode.json`,
+//!   `.zed/settings.json`), is turned off in that config (`read_config_from`), with those tools'
+//!   rules and skills; `AGENTS.md` and plain skill folders still load.
 //! - Claude's `auto` with `settings: none`: the user's MCP servers exist only on this machine,
 //!   and the run loads none of the workdir's either (`--strict-mcp-config`); the workdir's own
 //!   `.claude/settings.json` and `.claude/settings.local.json` are still refused.
@@ -38,7 +42,10 @@
 //! The paths a placement names in [`crate::spec::ProviderPlacement::read_only`] arrive read-only
 //! by the modes in the put's tar ([`append_workdir`]): their files lose their write bits and
 //! their folders are 0555, which a provider applies after the folders' contents, as `tar` does.
-//! No command changes a mode there. A command running as root ignores modes.
+//! No command of eevee's changes a mode there. Modes are a guard, not a wall: a command running
+//! as root ignores them, and the files' owner, usually the agent's user, can `chmod` them back.
+//! A listed file's folder stays writable, so the file can be removed or replaced; list the
+//! folder to keep it. A listed link is locked only as a link: what it points to keeps its mode.
 
 use std::fs::File;
 use std::io;

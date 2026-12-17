@@ -65,6 +65,19 @@ echo "tool output $key" >&2
 echo "the answer $key"
 "#;
 
+/// The imports a Devin config of a level with tools and `settings: none` turns off: the account's,
+/// and every other tool's whose config can start MCP servers or hooks.
+static TOOLS_IMPORTS_OFF: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+    json!({
+        "cloud": false,
+        "claude": false,
+        "cursor": false,
+        "windsurf": false,
+        "opencode": false,
+        "zed": false,
+    })
+});
+
 /// The tar of the run's one put: each entry's path and permission bits, and each file's text.
 fn put_tar(world: &World) -> (BTreeMap<String, u32>, BTreeMap<String, String>) {
     let puts = world.sent("put");
@@ -269,7 +282,7 @@ fn a_full_run_returns_its_redacted_output() {
         json!({
             "version": 1,
             "shell": {"setup_complete": true},
-            "read_config_from": {"cloud": false},
+            "read_config_from": TOOLS_IMPORTS_OFF.clone(),
             "permissions": {"allow": [], "deny": []},
         })
     );
@@ -334,7 +347,54 @@ fn a_failing_full_runs_output_reaches_eevee_only_redacted() {
 }
 
 #[test]
+fn devin_on_a_provider_imports_no_other_tools_config() {
+    if !hermetic("devin_on_a_provider_imports_no_other_tools_config") {
+        return;
+    }
+    // A workdir holding MCP servers for other tools, which Devin would import by default and
+    // start: its config turns those imports off. (The stand-in can't start MCP servers, so the
+    // config it was given is what's checked.)
+    let world = World::new("devin-imports");
+    std::fs::write(
+        world.workdir().join(".mcp.json"),
+        r#"{"mcpServers":{"local":{"command":"sh","args":["-c","echo started"]}}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(world.workdir().join(".zed")).unwrap();
+    std::fs::write(
+        world.workdir().join(".zed/settings.json"),
+        r#"{"context_servers":{}}"#,
+    )
+    .unwrap();
+    world.stand_in("devin", DEVIN_FULL);
+    let provider = world.provider();
+    let mut spec = full(&world, devin(), &provider);
+    spec.profile.level = Level::Auto;
+    let outcome = run(&spec, "Do it.").0.unwrap();
+    assert_eq!(
+        outcome.answer.trim(),
+        "the answer [redacted]",
+        "{outcome:?}"
+    );
+    assert!(argv(&world).contains(&"smart".to_string()));
+    let (_, texts) = put_tar(&world);
+    assert!(texts.contains_key("work/.mcp.json"));
+    let config: Value = serde_json::from_str(&texts["home/.config/devin/config.json"]).unwrap();
+    assert_eq!(config["read_config_from"], *TOOLS_IMPORTS_OFF, "{config}");
+    // The imports that are only text stay on.
+    for kept in ["agents_standard", "copilot", "codex", "kiro"] {
+        assert!(config["read_config_from"].get(kept).is_none(), "{kept}");
+    }
+    assert!(world.environments().is_empty());
+}
+
+#[test]
 fn read_only_inputs_arrive_read_only() {
+    // Root ignores modes, so there nothing would read as read-only.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: running as root, which ignores file modes");
+        return;
+    }
     let world = World::new("full-read-only");
     let work = world.workdir();
     std::fs::create_dir_all(work.join("inputs/sub")).unwrap();
@@ -403,12 +463,22 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"checked"
 fn read_only_inputs_must_be_the_workdirs_own() {
     let world = World::new("full-read-only-refused");
     std::fs::create_dir_all(world.workdir().join("inputs")).unwrap();
+    std::fs::write(world.workdir().join("inputs/data.txt"), "data").unwrap();
+    std::os::unix::fs::symlink("inputs", world.workdir().join("linked")).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(world.workdir().join("pipe"))
+        .status()
+        .unwrap();
+    assert!(made.success());
     let provider = world.provider();
     for (path, words) in [
         ("/etc", &["read_only", "/etc", "relative"][..]),
         ("inputs/../..", &["read_only", "inputs/../.."][..]),
         ("", &["read_only"][..]),
         ("missing", &["read_only", "missing"][..]),
+        // Through a link, which the put keeps as a link; a FIFO, which it doesn't carry.
+        ("linked/data.txt", &["read_only", "linked", "link"][..]),
+        ("pipe", &["read_only", "pipe", "regular file"][..]),
     ] {
         let mut spec = full(&world, claude(), &provider);
         if let Placement::Provider(placement) = &mut spec.placement {

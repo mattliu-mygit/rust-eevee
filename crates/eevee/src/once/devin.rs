@@ -36,7 +36,10 @@
 //! is refused rather than dropped. `settings: none` runs in an isolated home holding only
 //! Devin's login; above level `none` (only on a provider, whose home is fresh) its config is in
 //! that home, holding only the run's rules as `settings: user` adds them to an empty config,
-//! with Devin's first-run banner and the account's personal plugins off.
+//! with Devin's first-run banner and the account's personal plugins off, and no import of the
+//! other tools' config that can start MCP servers or hooks (Claude's, Cursor's, Windsurf's,
+//! OpenCode's, Zed's), whose rules and skills (`CLAUDE.md`, `.claude/skills`) go with it;
+//! `AGENTS.md` and Copilot's, Codex's, and Kiro's skill folders still load.
 //!
 //! Devin keeps every session. A run with `keep_session: false` deletes the one its export names
 //! once it ends, after a timeout or a cancel too ([`forget_session`]). A run stopped before Devin
@@ -91,13 +94,27 @@ fn none_config() -> Value {
 }
 
 /// The config of a level with tools with `settings: none`, which runs only on a provider: none
-/// of the user's rules, `setup_complete` keeping Devin's first-run banner off stdout, and the
-/// account's personal plugins off; the run's rules go in [`with_rules`].
+/// of the user's rules, `setup_complete` keeping Devin's first-run banner off stdout, the
+/// account's personal plugins and MCP servers off (`cloud`), and no import of the tools whose
+/// config can start MCP servers or hooks (Claude's `.mcp.json`, `.claude/settings.json`,
+/// `.claude/settings.local.json`; Cursor's `.cursor/mcp.json`; Windsurf's; OpenCode's
+/// `opencode.json`; Zed's `.zed/settings.json`), which the put workdir may hold and Devin would
+/// start under `--respect-workspace-trust false`. That also drops their rules and skills
+/// (`CLAUDE.md`, `.claude/skills`, `.cursor/rules`, `.windsurf/rules` and skills). The imports
+/// that are only text stay: `AGENTS.md` and the like (`agents_standard`), and the skill folders
+/// of Copilot, Codex, and Kiro. The run's rules go in [`with_rules`].
 fn tools_config() -> Value {
     json!({
         "version": 1,
         "shell": {"setup_complete": true},
-        "read_config_from": {"cloud": false},
+        "read_config_from": {
+            "cloud": false,
+            "claude": false,
+            "cursor": false,
+            "windsurf": false,
+            "opencode": false,
+            "zed": false,
+        },
     })
 }
 

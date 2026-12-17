@@ -5,9 +5,9 @@
 //! path, and a provider's passing errors are retried.
 //!
 //! The provider is `eevee-fake-provider` behind `tests/fixtures/provider-proxy`, which records
-//! every message each way and injects faults ([`provider`]). The fake runs commands on this machine with its
-//! paths and maps only `cwd`, `put`, and `get` into the environment's root, so the stand-in CLIs
-//! read and write the environment's files under `$FAKE_PROVIDER_ROOT`.
+//! every message each way and injects faults ([`provider`]). The fake runs commands on this
+//! machine with its paths and maps only `cwd`, `put`, and `get` into the environment's root, so
+//! the stand-in CLIs read and write the environment's files under `$FAKE_PROVIDER_ROOT`.
 
 #[path = "support/provider.rs"]
 mod provider;

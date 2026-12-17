@@ -105,8 +105,10 @@ fn check_placement(spec: &RunSpec) -> Result<(), Error> {
     }
 }
 
-/// Each read-only input is a plain relative path (no `..`, no root, not empty) to something
-/// that exists in the workdir, without following a link at its end.
+/// Each read-only input is a plain relative path (no `..`, no root, not empty) through no link
+/// to a regular file, a folder, or a link in the workdir: what the put's tar carries, with the
+/// mode it says (anything else isn't put, and a path through a link isn't where the tar puts
+/// it).
 fn check_read_only(workdir: &Path, paths: &[PathBuf]) -> Result<(), Error> {
     for path in paths {
         let plain = path.components().next().is_some()
@@ -120,12 +122,38 @@ fn check_read_only(workdir: &Path, paths: &[PathBuf]) -> Result<(), Error> {
                 path.display().to_string()
             )));
         }
-        if workdir.join(path).symlink_metadata().is_err() {
-            return Err(refused(format!(
-                "placement.read_only: {} isn't in the workdir {}",
-                path.display(),
-                workdir.display()
-            )));
+        // Every folder on the way is a folder, not a link to one.
+        let mut here = workdir.to_path_buf();
+        let parts: Vec<_> = path.components().collect();
+        for (at, part) in parts.iter().enumerate() {
+            here.push(part);
+            let kind = match here.symlink_metadata() {
+                Ok(metadata) => metadata.file_type(),
+                Err(_) => {
+                    return Err(refused(format!(
+                        "placement.read_only: {} isn't in the workdir {}",
+                        path.display(),
+                        workdir.display()
+                    )));
+                }
+            };
+            let last = at + 1 == parts.len();
+            if !last && kind.is_symlink() {
+                return Err(refused(format!(
+                    "placement.read_only: {} goes through the link {}, which the put keeps as \
+                     a link, so nothing arrives at {}",
+                    path.display(),
+                    here.display(),
+                    path.display()
+                )));
+            }
+            if last && !(kind.is_file() || kind.is_dir() || kind.is_symlink()) {
+                return Err(refused(format!(
+                    "placement.read_only: {} isn't a regular file, a folder, or a link, so the \
+                     put doesn't carry it",
+                    path.display()
+                )));
+            }
         }
     }
     Ok(())
@@ -833,11 +861,11 @@ pub enum Settings {
     /// the run ends, so Codex refuses `settings: none` with `keep_session` or `resume`, and in a
     /// workdir holding `.codex/config.toml`, which would still load. Devin runs
     /// `settings: none` on this machine only at level `none`, which needs an empty workdir; on a
-    /// provider, whose home holds nothing of the user's, at every level `run_once` runs. It
-    /// refuses a workdir holding its own `.devin` config, which would load, and
-    /// `keep_session`, `resume`, or a `sessions_dir`. Cursor runs level `none` only with `settings: none`, in an
-    /// empty workdir with no project config of Cursor's or Claude's between it and its
-    /// repository's root, and refuses it with `keep_session` or `resume`; its other level, `ask`
+    /// provider, whose home holds nothing of the user's, at every level `run_once` runs, with
+    /// no other tool's config imported. It refuses a workdir holding its own `.devin` config,
+    /// which would load, and `keep_session`, `resume`, or a `sessions_dir`. Cursor runs level
+    /// `none` only with `settings: none`, in an empty workdir with no project config of
+    /// Cursor's or Claude's between it and its repository's root, and refuses it with `keep_session` or `resume`; its other level, `ask`
     /// (a session), runs only with the user's settings and `keep_session`, since its chat stays
     /// in the user's home. A custom ACP agent runs only with the user's settings.
     None,
@@ -967,8 +995,12 @@ pub struct ProviderPlacement {
     pub memory: String,
     /// Paths in the workdir, relative to it, that arrive in the environment read-only, such as
     /// inputs a `full` run must not change: their files without write bits and their folders
-    /// 0555, by the modes in the put's tar. Each must exist in the workdir, as a plain relative
-    /// path; [`RunSpec::check`] refuses one that isn't. A command running as root ignores modes.
+    /// 0555, by the modes in the put's tar. Each must be a regular file, a folder, or a link in
+    /// the workdir, as a plain relative path through no link; [`RunSpec::check`] refuses one
+    /// that isn't. Modes are a guard, not a wall: a command running as root ignores them, and
+    /// the files' owner, usually the agent's user, can `chmod` them back. A listed file's folder
+    /// stays writable, so the file can be removed or replaced; list the folder to keep it. A
+    /// listed link is locked only as a link: what it points to keeps its own mode.
     pub read_only: Vec<PathBuf>,
 }
 

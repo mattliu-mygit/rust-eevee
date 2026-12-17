@@ -17,8 +17,8 @@ A provider is a program started as `<provider> serve` that speaks JSON-RPC 2.0 o
 stdout to create environments (containers or sandboxes), run commands in them, and move files in
 and out. `docs/contract.md` describes the contract, and `schema/contract-v1.json` validates its
 messages. Products choose a provider per job in `~/.config/eevee/config.toml`, or in the file the
-variable `EEVEE_CONFIG` names. The agent layer runs on this machine so far; runs on a provider
-come next.
+variable `EEVEE_CONFIG` names. The agent layer's `run_once` runs on this machine or in a
+provider's environment (`Placement::Provider`); sessions run on this machine.
 
 ## Contents
 
