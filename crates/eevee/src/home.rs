@@ -21,17 +21,12 @@ pub struct RunHome {
 }
 
 impl RunHome {
-    /// A fresh temporary home linking only `cli`'s stored login under the user's home (`HOME`),
-    /// removed when dropped. Refused when it would sit inside `workdir`, where the run could read
-    /// its login as part of its workspace, and for Claude, which always runs in the user's home.
-    /// Codex's login goes in a home of Codex's own ([`RunHome::codex_home`], its `CODEX_HOME`),
-    /// and the run's home is an empty folder inside that, so a command that reads the run's home
-    /// can't reach the login.
-    pub fn isolated(cli: Cli, workdir: &Path) -> Result<RunHome, Error> {
-        RunHome::isolated_from(&user_home(), cli, workdir)
-    }
-
-    /// [`RunHome::isolated`] with the user's home at `real`.
+    /// A fresh temporary home linking only `cli`'s stored login under the user's home `real`
+    /// (the parent environment's `HOME`), removed when dropped. Refused when it would sit inside
+    /// `workdir`, where the run could read its login as part of its workspace, and for Claude,
+    /// which always runs in the user's home. Codex's login goes in a home of Codex's own
+    /// ([`RunHome::codex_home`], its `CODEX_HOME`), and the run's home is an empty folder inside
+    /// that, so a command that reads the run's home can't reach the login.
     pub fn isolated_from(real: &Path, cli: Cli, workdir: &Path) -> Result<RunHome, Error> {
         RunHome::isolated_for(real, cli, Some(workdir))
     }
@@ -91,11 +86,6 @@ impl RunHome {
         Ok(home)
     }
 
-    /// The user's own home, from `HOME`.
-    pub fn user() -> RunHome {
-        RunHome::user_at(&user_home())
-    }
-
     /// The user's own home at `path`.
     pub fn user_at(path: &Path) -> RunHome {
         RunHome {
@@ -147,14 +137,6 @@ fn logins(cli: Cli) -> &'static [(&'static str, &'static str)] {
         )],
         Cli::Cursor => &[("Library/Keychains", "Library/Keychains")],
     }
-}
-
-/// The user's home: `HOME`, or `/` without one.
-pub(crate) fn user_home() -> PathBuf {
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"))
 }
 
 /// The user's home a parent environment names: its `HOME`, or `/` without one.

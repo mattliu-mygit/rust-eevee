@@ -1,7 +1,8 @@
 //! A run's environment: only platform essentials, the run's home, the login's variables, and
 //! what the spec adds. Nothing else of the parent's, such as a GitHub token or a
 //! proxy, reaches a CLI. The parent is the spec's [`crate::spec::RunSpec::parent_env`] when it
-//! gives one, else this process's environment.
+//! gives one, else this process's environment ([`process_env`]); a caller of [`run_env_from`] or
+//! [`acp_env_from`] passes it.
 
 use std::collections::BTreeMap;
 
@@ -21,12 +22,9 @@ const DEFAULT_PATH: &str = "/bin:/usr/bin";
 /// The variables that carry a Cursor login, passed on only to Cursor.
 const CURSOR_LOGIN_ENV: [&str; 2] = ["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"];
 
-/// The environment `cli` runs with in `home`, from this process's environment.
-pub fn run_env(home: &RunHome, cli: Cli, additions: &Additions) -> BTreeMap<String, String> {
-    run_env_from(home, cli, additions, &parent_env())
-}
-
-/// [`run_env`] with the parent's environment `parent`.
+/// The environment `cli` runs with in `home`, filtered from the parent's environment `parent`
+/// (such as [`process_env`]): the platform essentials, `HOME` the run's home, the CLI's login
+/// variables, and the spec's additions, last.
 pub fn run_env_from(
     home: &RunHome,
     cli: Cli,
@@ -67,18 +65,9 @@ pub fn run_env_from(
     env
 }
 
-/// The environment a custom ACP agent runs with in `home`, from this process's environment: the
-/// platform essentials, its home, the variables its command names (`agent_env`), and the spec's
-/// additions, last.
-pub fn acp_env(
-    home: &RunHome,
-    agent_env: &BTreeMap<String, String>,
-    additions: &Additions,
-) -> BTreeMap<String, String> {
-    acp_env_from(home, agent_env, additions, &parent_env())
-}
-
-/// [`acp_env`] with the parent's environment `parent`.
+/// The environment a custom ACP agent runs with in `home`, filtered from the parent's environment
+/// `parent` (such as [`process_env`]): the platform essentials, its home, the variables its
+/// command names (`agent_env`), and the spec's additions, last.
 pub fn acp_env_from(
     home: &RunHome,
     agent_env: &BTreeMap<String, String>,
@@ -94,12 +83,12 @@ pub fn acp_env_from(
 /// The environment `spec`'s run is filtered from: its [`RunSpec::parent_env`], else this
 /// process's.
 pub(crate) fn parent_of(spec: &RunSpec) -> BTreeMap<String, String> {
-    spec.parent_env.clone().unwrap_or_else(parent_env)
+    spec.parent_env.clone().unwrap_or_else(process_env)
 }
 
 /// This process's environment, without the variables whose name or value isn't UTF-8, which no
-/// run is given.
-fn parent_env() -> BTreeMap<String, String> {
+/// run is given: the parent environment a run uses when its spec gives none.
+pub fn process_env() -> BTreeMap<String, String> {
     std::env::vars_os()
         .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
         .collect()

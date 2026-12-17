@@ -116,11 +116,12 @@ pub fn write_none_home(cli: Cli, home: &RunHome, user_home: &Path) -> Result<(),
 
 /// The home and environment a product's sign-in check for `cli` runs the CLI's own status
 /// command with: those its level `none` runs with `settings: none` get, from the parent
-/// environment `parent_env`, whose `HOME` is the user's. For Codex, Devin, and Cursor that is a
-/// fresh isolated home linking only the CLI's stored login, with [`write_none_home`]'s files
-/// written, removed when the returned [`RunHome`] is dropped; for Claude, which always runs in
-/// the user's home, that home. The environment is the run's ([`crate::env::run_env_from`] with
-/// no additions): platform essentials, `HOME` the returned home, and the CLI's login variables.
+/// environment `parent_env` (such as [`crate::env::process_env`]), whose `HOME` is the user's.
+/// For Codex, Devin, and Cursor that is a fresh isolated home linking only the CLI's stored
+/// login, with [`write_none_home`]'s files written, removed when the returned [`RunHome`] is
+/// dropped; for Claude, which always runs in the user's home, that home. The environment is the
+/// run's ([`crate::env::run_env_from`] with no additions): platform essentials, `HOME` the
+/// returned home, and the CLI's login variables.
 pub fn status_env(
     cli: Cli,
     parent_env: &BTreeMap<String, String>,

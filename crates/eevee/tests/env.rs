@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use eevee::env::{run_env, run_env_from};
+use eevee::env::{acp_env_from, process_env, run_env_from};
 use eevee::error::Kind;
 use eevee::home::RunHome;
 use eevee::registry::Cli;
@@ -209,8 +209,8 @@ fn the_environment_holds_only_the_allowlist_and_additions() {
     assert_eq!(seen.env["MY_TOOL_MODE"], "quiet");
     assert_eq!(seen.env["HOME"], isolated.path().display().to_string());
 
-    // `run_env` reads this process's environment; it still passes only the allowlist.
-    let env = run_env(&isolated, Cli::Codex, &Additions::default());
+    // From this process's environment, it still passes only the allowlist.
+    let env = run_env_from(&isolated, Cli::Codex, &Additions::default(), &process_env());
     let allowed = |key: &str| {
         [
             "PATH",
@@ -368,16 +368,12 @@ fn claudes_isolated_home_is_refused() {
     std::fs::create_dir_all(real.join(".claude")).unwrap();
     std::fs::write(real.join(".claude/.credentials.json"), "login").unwrap();
     std::fs::create_dir_all(&workdir).unwrap();
-    for error in [
-        RunHome::isolated_from(&real, Cli::Claude, &workdir).unwrap_err(),
-        RunHome::isolated(Cli::Claude, &workdir).unwrap_err(),
-    ] {
-        assert_eq!(error.kind, Kind::Refused);
-        assert_eq!(
-            error.message,
-            "Claude runs in the user's home; its tools are turned off by its command line"
-        );
-    }
+    let error = RunHome::isolated_from(&real, Cli::Claude, &workdir).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused);
+    assert_eq!(
+        error.message,
+        "Claude runs in the user's home; its tools are turned off by its command line"
+    );
 }
 
 #[test]
@@ -558,9 +554,11 @@ fn a_parent_variable_that_isnt_utf8_is_skipped() {
         return;
     }
     let home = RunHome::user_at(&real);
+    // `process_env` drops this process's variables whose name or value isn't UTF-8.
+    let parent = process_env();
     for env in [
-        run_env(&home, Cli::Codex, &Additions::default()),
-        eevee::env::acp_env(&home, &BTreeMap::new(), &Additions::default()),
+        run_env_from(&home, Cli::Codex, &Additions::default(), &parent),
+        acp_env_from(&home, &BTreeMap::new(), &Additions::default(), &parent),
     ] {
         assert_eq!(
             keys(&env),

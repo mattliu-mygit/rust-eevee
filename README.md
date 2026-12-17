@@ -304,7 +304,8 @@ its runs sign in: `once::status_env(cli, parent_env)` returns the home and envir
 holding the files a level `none` run puts there (Devin's config, which keeps its first-run banner
 off stdout, and Cursor's settings, the user's own with every tool denied), from the same code
 `run_once` uses; Claude's is the user's home. Its parts are public too: `RunHome::isolated_from`,
-`once::write_none_home`, and `env::run_env_from`. `once::NO_TOOLS` is the line
+`once::write_none_home`, and `env::run_env_from`. Each takes the parent environment, or the
+user's home in it, explicitly; `env::process_env()` is this process's. `once::NO_TOOLS` is the line
 Devin's and Cursor's level `none` prompts open with.
 
 The parent is this process's environment unless the spec gives one of its own in `parent_env`,
