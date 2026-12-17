@@ -514,6 +514,20 @@ fn a_workdirs_own_codex_config_is_refused_with_settings_none() {
 }
 
 #[test]
+fn a_workdirs_codex_folder_that_is_a_link_is_refused_with_settings_none() {
+    let setup = Setup::replaying("codex-project-folder-link", "answer.jsonl");
+    let spec = setup.spec();
+    let folder = spec.workdir.join(".codex");
+    std::os::unix::fs::symlink("/proc/self/cwd/sub", &folder).unwrap();
+    let error = run(&spec, "Go.").unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    for word in ["codex", "settings: none", &folder.display().to_string()] {
+        assert!(error.message.contains(word), "{word:?} in {error}");
+    }
+    assert!(!setup.ran(), "a refused run started codex");
+}
+
+#[test]
 fn a_failed_exit_or_no_answer_fails_the_run() {
     // A non-zero exit fails the run even after its turn completed, with the end of its stderr.
     let setup = Setup::bare("codex-exit");

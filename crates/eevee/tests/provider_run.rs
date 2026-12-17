@@ -1272,3 +1272,60 @@ fn a_timeout_too_far_off_to_say_is_refused_on_a_provider() {
     assert_eq!(exec["timeout_seconds"], json!(u64::MAX));
     assert!(world.environments().is_empty());
 }
+
+/// This process's peak resident memory, in MiB.
+fn peak_memory_mib() -> i64 {
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    // Bytes on macOS, KiB on Linux.
+    let unit = if cfg!(target_os = "macos") {
+        1024 * 1024
+    } else {
+        1024
+    };
+    usage.ru_maxrss as i64 / unit
+}
+
+#[test]
+fn a_huge_workdir_or_mount_is_refused_before_it_is_read() {
+    // In a process of its own, so no other test's memory counts.
+    if !hermetic("a_huge_workdir_or_mount_is_refused_before_it_is_read") {
+        return;
+    }
+    for mounted in [false, true] {
+        let world = World::new("huge-workdir");
+        world.stand_in("claude", "cat >/dev/null");
+        let provider = world.provider();
+        // 2 GiB that take no disk.
+        let big = world.path().join("big");
+        std::fs::create_dir_all(&big).unwrap();
+        let file = std::fs::File::create(big.join("big.bin")).unwrap();
+        file.set_len(2 * 1024 * 1024 * 1024).unwrap();
+        let mut spec = world.spec(claude(), Level::None, &provider);
+        match mounted {
+            false => std::fs::rename(big.join("big.bin"), world.workdir().join("big.bin")).unwrap(),
+            true => {
+                if let Placement::Provider(placement) = &mut spec.placement {
+                    placement.mounts = vec![eevee::spec::Mount {
+                        local: big.clone(),
+                        at: "/data".into(),
+                        read_only: false,
+                    }];
+                }
+            }
+        }
+        let before = peak_memory_mib();
+        let started = Instant::now();
+        let error = run(&spec, "Go.").0.unwrap_err();
+        let held = peak_memory_mib() - before;
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+        assert!(error.message.contains("64 MiB"), "{error}");
+        assert!(world.sent("create").is_empty());
+        assert!(held < 128, "mounted {mounted}: the refusal held {held} MiB");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "mounted {mounted}: {:?}",
+            started.elapsed()
+        );
+    }
+}

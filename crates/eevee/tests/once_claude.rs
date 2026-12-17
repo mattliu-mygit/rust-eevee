@@ -690,6 +690,29 @@ fn a_workdirs_own_claude_settings_are_refused_with_settings_none() {
 }
 
 #[test]
+fn a_workdirs_claude_folder_that_isnt_a_plain_folder_is_refused_with_settings_none() {
+    // A link the check can't follow, such as one through `/proc/self/cwd`, which is Claude's own
+    // workdir when it reads its settings, and a file where the folder would be.
+    for name in ["link", "file"] {
+        let setup = Setup::replaying(&format!("claude-project-folder-{name}"), "resumed.jsonl");
+        let mut spec = setup.spec();
+        spec.profile.level = Level::ReadOnly;
+        spec.profile.network = true;
+        let folder = spec.workdir.join(".claude");
+        match name {
+            "link" => std::os::unix::fs::symlink("/proc/self/cwd/sub", &folder).unwrap(),
+            _ => std::fs::write(&folder, "").unwrap(),
+        }
+        let error = run(&spec, "Go.").unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{name}: {error}");
+        for word in ["claude", "settings: none", &folder.display().to_string()] {
+            assert!(error.message.contains(word), "{name}: {word:?} in {error}");
+        }
+        assert!(!setup.ran(), "a refused run started claude");
+    }
+}
+
+#[test]
 fn the_schema_keeps_its_key_order() {
     let setup = Setup::replaying("claude-schema-order", "resumed.jsonl");
     let mut spec = setup.spec();

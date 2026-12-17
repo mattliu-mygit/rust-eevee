@@ -417,6 +417,18 @@ fn a_setting_cursor_cant_enforce_is_refused() {
     std::fs::create_dir_all(claude_repo.join(".claude")).unwrap();
     std::fs::write(claude_repo.join(".claude/settings.json"), "{}").unwrap();
     std::fs::create_dir_all(claude_repo.join("work")).unwrap();
+    // Repositories whose root holds a settings folder that is a link this check can't follow,
+    // such as one through `/proc/self/cwd`, which is Cursor's own workdir when it reads it.
+    let linked: Vec<(PathBuf, PathBuf)> = [".cursor", ".claude"]
+        .iter()
+        .map(|folder| {
+            let repo = setup.path().join(format!("linked{folder}"));
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+            std::fs::create_dir_all(repo.join("work")).unwrap();
+            std::os::unix::fs::symlink("/proc/self/cwd/sub", repo.join(folder)).unwrap();
+            (repo.join("work"), repo.join(folder))
+        })
+        .collect();
     let mut cases: Vec<(RunSpec, Vec<String>)> = Vec::new();
     // Only level none without the user's settings runs; nothing else has a source yet. Level ask
     // with the user's settings is a session's (which keeps its chat in the user's home), which
@@ -502,6 +514,18 @@ fn a_setting_cursor_cant_enforce_is_refused() {
                     .to_string(),
             ],
         ),
+    ]);
+    for (workdir, folder) in &linked {
+        cases.push((
+            with(&|s| s.workdir = workdir.clone()),
+            vec![
+                "cursor".into(),
+                "settings: none".into(),
+                folder.display().to_string(),
+            ],
+        ));
+    }
+    cases.extend([
         // Its transcript would sit in the workdir it reads.
         (
             with(&|s| s.transcript_dir = s.workdir.join("runs")),

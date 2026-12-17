@@ -183,14 +183,6 @@ pub(crate) fn run_once(
         _ => unreachable!("every other agent was refused before"),
     };
     let tar = layout.pack(spec, placement, cli, &line)?;
-    if tar.len() > PUT_LIMIT {
-        return Err(refused(format!(
-            "the run's files are {} bytes as a tar, over the contract's limit of 64 MiB \
-             ({PUT_LIMIT} bytes) for one put: the workdir {} is too large to put",
-            tar.len(),
-            spec.workdir.display()
-        )));
-    }
     let mounts = pack_mounts(placement)?;
     let mut request = create_request(spec, placement, cli, &layout)?;
     let folder = run_folder(spec, cli.binary())?;
@@ -347,21 +339,33 @@ fn pack_mounts(placement: &ProviderPlacement) -> Result<Option<Vec<u8>>, Error> 
     if placement.mounts.is_empty() {
         return Ok(None);
     }
+    let too_large = |size: u64| {
+        refused(format!(
+            "the run's mounts are at least {size} bytes as a tar, over the contract's limit of \
+             64 MiB ({PUT_LIMIT} bytes) for one put"
+        ))
+    };
     let mut builder = tar::Builder::new(Vec::new());
     builder.follow_symlinks(false);
     for mount in &placement.mounts {
-        full::append_mount(&mut builder, &mount.local, &mount.at, mount.read_only).map_err(
-            |e| {
-                Error::new(
-                    Kind::Failed,
-                    format!(
-                        "can't pack the mount of {} at {} for the provider: {e}",
-                        mount.local.display(),
-                        mount.at.display()
-                    ),
-                )
-            },
-        )?;
+        full::append_mount(
+            &mut builder,
+            &mount.local,
+            &mount.at,
+            mount.read_only,
+            PUT_LIMIT,
+        )
+        .map_err(|e| match full::too_large(&e) {
+            Some(over) => too_large(over.size),
+            None => Error::new(
+                Kind::Failed,
+                format!(
+                    "can't pack the mount of {} at {} for the provider: {e}",
+                    mount.local.display(),
+                    mount.at.display()
+                ),
+            ),
+        })?;
     }
     let tar = builder.into_inner().map_err(|e| {
         Error::new(
@@ -370,11 +374,7 @@ fn pack_mounts(placement: &ProviderPlacement) -> Result<Option<Vec<u8>>, Error> 
         )
     })?;
     if tar.len() > PUT_LIMIT {
-        return Err(refused(format!(
-            "the run's mounts are {} bytes as a tar, over the contract's limit of 64 MiB \
-             ({PUT_LIMIT} bytes) for one put",
-            tar.len()
-        )));
+        return Err(too_large(tar.len() as u64));
     }
     Ok(Some(tar))
 }
@@ -578,7 +578,8 @@ impl Layout {
     /// A tar of the run's files, to put at the root: the local workdir's contents as `work/`, the
     /// placement's read-only inputs among them by their modes ([`full::append_workdir`]), the
     /// run's folder and home, and the files the CLI's command line names, each at its path
-    /// relative to the root. Links are kept as links, never followed.
+    /// relative to the root. Links are kept as links, never followed. Refused once it would pass
+    /// the contract's 64 MiB for one put, before the file that would pass it is read.
     fn pack(
         &self,
         spec: &RunSpec,
@@ -586,18 +587,27 @@ impl Layout {
         cli: Cli,
         line: &CommandLine,
     ) -> Result<Vec<u8>, Error> {
-        let failed = |e: std::io::Error| {
-            Error::new(
+        let too_large = |size: u64| {
+            refused(format!(
+                "the run's files are at least {size} bytes as a tar, over the contract's limit \
+                 of 64 MiB ({PUT_LIMIT} bytes) for one put: the workdir {} is too large to put",
+                spec.workdir.display()
+            ))
+        };
+        let failed = |e: std::io::Error| match full::too_large(&e) {
+            Some(over) => too_large(over.size),
+            None => Error::new(
                 Kind::Failed,
                 format!(
                     "can't pack the workdir {} for the provider: {e}",
                     spec.workdir.display()
                 ),
-            )
+            ),
         };
         let mut builder = tar::Builder::new(Vec::new());
         builder.follow_symlinks(false);
-        full::append_workdir(&mut builder, &spec.workdir, &placement.read_only).map_err(failed)?;
+        full::append_workdir(&mut builder, &spec.workdir, &placement.read_only, PUT_LIMIT)
+            .map_err(failed)?;
         let mut folders = vec![self.folder(), self.home_root(), self.home(cli)];
         let mut files = Vec::new();
         for (path, contents) in &line.files {
@@ -642,7 +652,11 @@ impl Layout {
                 .append_data(&mut header, relative, contents.as_slice())
                 .map_err(failed)?;
         }
-        builder.into_inner().map_err(failed)
+        let tar = builder.into_inner().map_err(failed)?;
+        if tar.len() > PUT_LIMIT {
+            return Err(too_large(tar.len() as u64));
+        }
+        Ok(tar)
     }
 }
 

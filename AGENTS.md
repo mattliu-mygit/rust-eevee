@@ -133,7 +133,9 @@ Some rules look odd until you see what they close:
   regardless of the run's settings, so a workdir holding one is refused where it would loosen the
   run: Claude's `.claude/settings*.json` for `run_once` forms that load project settings, Codex's
   `.codex/config.toml` with `settings: none`, Devin's `.devin/`, and Cursor's and Claude's
-  project config between the workdir and its repository's root. Devin's prompt file and Cursor's
+  project config between the workdir and its repository's root. A folder on the way to such
+  config that isn't a plain folder, such as a link, is refused too, since the check can't follow
+  it where the CLI would (`spec::project_config`). Devin's prompt file and Cursor's
   run folder must not sit inside the workdir, and an answer file that already exists is refused,
   since an earlier run's answer could become this one's.
 - **Isolated homes.** Codex's login lives in a home of Codex's own (`CODEX_HOME`) with the run's

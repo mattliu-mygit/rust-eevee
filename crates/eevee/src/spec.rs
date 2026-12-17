@@ -478,12 +478,9 @@ fn check_codex(
 ) -> Result<(), Error> {
     let settings_user = profile.settings == Settings::User;
     // Settings off ignore only the user's config; a workdir's own would still load.
-    let project = workdir.join(CODEX_PROJECT_CONFIG);
-    if !settings_user && project.symlink_metadata().is_ok() {
+    if !settings_user && let Some(found) = project_config(workdir, CODEX_PROJECT_CONFIG) {
         return Err(refused(format!(
-            "codex can't keep settings: none in a workdir with a config of its own: {} would \
-             load",
-            project.display()
+            "codex can't keep settings: none in a workdir with a config of its own: {found}"
         )));
     }
     // MCP tools run outside Codex's sandbox, and the user's config would load the user's.
@@ -600,12 +597,10 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
     }
     // Settings off load no config but the run's; a workdir's own would load whatever
     // `--config` says.
-    let project = spec.workdir.join(DEVIN_PROJECT_CONFIG);
-    if settings_none && project.symlink_metadata().is_ok() {
+    if settings_none && let Some(found) = project_config(&spec.workdir, DEVIN_PROJECT_CONFIG) {
         return Err(refused(format!(
-            "devin can't keep settings: none in a workdir with a config of its own: {} would \
-             load, with its allow rules and hooks",
-            project.display()
+            "devin can't keep settings: none in a workdir with a config of its own: {found}, \
+             with its allow rules and hooks"
         )));
     }
     // Level none's tools are off only by its config, its hook, and an empty folder to start in;
@@ -857,12 +852,9 @@ fn check_cursor(spec: &RunSpec) -> Result<(), Error> {
     };
     for folder in folders {
         for file in CURSOR_PROJECT_FILES {
-            let path = folder.join(file);
-            if path.symlink_metadata().is_ok() {
+            if let Some(found) = project_config(folder, file) {
                 return Err(refused(format!(
-                    "cursor can't keep settings: none under a project's own config: {} would \
-                     load",
-                    path.display()
+                    "cursor can't keep settings: none under a project's own config: {found}"
                 )));
             }
         }
@@ -931,6 +923,36 @@ fn check_cursor_ask(profile: &Profile) -> Result<(), Error> {
 
 fn refused(message: String) -> Error {
     Error::new(Kind::Refused, message)
+}
+
+/// What a project config at `relative` under `folder` (such as `.claude/settings.json`) would
+/// load, said for a refusal: the config, when it is there in any form, a link included; or a
+/// folder on the way to it that isn't a plain folder, such as a link, which this check can't
+/// follow to where the CLI would (a link through `/proc/self/cwd` points at the CLI's own
+/// workdir when it runs, and at this process's here). `None` when nothing is there. Every
+/// check for a workdir's own config goes through this, never through `symlink_metadata` of the
+/// config's path alone, which follows the folders on the way.
+pub(crate) fn project_config(folder: &Path, relative: &str) -> Option<String> {
+    let mut path = folder.to_path_buf();
+    let mut parts = Path::new(relative).components().peekable();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        let metadata = match path.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => return Some(format!("{} can't be checked ({e})", path.display())),
+        };
+        if parts.peek().is_none() {
+            return Some(format!("{} would load", path.display()));
+        }
+        if !metadata.is_dir() {
+            return Some(format!(
+                "{} isn't a plain folder, so what would load from it can't be checked",
+                path.display()
+            ));
+        }
+    }
+    None
 }
 
 /// The agent CLI to run, with that CLI's own options. `model` `None` means the CLI's default

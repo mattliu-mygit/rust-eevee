@@ -35,7 +35,9 @@ use std::path::Path;
 
 use super::CommandLine;
 use crate::error::{Error, Kind};
-use crate::spec::{CLAUDE_WEB_TOOLS, ClaudeOptions, Effort, Level, Placement, RunSpec, Settings};
+use crate::spec::{
+    CLAUDE_WEB_TOOLS, ClaudeOptions, Effort, Level, Placement, RunSpec, Settings, project_config,
+};
 
 pub(crate) fn command_line(
     spec: &RunSpec,
@@ -197,14 +199,12 @@ const PROJECT_SETTINGS: [&str; 2] = ["settings.json", "settings.local.json"];
 /// would load: their allow rules would approve commands and their hooks would run.
 fn refuse_project_settings(workdir: &Path) -> Result<(), Error> {
     for file in PROJECT_SETTINGS {
-        let path = workdir.join(".claude").join(file);
-        if path.symlink_metadata().is_ok() {
+        if let Some(found) = project_config(workdir, &format!(".claude/{file}")) {
             return Err(Error::new(
                 Kind::Refused,
                 format!(
-                    "claude can't keep settings: none in a workdir with settings of its own: {} \
-                     would load, with its allow rules and hooks",
-                    path.display()
+                    "claude can't keep settings: none in a workdir with settings of its own: \
+                     {found}, with its allow rules and hooks"
                 ),
             ));
         }
