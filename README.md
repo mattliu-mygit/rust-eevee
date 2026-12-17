@@ -271,7 +271,12 @@ What runs where today (anything else is refused):
   (they don't: Codex, Devin, and Cursor run in an isolated home holding only the stored login,
   removed when the run ends; Claude always runs in the user's home and turns its settings off by
   flags). On a provider, where nothing of the user's exists, runs take `settings: none`, which
-  there also runs Devin above level `none` and Claude's `auto`.
+  there also runs Devin above level `none` and Claude's `auto`. A project's own config would
+  still load, so on this machine `settings: none` is refused under one: Codex's
+  `.codex/config.toml` and Cursor's files in any folder from the workdir up to the repository's
+  root, and Devin's config, hooks, and MCP files, and the files it imports from Claude, Cursor,
+  OpenCode, and Zed, from the workdir up to the repository's root (`.git` or `.jj`), or up to `/`
+  outside a repository. Claude reads project settings only from its workdir.
 - `folders`: extra folders the run may use besides its workdir.
 - `network`: whether the agent's commands may reach the network. `network: false` covers the
   user's MCP servers too, whose tools can reach the network: Claude at `ask`, `auto`, and `full`

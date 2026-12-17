@@ -1507,3 +1507,62 @@ fn a_padded_or_empty_permission_rule_is_refused_by_name() {
         }
     }
 }
+
+#[test]
+fn project_config_above_the_workdir_is_refused_at_none() {
+    // Devin loads project config and hooks from every folder up to the repository's root, and,
+    // outside a repository, eevee checks every folder up to `/`.
+    let files = [
+        ".devin/config.json",
+        ".devin/config.local.json",
+        ".devin/hooks.v1.json",
+        ".devin/mcp_config.json",
+        ".devin/mcp_config.local.json",
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".mcp.json",
+        ".cursor/mcp.json",
+        "opencode.json",
+        ".zed/settings.json",
+    ];
+    for (i, file) in files.iter().enumerate() {
+        for (marker, where_) in [(Some(".git"), "repo"), (Some(".jj"), "jj"), (None, "none")] {
+            let setup = Setup::new(&format!("devin-ancestor-config-{i}-{where_}"));
+            let repo = setup.path().join("repo");
+            if let Some(marker) = marker {
+                std::fs::create_dir_all(repo.join(marker)).unwrap();
+            }
+            let config = repo.join(file);
+            std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+            std::fs::write(&config, "{}").unwrap();
+            let workdir = repo.join("sub/empty");
+            std::fs::create_dir_all(&workdir).unwrap();
+            let mut spec = setup.spec();
+            spec.workdir = workdir;
+            let error = spec.check().unwrap_err();
+            assert_eq!(error.kind, Kind::Refused, "{file} ({where_}): {error}");
+            assert!(
+                error.message.contains(&config.display().to_string())
+                    || error
+                        .message
+                        .contains(&config.canonicalize().unwrap().display().to_string()),
+                "{file} ({where_}): {error}"
+            );
+            assert_eq!(
+                run(&spec, "Rate this turn.").unwrap_err().kind,
+                Kind::Refused
+            );
+            assert!(!setup.ran(), "{file} ({where_})");
+        }
+    }
+    // Above the repository's root, a project's config isn't Devin's.
+    let setup = Setup::new("devin-ancestor-config-outside");
+    std::fs::create_dir_all(setup.path().join(".devin")).unwrap();
+    std::fs::write(setup.path().join(".devin/config.json"), "{}").unwrap();
+    let repo = setup.path().join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join("empty")).unwrap();
+    let mut spec = setup.spec();
+    spec.workdir = repo.join("empty");
+    assert_eq!(spec.check(), Ok(()));
+}

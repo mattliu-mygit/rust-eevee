@@ -301,4 +301,18 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn a_key_lines_value_that_isnt_token_like_is_replaced() {
+        // The quoted-value scan skips this value (it holds `:` and `@`); only the key-line rule
+        // catches it.
+        let root = folder("key-line");
+        let toml = "devin_api_key = \"user@host:tok3n-value\"\nother = 1\n";
+        std::fs::write(root.join("out.txt"), "leak user@host:tok3n-value end").unwrap();
+        let (code, stdout) = redact(&root, toml, "", &["out.txt"]);
+        assert_eq!(code, 0);
+        let files = redacted_files(&stdout, 1).unwrap();
+        assert_eq!(files[0].as_deref(), Some(&b"leak [redacted] end"[..]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

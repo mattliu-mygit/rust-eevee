@@ -673,6 +673,17 @@ fn network_false_with_the_users_mcp_servers_is_refused() {
     // With the network on, or the user's settings off on a provider's fresh home, it runs.
     spec.profile.network = true;
     assert_eq!(spec.check(), Ok(()));
+    // A session at ask, and a run at full, load them too.
+    for level in [Level::Ask, Level::Full] {
+        let mut spec = setup.spec();
+        spec.profile.level = level;
+        spec.profile.settings = Settings::User;
+        spec.allow_full_locally = true;
+        options(&mut spec).tools = Some(strings(&["Read", "Edit"]));
+        let error = spec.check().unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{level:?}: {error}");
+        assert!(error.message.contains("MCP"), "{level:?}: {error}");
+    }
 }
 
 #[test]

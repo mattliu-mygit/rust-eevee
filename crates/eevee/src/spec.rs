@@ -79,9 +79,7 @@ impl RunSpec {
         let provider = matches!(self.placement, Placement::Provider(_));
         match &self.agent {
             Agent::Claude { options, .. } => check_claude(&self.profile, options, provider),
-            Agent::Codex { options, .. } => {
-                check_codex(&self.profile, options, self.resume.is_some(), &self.workdir)
-            }
+            Agent::Codex { options, .. } => check_codex(self, options),
             Agent::Devin { options, .. } => check_devin(self, options),
             Agent::Cursor { .. } => check_cursor(self),
             Agent::Acp { .. } => check_acp(&self.profile),
@@ -635,18 +633,24 @@ fn check_claude(profile: &Profile, options: &ClaudeOptions, provider: bool) -> R
 /// The project config Codex reads from a workdir.
 const CODEX_PROJECT_CONFIG: &str = ".codex/config.toml";
 
-fn check_codex(
-    profile: &Profile,
-    options: &CodexOptions,
-    resume: bool,
-    workdir: &Path,
-) -> Result<(), Error> {
+fn check_codex(spec: &RunSpec, options: &CodexOptions) -> Result<(), Error> {
+    let (profile, resume) = (&spec.profile, spec.resume.is_some());
     let settings_user = profile.settings == Settings::User;
-    // Settings off ignore only the user's config; a workdir's own would still load.
-    if !settings_user && let Some(found) = project_config(workdir, CODEX_PROJECT_CONFIG) {
-        return Err(refused(format!(
-            "codex can't keep settings: none in a workdir with a config of its own: {found}"
-        )));
+    // Settings off ignore only the user's config; a project's own would still load, from each
+    // folder between the repository's root and the workdir. On a provider only the workdir goes.
+    if !settings_user {
+        let folders = match spec.placement {
+            Placement::Local => project_folders(&spec.workdir, &[".git"], false),
+            Placement::Provider(_) => vec![spec.workdir.clone()],
+        };
+        if let Some(found) = folders
+            .iter()
+            .find_map(|folder| project_config(folder, CODEX_PROJECT_CONFIG))
+        {
+            return Err(refused(format!(
+                "codex can't keep settings: none under a project's own config: {found}"
+            )));
+        }
     }
     // MCP tools run outside Codex's sandbox, and the user's config would load the user's.
     if settings_user && matches!(profile.level, Level::None | Level::ReadOnly) {
@@ -729,6 +733,23 @@ fn check_codex(
 /// `hooks.v1.json`, which load whatever `--config` says.
 const DEVIN_PROJECT_CONFIG: &str = ".devin";
 
+/// The project files Devin loads from each folder between the repository's root and its workdir:
+/// its config, hooks, and MCP servers, and the files of other tools it imports that can hold
+/// hooks or MCP servers (Claude's, Cursor's, OpenCode's, Zed's).
+const DEVIN_PROJECT_FILES: [&str; 11] = [
+    ".devin/config.json",
+    ".devin/config.local.json",
+    ".devin/hooks.v1.json",
+    ".devin/mcp_config.json",
+    ".devin/mcp_config.local.json",
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".mcp.json",
+    ".cursor/mcp.json",
+    "opencode.json",
+    ".zed/settings.json",
+];
+
 fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
     check_rules("devin", "options.allow", &options.allow)?;
     check_rules("devin", "options.deny", &options.deny)?;
@@ -778,6 +799,21 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
             "devin can't keep settings: none in a workdir with a config of its own: {found}, \
              with its allow rules and hooks"
         )));
+    }
+    // So would a project's, from every folder up to the repository's root (on a provider only
+    // the workdir goes).
+    if settings_none && spec.placement == Placement::Local {
+        for folder in project_folders(&spec.workdir, &[".git", ".jj"], true) {
+            if let Some(found) = DEVIN_PROJECT_FILES
+                .iter()
+                .find_map(|file| project_config(&folder, file))
+            {
+                return Err(refused(format!(
+                    "devin can't keep settings: none under a project's own config: {found}, \
+                     with its allow rules, hooks, or MCP servers"
+                )));
+            }
+        }
     }
     // Level none's tools are off only by its config, its hook, and an empty folder to start in;
     // read_only edits its workdir (accept-edits), where it writes its answer file. Either way the
@@ -1044,22 +1080,9 @@ fn check_cursor(spec: &RunSpec) -> Result<(), Error> {
             "cursor takes no effort; its model's name carries it".into(),
         ));
     }
-    // From the workdir up to the repository's root holding it, if any.
-    let workdir = spec
-        .workdir
-        .canonicalize()
-        .unwrap_or_else(|_| spec.workdir.clone());
-    let root = workdir.ancestors().find(|a| a.join(".git").exists());
-    let folders: Vec<&Path> = match root {
-        Some(root) => workdir
-            .ancestors()
-            .take_while(|a| a.starts_with(root))
-            .collect(),
-        None => vec![&workdir],
-    };
-    for folder in folders {
+    for folder in project_folders(&spec.workdir, &[".git"], false) {
         for file in CURSOR_PROJECT_FILES {
-            if let Some(found) = project_config(folder, file) {
+            if let Some(found) = project_config(&folder, file) {
                 return Err(refused(format!(
                     "cursor can't keep settings: none under a project's own config: {found}"
                 )));
@@ -1130,6 +1153,28 @@ fn check_cursor_ask(profile: &Profile) -> Result<(), Error> {
 
 fn refused(message: String) -> Error {
     Error::new(Kind::Refused, message)
+}
+
+/// The folders a CLI started in `workdir` loads project config from: the workdir and each folder
+/// above it up to the repository's root, the nearest holding one of `markers` (such as `.git`).
+/// Outside a repository, every folder up to `/` when `to_top`, as for a CLI that may look that
+/// far, else the workdir alone.
+fn project_folders(workdir: &Path, markers: &[&str], to_top: bool) -> Vec<PathBuf> {
+    let workdir = workdir
+        .canonicalize()
+        .unwrap_or_else(|_| workdir.to_path_buf());
+    let root = workdir
+        .ancestors()
+        .find(|a| markers.iter().any(|m| a.join(m).symlink_metadata().is_ok()));
+    match root {
+        Some(root) => workdir
+            .ancestors()
+            .take_while(|a| a.starts_with(root))
+            .map(Path::to_path_buf)
+            .collect(),
+        None if to_top => workdir.ancestors().map(Path::to_path_buf).collect(),
+        None => vec![workdir],
+    }
 }
 
 /// What a project config at `relative` under `folder` (such as `.claude/settings.json`) would

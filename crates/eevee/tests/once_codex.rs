@@ -1437,6 +1437,11 @@ fn network_false_with_the_users_mcp_servers_is_refused() {
     }
     assert_eq!(run(&spec, "Go.").unwrap_err().kind, Kind::Refused);
     assert!(!setup.ran());
+    // A session at ask loads them too.
+    spec.profile.level = Level::Ask;
+    let error = spec.check().unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("MCP"), "{error}");
     spec.profile.network = true;
     assert_eq!(spec.check(), Ok(()));
 }
@@ -1663,4 +1668,24 @@ fn an_optional_typed_const_can_be_left_out() {
         "Codex's strict schema forbids null for the optional field: {strict}"
     );
     assert_eq!(structured, Some(json!({"score": 1})));
+}
+
+#[test]
+fn a_codex_config_above_the_workdir_in_its_repository_is_refused_with_settings_none() {
+    // Codex loads `.codex/config.toml` from each folder between the repository's root and its
+    // workdir.
+    let setup = Setup::replaying("codex-ancestor-config", "answer.jsonl");
+    let repo = setup.path().join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join(".codex")).unwrap();
+    std::fs::write(repo.join(".codex/config.toml"), "").unwrap();
+    std::fs::create_dir_all(repo.join("sub/work")).unwrap();
+    let mut spec = setup.spec();
+    spec.profile.settings = Settings::None;
+    spec.profile.keep_session = false;
+    spec.workdir = repo.join("sub/work");
+    let error = spec.check().unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains(".codex/config.toml"), "{error}");
+    assert!(!setup.ran());
 }
