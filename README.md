@@ -294,7 +294,9 @@ a shared "allow" list would be enforced on some CLIs and ignored on others.
 
 Every CLI's options also hold `extra_args_unchecked`, appended to the command line as given: an
 escape hatch for a flag a CLI added before eevee supports it. eevee checks nothing about it, and a
-review should question any use; a flag a product needs for good becomes a typed option.
+review should question any use; a flag a product needs for good becomes a typed option. Since it
+could turn a CLI's tools back on, a provider run with any never streams its output back, even at
+level `none` (see "What comes back" below).
 
 A custom ACP agent's settings and modes are its own, so eevee can enforce none of the shared
 settings on it: it runs only with `settings: user`, `network: true`, `web: true`, no `folders`, no
@@ -573,7 +575,9 @@ so they keep it.
 At level `none`, Claude's, Cursor's, and Devin's stdout and stderr stream back as the CLI prints
 them, unredacted, and their events go out as they come. That is safe only because none of them
 can run a command there: Claude has no tools (`--tools ""`), Cursor's permissions deny every tool,
-and Devin's config denies every tool and its hook rejects any other call.
+and Devin's config denies every tool and its hook rejects any other call. It assumes eevee's own
+flags are the only ones given: `extra_args_unchecked` could turn a CLI's tools back on, so a run
+with any goes through the files and the redaction below, at every level.
 
 Codex's sandboxed shell tool still runs commands at `none`, and a command could find the login
 where unsetting the variable doesn't reach, such as `/proc/<pid>/environ` of the process that

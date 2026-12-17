@@ -32,7 +32,9 @@
 //! Claude's, Cursor's, and Devin's stdout and stderr at level `none` stream back as the CLI
 //! prints them, unredacted, and their events go out as they come. That is safe only because none
 //! of them can run a command there: Claude has no tools (`--tools ""`), Cursor's permissions deny
-//! every tool, and Devin's config denies every tool and its hook rejects any other call.
+//! every tool, and Devin's config denies every tool and its hook rejects any other call. It
+//! assumes eevee's own flags are the only ones given, so a run with `extra_args_unchecked`, which
+//! could turn tools back on, goes through the files and the redaction at every level.
 //!
 //! Codex's sandboxed shell tool still runs commands at `none`, and a command can find the login
 //! where unsetting the variable doesn't reach, such as `/proc/<pid>/environ` of the provider's
@@ -439,11 +441,19 @@ fn lifetime_seconds(spec: &RunSpec) -> u64 {
 }
 
 /// Whether the CLI's stdout and stderr go to files there, read back only through the redaction:
-/// at every level with tools, and for Codex at `none` too, whose sandboxed shell tool still runs
-/// commands that could find the login outside its own environment. Claude, Cursor, and Devin
-/// have no working tools at `none`, so their output streams back.
-fn through_files(cli: Cli, level: Level) -> bool {
-    level != Level::None || cli == Cli::Codex
+/// at every level with tools; for Codex at `none` too, whose sandboxed shell tool still runs
+/// commands that could find the login outside its own environment; and for any run with
+/// `extra_args_unchecked`, which could turn a CLI's tools back on. Claude, Cursor, and Devin
+/// have no working tools at `none` with only eevee's own flags, so their output streams back.
+fn through_files(cli: Cli, spec: &RunSpec) -> bool {
+    let unchecked = match &spec.agent {
+        Agent::Claude { options, .. } => &options.extra_args_unchecked,
+        Agent::Codex { options, .. } => &options.extra_args_unchecked,
+        Agent::Devin { options, .. } => &options.extra_args_unchecked,
+        Agent::Cursor { options, .. } => &options.extra_args_unchecked,
+        _ => return true,
+    };
+    spec.profile.level != Level::None || cli == Cli::Codex || !unchecked.is_empty()
 }
 
 /// Whether the CLI reads its prompt on stdin; Devin's is a file.
@@ -784,7 +794,7 @@ impl Job<'_> {
         // The CLI, its output written to files there ([`through_files`]), else streamed back.
         // A CLI whose login is the file the login step wrote runs with the secret's variable
         // unset, so no command it runs finds the login in its own environment.
-        let to_files = through_files(self.cli, self.spec.profile.level);
+        let to_files = through_files(self.cli, self.spec);
         let unset = self.cli.login_script().is_some();
         let folder = self.layout.folder();
         let (stdout_path, stderr_path) = (folder.join(STDOUT_FILE), folder.join(STDERR_FILE));

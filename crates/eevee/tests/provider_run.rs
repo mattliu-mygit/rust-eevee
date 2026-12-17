@@ -261,6 +261,37 @@ fn no_message_holds_the_secret() {
 }
 
 #[test]
+fn unchecked_arguments_at_none_come_back_only_through_the_redaction() {
+    // Claude streams its output back at level none only because eevee's own flags turn its
+    // tools off. Unchecked arguments may turn them back on, so its output goes through the
+    // files and the redaction, as at the levels with tools.
+    let world = World::new("leak-claude-unchecked");
+    world.stand_in("claude", CLAUDE_LEAKING);
+    let provider = world.provider();
+    let spec = world.spec(
+        Agent::Claude {
+            model: Some("claude-model".into()),
+            options: eevee::spec::ClaudeOptions {
+                extra_args_unchecked: vec!["--tools".into(), "Bash".into()],
+                ..Default::default()
+            },
+        },
+        Level::None,
+        &provider,
+    );
+    let (result, events) = run(&spec, "Leak it.");
+    let outcome = result.unwrap();
+    assert_eq!(outcome.answer, "token [redacted]");
+    let events_text = serde_json::to_string(&events).unwrap();
+    for secret in secrets() {
+        assert!(!events_text.contains(&secret), "{events_text}");
+    }
+    world.assert_no_secret();
+    assert!(world.sent("get").is_empty());
+    assert!(world.environments().is_empty());
+}
+
+#[test]
 fn no_message_holds_devins_secret() {
     if !hermetic("no_message_holds_devins_secret") {
         return;

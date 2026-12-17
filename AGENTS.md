@@ -171,7 +171,9 @@ change to `src/provider/` (`README.md`'s "Running on a provider" says why for us
   unread, and only its size is noted. Don't read it, log it, or parse it. Only Claude, Cursor,
   and Devin at level `none` stream their output back, unredacted, which is safe only while they
   can run no command there: Claude has no tools (`--tools ""`), Cursor's permissions deny every
-  tool, and Devin's config denies every tool and its hook rejects the rest. Codex's sandboxed
+  tool, and Devin's config denies every tool and its hook rejects the rest. That assumes eevee's
+  own flags are the only ones given, so a run with `extra_args_unchecked`, which could turn
+  tools back on, goes through the redaction at every level too. Codex's sandboxed
   shell tool stays on at `none`, and a command could read the login from a process that started
   it (`/proc/<pid>/environ`), which unsetting the variable doesn't reach, so its output always
   goes through the redaction. A CLI whose `none` can still run a command does the same.

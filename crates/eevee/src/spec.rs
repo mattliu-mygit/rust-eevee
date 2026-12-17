@@ -1076,7 +1076,10 @@ pub struct ClaudeOptions {
     /// that window, and the variables that would turn it off cleared). Sessions only; `run_once`
     /// refuses it, since no print-mode run uses it.
     pub context_budget: Option<u32>,
-    /// Appended to the command line as given, for a flag eevee doesn't support yet.
+    /// Appended to the command line as given, for a flag eevee doesn't support yet. On a
+    /// provider, a run with any never streams its output back, even at level `none`, where
+    /// streaming assumes eevee's own flags are the only ones given: since these could turn the
+    /// CLI's tools back on, its output comes back only through the redaction.
     pub extra_args_unchecked: Vec<String>,
 }
 
@@ -1096,7 +1099,10 @@ pub struct CodexOptions {
     /// the source sets it on, through Codex's last tested version
     /// ([`crate::registry::Cli::last_tested_version`]); `run_once` refuses it.
     pub context_budget: Option<u32>,
-    /// Appended to the command line as given, for a flag eevee doesn't support yet.
+    /// Appended to the command line as given, for a flag eevee doesn't support yet. On a
+    /// provider, a run with any never streams its output back, even at level `none`, where
+    /// streaming assumes eevee's own flags are the only ones given: since these could turn the
+    /// CLI's tools back on, its output comes back only through the redaction.
     pub extra_args_unchecked: Vec<String>,
 }
 
@@ -1124,7 +1130,10 @@ pub struct DevinOptions {
     /// home's own store. Only with `settings: user`. A run that doesn't keep its session deletes
     /// it from there when its export names it; one stopped before exporting leaves it.
     pub sessions_dir: Option<PathBuf>,
-    /// Appended to the command line as given, for a flag eevee doesn't support yet.
+    /// Appended to the command line as given, for a flag eevee doesn't support yet. On a
+    /// provider, a run with any never streams its output back, even at level `none`, where
+    /// streaming assumes eevee's own flags are the only ones given: since these could turn the
+    /// CLI's tools back on, its output comes back only through the redaction.
     pub extra_args_unchecked: Vec<String>,
 }
 
@@ -1133,7 +1142,10 @@ pub struct DevinOptions {
 /// with the user's settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CursorOptions {
-    /// Appended to the command line as given, for a flag eevee doesn't support yet.
+    /// Appended to the command line as given, for a flag eevee doesn't support yet. On a
+    /// provider, a run with any never streams its output back, even at level `none`, where
+    /// streaming assumes eevee's own flags are the only ones given: since these could turn the
+    /// CLI's tools back on, its output comes back only through the redaction.
     pub extra_args_unchecked: Vec<String>,
 }
 
