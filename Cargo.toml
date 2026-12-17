@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/eevee-sandbox", "crates/conformance"]
+members = ["crates/eevee-sandbox", "crates/eevee", "crates/conformance"]
 
 [workspace.package]
 edition = "2024"

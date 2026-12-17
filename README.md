@@ -7,8 +7,11 @@ two layers:
   provider contract's message types, the client that starts a provider and calls it, the config
   loader that says which provider runs a job, and, behind feature `fake`, a fake provider whose
   environments are folders on the local machine, for tests.
-- `eevee`: the agent layer, which runs a coding-agent CLI on top of `eevee-sandbox`. It arrives
-  next.
+- `eevee` (`crates/eevee`): the agent layer, which runs a coding-agent CLI on top of
+  `eevee-sandbox`. So far it holds the run spec, its errors, and the events a running agent
+  reports (`events-v1`), which `schema/events-v1.json` documents and `page-types/events.ts` types
+  for products' pages; `EEVEE_WRITE_PAGE_TYPES=1 cargo test -p eevee --test events` regenerates
+  that file.
 
 A provider is a program started as `<provider> serve` that speaks JSON-RPC 2.0 over its stdin and
 stdout to create environments (containers or sandboxes), run commands in them, and move files in
@@ -18,6 +21,7 @@ messages.
 ## Contents
 
 - `crates/eevee-sandbox`: the sandbox layer above.
+- `crates/eevee`: the agent layer above.
 - `crates/conformance`: the conformance suite every provider must pass
   (`cargo run -p conformance -- <provider command...>`).
 - `providers/coreweave`: a provider on CoreWeave Sandboxes, in TypeScript; its README says how to

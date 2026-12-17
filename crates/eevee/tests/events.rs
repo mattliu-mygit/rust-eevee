@@ -1,0 +1,251 @@
+//! `events-v1`: every event encodes to JSON that fits `schema/events-v1.json` and decodes back
+//! unchanged, the schema rejects what isn't an event, and `page-types/events.ts` is what ts-rs
+//! renders from the Rust types now.
+
+use std::path::{Path, PathBuf};
+
+use eevee::events::*;
+use serde_json::{Value, json};
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn validator() -> jsonschema::Validator {
+    let schema: Value = serde_json::from_str(
+        &std::fs::read_to_string(root().join("schema/events-v1.json")).unwrap(),
+    )
+    .unwrap();
+    jsonschema::validator_for(&schema).expect("the events schema should compile")
+}
+
+/// One example of each variant, with the optional fields filled in some and empty in others.
+fn examples() -> Vec<Event> {
+    vec![
+        Event::TurnStarted {
+            turn_id: "turn-1".into(),
+        },
+        Event::MessageDelta {
+            message_id: "msg-1".into(),
+            text: "Hel".into(),
+        },
+        Event::Message {
+            message_id: "msg-1".into(),
+            text: "Hello.".into(),
+        },
+        Event::Thinking {
+            text: "Reading the file first.".into(),
+        },
+        Event::ToolStep {
+            step_id: "step-1".into(),
+            kind: ToolKind::Edit,
+            title: "Edit src/lib.rs".into(),
+            status: StepStatus::Completed,
+            detail: Some("+1 -1".into()),
+            files_changed: vec![
+                FileChange {
+                    path: "src/lib.rs".into(),
+                    kind: FileChangeKind::Modified,
+                },
+                FileChange {
+                    path: "src/new.rs".into(),
+                    kind: FileChangeKind::Added,
+                },
+            ],
+        },
+        Event::ToolStep {
+            step_id: "step-2".into(),
+            kind: ToolKind::Execute,
+            title: "cargo test".into(),
+            status: StepStatus::Running,
+            detail: None,
+            files_changed: vec![],
+        },
+        Event::ApprovalRequested {
+            request_id: "req-1".into(),
+            title: "Run cargo test?".into(),
+            detail: None,
+            options: vec![
+                ApprovalOption {
+                    option_id: "allow".into(),
+                    label: "Allow once".into(),
+                    kind: ApprovalKind::AllowOnce,
+                },
+                ApprovalOption {
+                    option_id: "reject".into(),
+                    label: "Reject always".into(),
+                    kind: ApprovalKind::RejectAlways,
+                },
+            ],
+        },
+        Event::QuestionAsked {
+            request_id: "req-2".into(),
+            questions: vec![Question {
+                question: "Which branch?".into(),
+                options: vec!["main".into(), "dev".into()],
+                multiple: false,
+            }],
+        },
+        Event::Status {
+            text: "Compacting".into(),
+        },
+        Event::Usage {
+            input_tokens: 1200,
+            output_tokens: 300,
+            cache_read_tokens: 800,
+            cache_write_tokens: 0,
+            cost_usd: Some(0.0125),
+        },
+        Event::Usage {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_usd: None,
+        },
+        Event::Compacted {
+            summary: Some("Earlier turns edited src/lib.rs.".into()),
+        },
+        Event::Compacted { summary: None },
+        Event::SubAgent {
+            agent_id: "agent-1".into(),
+            title: "Search the tests".into(),
+            status: StepStatus::Pending,
+        },
+        Event::TurnEnded {
+            reason: EndReason::Completed,
+            error: None,
+        },
+        Event::TurnEnded {
+            reason: EndReason::Failed,
+            error: Some("the CLI exited with status 1".into()),
+        },
+        Event::Raw {
+            source: "claude".into(),
+            value: json!({"type": "system", "subtype": "hook_started", "n": [1, 2]}),
+        },
+    ]
+}
+
+/// The variant's `type` on the wire.
+fn type_of(event: &Event) -> String {
+    serde_json::to_value(event).unwrap()["type"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn every_event_round_trips_and_fits_the_schema() {
+    let validator = validator();
+    let examples = examples();
+
+    let covered: std::collections::BTreeSet<String> = examples.iter().map(type_of).collect();
+    let expected = [
+        "turn_started",
+        "message_delta",
+        "message",
+        "thinking",
+        "tool_step",
+        "approval_requested",
+        "question_asked",
+        "status",
+        "usage",
+        "compacted",
+        "sub_agent",
+        "turn_ended",
+        "raw",
+    ];
+    assert_eq!(
+        covered,
+        expected.iter().map(|t| t.to_string()).collect(),
+        "the examples should cover every variant"
+    );
+
+    for event in &examples {
+        let encoded = serde_json::to_value(event).unwrap();
+        let problems: Vec<String> = validator
+            .iter_errors(&encoded)
+            .map(|error| error.to_string())
+            .collect();
+        assert!(
+            problems.is_empty(),
+            "{encoded} breaks the schema: {problems:?}"
+        );
+        let decoded: Event = serde_json::from_value(encoded.clone())
+            .unwrap_or_else(|error| panic!("{encoded} should decode: {error}"));
+        assert_eq!(&decoded, event, "{encoded} should round-trip");
+    }
+}
+
+#[test]
+fn the_wire_format_is_snake_case_with_null_for_absent_options() {
+    let event = Event::ToolStep {
+        step_id: "step-1".into(),
+        kind: ToolKind::Read,
+        title: "Read a file".into(),
+        status: StepStatus::Failed,
+        detail: None,
+        files_changed: vec![FileChange {
+            path: "a.rs".into(),
+            kind: FileChangeKind::Renamed,
+        }],
+    };
+    assert_eq!(
+        serde_json::to_value(&event).unwrap(),
+        json!({
+            "type": "tool_step",
+            "step_id": "step-1",
+            "kind": "read",
+            "title": "Read a file",
+            "status": "failed",
+            "detail": null,
+            "files_changed": [{"path": "a.rs", "kind": "renamed"}],
+        })
+    );
+    let approval = ApprovalOption {
+        option_id: "o".into(),
+        label: "l".into(),
+        kind: ApprovalKind::AllowAlways,
+    };
+    assert_eq!(
+        serde_json::to_value(&approval).unwrap()["kind"],
+        "allow_always"
+    );
+}
+
+#[test]
+fn the_schema_rejects_what_is_not_an_event() {
+    let validator = validator();
+    let wrong = [
+        json!({"type": "turn_paused", "turn_id": "turn-1"}),
+        json!({"type": "message", "message_id": "msg-1"}),
+        json!({"type": "tool_step", "step_id": "s", "kind": "teleport", "title": "t",
+               "status": "running", "detail": null, "files_changed": []}),
+        json!({"type": "turn_started", "turn_id": "turn-1", "extra": true}),
+        json!({"type": "usage", "input_tokens": -1, "output_tokens": 0,
+               "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": null}),
+        json!({"turn_id": "turn-1"}),
+    ];
+    for event in wrong {
+        assert!(
+            !validator.is_valid(&event),
+            "{event} should break the schema"
+        );
+    }
+}
+
+#[test]
+fn the_page_types_are_current() {
+    let path = root().join("page-types/events.ts");
+    let fresh = eevee::events::page_types();
+    if std::env::var_os("EEVEE_WRITE_PAGE_TYPES").is_some() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &fresh).unwrap();
+    }
+    let current = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        current == fresh,
+        "page-types/events.ts is stale; run `EEVEE_WRITE_PAGE_TYPES=1 cargo test -p eevee --test events`"
+    );
+}

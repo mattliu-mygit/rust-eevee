@@ -1,0 +1,470 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "eevee events, version 1",
+  "description": "One event a running agent reports (events-v1). The field type names the variant; each variant is the definition of that name. Every field is always present: an empty optional field is null.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/turn_started"
+    },
+    {
+      "$ref": "#/$defs/message_delta"
+    },
+    {
+      "$ref": "#/$defs/message"
+    },
+    {
+      "$ref": "#/$defs/thinking"
+    },
+    {
+      "$ref": "#/$defs/tool_step"
+    },
+    {
+      "$ref": "#/$defs/approval_requested"
+    },
+    {
+      "$ref": "#/$defs/question_asked"
+    },
+    {
+      "$ref": "#/$defs/status"
+    },
+    {
+      "$ref": "#/$defs/usage"
+    },
+    {
+      "$ref": "#/$defs/compacted"
+    },
+    {
+      "$ref": "#/$defs/sub_agent"
+    },
+    {
+      "$ref": "#/$defs/turn_ended"
+    },
+    {
+      "$ref": "#/$defs/raw"
+    }
+  ],
+  "$defs": {
+    "turn_started": {
+      "type": "object",
+      "required": [
+        "type",
+        "turn_id"
+      ],
+      "properties": {
+        "type": {
+          "const": "turn_started"
+        },
+        "turn_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "message_delta": {
+      "description": "A chunk of a message the agent is still writing; the chunks of one message_id joined in order are its text so far.",
+      "type": "object",
+      "required": [
+        "type",
+        "message_id",
+        "text"
+      ],
+      "properties": {
+        "type": {
+          "const": "message_delta"
+        },
+        "message_id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "message": {
+      "description": "A finished message: its whole text, which replaces the deltas before it.",
+      "type": "object",
+      "required": [
+        "type",
+        "message_id",
+        "text"
+      ],
+      "properties": {
+        "type": {
+          "const": "message"
+        },
+        "message_id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "thinking": {
+      "type": "object",
+      "required": [
+        "type",
+        "text"
+      ],
+      "properties": {
+        "type": {
+          "const": "thinking"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "tool_step": {
+      "description": "A tool call. The same step_id repeats as its status changes; the latest event wins.",
+      "type": "object",
+      "required": [
+        "type",
+        "step_id",
+        "kind",
+        "title",
+        "status",
+        "detail",
+        "files_changed"
+      ],
+      "properties": {
+        "type": {
+          "const": "tool_step"
+        },
+        "step_id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/tool_kind"
+        },
+        "title": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/step_status"
+        },
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "files_changed": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/file_change"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "approval_requested": {
+      "description": "The agent waits until the user picks one of options.",
+      "type": "object",
+      "required": [
+        "type",
+        "request_id",
+        "title",
+        "detail",
+        "options"
+      ],
+      "properties": {
+        "type": {
+          "const": "approval_requested"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/approval_option"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "question_asked": {
+      "description": "The agent waits until the user answers questions.",
+      "type": "object",
+      "required": [
+        "type",
+        "request_id",
+        "questions"
+      ],
+      "properties": {
+        "type": {
+          "const": "question_asked"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "questions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/question"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "status": {
+      "description": "Progress text for people, such as \"Compacting\".",
+      "type": "object",
+      "required": [
+        "type",
+        "text"
+      ],
+      "properties": {
+        "type": {
+          "const": "status"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "usage": {
+      "description": "Tokens used so far in the turn, and their cost in US dollars when the CLI reports it.",
+      "type": "object",
+      "required": [
+        "type",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "cost_usd"
+      ],
+      "properties": {
+        "type": {
+          "const": "usage"
+        },
+        "input_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "output_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cache_read_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cache_write_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cost_usd": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "compacted": {
+      "description": "The CLI compacted its context, with the summary it kept when it reports one.",
+      "type": "object",
+      "required": [
+        "type",
+        "summary"
+      ],
+      "properties": {
+        "type": {
+          "const": "compacted"
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "sub_agent": {
+      "type": "object",
+      "required": [
+        "type",
+        "agent_id",
+        "title",
+        "status"
+      ],
+      "properties": {
+        "type": {
+          "const": "sub_agent"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/step_status"
+        }
+      },
+      "additionalProperties": false
+    },
+    "turn_ended": {
+      "description": "The turn's last event.",
+      "type": "object",
+      "required": [
+        "type",
+        "reason",
+        "error"
+      ],
+      "properties": {
+        "type": {
+          "const": "turn_ended"
+        },
+        "reason": {
+          "$ref": "#/$defs/end_reason"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "raw": {
+      "description": "Something the adapter doesn't recognize, kept as the CLI said it. source names the CLI or protocol it came from; value is any JSON.",
+      "type": "object",
+      "required": [
+        "type",
+        "source",
+        "value"
+      ],
+      "properties": {
+        "type": {
+          "const": "raw"
+        },
+        "source": {
+          "type": "string"
+        },
+        "value": {}
+      },
+      "additionalProperties": false
+    },
+    "tool_kind": {
+      "enum": [
+        "read",
+        "edit",
+        "search",
+        "execute",
+        "fetch",
+        "think",
+        "other"
+      ]
+    },
+    "step_status": {
+      "enum": [
+        "pending",
+        "running",
+        "completed",
+        "failed"
+      ]
+    },
+    "file_change": {
+      "type": "object",
+      "required": [
+        "path",
+        "kind"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/file_change_kind"
+        }
+      },
+      "additionalProperties": false
+    },
+    "file_change_kind": {
+      "enum": [
+        "added",
+        "modified",
+        "deleted",
+        "renamed"
+      ]
+    },
+    "approval_option": {
+      "type": "object",
+      "required": [
+        "option_id",
+        "label",
+        "kind"
+      ],
+      "properties": {
+        "option_id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/approval_kind"
+        }
+      },
+      "additionalProperties": false
+    },
+    "approval_kind": {
+      "enum": [
+        "allow_once",
+        "allow_always",
+        "reject_once",
+        "reject_always"
+      ]
+    },
+    "question": {
+      "description": "A question for the user: pick from options (several when multiple).",
+      "type": "object",
+      "required": [
+        "question",
+        "options",
+        "multiple"
+      ],
+      "properties": {
+        "question": {
+          "type": "string"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "multiple": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "end_reason": {
+      "enum": [
+        "completed",
+        "interrupted",
+        "failed"
+      ]
+    }
+  }
+}
