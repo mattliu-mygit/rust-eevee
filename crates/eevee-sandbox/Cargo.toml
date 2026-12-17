@@ -7,13 +7,14 @@ publish.workspace = true
 
 [features]
 # The fake provider, which serves the contract with environments as folders on the Mac, for tests.
-fake = ["dep:libc", "dep:tar"]
+fake = ["dep:tar"]
 
 [dependencies]
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 base64 = "0.23.1"
-libc = { version = "0.2.191", optional = true }
+# Non-blocking writes to the provider's stdin, which a deadline or a cancel can stop.
+libc = "0.2.191"
 # 0.4.47 was published on 2026-12-14, less than 7 days ago.
 tar = { version = "=0.4.46", default-features = false, optional = true }
 toml = { version = "1.2.3", default-features = false, features = ["std", "serde", "parse"] }

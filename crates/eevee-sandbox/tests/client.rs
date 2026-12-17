@@ -481,3 +481,151 @@ fn the_default_deadlines_are_the_contracts() {
     assert_eq!(deadlines.transfer, Duration::from_secs(600));
     assert_eq!(deadlines.cleanup, Duration::from_secs(120));
 }
+
+/// A provider that answers `initialize`, then stops reading its stdin, staying alive.
+fn stalled_provider(deadlines: Deadlines) -> std::sync::Arc<Provider> {
+    std::sync::Arc::new(sh_provider("sleep 30\n").with_deadlines(deadlines))
+}
+
+/// Runs `call` on a thread of its own and returns its result and how long it took, or panics
+/// when it takes over 10 seconds; the thread is left behind then, holding what it borrowed.
+fn within_10s<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> (T, Duration) {
+    let (send, answer) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    std::thread::spawn(move || send.send(call()));
+    let result = answer
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the call should end within 10 seconds");
+    (result, started.elapsed())
+}
+
+/// A mebibyte, more than any pipe holds, so writing it blocks until the provider reads.
+const MEBIBYTE: usize = 1024 * 1024;
+
+#[test]
+fn a_put_the_provider_doesnt_read_gives_up_at_its_deadline_and_closes_the_connection() {
+    let provider = stalled_provider(Deadlines {
+        transfer: Duration::from_millis(300),
+        ..Deadlines::default()
+    });
+    let id = EnvironmentId("env-1".to_string());
+    let (result, took) = within_10s({
+        let provider = std::sync::Arc::clone(&provider);
+        move || provider.put(&id, "/workspace", &vec![0; MEBIBYTE])
+    });
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NoResponse, "{error}");
+    assert!(took < Duration::from_secs(5), "took {took:?}");
+    // Part of the put's line is in the provider's stdin, so nothing else can follow it.
+    let started = Instant::now();
+    let error = provider.check().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NoResponse, "{error}");
+    assert!(
+        error.message.contains("stopped reading its stdin"),
+        "{error}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn a_put_stops_at_its_cancel() {
+    let provider = stalled_provider(Deadlines::default());
+    let id = EnvironmentId("env-1".to_string());
+    let (result, took) = within_10s({
+        let provider = std::sync::Arc::clone(&provider);
+        move || {
+            let started = Instant::now();
+            provider.put_within(
+                &id,
+                "/workspace",
+                &vec![0; MEBIBYTE],
+                Duration::from_secs(600),
+                &|| started.elapsed() > Duration::from_millis(300),
+            )
+        }
+    });
+    let error = result.unwrap_err();
+    assert!(
+        matches!(error.kind, ErrorKind::NoResponse | ErrorKind::Provider),
+        "{error}"
+    );
+    assert!(took < Duration::from_secs(5), "took {took:?}");
+}
+
+#[test]
+fn a_put_answered_late_stops_waiting_at_its_cancel() {
+    // It reads the put, and never answers it.
+    let provider = std::sync::Arc::new(sh_provider("while read -r line; do :; done\n"));
+    let id = EnvironmentId("env-1".to_string());
+    let (result, took) = within_10s({
+        let provider = std::sync::Arc::clone(&provider);
+        move || {
+            let started = Instant::now();
+            provider.put_within(&id, "/workspace", b"", Duration::from_secs(600), &|| {
+                started.elapsed() > Duration::from_millis(300)
+            })
+        }
+    });
+    let error = result.unwrap_err();
+    assert_eq!(
+        (error.kind, error.message.as_str()),
+        (ErrorKind::Provider, "cancelled")
+    );
+    assert!(took < Duration::from_secs(3), "took {took:?}");
+    // Nothing was left half-written: the next call goes on, and gets the provider's silence.
+    let error = provider
+        .check_within(Duration::from_millis(300))
+        .unwrap_err();
+    assert!(error.message.contains("didn't answer check"), "{error}");
+}
+
+#[test]
+fn a_stdin_write_stops_once_its_caller_gives_up() {
+    let provider = stalled_provider(Deadlines::default());
+    let id = EnvironmentId("env-1".to_string());
+    let mut request = command(&["cat"]);
+    request.stdin = true;
+    // The exec request fits in the pipe; the stdin after it doesn't.
+    let running = std::sync::Arc::new(provider.start(&id, &request).unwrap());
+    let (result, took) = within_10s({
+        let running = std::sync::Arc::clone(&running);
+        move || {
+            let started = Instant::now();
+            running.write_stdin(&vec![0; MEBIBYTE], true, &|| {
+                started.elapsed() > Duration::from_millis(300)
+            })
+        }
+    });
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NoResponse, "{error}");
+    assert!(took < Duration::from_secs(5), "took {took:?}");
+    // The command's answer can't come any more.
+    let (ended, _) = within_10s(move || {
+        std::sync::Arc::try_unwrap(running)
+            .ok()
+            .expect("the writer is done")
+            .wait()
+    });
+    assert_eq!(ended.unwrap_err().kind, ErrorKind::NoResponse);
+}
+
+#[test]
+fn a_provider_dropped_while_a_write_waits_on_it_still_stops() {
+    let provider = sh_provider("sleep 30\n");
+    let id = EnvironmentId("env-1".to_string());
+    let mut request = command(&["cat"]);
+    request.stdin = true;
+    let running = provider.start(&id, &request).unwrap();
+    let pid = provider.pid();
+    // A write with no bound of its caller's, which waits on the provider.
+    std::thread::spawn(move || running.write(&vec![0; MEBIBYTE]));
+    std::thread::sleep(Duration::from_millis(300));
+    let ((), took) = within_10s(move || drop(provider));
+    assert!(took < Duration::from_secs(8), "took {took:?}");
+    let alive = std::process::Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .unwrap()
+        .success();
+    assert!(!alive, "the provider still runs");
+}
