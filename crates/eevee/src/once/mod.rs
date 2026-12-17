@@ -725,6 +725,9 @@ impl Shared {
         if !self.ended {
             self.send(Event::TurnEnded { reason, error });
             self.ended = true;
+            // The channel closes with the run, though a reader eevee stopped waiting for still
+            // holds this.
+            self.sender = None;
         }
     }
 }

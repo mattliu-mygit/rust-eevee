@@ -1465,8 +1465,10 @@ fn a_provider_that_stops_reading_a_large_prompt_ends_by_the_timeout_and_the_canc
         let (result, took) = run_bounded(spec, "x".repeat(1024 * 1024), cancel_at);
         let error = result.unwrap_err();
         assert_eq!(error.kind, expected, "{error}");
+        // The delete, which can't go out before the prompt, waits 5 seconds, then goes on
+        // after the run.
         assert!(
-            took < close + Duration::from_secs(5),
+            took < close + Duration::from_secs(9),
             "{expected:?} after {took:?}"
         );
     }

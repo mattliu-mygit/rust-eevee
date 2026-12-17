@@ -38,11 +38,12 @@ its `timeout_seconds` and `cancel` bound it.
 `initialize`'s answer carries the capabilities, so they come within its 60 seconds.
 
 A provider keeps reading its stdin while it works, whatever else it is doing. A client may stop
-writing a message the provider has read none of for a while (the Rust client: 60 seconds, or 1
-second once its caller has stopped waiting at a deadline or a cancel). A message stopped partway
-leaves part of a line in the provider's stdin, after which no message can follow, so the client
-then closes the provider's stdin and treats every pending and later call as failed with
-`no_response`.
+writing a message the provider has read none of for a while (the Rust client: 60 seconds). A
+message stopped partway leaves part of a line in the provider's stdin, after which no message can
+follow, so the client then closes the provider's stdin and treats every pending and later call
+as failed with `no_response`. A caller that stops waiting doesn't stop a message partly out: the
+Rust client writes the rest of it on its own, so a provider that only paused keeps its
+connection.
 
 ## Versioning
 

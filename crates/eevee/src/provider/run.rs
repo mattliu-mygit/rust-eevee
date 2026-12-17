@@ -119,8 +119,14 @@ const LIFETIME_GRACE_SECONDS: u64 = 5 * 60;
 const STOP_GRACE: Duration = Duration::from_secs(60);
 /// How long a cancelled command's answer may take before eevee stops waiting for it.
 const CANCEL_GRACE: Duration = Duration::from_secs(30);
+/// How long a cancel may wait to go out, behind a message the provider paused reading, before
+/// eevee stops waiting for the command: the provider can't hear it then.
+const UNSENT_CANCEL_GRACE: Duration = Duration::from_secs(1);
 /// How often a running command checks for a cancel.
 const POLL: Duration = Duration::from_millis(50);
+/// How long a run its cancel or its timeout ended waits for its environment's delete, which
+/// then goes on after it.
+const DELETE_WAIT: Duration = Duration::from_secs(5);
 /// How long the login step and the redaction may each run.
 const STEP_TIMEOUT_SECONDS: u64 = 60;
 /// How many times a provider's passing error is retried.
@@ -715,20 +721,51 @@ type Attempted = (Ran, BTreeMap<PathBuf, Option<Vec<u8>>>);
 
 /// An environment, deleted when dropped, on every path, a panic included. A provider that can't
 /// delete it, such as one that died, leaves it until its lifetime ends; the run says so in an
-/// [`Event::Status`], and its labels let a product find it with `list`.
+/// [`Event::Status`], and its labels let a product find it with `list`. A run that its cancel
+/// or its timeout ended waits at most [`DELETE_WAIT`] for the delete, which then goes on after
+/// the run, as when the provider's stdin is still taking a message it paused reading.
 struct Environment<'a> {
-    provider: &'a Provider,
+    provider: &'a Arc<Provider>,
     id: EnvironmentId,
     shared: &'a Arc<Mutex<Shared>>,
+    cancel: &'a AtomicBool,
+    /// When the run's time is up.
+    deadline: Option<Instant>,
 }
 
 impl Drop for Environment<'_> {
     fn drop(&mut self) {
-        if let Err(error) = self.provider.delete(&self.id) {
-            lock(self.shared).send(Event::Status {
-                text: format!("couldn't delete environment {}: {}", self.id.0, error.kind),
-            });
-        }
+        let (send, deleted) = mpsc::channel();
+        std::thread::spawn({
+            let (provider, id) = (Arc::clone(self.provider), self.id.clone());
+            move || {
+                let _ = send.send(provider.delete(&id));
+            }
+        });
+        let stopped = self.cancel.load(Ordering::SeqCst)
+            || self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline);
+        let deleted = match stopped {
+            true => deleted.recv_timeout(DELETE_WAIT),
+            // The client's deadline for a delete bounds it.
+            false => deleted
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        let id = &self.id.0;
+        let text = match deleted {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => format!("couldn't delete environment {id}: {}", error.kind),
+            Err(mpsc::RecvTimeoutError::Timeout) => format!(
+                "still deleting environment {id} after {}s; the delete goes on after the run",
+                DELETE_WAIT.as_secs()
+            ),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                format!("couldn't delete environment {id}: {}", ErrorKind::Provider)
+            }
+        };
+        lock(self.shared).send(Event::Status { text });
     }
 }
 
@@ -769,6 +806,8 @@ impl Job<'_> {
             provider: self.provider,
             id,
             shared,
+            cancel: self.cancel,
+            deadline,
         };
         let id = &environment.id;
 
@@ -1185,6 +1224,8 @@ impl Job<'_> {
                         provider: self.provider,
                         id,
                         shared,
+                        cancel: self.cancel,
+                        deadline,
                     });
                 }
                 return Ok(None);
@@ -1266,10 +1307,10 @@ enum Command {
 /// stdin, on a thread of its own, so a provider that stops reading it holds off neither the
 /// timeout nor the cancel; `output` gets each chunk of output as it comes. If the provider
 /// overruns the timeout by a minute, eevee cancels the command itself; if a cancel goes
-/// unanswered for 30 seconds, eevee stops waiting. Once the command ends, or eevee stops it,
-/// the stdin's write stops as soon as the provider has read none of it for a second (which
-/// closes the provider's connection when part of it was written: the client's docs say why). An
-/// error says which step failed (`start`, `send stdin to`, or `run`) and the provider's error.
+/// unanswered for 30 seconds, or can't go out within a second, eevee stops waiting. Once the command ends, or eevee stops it,
+/// eevee stops waiting for the stdin's write (a message the provider read part of goes on out
+/// in the client: its docs say why). An error says which step failed (`start`, `send stdin
+/// to`, or `run`) and the provider's error.
 fn run_command(
     provider: &Provider,
     id: &EnvironmentId,
@@ -1302,23 +1343,31 @@ fn run_command(
         .and_then(|wait| Instant::now().checked_add(wait));
     // When eevee asked the provider to stop it, and whether for a cancel.
     let mut stopped: Option<(Instant, bool)> = None;
+    // The cancel goes out on a thread of its own: it waits for the provider's stdin, which a
+    // message the provider paused reading may still hold.
+    let cancel_sent = Arc::new(AtomicBool::new(false));
+    let stop = |by_cancel: bool| {
+        stop_writing.store(true, Ordering::SeqCst);
+        let (running, sent) = (Arc::clone(&running), Arc::clone(&cancel_sent));
+        std::thread::spawn(move || {
+            let _ = running.cancel();
+            sent.store(true, Ordering::SeqCst);
+        });
+        Some((Instant::now(), by_cancel))
+    };
     while !reader.is_finished() {
-        // The cancel waits for the provider's stdin, which the stdin's write holds until it
-        // gives up.
         match stopped {
-            None if cancelled() => {
-                stop_writing.store(true, Ordering::SeqCst);
-                let _ = running.cancel();
-                stopped = Some((Instant::now(), true));
-            }
+            None if cancelled() => stopped = stop(true),
             None if overdue.is_some_and(|overdue| Instant::now() > overdue) => {
-                stop_writing.store(true, Ordering::SeqCst);
-                let _ = running.cancel();
-                stopped = Some((Instant::now(), false));
+                stopped = stop(false);
             }
-            // The provider doesn't answer; its reader, and the stdin's writer, end when the
-            // provider does, or once the writer gives up.
-            Some((at, by_cancel)) if at.elapsed() > CANCEL_GRACE => {
+            // The provider doesn't answer, or, with the cancel not out after a second, isn't
+            // reading its stdin; its reader ends when the provider does.
+            Some((at, by_cancel))
+                if at.elapsed() > CANCEL_GRACE
+                    || (at.elapsed() > UNSENT_CANCEL_GRACE
+                        && !cancel_sent.load(Ordering::SeqCst)) =>
+            {
                 return Ok(match by_cancel {
                     true => Command::Cancelled,
                     false => Command::TimedOut,
@@ -1332,18 +1381,21 @@ fn run_command(
     // The command has ended: what it didn't read of its stdin needn't be written.
     stop_writing.store(true, Ordering::SeqCst);
     let wrote = writer.map(|writer| writer.join().unwrap_or(Ok(())));
+    match stopped {
+        Some((_, true)) => return Ok(Command::Cancelled),
+        Some((_, false)) => return Ok(Command::TimedOut),
+        None => {}
+    }
     let ended = match Arc::try_unwrap(running) {
         Ok(running) => running.wait(),
         Err(_) => unreachable!("the reader and the writer, which held the others, have ended"),
     };
-    match (stopped, ended, wrote) {
-        (Some((_, true)), _, _) => Ok(Command::Cancelled),
-        (Some((_, false)), _, _) => Ok(Command::TimedOut),
-        (None, Ok(code), _) => Ok(Command::Exited(code)),
-        (None, Err(e), _) if e.kind == ErrorKind::CommandTimeout => Ok(Command::TimedOut),
+    match (ended, wrote) {
+        (Ok(code), _) => Ok(Command::Exited(code)),
+        (Err(e), _) if e.kind == ErrorKind::CommandTimeout => Ok(Command::TimedOut),
         // The provider's error that kept the stdin from being written says more.
-        (None, Err(_), Some(Err(e))) => Err(("send stdin to", e)),
-        (None, Err(e), _) => Err(("run", e)),
+        (Err(_), Some(Err(e))) => Err(("send stdin to", e)),
+        (Err(e), _) => Err(("run", e)),
     }
 }
 

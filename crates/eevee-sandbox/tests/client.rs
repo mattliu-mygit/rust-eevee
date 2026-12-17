@@ -503,7 +503,7 @@ fn within_10s<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> (
 const MEBIBYTE: usize = 1024 * 1024;
 
 #[test]
-fn a_put_the_provider_doesnt_read_gives_up_at_its_deadline_and_closes_the_connection() {
+fn a_put_the_provider_doesnt_read_stops_waiting_at_its_deadline() {
     let provider = stalled_provider(Deadlines {
         transfer: Duration::from_millis(300),
         ..Deadlines::default()
@@ -516,15 +516,15 @@ fn a_put_the_provider_doesnt_read_gives_up_at_its_deadline_and_closes_the_connec
     let error = result.unwrap_err();
     assert_eq!(error.kind, ErrorKind::NoResponse, "{error}");
     assert!(took < Duration::from_secs(5), "took {took:?}");
-    // Part of the put's line is in the provider's stdin, so nothing else can follow it.
+    // Part of the put's line is in the provider's stdin and goes on out once the provider reads
+    // again; a call meanwhile waits for it, up to its own deadline.
     let started = Instant::now();
-    let error = provider.check().unwrap_err();
+    let error = provider
+        .check_within(Duration::from_millis(300))
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::NoResponse, "{error}");
-    assert!(
-        error.message.contains("stopped reading its stdin"),
-        "{error}"
-    );
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(error.message.contains("didn't answer check"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(2));
 }
 
 #[test]
@@ -598,15 +598,11 @@ fn a_stdin_write_stops_once_its_caller_gives_up() {
     });
     let error = result.unwrap_err();
     assert_eq!(error.kind, ErrorKind::NoResponse, "{error}");
-    assert!(took < Duration::from_secs(5), "took {took:?}");
-    // The command's answer can't come any more.
-    let (ended, _) = within_10s(move || {
-        std::sync::Arc::try_unwrap(running)
-            .ok()
-            .expect("the writer is done")
-            .wait()
-    });
-    assert_eq!(ended.unwrap_err().kind, ErrorKind::NoResponse);
+    assert!(took < Duration::from_secs(2), "took {took:?}");
+    assert!(
+        std::sync::Arc::try_unwrap(running).is_ok(),
+        "the writer let go of the command"
+    );
 }
 
 #[test]
@@ -628,4 +624,38 @@ fn a_provider_dropped_while_a_write_waits_on_it_still_stops() {
         .unwrap()
         .success();
     assert!(!alive, "the provider still runs");
+}
+
+#[test]
+fn a_put_given_up_on_while_the_provider_pauses_leaves_the_connection_working() {
+    // It pauses 2 seconds, as a provider busy parsing a large line would, then reads the put,
+    // request 1, which it doesn't answer, and answers the delete, request 2.
+    let provider = std::sync::Arc::new(
+        sh_provider(
+            r#"
+sleep 2
+read -r line
+read -r line
+echo '{"jsonrpc":"2.0","id":2,"result":{}}'
+while read -r line; do :; done
+"#,
+        )
+        .with_deadlines(Deadlines {
+            transfer: Duration::from_millis(300),
+            ..Deadlines::default()
+        }),
+    );
+    let id = EnvironmentId("env-1".to_string());
+    let (result, took) = within_10s({
+        let (provider, id) = (std::sync::Arc::clone(&provider), id.clone());
+        move || provider.put(&id, "/workspace", &vec![0; MEBIBYTE])
+    });
+    assert_eq!(result.unwrap_err().kind, ErrorKind::NoResponse);
+    assert!(
+        took < Duration::from_secs(2),
+        "the put's caller waited {took:?}"
+    );
+    // The put's line goes on out once the provider reads again, and the next call follows it.
+    let (deleted, _) = within_10s(move || provider.delete(&id));
+    deleted.unwrap();
 }

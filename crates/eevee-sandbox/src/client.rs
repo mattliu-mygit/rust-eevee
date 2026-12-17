@@ -10,12 +10,14 @@
 //! ignored, so the calls in flight go on.
 //!
 //! Every message is written to the provider's stdin without blocking, so a provider that stops
-//! reading it can't hang its caller. A write gives up once the provider has read none of it for
-//! 60 seconds, or, once its caller stops waiting (a call's deadline, or a cancel), as soon as the
-//! provider has read none of it for 1 second; a write the provider is reading goes on. A write
-//! that gives up partway leaves part of a line in the provider's stdin, after which no message
-//! can follow, so the client then closes the connection: every waiting and later call fails
-//! with `no_response`.
+//! reading it can't hang its caller, which stops waiting at its deadline or its cancel. A
+//! message none of which is out by then isn't sent. One already partly out goes on out on a
+//! thread of its own, since a provider can't read anything after part of a line, and the next
+//! message waits for it. Products share one provider between runs, so a provider that only
+//! paused, such as one parsing a large line, keeps its connection. A write the provider has
+//! read none of for 60 seconds gives up: with part of its line out, no message can follow, so
+//! the client then closes the connection, and every waiting and later call fails with
+//! `no_response`.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -23,7 +25,7 @@ use std::os::fd::AsRawFd;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -86,9 +88,6 @@ const STDOUT_GRACE: Duration = Duration::from_millis(500);
 /// How long a write may go with the provider reading none of it before the client gives up on
 /// the provider.
 const WRITE_STALL: Duration = Duration::from_secs(60);
-/// How long a write whose caller has stopped waiting may go with the provider reading none of it
-/// before it stops.
-const GIVEN_UP_STALL: Duration = Duration::from_secs(1);
 /// How often a write waiting on the provider checks its caller's deadline and cancel.
 const WRITE_POLL: Duration = Duration::from_millis(50);
 /// Why every call fails once a write stopped partway.
@@ -153,7 +152,7 @@ impl Provider {
             libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
         let connection = Arc::new(Connection {
-            stdin: Mutex::new(Some(stdin)),
+            stdin: Mutex::new(Stdin::Ready(stdin)),
             next_id: AtomicU64::new(0),
             calls: Mutex::default(),
             stderr,
@@ -339,8 +338,8 @@ impl Provider {
 
     /// `put`, failing with `no_response` when the provider doesn't answer within `deadline`, or
     /// with kind `provider` and message `cancelled` once `cancelled`, asked every 200 ms, returns
-    /// true; either stops writing the tar once the provider has read none of it for a second.
-    /// A put given up on may still unpack later: delete its environment.
+    /// true. A tar partly out by then goes on out after (the module's docs say why), so a put
+    /// given up on may still unpack later: delete its environment.
     pub fn put_within(
         &self,
         id: &EnvironmentId,
@@ -427,17 +426,10 @@ impl Provider {
 
 impl Drop for Process {
     /// Closes the provider's stdin, waits up to 5 seconds for it to exit, and kills it if it
-    /// hasn't. A write still waiting on the provider then holds its stdin, which the kill closes.
+    /// hasn't. A write still waiting on the provider closes the stdin it holds within 50 ms.
     fn drop(&mut self) {
         let deadline = Instant::now() + EXIT_GRACE;
-        let never = || false;
-        let bound = Bound {
-            until: Some(deadline),
-            stop: &never,
-        };
-        if let Ok(mut stdin) = self.connection.take_stdin(&bound) {
-            drop(stdin.take());
-        }
+        self.connection.close_stdin();
         let mut child = self.child.lock().unwrap();
         while Instant::now() < deadline {
             match child.try_wait() {
@@ -452,7 +444,7 @@ impl Drop for Process {
 
 /// Sends `initialize` and returns the provider's capabilities when it speaks a version this
 /// client speaks.
-fn initialize(connection: &Connection, options: &Value) -> Result<Capabilities, Error> {
+fn initialize(connection: &Arc<Connection>, options: &Value) -> Result<Capabilities, Error> {
     let params = InitializeParams {
         contract_versions: CONTRACT_VERSIONS.to_vec(),
         options: options.clone(),
@@ -525,9 +517,9 @@ impl Running {
     }
 
     /// Writes `data` to the command's stdin, closing it after when `close`, in one message. Once
-    /// `stop` returns true, asked every 50 ms while the provider isn't reading, the write stops
-    /// as soon as the provider has read none of it for a second, failing with `no_response`; a
-    /// write stopped partway closes the connection (the module's docs say why).
+    /// `stop` returns true, asked every 50 ms while the provider isn't reading, the call returns
+    /// `no_response`: a message none of which is out isn't sent, and one partly out goes on out
+    /// on a thread of its own (the module's docs say why).
     pub fn write_stdin(
         &self,
         data: &[u8],
@@ -632,11 +624,33 @@ impl Bound<'_> {
 
 /// The provider's stdin and stdout, and the calls waiting for answers.
 struct Connection {
-    /// `None` once the provider is being shut down.
-    stdin: Mutex<Option<ChildStdin>>,
+    stdin: Mutex<Stdin>,
     next_id: AtomicU64,
     calls: Mutex<Calls>,
     stderr: Arc<Stderr>,
+}
+
+/// The provider's stdin, which one write at a time takes.
+enum Stdin {
+    /// No write has it.
+    Ready(ChildStdin),
+    /// A write has it, its caller's or one going on after its caller stopped waiting.
+    Busy,
+    /// The provider is being shut down, or its connection closed.
+    Closed,
+}
+
+/// How a write ended.
+enum Wrote {
+    All,
+    /// The pipe failed, or the stdin was closed meanwhile.
+    Broken,
+    /// The provider read none of it for [`WRITE_STALL`].
+    Stalled,
+    /// Its caller stopped waiting before any of it was out.
+    Unsent,
+    /// Its caller stopped waiting with part of it out.
+    Left,
 }
 
 #[derive(Default)]
@@ -657,7 +671,7 @@ impl Connection {
     /// Sends a request and waits for its answer, failing with `no_response` when none comes
     /// within `deadline`. The request stops waiting then, so a late answer is noted and ignored.
     fn call_within<T: DeserializeOwned>(
-        &self,
+        self: &Arc<Self>,
         method: &str,
         params: impl Serialize,
         deadline: Duration,
@@ -668,7 +682,7 @@ impl Connection {
     /// [`Connection::call_within`], which also stops, failing with kind `provider` and message
     /// `cancelled`, once `cancelled`, asked every 200 ms, returns true.
     fn call_until<T: DeserializeOwned>(
-        &self,
+        self: &Arc<Self>,
         method: &str,
         params: impl Serialize,
         deadline: Duration,
@@ -688,6 +702,7 @@ impl Connection {
         };
         let (id, events) = match self.send_within(method, params, &bound) {
             Err(_) if cancelled() => return Err(error(ErrorKind::Provider, "cancelled")),
+            Err(e) if e.kind == ErrorKind::NoResponse && bound.over() => return Err(timed_out()),
             Err(e) => return Err(e),
             Ok(sent) => sent,
         };
@@ -713,7 +728,11 @@ impl Connection {
     }
 
     /// Sends a request and returns its id and the channel its output and answer come on.
-    fn send(&self, method: &str, params: impl Serialize) -> Result<(u64, Receiver<Event>), Error> {
+    fn send(
+        self: &Arc<Self>,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<(u64, Receiver<Event>), Error> {
         let never = || false;
         self.send_within(
             method,
@@ -727,7 +746,7 @@ impl Connection {
 
     /// [`Connection::send`], whose write stops by `bound`.
     fn send_within(
-        &self,
+        self: &Arc<Self>,
         method: &str,
         params: impl Serialize,
         bound: &Bound,
@@ -760,39 +779,103 @@ impl Connection {
         Ok((id, events))
     }
 
-    /// Writes one message as one line, waiting on the provider to read it while it does, and
-    /// giving up by `bound` as the module's docs say. A write that gives up partway, or fails
-    /// partway, closes the connection.
-    fn write(&self, message: &Value, bound: &Bound) -> Result<(), Error> {
+    /// Writes one message as one line, waiting on the provider to read it, until `bound` stops
+    /// waiting: as the module's docs say, a line none of which is out then isn't sent, and one
+    /// partly out goes on out on a thread of its own, the caller getting `no_response`. A write
+    /// that stalls or fails with part of its line out closes the connection.
+    fn write(self: &Arc<Self>, message: &Value, bound: &Bound) -> Result<(), Error> {
         let mut line = serde_json::to_vec(message).expect("contract types encode to JSON");
         line.push(b'\n');
-        let mut guard = self.take_stdin(bound)?;
-        let Some(stdin) = guard.as_mut() else {
-            return Err(self.no_response());
-        };
+        let mut stdin = self.take_stdin(bound)?;
         let mut written = 0;
-        let mut progress = Instant::now();
-        let failed = loop {
-            if written == line.len() {
-                return Ok(());
+        let ended = self.pump(&mut stdin, &line, &mut written, Some(bound));
+        match ended {
+            Wrote::All => {
+                self.give_back(stdin);
+                Ok(())
             }
-            match stdin.write(&line[written..]) {
-                Ok(0) => break None,
+            Wrote::Left => {
+                let connection = Arc::clone(self);
+                std::thread::spawn(move || {
+                    let mut stdin = stdin;
+                    let mut written = written;
+                    match connection.pump(&mut stdin, &line, &mut written, None) {
+                        Wrote::All => connection.give_back(stdin),
+                        _ => {
+                            drop(stdin);
+                            connection.close(STOPPED_READING.to_string());
+                        }
+                    }
+                });
+                Err(self.lost(
+                    "the client stopped waiting for the provider to read a message; the rest of \
+                     it goes on out",
+                ))
+            }
+            Wrote::Stalled | Wrote::Broken if written > 0 => {
+                // Part of a line is in the provider's stdin: nothing can follow it.
+                drop(stdin);
+                self.close(STOPPED_READING.to_string());
+                Err(self.no_response())
+            }
+            Wrote::Unsent => {
+                self.give_back(stdin);
+                Err(self.lost(
+                    "the client stopped waiting before the provider read any of a message, which \
+                     wasn't sent",
+                ))
+            }
+            Wrote::Stalled => {
+                self.give_back(stdin);
+                Err(self.lost(&format!(
+                    "the provider read none of a message for {} seconds",
+                    WRITE_STALL.as_secs()
+                )))
+            }
+            Wrote::Broken => {
+                self.give_back(stdin);
+                Err(self.no_response())
+            }
+        }
+    }
+
+    /// Writes `line` to `stdin` from `written` on, waiting on the provider through `poll`, until
+    /// it is all out, the pipe fails or the stdin is closed, the provider has read none of it
+    /// for [`WRITE_STALL`], or `bound` stops waiting.
+    fn pump(
+        &self,
+        stdin: &mut ChildStdin,
+        line: &[u8],
+        written: &mut usize,
+        bound: Option<&Bound>,
+    ) -> Wrote {
+        let mut progress = Instant::now();
+        loop {
+            if *written == line.len() {
+                return Wrote::All;
+            }
+            match stdin.write(&line[*written..]) {
+                Ok(0) => return Wrote::Broken,
                 Ok(n) => {
-                    written += n;
+                    *written += n;
                     progress = Instant::now();
                     continue;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => break None,
+                Err(_) => return Wrote::Broken,
             }
-            let idle = progress.elapsed();
-            if idle >= WRITE_STALL {
-                break Some(WRITE_STALL);
+            if matches!(*self.lock_stdin(), Stdin::Closed) {
+                return Wrote::Broken;
             }
-            if bound.over() && (written == 0 || idle >= GIVEN_UP_STALL) {
-                break Some(idle);
+            if progress.elapsed() >= WRITE_STALL {
+                return Wrote::Stalled;
+            }
+            if bound.is_some_and(Bound::over) {
+                return match *written {
+                    0 => Wrote::Unsent,
+                    _ => Wrote::Left,
+                };
             }
             let mut poll = libc::pollfd {
                 fd: stdin.as_raw_fd(),
@@ -800,40 +883,50 @@ impl Connection {
                 revents: 0,
             };
             unsafe { libc::poll(&mut poll, 1, WRITE_POLL.as_millis() as libc::c_int) };
-        };
-        if written == 0 {
-            drop(guard);
-            return Err(match failed {
-                Some(idle) => self.lost(&format!(
-                    "the provider read none of a message for {:.1} seconds",
-                    idle.as_secs_f64()
-                )),
-                None => self.no_response(),
-            });
         }
-        // Part of a line is in the provider's stdin: nothing can follow it.
-        drop(guard.take());
-        drop(guard);
-        self.close(STOPPED_READING.to_string());
-        Err(self.no_response())
     }
 
-    /// The provider's stdin, once no other write holds it, or `no_response` once `bound` gives
-    /// up first; every write holding it gives up in time, as the module's docs say.
-    fn take_stdin(&self, bound: &Bound) -> Result<MutexGuard<'_, Option<ChildStdin>>, Error> {
+    fn lock_stdin(&self) -> MutexGuard<'_, Stdin> {
+        self.stdin.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The provider's stdin, once no other write has it, or `no_response` once it is closed or
+    /// `bound` stops waiting first.
+    fn take_stdin(&self, bound: &Bound) -> Result<ChildStdin, Error> {
         loop {
-            match self.stdin.try_lock() {
-                Ok(stdin) => return Ok(stdin),
-                Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
-                Err(TryLockError::WouldBlock) if bound.over() => {
-                    return Err(self.lost(
-                        "the client stopped waiting to write to the provider's stdin, which \
-                         another message held",
-                    ));
+            {
+                let mut stdin = self.lock_stdin();
+                match std::mem::replace(&mut *stdin, Stdin::Busy) {
+                    Stdin::Ready(taken) => return Ok(taken),
+                    Stdin::Closed => {
+                        *stdin = Stdin::Closed;
+                        return Err(self.no_response());
+                    }
+                    Stdin::Busy => {}
                 }
-                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
             }
+            if bound.over() {
+                return Err(self.lost(
+                    "the client stopped waiting to write to the provider's stdin, which another \
+                     message held",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Hands the stdin a write took back for the next, unless it was closed meanwhile.
+    fn give_back(&self, taken: ChildStdin) {
+        let mut stdin = self.lock_stdin();
+        if matches!(*stdin, Stdin::Busy) {
+            *stdin = Stdin::Ready(taken);
+        }
+    }
+
+    /// Closes the provider's stdin, which tells it to stop its commands; a write that has it
+    /// closes it within 50 ms. Every later write fails with `no_response`.
+    fn close_stdin(&self) {
+        drop(std::mem::replace(&mut *self.lock_stdin(), Stdin::Closed));
     }
 
     /// Reads the provider's stdout until it closes, routing each line, then fails every waiting
@@ -867,8 +960,7 @@ impl Connection {
         for sender in waiting.into_values() {
             let _ = sender.send(Event::Answer(Err(self.no_response())));
         }
-        // A write still holding the stdin gives up in time, and then finds the connection closed.
-        drop(self.stdin.lock().unwrap_or_else(|e| e.into_inner()).take());
+        self.close_stdin();
     }
 
     fn route(&self, line: &[u8]) {

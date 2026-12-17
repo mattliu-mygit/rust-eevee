@@ -647,10 +647,11 @@ timeout, a create that took 2 minutes before failing leaves its retry 3; the run
 5 minutes plus the waits, and only the redaction and the delete follow. Creating the environment
 and each put stop at the run's timeout and at its cancel too, rather than at the provider's
 10-minute deadlines for them; the login step has its own minute. The CLI's prompt goes to its
-stdin as the command runs, so a provider that stops reading its stdin holds off neither; once the
-run stops waiting, a message the provider read part of leaves the provider's connection unusable,
-so every later call on that `Provider` fails with `no_response` (`eevee_sandbox`'s client docs
-say more).
+stdin as the command runs, so a provider that stops reading its stdin holds off neither. A message
+the provider had read part of when the run stopped waiting goes on out after it, and later calls on
+that `Provider` wait for it, so other runs sharing a provider that only paused go on; a provider
+that reads none of a message for 60 seconds loses its connection, and every call on it then fails
+with `no_response` (`eevee_sandbox`'s client docs say more).
 
 ### Cleanup
 
@@ -658,7 +659,10 @@ The environment is deleted when its run ends, on every path: an answer, an error
 cancel, and a panic (a drop guard deletes it). A provider that can't answer the delete, such as
 one whose process died mid-run, leaves the environment until its lifetime ends, the run's timeout
 plus 5 minutes, when the provider ends it; the run sends `Event::Status` with text `couldn't
-delete environment <id>: <kind>` before its end. A product sweeps such leftovers when it starts:
+delete environment <id>: <kind>` before its end. A run its cancel or its timeout ended waits at
+most 5 seconds for the delete, which then goes on after it, saying `still deleting environment
+<id> after 5s; the delete goes on after the run`; whether that delete succeeds isn't reported. A
+product sweeps such leftovers when it starts:
 `Provider::list` with the labels it gives its runs, then `delete` for each. The CoreWeave
 provider's `list` and `delete` commands do the same by hand.
 
