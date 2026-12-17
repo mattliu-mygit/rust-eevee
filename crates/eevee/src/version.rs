@@ -1,6 +1,7 @@
 //! The CLI version policy: a run or a session reads its CLI's version before it starts it, refuses
 //! one older than [`Cli::minimum_version`] or one it can't read, and warns about one newer than
-//! [`Cli::last_tested_version`].
+//! [`Cli::last_tested_version`]. A product checks a CLI on its own with [`check`], such as before
+//! it says a CLI is ready to use, and gets the same answer a run would.
 //!
 //! The version is what `<binary> --version` prints, run with the run's environment from `/`, with
 //! no stdin, in a process group of its own, for at most [`TIMEOUT`] or the run's own timeout,
@@ -15,7 +16,7 @@
 //! What was read is kept for the process's life, keyed by the CLI, the binary's path as found on
 //! `PATH`, the file it resolves to, and that file's modification time, so an update is read again
 //! and no CLI's version is ever another's. A binary that resolves to a file that isn't the CLI's
-//! own ([`own_target`]), such as a version manager's shim several CLIs share, whose modification
+//! own, such as a version manager's shim several CLIs share, whose modification
 //! time doesn't change when the package behind it does, is read every time. A version that
 //! couldn't be read isn't kept.
 
@@ -34,23 +35,35 @@ use crate::process::{POLL, exited, signal_group};
 use crate::registry::Cli;
 
 /// The longest `--version` may run.
-pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
+pub const TIMEOUT: Duration = Duration::from_secs(10);
 /// How much of `--version`'s output is read.
 const OUTPUT_LIMIT: u64 = 64 * 1024;
 
-/// A CLI's version, once checked: the version as the CLI printed it, and the warning to send when
-/// it is newer than eevee last tested.
-#[derive(Clone, Debug)]
-pub(crate) struct Checked {
+/// A CLI's version, once checked: the version as the CLI printed it, and the warning a run sends
+/// when it is newer than [`Cli::last_tested_version`], which never refuses it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Checked {
     pub version: String,
     pub warning: Option<String>,
+}
+
+/// Checks `cli`'s version as a run on this machine would, with the same `--version`, cache, and
+/// policy, for a product that checks a CLI on its own: `binary` is the CLI as found on `PATH`
+/// (such as by [`Cli::check`]), and `env` the environment `--version` runs with, such as the
+/// one the product's runs get. `--version` runs for at most [`TIMEOUT`]. Fails with
+/// [`Kind::CliVersion`], its message naming the version found and the minimum or saying what it
+/// read, when the CLI is older than [`Cli::minimum_version`], when its version can't be read, or
+/// when `--version` fails or runs past [`TIMEOUT`].
+pub fn check(cli: Cli, binary: &Path, env: &BTreeMap<String, String>) -> Result<Checked, Error> {
+    check_run(cli, binary, env, TIMEOUT, &AtomicBool::new(false))
 }
 
 /// Reads `cli`'s version from its binary `binary`, run with `env` for at most `timeout` (capped
 /// at [`TIMEOUT`]) or until `cancel` is set, and checks it against the policy: `CliVersion` when
 /// it is older than the minimum or can't be read; `Timeout` when `--version` runs past a
 /// `timeout` shorter than [`TIMEOUT`], the run's own; `Cancelled` on a cancel.
-pub(crate) fn check(
+pub(crate) fn check_run(
     cli: Cli,
     binary: &Path,
     env: &BTreeMap<String, String>,

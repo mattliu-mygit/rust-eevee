@@ -167,7 +167,7 @@ pub mod registry;
 pub mod session;
 pub mod spec;
 mod streams;
-mod version;
+pub mod version;
 
 /// The repository's README, whose Rust examples are checked with the crate's doc tests.
 #[cfg(doctest)]

@@ -4,7 +4,8 @@
 //! its `last_tested_version` with one `Event::Status` warning, and records the version in
 //! `TurnStarted.agent.version` when the CLI doesn't say it itself. The version is read once per
 //! binary (its path and modification time) for the process's life. Custom ACP agents aren't
-//! checked. Every CLI here is a stand-in on a `PATH` holding only it and `/usr/bin:/bin`.
+//! checked. A product's own check (`eevee::version::check`) gives the same answers from the same
+//! cache. Every CLI here is a stand-in on a `PATH` holding only it and `/usr/bin:/bin`.
 
 mod support;
 
@@ -630,4 +631,44 @@ fn a_custom_acp_agent_isnt_asked_its_version() {
     spec.profile.level = Level::Ask;
     let session = Session::start(&spec).unwrap();
     session.stop().unwrap();
+}
+
+#[test]
+fn a_product_checks_a_cli_on_its_own_with_the_runs_policy_and_cache() {
+    for cli in CLIS {
+        let env = |world: &World| world.parent_env();
+
+        let world = World::new(&format!("version-check-older-{}", cli.binary()));
+        let found = older(cli.minimum_version());
+        let binary = world.stand_in(cli, &version_line(cli, &found));
+        let error = eevee::version::check(cli, &binary, &env(&world)).unwrap_err();
+        assert_eq!(error.kind, Kind::CliVersion, "{cli:?}: {error}");
+        assert!(error.message.contains(&found), "{cli:?}: {error}");
+        assert!(
+            error.message.contains(cli.minimum_version()),
+            "{cli:?}: {error}"
+        );
+        assert!(!world.ran(cli), "{cli:?} ran");
+
+        let world = World::new(&format!("version-check-newer-{}", cli.binary()));
+        let found = newer(cli.last_tested_version());
+        let binary = world.stand_in(cli, &version_line(cli, &found));
+        let checked = eevee::version::check(cli, &binary, &env(&world)).unwrap();
+        let warning = checked.warning.expect("a newer CLI gets a warning");
+        assert!(warning.contains(&found), "{warning}");
+        assert!(warning.contains(cli.last_tested_version()), "{warning}");
+
+        // At its last tested version: no warning, and a run afterwards reads the version from
+        // the same cache rather than asking again.
+        let world = World::new(&format!("version-check-equal-{}", cli.binary()));
+        let printed = version_line(cli, cli.last_tested_version());
+        let binary = world.stand_in(cli, &printed);
+        let checked = eevee::version::check(cli, &binary, &env(&world)).unwrap();
+        assert_eq!(checked.warning, None, "{cli:?}");
+        assert!(printed.contains(&checked.version), "{cli:?}: {checked:?}");
+        assert_eq!(world.versions_read(cli), 1, "{cli:?}");
+        let _ = run(&world.once(cli));
+        assert!(world.ran(cli), "{cli:?} didn't run");
+        assert_eq!(world.versions_read(cli), 1, "{cli:?}");
+    }
 }

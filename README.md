@@ -205,6 +205,11 @@ stopped by `run_once`'s cancel) and checks the version against two in `eevee::re
 | Devin (`devin`) | `devin 3000.11.234 (<hash>)` | 3000.11.234 | 3000.11.234 |
 | Cursor (`agent`) | `2026.12.04-<hash>` | 2026.12.04 | 2026.12.04 |
 
+A product checks a CLI on its own, such as before it shows the CLI as ready to use, with
+`eevee::version::check(cli, binary, env)`: the same `--version`, cache, and policy a run uses,
+for at most 10 s, returning the version and any newer-than-tested warning, or the run's
+`Kind::CliVersion` refusal.
+
 Codex's minimum is the version the session protocol eevee's is ported from ran on; the others'
 equal their last tested until a live check on an older version lowers them.
 

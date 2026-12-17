@@ -788,7 +788,7 @@ impl Conn {
         };
         // A custom ACP command's version isn't checked: eevee doesn't know its versions.
         let checked = match preset {
-            Some(cli) => Some(crate::version::check(
+            Some(cli) => Some(crate::version::check_run(
                 cli,
                 &binary,
                 &env,
