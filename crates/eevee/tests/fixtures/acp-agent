@@ -9,7 +9,8 @@ its last block's text:
 
 - "approve": asks permission (request 101) to run a command; an answer selecting an option adds
   a chunk naming it and ends the turn; a cancelled answer ends it cancelled.
-- "slow": holds its turn until session/cancel.
+- "slow": holds its turn until session/cancel; with "stop slowly", ends it 1 s after the cancel.
+- "crash": writes "crashed on purpose" to stderr and exits 3 mid-turn.
 - "children": starts a child that sleeps, writes its own and the child's ids to pids.json, and
   holds its turn, reading nothing more; the agent ignores SIGTERM and its stdin closing, so only
   SIGKILL stops it.
@@ -24,10 +25,11 @@ sends a vendor notification and asks cursor/ask_question (request 201); its answ
 cursor/create_plan (request 202), and the plan's answer adds a chunk naming its outcome and ends
 the turn.
 
-STAND_IN_MODES, a comma-separated list, replaces the modes it offers.
+STAND_IN_MODES, a comma-separated list, replaces the modes it offers; with STAND_IN_REFUSE_MODES
+set, it refuses every mode change.
 
 It appends what it saw to agent-log.jsonl in its working folder: its start (argv, the folder,
-the environment), each session it opened, each mode it was set to, each prompt's blocks, each
+the environment, its pid), each session it opened, each mode it was set to, each prompt's blocks, each
 authenticate, each cancel, and each answer it got.
 """
 
@@ -86,8 +88,10 @@ def modes():
     }
 
 
-log({"event": "started", "argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ)})
+log({"event": "started", "argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ),
+     "pid": os.getpid()})
 prompt_id = None
+stop_slowly = False
 for line in sys.stdin:
     message = json.loads(line)
     method = message.get("method")
@@ -126,7 +130,7 @@ for line in sys.stdin:
         params = message["params"]
         wanted = params.get("modeId", params.get("value"))
         log({"event": "mode", "method": method, "params": params})
-        if wanted not in MODES:
+        if wanted not in MODES or os.environ.get("STAND_IN_REFUSE_MODES"):
             send({"id": message["id"], "error": {"code": -32602, "message": "no such mode"}})
             continue
         mode = wanted
@@ -137,6 +141,11 @@ for line in sys.stdin:
         blocks = message["params"]["prompt"]
         log({"event": "prompt", "prompt": blocks, "mode": mode, "model": model})
         text = blocks[-1]["text"]
+        stop_slowly = "stop slowly" in text
+        if "crash" in text:
+            sys.stderr.write("crashed on purpose\n")
+            sys.stderr.flush()
+            sys.exit(3)
         if "slow" in text:
             continue
         if "children" in text:
@@ -190,6 +199,8 @@ for line in sys.stdin:
         prompt_id = None
     elif method == "session/cancel":
         log({"event": "cancel", "params": message.get("params")})
+        if stop_slowly:
+            time.sleep(1)
         if prompt_id is not None:
             send({"id": prompt_id, "result": {"stopReason": "cancelled"}})
             prompt_id = None

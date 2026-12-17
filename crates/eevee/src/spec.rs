@@ -55,9 +55,40 @@ impl RunSpec {
             }
             Agent::Devin { options, .. } => check_devin(self, options),
             Agent::Cursor { .. } => check_cursor(self),
-            Agent::Acp { .. } => Ok(()),
+            Agent::Acp { .. } => check_acp(&self.profile),
         }
     }
+}
+
+/// A custom ACP agent's settings and modes are its own, so eevee can enforce none of the shared
+/// settings: it runs only when they ask for nothing it would have to turn off.
+fn check_acp(profile: &Profile) -> Result<(), Error> {
+    let cant = |setting: &str| {
+        Err(refused(format!(
+            "an ACP agent can't enforce {setting}: eevee doesn't know its settings, so it runs \
+             only with settings: user, network: true, web: true, no folders, no effort, and \
+             keep_session: true"
+        )))
+    };
+    if profile.settings == Settings::None {
+        return cant("settings: none");
+    }
+    if !profile.network {
+        return cant("network: false");
+    }
+    if !profile.web {
+        return cant("web: false");
+    }
+    if !profile.folders.is_empty() {
+        return cant("folders");
+    }
+    if profile.effort.is_some() {
+        return cant("effort");
+    }
+    if !profile.keep_session {
+        return cant("keep_session: false");
+    }
+    Ok(())
 }
 
 /// Claude's built-in tools that run commands.
@@ -548,6 +579,14 @@ fn check_cursor_ask(profile: &Profile) -> Result<(), Error> {
             "cursor takes no effort; its model's name carries it".into(),
         ));
     }
+    // With the user's settings its chat stays in the user's home, which eevee never cleans.
+    if !profile.keep_session {
+        return Err(refused(
+            "cursor can't keep_session: false at level ask: it keeps its chat in the user's \
+             home, and eevee doesn't delete it"
+                .into(),
+        ));
+    }
     Ok(())
 }
 
@@ -579,7 +618,10 @@ pub enum Agent {
         options: CursorOptions,
     },
     /// Any agent that speaks ACP (Agent Client Protocol) over stdio: its command line and the
-    /// variables it needs.
+    /// variables it needs. It runs only as a session, in its own default mode whatever the
+    /// level, and eevee can enforce none of the shared settings on it, so [`RunSpec::check`]
+    /// refuses any that would need turning something off: it needs `settings: user`,
+    /// `network: true`, `web: true`, no `folders`, no `effort`, and `keep_session: true`.
     Acp {
         command: Vec<String>,
         env: BTreeMap<String, String>,
@@ -652,7 +694,8 @@ pub enum Settings {
     /// `resume`, or a `sessions_dir`. Cursor runs level `none` only with `settings: none`, in an
     /// empty workdir with no project config of Cursor's or Claude's between it and its
     /// repository's root, and refuses it with `keep_session` or `resume`; its other level, `ask`
-    /// (a session), runs only with the user's settings.
+    /// (a session), runs only with the user's settings and `keep_session`, since its chat stays
+    /// in the user's home. A custom ACP agent runs only with the user's settings.
     None,
 }
 

@@ -19,7 +19,8 @@
 //! mode. `full` (only with [`RunSpec::allow_full_locally`] on this machine) is Devin's bypass
 //! mode, which approves every call its organization's policy doesn't make it ask about. Levels
 //! `none` and `read_only` have no session yet. eevee can't know a custom command's modes, so it
-//! runs in its own default mode whatever the level. An agent that doesn't offer the mode a
+//! runs in its own default mode whatever the level, nor its settings, so it runs only when the
+//! spec asks for none it would have to turn off ([`Agent::Acp`]). An agent that doesn't offer the mode a
 //! level needs, or refuses it, is refused (`Refused`) and stopped, rather than run in another.
 //!
 //! [`Session::turn`] sends a prompt; its [`Turn`] streams the turn's events ([`acp::Updates`]
@@ -267,7 +268,7 @@ impl Turn {
 
     /// Cancels the turn and sends `text` as the next turn's prompt once the cancel lands; the
     /// next turn's events follow on this turn's channel. Text steered twice before then is
-    /// sent together. Refused once the turn has ended.
+    /// sent together. Refused once the turn has ended or timed out, when nothing would send it.
     pub fn steer(&self, text: &str) -> Result<(), Error> {
         let mut state = self.conn.lock();
         let Some(active) = state
@@ -279,6 +280,13 @@ impl Turn {
                 "the turn has ended; start the next one with Session::turn".into(),
             ));
         };
+        if active.timed_out {
+            return Err(refused(format!(
+                "the turn timed out after {}s and is ending; start the next one with \
+                 Session::turn once it has",
+                self.conn.timeout.as_secs_f64()
+            )));
+        }
         active.steer = Some(match active.steer.take() {
             Some(held) => format!("{held}\n\n{text}"),
             None => text.to_string(),
@@ -1066,13 +1074,6 @@ fn refuse(spec: &RunSpec) -> Result<Option<Cli>, Error> {
                 .is_none_or(|program| program.trim().is_empty())
             {
                 return Err(refused("an ACP agent's command must name a program".into()));
-            }
-            if spec.profile.settings == Settings::None {
-                return Err(refused(
-                    "an ACP agent runs only with settings: user: eevee can't know where its \
-                     settings live"
-                        .into(),
-                ));
             }
             None
         }

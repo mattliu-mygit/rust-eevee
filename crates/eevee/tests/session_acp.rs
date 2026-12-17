@@ -810,3 +810,180 @@ fn each_preset_sets_the_mode_its_level_needs_and_refuses_one_it_lacks() {
     refused(&limited, &["devin", "smart", "accept-edits, ask"]);
     assert!(setup.logged("prompt").len() == 4);
 }
+
+#[test]
+fn an_agent_exiting_mid_turn_fails_the_turn() {
+    let setup = Setup::new("session-exit");
+    let session = Session::start(&setup.devin()).unwrap();
+    let turn = session.turn("Please crash").unwrap();
+    let events = until(&turn, ended);
+    assert_eq!(events[0], started("turn-1", "session-1", "devin"));
+    assert_eq!(
+        events.last(),
+        Some(&end(
+            EndReason::Failed,
+            Some("devin exited during the turn: crashed on purpose")
+        ))
+    );
+    let error = turn.wait().unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+    assert!(error.message.contains("crashed on purpose"), "{error}");
+    // The session takes no more turns.
+    let error = session.turn("Hello?").map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+    assert!(error.message.contains("devin exited"), "{error}");
+}
+
+#[test]
+fn steer_cancels_a_waiting_approval_before_the_next_prompt() {
+    let setup = Setup::new("session-steer-approval");
+    let session = Session::start(&setup.devin()).unwrap();
+    let turn = session.turn("Please approve the build").unwrap();
+    until(&turn, |e| matches!(e, Event::ApprovalRequested { .. }));
+    turn.steer("Hello again").unwrap();
+    assert_eq!(until(&turn, ended), [end(EndReason::Interrupted, None)]);
+    let events = until(&turn, ended);
+    assert_eq!(events[0], started("turn-2", "session-1", "devin"));
+    assert_eq!(turn.wait(), Ok(EndReason::Completed));
+    // The approval was answered cancelled, never approved, before the next prompt went out.
+    let order: Vec<Value> = setup
+        .log()
+        .into_iter()
+        .filter(|e| ["cancel", "answer", "prompt"].contains(&e["event"].as_str().unwrap()))
+        .map(|e| match e["event"].as_str().unwrap() {
+            "answer" => json!(["answer", e["id"], e["result"]]),
+            "prompt" => json!(["prompt", e["prompt"][0]["text"]]),
+            other => json!([other]),
+        })
+        .collect();
+    let cancelled = json!({"outcome": {"outcome": "cancelled"}});
+    assert_eq!(
+        order[..4],
+        [
+            json!(["prompt", "Please approve the build"]),
+            json!(["cancel"]),
+            json!(["answer", 101, cancelled]),
+            json!(["prompt", "Hello again"]),
+        ]
+    );
+}
+
+#[test]
+fn an_agent_refusing_the_mode_is_refused_and_stopped() {
+    let setup = Setup::new("session-mode-refused");
+    let mut spec = setup.devin();
+    spec.additions
+        .env
+        .insert("STAND_IN_REFUSE_MODES".into(), "1".into());
+    let error = Session::start(&spec).map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    for word in ["devin", "refused the mode smart", "auto"] {
+        assert!(error.message.contains(word), "{word:?} in {error}");
+    }
+    assert_eq!(setup.logged("mode").len(), 1);
+    assert!(setup.logged("prompt").is_empty());
+    let pid = setup.logged("started")[0]["pid"].as_i64().unwrap() as i32;
+    let since = Instant::now();
+    while !gone(pid) {
+        assert!(since.elapsed() < WAIT, "the agent still runs");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_turn_past_its_timeout_ends_interrupted() {
+    let setup = Setup::new("session-timeout");
+    let mut spec = setup.devin();
+    spec.timeout = Duration::from_secs(1);
+    let session = Session::start(&spec).unwrap();
+    let turn = session.turn("Take it slow, stop slowly").unwrap();
+    assert_eq!(next(&turn), started("turn-1", "session-1", "devin"));
+    // Once the timeout has cancelled the turn, while it is still ending, steering it is refused,
+    // not dropped.
+    setup.wait_logged("cancel", |_| true);
+    let error = turn.steer("Hello again").unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("timed out"), "{error}");
+    assert_eq!(
+        until(&turn, ended),
+        [end(EndReason::Interrupted, Some("timed out after 1s"))]
+    );
+    let error = turn.wait().unwrap_err();
+    assert_eq!(error.kind, Kind::Timeout, "{error}");
+    let error = turn.steer("Hello again").unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    // Nothing was sent after the timed-out turn, and the session runs the next turn.
+    assert_eq!(setup.logged("prompt").len(), 1);
+    let turn = session.turn("Hello?").unwrap();
+    assert_eq!(
+        until(&turn, ended).last(),
+        Some(&end(EndReason::Completed, None))
+    );
+}
+
+#[test]
+fn settings_an_agent_cant_enforce_are_refused() {
+    let setup = Setup::new("session-settings");
+    let custom = setup.spec(
+        Agent::Acp {
+            command: vec![
+                python().display().to_string(),
+                fixture().display().to_string(),
+            ],
+            env: BTreeMap::new(),
+        },
+        Level::Ask,
+    );
+    let cursor = setup.spec(
+        Agent::Cursor {
+            model: None,
+            options: CursorOptions::default(),
+        },
+        Level::Ask,
+    );
+    assert_eq!(custom.check(), Ok(()));
+    assert_eq!(cursor.check(), Ok(()));
+    let with = |base: &RunSpec, change: &dyn Fn(&mut RunSpec)| {
+        let mut spec = base.clone();
+        change(&mut spec);
+        spec
+    };
+    let cases: Vec<(RunSpec, &str)> = vec![
+        (
+            with(&custom, &|s| s.profile.settings = Settings::None),
+            "settings: none",
+        ),
+        (
+            with(&custom, &|s| s.profile.network = false),
+            "network: false",
+        ),
+        (with(&custom, &|s| s.profile.web = false), "web: false"),
+        (
+            with(&custom, &|s| s.profile.folders = vec!["/elsewhere".into()]),
+            "folders",
+        ),
+        (
+            with(&custom, &|s| {
+                s.profile.effort = Some(eevee::spec::Effort::High)
+            }),
+            "effort",
+        ),
+        (
+            with(&custom, &|s| s.profile.keep_session = false),
+            "keep_session: false",
+        ),
+        // Cursor keeps its chat in the user's home, which eevee never cleans.
+        (
+            with(&cursor, &|s| s.profile.keep_session = false),
+            "keep_session: false",
+        ),
+    ];
+    for (spec, setting) in cases {
+        let error = spec.check().unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+        assert!(error.message.contains(setting), "{setting:?} in {error}");
+        let error = Session::start(&spec).map(|_| ()).unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+    }
+    assert!(setup.logged("started").is_empty());
+}

@@ -418,12 +418,14 @@ fn a_setting_cursor_cant_enforce_is_refused() {
     std::fs::create_dir_all(claude_repo.join("work")).unwrap();
     let mut cases: Vec<(RunSpec, Vec<String>)> = Vec::new();
     // Only level none without the user's settings runs; nothing else has a source yet. Level ask
-    // with the user's settings is a session's, which the check allows and run_once refuses.
+    // with the user's settings is a session's (which keeps its chat in the user's home), which
+    // the check allows and run_once refuses.
     let ask = with(&|s| {
         s.profile.level = Level::Ask;
         s.profile.settings = Settings::User;
         s.profile.network = true;
         s.profile.web = true;
+        s.profile.keep_session = true;
     });
     assert_eq!(ask.check(), Ok(()));
     let error = run(&ask, "Go.").unwrap_err();
