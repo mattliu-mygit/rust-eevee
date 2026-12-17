@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { type Mapped, toKind } from "../src/errors.js";
 import { Methods } from "../src/methods.js";
@@ -292,6 +292,38 @@ describe("exec", () => {
     expect(await call("cancel", { request_id: 80 })).toEqual({});
     expect((await running).message).toBe("cancelled");
     expect(double.execs).toEqual([]);
+  });
+
+  it("a cancel while the command's start is in flight never starts it, and runs no kill", async () => {
+    const { double, call, id } = await withSandbox();
+    let release: () => void = () => {};
+    double.startGate = new Promise((resolve) => (release = resolve));
+    const running = refusal(call("exec", execParams(id), 90));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const cancelled = call("cancel", { request_id: 90 });
+    release();
+    expect(await cancelled).toEqual({});
+    expect(await running).toEqual({ kind: "provider", message: "cancelled" });
+    expect(double.execs).toEqual([]);
+  });
+
+  it("a timeout past setTimeout's limit of 2^31-1 ms waits its whole time", async () => {
+    vi.useFakeTimers();
+    try {
+      const { double, call, id } = await withSandbox();
+      double.onExec = async (_sandbox, argv, options) => (isKill(argv) ? 0 : hang(options));
+      let settled = false;
+      const running = refusal(call("exec", execParams(id, { timeout_seconds: 2592000 }))).finally(() => (settled = true));
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(2592000 * 1000 - 2000);
+      expect(settled).toBe(false);
+      expect(double.execs.some((exec) => isKill(exec.argv))).toBe(false);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect((await running).kind).toBe("command_timeout");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a command running when its environment is deleted is not_found", async () => {

@@ -4,6 +4,7 @@ import { createHash, randomBytes } from "node:crypto";
 
 import { ContractError, MAX_TAR_BYTES, isNameInUse, toKind } from "./errors.js";
 import type { CreateOptions, NetworkOptions, Sandboxes } from "./sdk.js";
+import { commandArgv, killArgv } from "./scripts.js";
 
 export const CAPABILITIES = {
   snapshots: true,
@@ -27,49 +28,18 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 /** How long stopping a command's process group may take before the command is cancelled anyway. */
 const KILL_WAIT_MS = 10_000;
+/** The longest delay Node's `setTimeout` keeps (2^31-1 ms), in whole seconds; longer ones fire at once. */
+const MAX_TIMER_SECONDS = 2147483;
 
-/**
- * Runs a command in a session of its own, so stopping it stops everything it started: `$1` is the
- * inner script and `$2` the file it writes its process id to (the group's id); the rest is the
- * command. Without `setsid -w`, the command runs without a session of its own.
- */
-function outerScript(stdin: boolean): string {
-  const redirect = stdin ? "" : " </dev/null";
-  return (
-    'i=$1; shift; if setsid -w true >/dev/null 2>&1; then exec setsid -w sh -c "$i" "$@"' +
-    redirect +
-    '; fi; exec sh -c "$i" "$@"' +
-    redirect
-  );
-}
-
-/**
- * Notes its process id in `$0`, runs the command as a child (so a command killed by a signal exits
- * 128 plus its number, as in a shell), and removes the note.
- */
-const INNER = 'echo $$ >"$0"; "$@"; s=$?; rm -f "$0"; exit $s';
-
-/**
- * Kills the process group whose id is in the file `$1`, or the process when it leads none. dash's
- * `kill` takes no `--`, so the group form without it comes first.
- */
-const KILL =
-  'p=$(cat "$1" 2>/dev/null) && { kill -KILL -"$p" 2>/dev/null || kill -KILL -- -"$p" 2>/dev/null || kill -KILL "$p"; }; rm -f "$1"';
-
-/**
- * The argv that runs `argv` with `env` added, in a session of its own whose id goes to `pidfile`,
- * with stdin empty unless `stdin`.
- */
-export function commandArgv(argv: string[], env: Record<string, string>, pidfile: string, stdin: boolean): string[] {
-  const command = Object.keys(env).length === 0
-    ? argv
-    : ["env", ...Object.entries(env).map(([key, value]) => `${key}=${value}`), ...argv];
-  return ["sh", "-c", outerScript(stdin), "sh", INNER, pidfile, ...command];
-}
-
-/** The argv that kills the process group of the command whose `commandArgv` used `pidfile`. */
-export function killArgv(pidfile: string): string[] {
-  return ["sh", "-c", KILL, "sh", pidfile];
+/** Calls `fire` after `seconds`, re-arming for delays past `setTimeout`'s limit; returns a cancel. */
+function after(seconds: number, fire: () => void): () => void {
+  let timer: NodeJS.Timeout;
+  const arm = (left: number) => {
+    const now = Math.min(left, MAX_TIMER_SECONDS);
+    timer = setTimeout(() => (left > now ? arm(left - now) : fire()), now * 1000);
+  };
+  arm(seconds);
+  return () => clearTimeout(timer);
 }
 
 export type Notify = (method: string, params: unknown) => void;
@@ -331,24 +301,33 @@ export class Methods {
     const controller = new AbortController();
     let stopped: "cancel" | "timeout" | undefined;
     let stopping: Promise<void> | undefined;
+    // Set once the SDK is about to ask CoreWeave to start the command: before then, aborting is
+    // enough to keep it from ever starting; after, its process group must be killed.
+    let startRequested = false;
     running.abort = () => controller.abort();
     running.stop = (why) => {
       if (stopping !== undefined) return stopping;
       stopped = why;
+      if (!startRequested) {
+        controller.abort();
+        stopping = Promise.resolve();
+        return stopping;
+      }
       stopping = (async () => {
         try {
+          // Stops the command even if it is still starting: see INNER and KILL in scripts.ts.
           await sandboxes.exec(p.id, killArgv(pidfile), {
             onOutput: () => {},
             signal: AbortSignal.timeout(KILL_WAIT_MS),
           });
         } catch {
-          // The sandbox or command is gone, or the kill hung; cancelling the command follows.
+          // The sandbox or command is gone, or the kill hung; cancelling the stream follows.
         }
         controller.abort();
       })();
       return stopping;
     };
-    const timer = setTimeout(() => void running.stop?.("timeout"), p.timeout * 1000);
+    const cancelTimer = after(p.timeout, () => void running.stop?.("timeout"));
     const outcome = (error?: unknown) => {
       if (stopped === "timeout") {
         return new ContractError("command_timeout", `the command ran past its ${p.timeout}-second timeout and was stopped`);
@@ -369,6 +348,7 @@ export class Methods {
             data_base64: Buffer.from(text, "utf8").toString("base64"),
           }),
         signal: controller.signal,
+        onStart: () => (startRequested = true),
       });
       const refused = outcome();
       if (refused !== undefined) throw refused;
@@ -376,7 +356,7 @@ export class Methods {
     } catch (error) {
       throw outcome(error);
     } finally {
-      clearTimeout(timer);
+      cancelTimer();
       await stopping;
     }
   }

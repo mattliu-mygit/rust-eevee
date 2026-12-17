@@ -82,18 +82,34 @@ sh -c '<outer>' sh '<inner>' /tmp/.execution-provider-<random>.pid [env K=V ...]
 
 - The outer script runs the inner one under `setsid -w`, giving the command a session and process
   group of its own, with stdin from `/dev/null` unless the request set `stdin: true`.
-- The inner script writes its process id, which is also the group's id, to the pid file. It runs
-  the command as a child, so a command killed by a signal exits with 128 plus the signal's number,
-  and then removes the pid file.
-- A timeout or `cancel` runs a second command, `kill -KILL -<pgid>`. That stops the command and
-  everything it started, unless something started its own session. The provider then cancels the
-  SDK process.
+- The inner script writes its process id, which is also the group's id, to the pid file.
+  - If a kill's marker file (`<pidfile>.stop`) is already there, it exits 137 without running the
+    command.
+  - Otherwise it runs the command as a child, so a command killed by a signal exits with 128 plus
+    the signal's number, and removes the pid file.
+- A timeout or `cancel` runs a second command. It creates the marker, reads the pid file, and runs
+  `kill -KILL -<pgid>` (dash's `kill` takes no `--`). That stops the command and everything it
+  started, unless something started its own session. The provider then cancels the SDK's stream;
+  per the SDK, that sends the remote process no signal.
+- Because the kill creates the marker before it reads the pid file, and the inner script writes the
+  pid file before it checks for the marker, either the kill finds the pid or the command never
+  runs. A stop can't miss a command that is still starting.
+- A cancel that arrives before the SDK has been asked to start the command only aborts. The SDK
+  checks for the abort in the same tick as the start, so the command never starts.
+- Timeouts longer than `setTimeout`'s limit (2^31-1 ms, about 24.8 days) re-arm their timer in
+  steps, so they don't fire early.
 - An image without `setsid -w` (busybox, for example) runs the command without a group of its
-  own. Stopping it then kills only the inner shell's process before cancelling, so background
-  children may survive.
+  own. Stopping it then kills only the inner shell, so the command and its children may outlive
+  it.
 - `exec`'s `env` goes through `env K=V ...`. Keys must be variable names, and a key naming one of
   the environment's secrets is `invalid`. The values appear in the command's arguments, which is
   allowed because they are never secrets.
+- A marker left by a kill that raced the command's normal end stays in `/tmp` as an empty file.
+
+`src/scripts.ts` holds these scripts and the tar scripts for `put` and `get`.
+`test/scripts.test.ts` runs them with the local `/bin/sh`. On macOS, which lacks `setsid -w`,
+the session cases use `test/fixtures/session/setsid`, a perl stand-in that forks, starts a new
+session in the child, and waits. The fallback cases put a failing `setsid` first on `PATH`.
 
 The SDK delivers output as UTF-8 text, and the provider sends that text, re-encoded as base64, in
 `exec/output`. Output that isn't UTF-8 may change on the way. Move binary data with `put` and `get`.

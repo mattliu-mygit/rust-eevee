@@ -89,8 +89,17 @@ export class DoubleSandboxes implements Sandboxes {
     };
   }
 
+  /** When set, every `exec` waits for it first, like the SDK's round trips before a start. */
+  startGate: Promise<void> | undefined;
+
+  /** Like `sdk.ts`: a command whose signal aborted before its start is never started. */
   async exec(id: string, argv: string[], options: ExecOptions): Promise<number> {
     const sandbox = this.live(id);
+    await this.startGate;
+    if (options.signal.aborted) {
+      throw sdkError("cancelled before it started", { code: "transport_error" });
+    }
+    options.onStart?.();
     this.execs.push({ id, argv, cwd: options.cwd });
     return this.onExec(sandbox, argv, options);
   }

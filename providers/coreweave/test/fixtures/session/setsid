@@ -1,0 +1,11 @@
+#!/bin/sh
+# A stand-in for util-linux `setsid -w` on systems without it (macOS): runs the command in a new
+# session in a forked child, waits for it, and exits with its exit code.
+[ "$1" = -w ] && shift
+exec perl -MPOSIX -e '
+  my $pid = fork;
+  die "fork: $!" unless defined $pid;
+  if ($pid == 0) { POSIX::setsid(); exec @ARGV or exit 127 }
+  waitpid($pid, 0);
+  exit(($? & 127) ? 1 : ($? >> 8));
+' "$@"

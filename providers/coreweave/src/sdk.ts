@@ -8,6 +8,7 @@ import type { Sandbox, SandboxClient } from "@coreweave/cwsandbox";
 import { createSandboxClient } from "@coreweave/cwsandbox/wandb";
 
 import { ContractError, MAX_TAR_BYTES, toKind } from "./errors.js";
+import { NOTHING_AT_PATH, extractArgv, packArgv } from "./scripts.js";
 
 /** An egress rule: one HTTPS host, or anywhere. */
 export type EgressRule = { dnsName: string } | { any: true };
@@ -41,8 +42,13 @@ export interface ExecOptions {
   stdin?: AsyncIterable<Uint8Array>;
   /** Each chunk of output, as the SDK's UTF-8 text, in order per stream. */
   onOutput: (stream: "stdout" | "stderr", text: string) => void;
-  /** Aborting cancels the command. */
+  /**
+   * Aborting before the start is requested means the command never starts; after, it cancels the
+   * SDK's stream, which sends the remote command no signal.
+   */
   signal: AbortSignal;
+  /** Called just before the SDK is asked to start the command, in the same tick as the check. */
+  onStart?: () => void;
 }
 
 /** What `list` finds: a sandbox's id, tags, and CoreWeave status. */
@@ -80,21 +86,6 @@ export interface Sandboxes {
 }
 
 const TERMINAL = new Set(["completed", "failed", "terminated"]);
-
-/** Unpacks the tar at `$2` into `$1`, keeping modes, then removes it. */
-const EXTRACT = 'mkdir -p "$1" && tar -x -p -o -f "$2" -C "$1"; s=$?; rm -f "$2"; exit $s';
-
-/**
- * Packs `$1` into the tar `$2` (a folder's contents, or one file by its name) and prints its size;
- * exits 4 when nothing is at `$1`.
- */
-const PACK = [
-  'p=$1; t=$2',
-  'if [ -d "$p" ]; then tar -c -f "$t" -C "$p" . || exit 5',
-  'elif [ -e "$p" ] || [ -L "$p" ]; then tar -c -f "$t" -C "$(dirname "$p")" -- "$(basename "$p")" || exit 5',
-  "else exit 4; fi",
-  'wc -c <"$t"',
-].join("\n");
 
 /**
  * A `Sandboxes` over CoreWeave, authenticated with the Forge API key `key` for the Forge team
@@ -162,6 +153,7 @@ class CoreWeave implements Sandboxes {
   async exec(id: string, argv: string[], options: ExecOptions): Promise<number> {
     const sandbox = await this.sandbox(id);
     if (options.signal.aborted) throw new ContractError("provider", "cancelled");
+    options.onStart?.();
     // Always open stdin, closing it when the caller has none: SDK 1.2.0 asks the server for no
     // stdin otherwise, which hits a server bug that loses later output. The caller's command
     // reads /dev/null when it has no stdin.
@@ -212,7 +204,7 @@ class CoreWeave implements Sandboxes {
     const sandbox = await this.sandbox(id);
     const temporary = `/tmp/.execution-provider-${randomBytes(8).toString("hex")}.tar`;
     await sandbox.files.writeStream(temporary, tar);
-    const ran = await this.run(id, ["sh", "-c", EXTRACT, "sh", path, temporary]);
+    const ran = await this.run(id, extractArgv(path, temporary));
     if (ran.exitCode !== 0) {
       throw new ContractError("provider", `can't unpack the tar into ${path}: ${ran.stderr.trim()}`);
     }
@@ -222,8 +214,8 @@ class CoreWeave implements Sandboxes {
     const sandbox = await this.sandbox(id);
     const temporary = `/tmp/.execution-provider-${randomBytes(8).toString("hex")}.tar`;
     try {
-      const ran = await this.run(id, ["sh", "-c", PACK, "sh", path, temporary]);
-      if (ran.exitCode === 4) throw new ContractError("not_found", `nothing at ${path}`);
+      const ran = await this.run(id, packArgv(path, temporary));
+      if (ran.exitCode === NOTHING_AT_PATH) throw new ContractError("not_found", `nothing at ${path}`);
       const size = Number(ran.stdout.trim());
       if (ran.exitCode !== 0 || !Number.isInteger(size)) {
         throw new ContractError("provider", `can't pack ${path}: ${ran.stderr.trim()}`);

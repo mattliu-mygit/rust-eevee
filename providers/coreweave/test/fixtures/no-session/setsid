@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stands for an image without `setsid -w`, so the scripts take their fallback path.
+exit 1
