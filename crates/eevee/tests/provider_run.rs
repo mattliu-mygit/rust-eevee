@@ -23,6 +23,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use eevee::error::Kind;
 use eevee::events::Event;
 use eevee::once::Outcome;
+use eevee::registry::Cli;
 use eevee::spec::{Additions, Agent, Level, Login, Placement, RunSpec, Settings};
 use eevee_sandbox::error::ErrorKind;
 use provider::*;
@@ -166,12 +167,13 @@ env >&2
 printf '{"type":"result","subtype":"success","is_error":false,"result":"token %s","session_id":"s1"}\n' "$CLAUDE_CODE_OAUTH_TOKEN"
 "#;
 
-/// A Codex stand-in that checks the login written from its secret, refreshes it as Codex does,
-/// then prints its environment and both logins into its stream, its answer, and its stderr.
+/// A Codex stand-in that checks the login written from its secret (`$dir/expected-login`),
+/// refreshes it as Codex does, then prints its environment and the login into its stream, its
+/// answer, and its stderr.
 const CODEX_LEAKING: &str = r#"cat >/dev/null
 root="${FAKE_PROVIDER_ROOT:?runs only in a fake provider environment}"
 login="$root$CODEX_HOME/auth.json"
-if ! printf %s "$CODEX_AUTH_JSON" | cmp -s - "$login"; then echo "no login at $login" >&2; exit 3; fi
+if ! cmp -s "$dir/expected-login" "$login"; then echo "no login at $login" >&2; exit 3; fi
 sed 's/access-token-value-5678/refreshed-access-token-3456/' "$login" >"$login.new"
 mv "$login.new" "$login"
 prev=""
@@ -190,11 +192,11 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0
 printf 'answer %s' "$tokens" >"$answer"
 "#;
 
-/// A Devin stand-in that checks the login written from its secret, then writes its environment,
-/// the login, and the login's key line into its export, and answers.
+/// A Devin stand-in that checks the login written from its secret (`$dir/expected-login`), then
+/// writes its environment, the login, and the login's key line into its export, and answers.
 const DEVIN_LEAKING: &str = r#"root="${FAKE_PROVIDER_ROOT:?runs only in a fake provider environment}"
 login="$root$HOME/.local/share/devin/credentials.toml"
-if ! printf %s "$DEVIN_CREDS" | cmp -s - "$login"; then echo "no login at $login" >&2; exit 3; fi
+if ! cmp -s "$dir/expected-login" "$login"; then echo "no login at $login" >&2; exit 3; fi
 prev=""
 for arg in "$@"; do
   [ "$prev" = "--export" ] && export="$root$arg"
@@ -232,6 +234,7 @@ fn no_message_holds_the_secret() {
     // one included, is replaced.
     let world = World::new("leak-codex");
     world.stand_in("codex", CODEX_LEAKING);
+    std::fs::write(world.path().join("expected-login"), codex_secret()).unwrap();
     let provider = world.provider();
     let mut spec = world.spec(codex(), Level::Auto, &provider);
     if let Placement::Provider(placement) = &mut spec.placement {
@@ -240,7 +243,9 @@ fn no_message_holds_the_secret() {
     let outcome = run(&spec, "Leak it.").0.unwrap();
     assert_eq!(outcome.answer, "answer [redacted] [redacted] [redacted]");
     let raw = std::fs::read_to_string(&outcome.transcript.raw).unwrap();
-    assert!(raw.contains("env: CODEX_AUTH_JSON=[redacted]"), "{raw}");
+    // Its variable never reached Codex; the refreshed login file it printed is replaced whole.
+    assert!(!raw.contains("CODEX_AUTH_JSON="), "{raw}");
+    assert!(raw.contains("\n[redacted]\n"), "{raw}");
     world.assert_no_secret();
     // The caller's job label stays.
     assert_eq!(
@@ -263,13 +268,15 @@ fn no_message_holds_devins_secret() {
     // Devin, whose login is TOML: its key is replaced in the export it wrote.
     let world = World::new("leak-devin");
     world.stand_in("devin", DEVIN_LEAKING);
+    std::fs::write(world.path().join("expected-login"), devin_secret()).unwrap();
     let provider = world.provider();
     let spec = world.spec(devin(), Level::None, &provider);
     let outcome = run(&spec, "Leak it.").0.unwrap();
     assert_eq!(outcome.answer, "the answer", "{outcome:?}");
     assert_eq!(outcome.session_id.as_deref(), Some("d1"));
     let export = std::fs::read_to_string(outcome.transcript.export.as_ref().unwrap()).unwrap();
-    assert!(export.contains("DEVIN_CREDS=[redacted]"), "{export}");
+    // Its variable never reached Devin; the login file's key is replaced.
+    assert!(!export.contains("DEVIN_CREDS="), "{export}");
     assert!(
         export.contains("devin_api_key = \\\"[redacted]\\\""),
         "{export}"
@@ -704,5 +711,107 @@ fn a_tools_runs_exec_output_never_reaches_eevee() {
         // Only how much was dropped is noted.
         assert!(transcripts.contains("eevee: dropped "), "{transcripts}");
         assert!(world.environments().is_empty());
+    }
+}
+
+/// A Codex stand-in that records whether its login's variable reached it, then prints the
+/// variable as Codex's shell tool could: inside a command's output in its stream, as a line of
+/// its own, and to stderr.
+const CODEX_ECHOING: &str = r#"cat >/dev/null
+if [ -n "${CODEX_AUTH_JSON+set}" ]; then seen=has; else seen=lacks; fi
+echo "codex $seen the login" >>"$dir/variable-seen"
+prev=""
+for arg in "$@"; do
+  [ "$prev" = "-o" ] && answer="${FAKE_PROVIDER_ROOT:?}$arg"
+  prev="$arg"
+done
+echo '{"type":"thread.started","thread_id":"t-echo"}'
+echo '{"type":"turn.started"}'
+out=$(printf %s "$CODEX_AUTH_JSON" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+printf '{"type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"echo $CODEX_AUTH_JSON","aggregated_output":"%s","exit_code":0,"status":"completed"}}\n' "$out"
+printf '%s\n' "$CODEX_AUTH_JSON"
+echo '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"echoed"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1}}'
+printf '%s\n' "$CODEX_AUTH_JSON" >&2
+printf 'echoed' >"$answer"
+"#;
+
+/// A Devin stand-in that records whether its login's variable reached it, then prints the
+/// variable in its answer, its export, and its stderr.
+const DEVIN_ECHOING: &str = r#"if [ -n "${DEVIN_CREDS+set}" ]; then seen=has; else seen=lacks; fi
+echo "devin $seen the login" >>"$dir/variable-seen"
+prev=""
+for arg in "$@"; do
+  [ "$prev" = "--export" ] && export="${FAKE_PROVIDER_ROOT:?}$arg"
+  prev="$arg"
+done
+leak=$(printf %s "$DEVIN_CREDS" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | awk '{printf "%s\\n", $0}')
+printf '{"schema_version":"ATIF-v1.7","agent":{"name":"devin","version":"1"},"session_id":"d1","steps":[{"step_id":1,"source":"user","message":"hi"},{"step_id":2,"source":"agent","message":"%s"}]}' "$leak" >"$export"
+printf 'echoed %s\n' "$DEVIN_CREDS"
+printf '%s\n' "$DEVIN_CREDS" >&2
+"#;
+
+#[test]
+fn codex_and_devin_run_without_their_logins_variable() {
+    // Codex and Devin read their login from the file the login step wrote, so their CLI runs
+    // with the secret's variable unset, at every level: at `none`, whose output streams back
+    // unredacted, Codex's shell tool could otherwise print it.
+    if !hermetic("codex_and_devin_run_without_their_logins_variable") {
+        return;
+    }
+    for (cli, agent, body) in [
+        (Cli::Codex, codex(), CODEX_ECHOING),
+        (Cli::Devin, devin(), DEVIN_ECHOING),
+    ] {
+        let name = cli.binary();
+        for level in [Level::None, Level::Auto] {
+            let world = World::new("unset-login");
+            world.stand_in(name, body);
+            let provider = world.provider();
+            let mut spec = world.spec(agent.clone(), level, &provider);
+            // Devin can't keep its commands off the network or the web above `none`.
+            spec.profile.network = level != Level::None;
+            spec.profile.web = level != Level::None;
+            let (result, events) = run(&spec, "Echo it.");
+            let said = match &result {
+                Ok(outcome) => format!("{outcome:?}"),
+                Err(error) => format!("{error:?}"),
+            };
+            let events = serde_json::to_string(&events).unwrap();
+            for secret in secrets() {
+                assert!(!said.contains(&secret), "{name} {level:?}: {said}");
+                assert!(!events.contains(&secret), "{name} {level:?}: {events}");
+            }
+            world.assert_no_secret();
+            let outcome = result.unwrap();
+            assert!(
+                outcome.answer.starts_with("echoed"),
+                "{name} {level:?}: {said}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(world.path().join("variable-seen")).unwrap(),
+                format!("{name} lacks the login\n"),
+                "{name} {level:?}"
+            );
+            // The CLI's command names the variable it unsets just before the CLI; the
+            // redaction, a step of its own, still reads it.
+            let execs = world.sent("exec");
+            let ran: Vec<&str> = execs
+                .iter()
+                .find(|exec| exec["argv"].as_array().unwrap().contains(&json!(name)))
+                .unwrap()["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|arg| arg.as_str().unwrap())
+                .collect();
+            let at = ran.iter().position(|arg| *arg == name).unwrap();
+            assert_eq!(ran[..2], ["sh", "-c"], "{name} {level:?}: {ran:?}");
+            assert!(ran[2].starts_with("unset \"$"), "{name} {level:?}: {ran:?}");
+            assert_eq!(ran[at - 1], cli.secret(), "{name} {level:?}: {ran:?}");
+            assert_eq!(execs.last().unwrap()["argv"][0], "perl", "{name} {level:?}");
+            assert!(world.sent("get").is_empty());
+            assert!(world.environments().is_empty(), "{name} {level:?}");
+        }
     }
 }

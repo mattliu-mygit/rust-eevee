@@ -5,7 +5,8 @@
 //! each attempt: create an environment from the placement's image, reaching only the CLI's
 //!               hosts and the spec's, with the CLI's login secret and the caller's labels (and
 //!               `job`), living the run's timeout plus 5 minutes; write the login from the
-//!               secret; put the run's files at /tmp/eevee-run-<random>; run the CLI; read its
+//!               secret; put the run's files at /tmp/eevee-run-<random>; run the CLI (Codex's
+//!               and Devin's with the secret's variable unset); read its
 //!               output files there through the redaction, which prints them without the
 //!               login; delete the environment, on every path, a panic included
 //! ```
@@ -20,12 +21,21 @@
 //! relative to it, so a provider that runs commands outside the environment's own `/`, as the
 //! fake does, still keeps them inside the environment; only the CLI gets absolute paths.
 //!
-//! A CLI at level `none` has no tools, so its stdout and stderr stream back as it prints them,
-//! and its events go out as they come. At any other level its stdout and stderr go to files in
-//! the environment and come back only through the redaction, once it has ended; whatever the
-//! provider sends back on the command itself (an agent with tools could write into the pipes of
-//! a daemon that runs commands there) is dropped unread, and only its size noted in the stderr
-//! transcript. Every output file comes back only through the redaction; a redaction that fails
+//! Codex and Devin read their login from the file the login step wrote, so their CLI runs with
+//! the secret's variable unset, at every level (`sh -c 'unset "$1" && shift && exec "$@"' sh
+//! <secret> <cli> …` at `none`; the wrapper below unsets it above), and nothing it runs can print
+//! the variable. Claude and Cursor read theirs, so they keep it.
+//!
+//! At level `none` the CLI's stdout and stderr stream back as it prints them, and its events go
+//! out as they come, unredacted. That holds the login back only because no command the CLI runs
+//! there can print it: Claude has no tools (`--tools ""`), Cursor's permissions deny every tool,
+//! Devin's config denies every tool and its hook rejects any other call, and Codex, whose
+//! sandboxed shell tool is still on, runs without the variable and can't read its home.
+//!
+//! At any other level its stdout and stderr go to files in the environment and come back only
+//! through the redaction, once it has ended; whatever the provider sends back on the command
+//! itself (an agent with tools could write into the pipes of a daemon that runs commands there)
+//! is dropped unread, and only its size noted in the stderr transcript. Every output file comes back only through the redaction; a redaction that fails
 //! fails the run, saying why and never what. eevee never `get`s anything.
 //!
 //! A provider's `no_response` and `quota` are retried, up to 3 times, each in a new environment,
@@ -94,6 +104,13 @@ const MAX_RETRY_WAIT: Duration = Duration::from_secs(10 * 60);
 /// Runs the CLI wrapper's command (`$4` on) in the folder `$3`, with its stdout in the file `$1`
 /// and its stderr in `$2`, all relative to `/`, where it starts.
 const WRAPPER: &str = "exec >\"$1\" 2>\"$2\" && cd \"$3\" && shift 3 && exec \"$@\"";
+/// [`WRAPPER`] for a CLI whose login is a file: it also unsets the variable `$4`, the login's
+/// secret, and runs the command from `$5` on.
+const WRAPPER_UNSET: &str =
+    "unset \"$4\" && exec >\"$1\" 2>\"$2\" && cd \"$3\" && shift 4 && exec \"$@\"";
+/// Runs the command `$2` on with the variable `$1`, the login's secret, unset: a CLI whose login
+/// is a file, at level `none`.
+const UNSET: &str = "unset \"$1\" && shift && exec \"$@\"";
 
 /// The most one `put`'s tar may hold, as the contract says: 64 MiB.
 const PUT_LIMIT: usize = 64 * 1024 * 1024;
@@ -621,32 +638,36 @@ impl Job<'_> {
             return ended(Ended::Cancelled);
         }
 
-        // The CLI, its output streamed back at level none, else written to files there.
+        // The CLI, its output streamed back at level none, else written to files there. A CLI
+        // whose login is the file the login step wrote runs with the secret's variable unset, so
+        // no command it runs can print it, as Codex's shell tool could at level none, whose
+        // output comes back unredacted.
         let tools = self.spec.profile.level != Level::None;
+        let unset = self.cli.login_script().is_some();
         let folder = self.layout.folder();
         let (stdout_path, stderr_path) = (folder.join(STDOUT_FILE), folder.join(STDERR_FILE));
-        let binary = self.cli.binary().to_string();
-        let (argv, cwd) = match tools {
-            false => (
-                std::iter::once(binary)
-                    .chain(self.line.args.iter().cloned())
-                    .collect(),
-                path_text(&self.layout.workdir()),
-            ),
-            true => {
-                let mut argv: Vec<String> = vec![
-                    "sh".into(),
-                    "-c".into(),
-                    WRAPPER.into(),
-                    "sh".into(),
+        let shell = |script: &str| ["sh", "-c", script, "sh"].map(String::from).to_vec();
+        let mut argv: Vec<String> = match (tools, unset) {
+            (false, false) => Vec::new(),
+            (false, true) => [shell(UNSET), vec![self.cli.secret().into()]].concat(),
+            (true, _) => {
+                let mut argv = shell(if unset { WRAPPER_UNSET } else { WRAPPER });
+                argv.extend([
                     relative(&stdout_path),
                     relative(&stderr_path),
                     relative(&self.layout.workdir()),
-                    binary,
-                ];
-                argv.extend(self.line.args.iter().cloned());
-                (argv, "/".to_string())
+                ]);
+                if unset {
+                    argv.push(self.cli.secret().into());
+                }
+                argv
             }
+        };
+        argv.push(self.cli.binary().to_string());
+        argv.extend(self.line.args.iter().cloned());
+        let cwd = match tools {
+            false => path_text(&self.layout.workdir()),
+            true => "/".to_string(),
         };
         let run = ExecRequest {
             argv,

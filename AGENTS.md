@@ -161,7 +161,14 @@ change to `src/provider/` (`README.md`'s "Running on a provider" says why for us
 - **Above level `none`, the command's own output is dropped.** The CLI's stdout and stderr go to
   files there, read back through the redaction; what the provider sends back on the CLI's command
   is dropped unread, and only its size is noted. Don't read it, log it, or parse it. Only level
-  `none`, where the CLI has no tools, streams its output back.
+  `none` streams its output back, unredacted, which is safe only while nothing the CLI runs there
+  can print the login: Claude has no tools (`--tools ""`), Cursor's permissions deny every tool,
+  Devin's config denies every tool and its hook rejects the rest, and Codex, whose sandboxed shell
+  tool stays on, runs without the login's variable.
+- **A CLI whose login is a file runs without the secret's variable.** Codex and Devin read the
+  file the login step wrote, so their CLI runs, at every level, under `unset "<secret>"`
+  (`UNSET`, `WRAPPER_UNSET`); only eevee's own steps (the login and the redaction) keep it. A new
+  CLI that reads its login from a file does the same.
 - **Redaction is all or nothing.** A file that isn't a plain file or missing makes the step print
   nothing and the run fail, saying why and never what. Never fall back to partial output or to
   reading a file another way, and never put a file's contents in an error message. A redaction
