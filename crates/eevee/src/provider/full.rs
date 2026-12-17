@@ -37,7 +37,7 @@
 //!   and the run loads none of the workdir's either (`--strict-mcp-config`); the workdir's own
 //!   `.claude/settings.json` and `.claude/settings.local.json` are still refused.
 //!
-//! # Read-only inputs
+//! # Read-only inputs and mounts
 //!
 //! The paths a placement names in [`crate::spec::ProviderPlacement::read_only`] arrive read-only
 //! by the modes in the put's tar ([`append_workdir`]): their files lose their write bits and
@@ -46,6 +46,12 @@
 //! as root ignores them, and the files' owner, usually the agent's user, can `chmod` them back.
 //! A listed file's folder stays writable, so the file can be removed or replaced; list the
 //! folder to keep it. A listed link is locked only as a link: what it points to keeps its mode.
+//!
+//! A placement's [`crate::spec::ProviderPlacement::mounts`] go in a second put, at `/`, after
+//! the run's own files: each file or folder named by its absolute path relative to `/`
+//! ([`append_mount`]), read-only ones by the same modes. Folders above a mount's path aren't in
+//! the tar, so a provider makes the missing ones with its default mode and leaves existing ones
+//! as they are.
 
 use std::fs::File;
 use std::io;
@@ -99,6 +105,57 @@ fn append(
             header.set_mode(metadata.permissions().mode() & 0o555);
         }
         builder.append_data(&mut header, &name, File::open(here)?)?;
+    }
+    Ok(())
+}
+
+/// Appends the mount of `local` (a file or a folder, a link to one put as what it points to) at
+/// the absolute path `at` to `builder`, named relative to `/`: the file, or the folder and its
+/// contents, with links kept as links, never followed (anything else is left out), each with its
+/// own mode, or with `read_only` folders 0555 and files without write bits.
+pub(crate) fn append_mount(
+    builder: &mut tar::Builder<Vec<u8>>,
+    local: &Path,
+    at: &Path,
+    read_only: bool,
+) -> io::Result<()> {
+    let local = local.canonicalize()?;
+    let name = at.strip_prefix("/").unwrap_or(at);
+    append_tree(builder, &local, name, read_only)
+}
+
+fn append_tree(
+    builder: &mut tar::Builder<Vec<u8>>,
+    here: &Path,
+    name: &Path,
+    locked: bool,
+) -> io::Result<()> {
+    let metadata = std::fs::symlink_metadata(here)?;
+    let mut header = tar::Header::new_gnu();
+    header.set_metadata(&metadata);
+    let kind = metadata.file_type();
+    if kind.is_dir() {
+        if locked {
+            header.set_mode(0o555);
+        }
+        builder.append_data(&mut header, name, io::empty())?;
+        let mut entries: Vec<_> = std::fs::read_dir(here)?.collect::<Result<_, _>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            append_tree(
+                builder,
+                &entry.path(),
+                &name.join(entry.file_name()),
+                locked,
+            )?;
+        }
+    } else if kind.is_symlink() {
+        builder.append_link(&mut header, name, std::fs::read_link(here)?)?;
+    } else if kind.is_file() {
+        if locked {
+            header.set_mode(metadata.permissions().mode() & 0o555);
+        }
+        builder.append_data(&mut header, name, File::open(here)?)?;
     }
     Ok(())
 }

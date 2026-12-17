@@ -116,6 +116,10 @@ pub struct Outcome {
     /// 128 plus the signal's number, as in a shell). `None` when a signal ended it on this
     /// machine.
     pub exit_code: Option<i32>,
+    /// On a provider, each of [`crate::spec::ProviderPlacement::outputs`] the CLI left, by its
+    /// path there: its contents as the redaction printed them, the login replaced. A file the
+    /// CLI didn't write is absent. Empty on this machine.
+    pub outputs: BTreeMap<PathBuf, Vec<u8>>,
 }
 
 /// A run's transcript files, written as the run goes.
@@ -465,6 +469,7 @@ pub(crate) fn finish(
         usage: finished.usage,
         end: finished.end,
         exit_code,
+        outputs: BTreeMap::new(),
     })
 }
 

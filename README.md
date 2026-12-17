@@ -348,6 +348,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             memory: "4Gi".into(),
             // The tests the agent must make pass arrive read-only.
             read_only: vec![PathBuf::from("tests")],
+            mounts: Vec::new(),
+            outputs: Vec::new(),
         }),
         login: Login::Secret,
         additions: Additions {
@@ -384,6 +386,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `cpu` and `memory`: Kubernetes quantities, such as `"2"` and `"4Gi"`.
 - `read_only`: paths in the workdir, relative to it, that arrive read-only (see
   [Levels on a provider](#levels-on-a-provider)).
+- `mounts`: files and folders of this machine put at absolute paths in the environment, outside
+  the workdir, such as inputs a prompt names by absolute path: `Mount { local, at, read_only }`.
+  They go in a second put, at `/`, after the run's own files, a folder's contents as the
+  workdir's (links kept as links), and with `read_only` by the same modes as `read_only` inputs.
+  Folders above `at` that don't exist are made with the provider's default mode. `RunSpec::check`
+  refuses an `at` that isn't a plain absolute path (no `..`), that is `/`, `/tmp`, or in a run's
+  folder (`/tmp/eevee-run-…`); two mounts where one is at or under the other; and a `local` that
+  is missing or isn't a file or a folder (a link to one is put as what it points to).
+- `outputs`: absolute paths of files the CLI may write in the environment, whose contents come
+  back redacted in `Outcome::outputs`, by path; one the CLI didn't write is absent. They are read
+  like every output (see [What comes back](#what-comes-back)), so a link or a folder there fails
+  the run. `RunSpec::check` refuses a path that isn't plain and absolute, that is in a run's
+  folder, or that a mount puts. Devin's `answer_file` may be absolute on a provider too, with the
+  same rules, and comes back the same way, as the run's answer.
 
 The spec takes `login: Login::Secret` and `settings: none`. The environment lives the run's
 `timeout` plus 5 minutes, so one whose run lost track of it still ends soon after the run would
@@ -394,7 +410,7 @@ have. Before anything is created, eevee refuses a run:
 - on a provider without a network allowlist, or, for every CLI but Devin (which reads its prompt
   from a file), one that can't give a command stdin;
 - whose files are over the contract's 64 MiB for one `put` as a tar, which in practice means the
-  workdir is too large;
+  workdir is too large, or whose mounts are, which go in a put of their own;
 - that asks for `settings: user`, `keep_session`, `resume`, or `folders`: the user's settings
   exist only on this machine, the environment and any session in it are deleted when the run
   ends, and only the workdir is put;
@@ -497,7 +513,7 @@ agent with tools could write into the pipes of the program that runs commands th
 stderr transcript notes only how many bytes.
 
 Every file the run reads back (that output, Codex's answer, Devin's answer file and session
-export) comes back only as the printed output of the redaction step, which eevee runs in the
+export, and the placement's `outputs`) comes back only as the printed output of the redaction step, which eevee runs in the
 environment after the CLI ends. eevee never `get`s a file: a file the agent could have touched
 could be a link to the login, or be rewritten by something the agent left running. The redaction
 opens each file once without following a link, requires a plain file, reads it once, and replaces

@@ -5,8 +5,9 @@
 //! each attempt: create an environment from the placement's image, reaching only the CLI's
 //!               hosts and the spec's, with the CLI's login secret and the caller's labels (and
 //!               `job`), living the run's timeout plus 5 minutes; write the login from the
-//!               secret; put the run's files at /tmp/eevee-run-<random>; run the CLI (Codex's
-//!               and Devin's with the secret's variable unset); read its output files there
+//!               secret; put the run's files at /tmp/eevee-run-<random>, then the
+//!               placement's mounts at their absolute paths; run the CLI (Codex's and
+//!               Devin's with the secret's variable unset); read its output files there
 //!               through the redaction, which prints them without the login; delete the
 //!               environment, on every path, a panic included
 //! ```
@@ -15,7 +16,9 @@
 //! CLI starts in), `run/` (the files the CLI's builder names for the run's folder, such as
 //! Devin's prompt and Codex's schema, and the outputs it writes there), and `home/` (a fresh home
 //! of the run's own, Claude's included; Codex's `CODEX_HOME`, with its `HOME` inside, as on this
-//! machine). Nothing of this machine's home is put: `settings: user` is refused.
+//! machine). Nothing of this machine's home is put: `settings: user` is refused. The
+//! placement's mounts go in a second put, at `/`, each at its absolute path, and its `outputs`
+//! are read back with the command line's, through the redaction, into `Outcome::outputs`.
 //!
 //! eevee's own steps (the login, the CLI's wrapper, the redaction) run from `/` with paths
 //! relative to it, so a provider that runs commands outside the environment's own `/`, as the
@@ -94,7 +97,7 @@ use crate::registry::Cli;
 use crate::spec::{Agent, Level, ProviderPlacement, RunSpec, Settings};
 
 /// Where each run's files go in its environment, followed by a random name.
-const ROOT_PREFIX: &str = "/tmp/eevee-run-";
+pub(crate) const ROOT_PREFIX: &str = "/tmp/eevee-run-";
 /// How much longer than its run's timeout an environment may live, so one whose run's process
 /// died ends soon after the run would have.
 const LIFETIME_GRACE_SECONDS: u64 = 5 * 60;
@@ -186,6 +189,7 @@ pub(crate) fn run_once(
             spec.workdir.display()
         )));
     }
+    let mounts = pack_mounts(placement)?;
     let mut request = create_request(spec, placement, cli, &layout)?;
     let folder = run_folder(spec, cli.binary())?;
     let transcript = transcript(cli, &folder);
@@ -197,6 +201,13 @@ pub(crate) fn run_once(
         env: environment(spec, cli, &layout, &line),
         line: &line,
         tar,
+        mounts,
+        outputs: placement
+            .outputs
+            .iter()
+            .filter(|output| !line.outputs.contains(output))
+            .cloned()
+            .collect(),
         folder: &folder,
         cancel,
     };
@@ -303,7 +314,7 @@ pub(crate) fn run_once(
             .with_exit_code(exit_code));
     };
     let answer_file = line.answer_file.clone();
-    finish(
+    let mut outcome = finish(
         spec,
         cli,
         &folder,
@@ -317,7 +328,52 @@ pub(crate) fn run_once(
                 .and_then(|bytes| String::from_utf8(bytes).ok())
         },
         None::<fn()>,
-    )
+    )?;
+    // The placement's own outputs, each as the redaction printed it; a missing one is absent.
+    outcome.outputs = placement
+        .outputs
+        .iter()
+        .filter_map(|path| Some((path.clone(), outputs.get(path).cloned().flatten()?)))
+        .collect();
+    Ok(outcome)
+}
+
+/// The tar of the placement's mounts, to put at `/`, or `None` without any; refused over the
+/// contract's 64 MiB for one put.
+fn pack_mounts(placement: &ProviderPlacement) -> Result<Option<Vec<u8>>, Error> {
+    if placement.mounts.is_empty() {
+        return Ok(None);
+    }
+    let mut builder = tar::Builder::new(Vec::new());
+    builder.follow_symlinks(false);
+    for mount in &placement.mounts {
+        full::append_mount(&mut builder, &mount.local, &mount.at, mount.read_only).map_err(
+            |e| {
+                Error::new(
+                    Kind::Failed,
+                    format!(
+                        "can't pack the mount of {} at {} for the provider: {e}",
+                        mount.local.display(),
+                        mount.at.display()
+                    ),
+                )
+            },
+        )?;
+    }
+    let tar = builder.into_inner().map_err(|e| {
+        Error::new(
+            Kind::Failed,
+            format!("can't pack the mounts for the provider: {e}"),
+        )
+    })?;
+    if tar.len() > PUT_LIMIT {
+        return Err(refused(format!(
+            "the run's mounts are {} bytes as a tar, over the contract's limit of 64 MiB \
+             ({PUT_LIMIT} bytes) for one put",
+            tar.len()
+        )));
+    }
+    Ok(Some(tar))
 }
 
 /// Refuses what a provider run can't keep, before anything is created.
@@ -589,6 +645,10 @@ struct Job<'a> {
     env: BTreeMap<String, String>,
     line: &'a CommandLine,
     tar: Vec<u8>,
+    /// The tar of the placement's mounts, put at `/` after the run's files.
+    mounts: Option<Vec<u8>>,
+    /// The placement's own outputs, besides the command line's.
+    outputs: Vec<PathBuf>,
     /// The run's folder on this machine.
     folder: &'a Path,
     cancel: &'a AtomicBool,
@@ -711,6 +771,14 @@ impl Job<'_> {
         if self.cancelled() {
             return ended(Ended::Cancelled);
         }
+        if let Some(mounts) = &self.mounts {
+            self.provider
+                .put(id, "/", mounts)
+                .map_err(provider_failure("put the run's mounts"))?;
+            if self.cancelled() {
+                return ended(Ended::Cancelled);
+            }
+        }
 
         // The CLI, its output written to files there ([`through_files`]), else streamed back.
         // A CLI whose login is the file the login step wrote runs with the secret's variable
@@ -793,6 +861,7 @@ impl Job<'_> {
             files.extend([stdout_path.clone(), stderr_path.clone()]);
         }
         files.extend(self.line.outputs.iter().cloned());
+        files.extend(self.outputs.iter().cloned());
         let mut outputs = BTreeMap::new();
         let exit_code = match &ended {
             Ended::Exited(status) => status.code(),

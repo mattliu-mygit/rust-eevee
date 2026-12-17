@@ -183,6 +183,8 @@ impl World {
                 cpu: "2".into(),
                 memory: "4Gi".into(),
                 read_only: Vec::new(),
+                mounts: Vec::new(),
+                outputs: Vec::new(),
             }),
             login: Login::Secret,
             additions: Additions::default(),

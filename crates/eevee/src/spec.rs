@@ -121,7 +121,8 @@ fn check_placement(spec: &RunSpec) -> Result<(), Error> {
                      the provider's allowlist takes it"
                 )));
             }
-            check_read_only(&spec.workdir, &placement.read_only)
+            check_read_only(&spec.workdir, &placement.read_only)?;
+            check_mounts(placement)
         }
         _ => Ok(()),
     }
@@ -176,6 +177,120 @@ fn check_read_only(workdir: &Path, paths: &[PathBuf]) -> Result<(), Error> {
                     path.display()
                 )));
             }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `path` is a plain absolute path: `/`, then only names, without `..`.
+fn plain_absolute(path: &Path) -> bool {
+    let mut parts = path.components();
+    parts.next() == Some(std::path::Component::RootDir)
+        && parts.all(|part| matches!(part, std::path::Component::Normal(_)))
+}
+
+/// Whether the plain absolute `path` is `/`, the folder holding the run's folders (`/tmp`), or
+/// in a run's folder (`/tmp/eevee-run-…`), where eevee puts the run's own files.
+fn holds_or_in_run_folder(path: &Path) -> bool {
+    let prefix = Path::new(crate::provider::run::ROOT_PREFIX);
+    let parent = prefix.parent().expect("the run's folder has a parent");
+    let name = prefix
+        .file_name()
+        .expect("the run's folder has a name")
+        .to_string_lossy();
+    if parent.starts_with(path) {
+        return true;
+    }
+    match path.strip_prefix(parent) {
+        Ok(rest) => rest
+            .components()
+            .next()
+            .is_some_and(|first| first.as_os_str().to_string_lossy().starts_with(&*name)),
+        Err(_) => false,
+    }
+}
+
+/// The mount that puts something at `path` in the environment: one at `path`, or a folder
+/// mount holding something at `path`'s place in it.
+pub(crate) fn mount_putting<'a>(
+    placement: &'a ProviderPlacement,
+    path: &Path,
+) -> Option<&'a Mount> {
+    placement
+        .mounts
+        .iter()
+        .find(|mount| match path.strip_prefix(&mount.at) {
+            Ok(rest) if rest.as_os_str().is_empty() => true,
+            Ok(rest) => mount.local.join(rest).symlink_metadata().is_ok(),
+            Err(_) => false,
+        })
+}
+
+/// Each mount's `at` is a plain absolute path outside the run's folder and no other mount's, and
+/// its `local` a file or a folder; each output a plain absolute path outside the run's folder
+/// that no mount puts.
+fn check_mounts(placement: &ProviderPlacement) -> Result<(), Error> {
+    for (index, mount) in placement.mounts.iter().enumerate() {
+        let at = &mount.at;
+        if !plain_absolute(at) {
+            return Err(refused(format!(
+                "placement.mounts: {:?} must be a plain absolute path, without `..`",
+                at.display().to_string()
+            )));
+        }
+        if holds_or_in_run_folder(at) {
+            return Err(refused(format!(
+                "placement.mounts: {} is, holds, or is in the run's folder ({}…), where eevee                  puts the run's own files",
+                at.display(),
+                crate::provider::run::ROOT_PREFIX
+            )));
+        }
+        if let Some(other) = placement.mounts[..index]
+            .iter()
+            .find(|other| at.starts_with(&other.at) || other.at.starts_with(at))
+        {
+            return Err(refused(format!(
+                "placement.mounts: {} and {} overlap: one is at or under the other",
+                at.display(),
+                other.at.display()
+            )));
+        }
+        match std::fs::metadata(&mount.local) {
+            Ok(metadata) if metadata.is_file() || metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(refused(format!(
+                    "placement.mounts: {} isn't a file or a folder, so the put doesn't carry it",
+                    mount.local.display()
+                )));
+            }
+            Err(e) => {
+                return Err(refused(format!(
+                    "placement.mounts: {} is missing or can't be read: {e}",
+                    mount.local.display()
+                )));
+            }
+        }
+    }
+    for output in &placement.outputs {
+        if !plain_absolute(output) {
+            return Err(refused(format!(
+                "placement.outputs: {:?} must be a plain absolute path, without `..`",
+                output.display().to_string()
+            )));
+        }
+        if holds_or_in_run_folder(output) {
+            return Err(refused(format!(
+                "placement.outputs: {} is, holds, or is in the run's folder ({}…), whose files                  are eevee's own",
+                output.display(),
+                crate::provider::run::ROOT_PREFIX
+            )));
+        }
+        if let Some(mount) = mount_putting(placement, output) {
+            return Err(refused(format!(
+                "placement.outputs: {} is put by the mount at {}, so what it put could become                  the run's output",
+                output.display(),
+                mount.at.display()
+            )));
         }
     }
     Ok(())
@@ -562,10 +677,26 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
             "devin can't give folders besides its workdir: it has no flag for them".into(),
         ));
     }
-    // An answer file from an earlier run would become this run's answer.
+    // An answer file from an earlier run would become this run's answer. On a provider an
+    // absolute one is in the environment, where only a mount could have put it.
     if let Some(file) = &options.answer_file {
         let path = spec.workdir.join(file);
-        if path.symlink_metadata().is_ok() {
+        if let (Placement::Provider(placement), true) = (&spec.placement, file.is_absolute()) {
+            if !plain_absolute(file) || holds_or_in_run_folder(file) {
+                return Err(refused(format!(
+                    "devin's answer file {} must be a plain absolute path outside the run's                      folder ({}…)",
+                    file.display(),
+                    crate::provider::run::ROOT_PREFIX
+                )));
+            }
+            if let Some(mount) = mount_putting(placement, file) {
+                return Err(refused(format!(
+                    "devin's answer file {} is put by the mount at {}: what it put could                      become this run's answer",
+                    file.display(),
+                    mount.at.display()
+                )));
+            }
+        } else if path.symlink_metadata().is_ok() {
             return Err(refused(format!(
                 "devin's answer file {} already exists: an earlier run's answer could become \
                  this run's",
@@ -962,7 +1093,10 @@ pub struct DevinOptions {
     /// absolute: its text is the run's answer, and the run has none without it. `None`: what
     /// Devin prints is the answer. Devin has no flag for an answer file, so the prompt must name
     /// it, and say what to write: eevee doesn't give Devin the answer schema. A file that already
-    /// exists when the run starts is refused, since it could become the run's answer.
+    /// exists when the run starts is refused, since it could become the run's answer. On a
+    /// provider an absolute one is a path in the environment, read back through the redaction
+    /// like [`ProviderPlacement::outputs`], and refused, as they are, in the run's folder or
+    /// where a mount puts something.
     pub answer_file: Option<PathBuf>,
     /// Where Devin keeps the run's session (`DEVIN_SESSIONS_DIR`: its session store at
     /// `<dir>/cli/sessions.db`, the login and plugins staying where they are); `None` is the
@@ -1024,6 +1158,33 @@ pub struct ProviderPlacement {
     /// stays writable, so the file can be removed or replaced; list the folder to keep it. A
     /// listed link is locked only as a link: what it points to keeps its own mode.
     pub read_only: Vec<PathBuf>,
+    /// Files and folders of this machine put at absolute paths in the environment, outside the
+    /// workdir, such as inputs a product's prompt names by absolute path. See [`Mount`].
+    pub mounts: Vec<Mount>,
+    /// Absolute paths of files the CLI may write in the environment, outside the run's folder,
+    /// which come back redacted in [`crate::once::Outcome::outputs`], read only through the
+    /// redaction, as every output is: each must end up a plain file or missing, and a link or a
+    /// folder there fails the run. [`RunSpec::check`] refuses a path that isn't absolute, holds
+    /// `..`, is in the run's folder (`/tmp/eevee-run-…`), or that a mount puts.
+    pub outputs: Vec<PathBuf>,
+}
+
+/// A file or folder of this machine (`local`) put at the absolute path `at` in a provider's
+/// environment, with the run's other files, before the CLI starts. A folder's contents go as
+/// the workdir's do: folders, files, and links kept as links, each with its own mode. With
+/// `read_only` they arrive read-only by the modes in the put's tar, as
+/// [`ProviderPlacement::read_only`] inputs do: files without write bits, folders 0555 (set after
+/// their contents), with the same limits: modes are a guard, not a wall. Folders above `at`
+/// that don't exist there are made with the environment's default mode. [`RunSpec::check`]
+/// refuses an `at` that isn't absolute, holds `..`, is `/` or a folder holding the run's
+/// folder, or is in it (`/tmp/eevee-run-…`); two mounts where one's `at` is at or under the
+/// other's; and a `local` that is missing or isn't a file or a folder (a link to one is put as
+/// what it points to).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mount {
+    pub local: PathBuf,
+    pub at: PathBuf,
+    pub read_only: bool,
 }
 
 /// Two placements are equal when they name the same started provider (the same `Arc`) and the
@@ -1036,6 +1197,8 @@ impl PartialEq for ProviderPlacement {
             && self.cpu == other.cpu
             && self.memory == other.memory
             && self.read_only == other.read_only
+            && self.mounts == other.mounts
+            && self.outputs == other.outputs
     }
 }
 
@@ -1051,6 +1214,8 @@ impl fmt::Debug for ProviderPlacement {
             .field("cpu", &self.cpu)
             .field("memory", &self.memory)
             .field("read_only", &self.read_only)
+            .field("mounts", &self.mounts)
+            .field("outputs", &self.outputs)
             .finish()
     }
 }

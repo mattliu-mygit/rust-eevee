@@ -157,7 +157,8 @@ change to `src/provider/` (`README.md`'s "Running on a provider" says why for us
 - **Never `get` a file the agent could have touched.** Everything a run reads back comes only as
   the redaction step's printed output (`REDACT_SCRIPT`), which opens each file once, without
   following a link, and reads it once. A new output file goes in the command line's `outputs`,
-  which the redaction reads; never add a `get`.
+  or a product's in `ProviderPlacement::outputs`, both of which the redaction reads; never add
+  a `get`.
 - **A CLI that can run a command never streams its output back.** At the levels with tools, and
   for Codex at every level (`through_files`), the CLI's stdout and stderr go to files there, read
   back through the redaction; what the provider sends back on the CLI's command is dropped

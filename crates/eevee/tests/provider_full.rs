@@ -18,7 +18,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use eevee::error::Kind;
 use eevee::events::EndReason;
-use eevee::spec::{Agent, CursorOptions, Level, Login, Placement, RunSpec, Settings};
+use eevee::spec::{Agent, CursorOptions, Level, Login, Mount, Placement, RunSpec, Settings};
 use provider::*;
 use serde_json::{Value, json};
 use support::assert_same_command_line;
@@ -558,5 +558,313 @@ fn a_provider_changes_only_the_refusals_a_fresh_environment_answers() {
     std::fs::create_dir_all(world.workdir().join(".devin")).unwrap();
     let error = open(devin(), Level::ReadOnly).check().unwrap_err();
     assert!(error.message.contains(".devin"), "{error}");
+    assert!(world.sent("create").is_empty());
+}
+
+/// Each entry's path and permission bits, and each file's text, in the tar of the put at `/`
+/// that carries the placement's mounts.
+fn mounts_tar(world: &World) -> (BTreeMap<String, u32>, BTreeMap<String, String>) {
+    let puts = world.sent("put");
+    assert_eq!(puts.len(), 2, "the run's files, then its mounts");
+    assert_eq!(puts[1]["path"], "/");
+    let tar = BASE64
+        .decode(puts[1]["tar_base64"].as_str().unwrap())
+        .unwrap();
+    let mut modes = BTreeMap::new();
+    let mut texts = BTreeMap::new();
+    for entry in tar::Archive::new(tar.as_slice()).entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let path = entry
+            .path()
+            .unwrap()
+            .display()
+            .to_string()
+            .trim_end_matches('/')
+            .to_string();
+        modes.insert(path.clone(), entry.header().mode().unwrap() & 0o7777);
+        if entry.header().entry_type().is_file() {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut entry, &mut text).unwrap();
+            texts.insert(path, text);
+        }
+    }
+    (modes, texts)
+}
+
+/// `placement`'s mounts and outputs set.
+fn with_mounts(spec: &mut RunSpec, mounts: Vec<Mount>, outputs: Vec<PathBuf>) {
+    if let Placement::Provider(placement) = &mut spec.placement {
+        placement.mounts = mounts;
+        placement.outputs = outputs;
+    }
+}
+
+fn mount(local: &std::path::Path, at: &str, read_only: bool) -> Mount {
+    Mount {
+        local: local.to_path_buf(),
+        at: PathBuf::from(at),
+        read_only,
+    }
+}
+
+#[test]
+fn mounts_arrive_at_their_absolute_paths() {
+    // Root ignores modes, so there nothing would read as read-only.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: running as root, which ignores file modes");
+        return;
+    }
+    let world = World::new("full-mounts");
+    let inputs = world.path().join("inputs");
+    std::fs::create_dir_all(inputs.join("sub")).unwrap();
+    std::fs::write(inputs.join("a.json"), "{\"a\": 1}").unwrap();
+    std::fs::write(inputs.join("sub/b.txt"), "b").unwrap();
+    let skill = world.path().join("skill.md");
+    std::fs::write(&skill, "the skill").unwrap();
+    std::fs::set_permissions(&skill, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let notes = world.path().join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::write(notes.join("n.txt"), "n").unwrap();
+    std::fs::set_permissions(notes.join("n.txt"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    // The stand-in reads the mounts at their absolute paths and checks what it may write.
+    world.stand_in(
+        "claude",
+        r#"cat >/dev/null
+root="${FAKE_PROVIDER_ROOT:?}"
+{
+  for path in /in/items /in/items/a.json /in/items/sub /in/items/sub/b.txt /skill/SKILL.md /in/notes /in/notes/n.txt; do
+    if [ -w "$root$path" ]; then echo "$path writable"; else echo "$path read-only"; fi
+  done
+  cat "$root/in/items/a.json" "$root/in/items/sub/b.txt" "$root/skill/SKILL.md" "$root/in/notes/n.txt"
+  echo
+} >"$dir/seen"
+printf '{"type":"result","subtype":"success","is_error":false,"result":"checked","session_id":"s1"}\n'
+"#,
+    );
+    let provider = world.provider();
+    let mut spec = full(&world, claude(), &provider);
+    with_mounts(
+        &mut spec,
+        vec![
+            mount(&inputs, "/in/items", true),
+            mount(&skill, "/skill/SKILL.md", true),
+            mount(&notes, "/in/notes", false),
+        ],
+        Vec::new(),
+    );
+    let outcome = run(&spec, "Check.").0.unwrap();
+    assert_eq!(outcome.answer, "checked");
+    assert_eq!(
+        std::fs::read_to_string(world.path().join("seen")).unwrap(),
+        "/in/items read-only\n/in/items/a.json read-only\n/in/items/sub read-only\n\
+         /in/items/sub/b.txt read-only\n/skill/SKILL.md read-only\n/in/notes writable\n\
+         /in/notes/n.txt writable\n{\"a\": 1}bthe skilln\n"
+    );
+    // By the modes in the put's tar, relative to `/`: read-only files without write bits and
+    // folders 0555; the rest keep their own.
+    let (modes, texts) = mounts_tar(&world);
+    for (path, mode) in [
+        ("in/items", 0o555),
+        ("in/items/a.json", 0o444),
+        ("in/items/sub", 0o555),
+        ("in/items/sub/b.txt", 0o444),
+        ("skill/SKILL.md", 0o444),
+        ("in/notes/n.txt", 0o644),
+    ] {
+        assert_eq!(modes.get(path), Some(&mode), "{path}: {modes:?}");
+    }
+    assert_eq!(texts["skill/SKILL.md"], "the skill");
+    // Never by a command, and nothing is fetched.
+    for exec in world.sent("exec") {
+        assert!(!exec["argv"].to_string().contains("chmod"), "{exec}");
+    }
+    assert!(world.sent("get").is_empty());
+    assert!(world.environments().is_empty());
+}
+
+#[test]
+fn absolute_outputs_come_back_redacted() {
+    let world = World::new("full-outputs");
+    world.stand_in(
+        "claude",
+        r#"cat >/dev/null
+root="${FAKE_PROVIDER_ROOT:?}"
+mkdir -p "$root/out"
+printf 'result %s done' "$CLAUDE_CODE_OAUTH_TOKEN" >"$root/out/result.json"
+printf '{"type":"result","subtype":"success","is_error":false,"result":"written","session_id":"s1"}\n'
+"#,
+    );
+    let provider = world.provider();
+    let mut spec = full(&world, claude(), &provider);
+    with_mounts(
+        &mut spec,
+        Vec::new(),
+        vec![
+            PathBuf::from("/out/result.json"),
+            PathBuf::from("/out/missing.txt"),
+        ],
+    );
+    let outcome = run(&spec, "Write it.").0.unwrap();
+    assert_eq!(outcome.answer, "written");
+    assert_eq!(
+        outcome.outputs,
+        BTreeMap::from([(
+            PathBuf::from("/out/result.json"),
+            b"result [redacted] done".to_vec()
+        )])
+    );
+    // Read through the redaction, relative to `/`, never fetched.
+    let redaction = world.sent("exec").last().unwrap()["argv"].to_string();
+    assert!(redaction.contains("\"out/result.json\""), "{redaction}");
+    assert!(world.sent("get").is_empty());
+    world.assert_no_secret();
+    assert!(world.environments().is_empty());
+
+    // Devin's answer file at an absolute path, too.
+    let world = World::new("full-devin-answer");
+    world.stand_in(
+        "devin",
+        r#"root="${FAKE_PROVIDER_ROOT:?}"
+login="$root$HOME/.local/share/devin/credentials.toml"
+key=$(sed -n 's/^devin_api_key = "\(.*\)"$/\1/p' "$login")
+prev=""
+for arg in "$@"; do
+  [ "$prev" = "--export" ] && export="$root$arg"
+  prev="$arg"
+done
+printf '{"schema_version":"ATIF-v1.7","agent":{"name":"devin","version":"1"},"session_id":"d1","steps":[{"step_id":1,"source":"user","message":"hi"}]}' >"$export"
+mkdir -p "$root/out"
+printf 'answer %s' "$key" >"$root/out/answer.txt"
+echo printed
+"#,
+    );
+    let provider = world.provider();
+    let mut spec = full(&world, devin(), &provider);
+    if let Agent::Devin { options, .. } = &mut spec.agent {
+        options.answer_file = Some(PathBuf::from("/out/answer.txt"));
+    }
+    let outcome = run(&spec, "Answer.").0.unwrap();
+    assert_eq!(outcome.answer, "answer [redacted]");
+    assert!(world.sent("get").is_empty());
+    world.assert_no_secret();
+    assert!(world.environments().is_empty());
+}
+
+#[test]
+fn a_link_or_folder_at_an_absolute_output_fails_the_run() {
+    for make in [
+        r#"echo "$CLAUDE_CODE_OAUTH_TOKEN" >"$root$HOME/token"; ln -s "$root$HOME/token" "$root/out/result.json""#,
+        r#"mkdir "$root/out/result.json""#,
+    ] {
+        let world = World::new("full-output-link");
+        world.stand_in(
+            "claude",
+            &format!(
+                "cat >/dev/null\nroot=\"${{FAKE_PROVIDER_ROOT:?}}\"\nmkdir -p \"$root/out\"\n{make}\n\
+                 printf '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\",\"session_id\":\"s1\"}}\\n'"
+            ),
+        );
+        let provider = world.provider();
+        let mut spec = full(&world, claude(), &provider);
+        with_mounts(
+            &mut spec,
+            Vec::new(),
+            vec![PathBuf::from("/out/result.json")],
+        );
+        let error = run(&spec, "Link it.").0.unwrap_err();
+        assert_eq!(error.kind, Kind::Failed, "{make}: {error}");
+        assert!(
+            error.message.contains("couldn't be read without its login"),
+            "{make}: {error}"
+        );
+        assert!(world.sent("get").is_empty());
+        world.assert_no_secret();
+        assert!(world.environments().is_empty());
+    }
+}
+
+#[test]
+fn mounts_and_outputs_that_dont_fit_are_refused() {
+    let world = World::new("full-mounts-refused");
+    let inputs = world.path().join("inputs");
+    std::fs::create_dir_all(&inputs).unwrap();
+    std::fs::write(inputs.join("answer.txt"), "old").unwrap();
+    let missing = world.path().join("missing");
+    let provider = world.provider();
+    let cases: Vec<(Vec<Mount>, Vec<&str>, &[&str])> = vec![
+        (
+            vec![mount(&inputs, "in", false)],
+            vec![],
+            &["mounts", "absolute"],
+        ),
+        (
+            vec![mount(&inputs, "/in/../etc", false)],
+            vec![],
+            &["mounts", ".."],
+        ),
+        (
+            vec![mount(&inputs, "/", false)],
+            vec![],
+            &["mounts", "run's folder"],
+        ),
+        (
+            vec![mount(&inputs, "/tmp", false)],
+            vec![],
+            &["mounts", "run's folder"],
+        ),
+        (
+            vec![mount(&inputs, "/tmp/eevee-run-x/work", false)],
+            vec![],
+            &["mounts", "run's folder"],
+        ),
+        (
+            vec![
+                mount(&inputs, "/in", false),
+                mount(&inputs, "/in/more", true),
+            ],
+            vec![],
+            &["mounts", "/in/more", "/in"],
+        ),
+        (
+            vec![mount(&missing, "/in", false)],
+            vec![],
+            &["mounts", "missing"],
+        ),
+        (vec![], vec!["out/result.json"], &["outputs", "absolute"]),
+        (
+            vec![],
+            vec!["/tmp/eevee-run-x/run/out"],
+            &["outputs", "run's folder"],
+        ),
+        (vec![], vec!["/out/../x"], &["outputs", ".."]),
+        (
+            vec![mount(&inputs, "/in", false)],
+            vec!["/in/answer.txt"],
+            &["outputs", "/in/answer.txt", "mount"],
+        ),
+    ];
+    for (mounts, outputs, words) in cases {
+        let mut spec = full(&world, claude(), &provider);
+        let label = format!("{mounts:?} {outputs:?}");
+        with_mounts(
+            &mut spec,
+            mounts,
+            outputs.into_iter().map(PathBuf::from).collect(),
+        );
+        let error = spec.check().unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{label}: {error}");
+        for word in words {
+            assert!(error.message.contains(word), "{label}: {word} in {error}");
+        }
+    }
+    // Devin's absolute answer file, when a mount puts it.
+    let mut spec = full(&world, devin(), &provider);
+    with_mounts(&mut spec, vec![mount(&inputs, "/in", true)], Vec::new());
+    if let Agent::Devin { options, .. } = &mut spec.agent {
+        options.answer_file = Some(PathBuf::from("/in/answer.txt"));
+    }
+    let error = spec.check().unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("/in/answer.txt"), "{error}");
     assert!(world.sent("create").is_empty());
 }
