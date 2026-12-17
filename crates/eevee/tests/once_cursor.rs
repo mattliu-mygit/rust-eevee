@@ -34,13 +34,21 @@ use support::{Folder, Recorded, assert_same_command_line, stand_in};
 const NO_TOOLS: &str = "You have no tools in this call. Any tool request is denied and ends the \
                         call with no answer. Answer from the text below alone.";
 
+/// Variables a [`hermetic`] child's parent environment holds besides the essentials: Cursor's
+/// login, which reaches Cursor, and a token, which doesn't.
+const PARENT_SECRETS: [(&str, &str); 3] = [
+    ("CURSOR_API_KEY", "parent-cursor-key"),
+    ("CURSOR_AUTH_TOKEN", "parent-cursor-token"),
+    ("GITHUB_TOKEN", "parent-github-token"),
+];
+
 /// The variable naming the test a child test process runs ([`hermetic`]).
 const CHILD_VAR: &str = "EEVEE_CURSOR_TEST";
 
 /// Whether this process should run the test `name`'s body: in a child test process started for
 /// it, yes; otherwise it starts that child, with an empty environment but for `PATH`, `TMPDIR`,
-/// and a `HOME` of its own (an empty temporary folder, which the body fills as the user's home),
-/// asserts it passed, and says no.
+/// a `HOME` of its own (an empty temporary folder, which the body fills as the user's home), and
+/// [`PARENT_SECRETS`], asserts it passed, and says no.
 fn hermetic(name: &str) -> bool {
     if std::env::var(CHILD_VAR).as_deref() == Ok(name) {
         return true;
@@ -52,6 +60,7 @@ fn hermetic(name: &str) -> bool {
         .env("PATH", "/usr/bin:/bin")
         .env("TMPDIR", std::env::temp_dir())
         .env("HOME", home.path())
+        .envs(PARENT_SECRETS)
         .env(CHILD_VAR, name)
         .output()
         .unwrap();
@@ -262,9 +271,6 @@ fn level_none_has_no_tools_in_an_isolated_home() {
     setup.prints(&answers("The answer."));
     let mut spec = setup.spec();
     spec.system_prompt = Some("You rate agent sessions.\nBe strict.".into());
-    spec.additions
-        .env
-        .insert("CURSOR_AUTH_TOKEN".into(), "cursor-token".into());
     let outcome = run(&spec, "Rate this turn.").unwrap();
     assert_eq!(outcome.answer, "The answer.");
     assert_eq!(outcome.session_id.as_deref(), Some("s-answer"));
@@ -315,8 +321,11 @@ fn level_none_has_no_tools_in_an_isolated_home() {
         serde_json::to_string(&denied(serde_json::from_str(USER_CONFIG).unwrap())).unwrap(),
         "the user's settings in their own order, with every tool denied"
     );
-    // Nothing of the parent's but the platform essentials, the home, and Cursor's login.
-    assert_eq!(seen.env["CURSOR_AUTH_TOKEN"], "cursor-token");
+    // Nothing of the parent's but the platform essentials, the home, and Cursor's login, which
+    // comes from the parent's environment.
+    assert_eq!(seen.env["CURSOR_API_KEY"], "parent-cursor-key");
+    assert_eq!(seen.env["CURSOR_AUTH_TOKEN"], "parent-cursor-token");
+    assert!(!seen.env.contains_key("GITHUB_TOKEN"), "{:?}", seen.env);
     let allowed = [
         "PATH",
         "USER",
@@ -744,6 +753,33 @@ fn the_stream_becomes_events() {
     );
     assert_eq!(outcome.answer, "{\"reply\":\"hi\"}");
     assert_eq!(outcome.session_id.as_deref(), Some("s-tools"));
+
+    // A message of several text blocks: one line each, as before.
+    setup.reset();
+    setup.prints(&[
+        json!({"type": "system", "subtype": "init", "session_id": "s-blocks"}),
+        json!({"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "First part."},
+            {"type": "text", "text": "Second part."},
+        ]}, "session_id": "s-blocks"}),
+        json!({"type": "result", "subtype": "success", "is_error": false,
+               "result": "First part.\nSecond part.", "session_id": "s-blocks"}),
+    ]);
+    let (sender, receiver) = mpsc::channel();
+    let outcome = run_once(&setup.spec(), "Go.", &AtomicBool::new(false), Some(&sender)).unwrap();
+    drop(sender);
+    let messages: Vec<Event> = receiver
+        .iter()
+        .filter(|event| matches!(event, Event::Message { .. }))
+        .collect();
+    assert_eq!(
+        messages,
+        [Event::Message {
+            message_id: "message-1".into(),
+            text: "First part.\nSecond part.".into()
+        }]
+    );
+    assert_eq!(outcome.answer, "First part.\nSecond part.");
 
     // A result that says it failed, and a failed exit with no result: their errors.
     setup.reset();

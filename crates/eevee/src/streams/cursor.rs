@@ -4,7 +4,8 @@
 //!   nothing new, so it gives no event.
 //! - `thinking` comes as `delta`s whose text joins into one [`Event::Thinking`] at `completed`
 //!   (or before the next line of another kind).
-//! - `assistant` lines are messages, each whole, numbered in order (`message-1`, …).
+//! - `assistant` lines are messages, each whole, numbered in order (`message-1`, …); a message
+//!   of several text blocks has one per line.
 //! - `tool_call` lines carry one `<kind>ToolCall` each, with its `args`, and once `completed`
 //!   its `result`: a step that is running when `started`, and completed when its result says
 //!   `success`, else failed. The kind says what the step is (a read, a search, an edit, a shell
@@ -193,16 +194,9 @@ impl Stream for CursorStream {
             (Some("user"), _) => Vec::new(),
             (Some("assistant"), _) => {
                 self.messages += 1;
-                let text: String = line["message"]["content"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|block| block["type"] == "text")
-                    .filter_map(|block| block["text"].as_str())
-                    .collect();
                 vec![Event::Message {
                     message_id: format!("message-{}", self.messages),
-                    text,
+                    text: message_text(&line["message"]["content"]),
                 }]
             }
             (Some("tool_call"), Some("started")) => self.tool_call(&line, false),
@@ -224,6 +218,20 @@ impl Stream for CursorStream {
     fn exited(&mut self, _success: bool) -> Vec<Event> {
         // Thinking cut off by the end of the stream.
         self.thought().into_iter().collect()
+    }
+}
+
+/// A message's text: its content when that is text, else the text of each of its blocks, one per
+/// line.
+fn message_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
     }
 }
 
