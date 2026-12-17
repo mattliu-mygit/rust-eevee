@@ -487,13 +487,11 @@ pub(crate) fn finish(
         // Codex's structured answer is its answer's JSON, less the nulls its strict schema let
         // it give for optional fields.
         if let (Cli::Codex, Some(schema)) = (cli, &spec.answer_schema) {
-            finished.structured =
-                serde_json::from_str(&finished.answer)
-                    .ok()
-                    .map(|mut answer: serde_json::Value| {
-                        codex::drop_optional_nulls(&mut answer, schema);
-                        answer
-                    });
+            finished.structured = serde_json::from_str(&finished.answer).ok().map(|answer| {
+                codex::without_optional_nulls(answer, schema, &|answer| {
+                    validator.is_none_or(|validator| validator.is_valid(answer))
+                })
+            });
         }
         // Devin's and Cursor's is their answer's JSON, which they often fence.
         if let (Cli::Devin | Cli::Cursor, Some(_)) = (cli, &spec.answer_schema) {

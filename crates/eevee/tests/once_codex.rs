@@ -1544,3 +1544,123 @@ fn an_optional_enum_or_const_can_be_left_out() {
         assert_eq!(structured, Some(json!({"score": 1})), "{name}");
     }
 }
+
+#[test]
+fn a_null_for_a_field_one_union_branch_leaves_optional_is_dropped() {
+    // `line` is required for a bug and optional for a note: Codex's strict schema lets it give
+    // null for a note's, which is left out, while a bug's null line stays and fails.
+    let schema = json!({
+        "type": "object",
+        "properties": {"item": {"anyOf": [
+            {
+                "type": "object",
+                "properties": {"kind": {"const": "bug"}, "line": {"type": "integer"}},
+                "required": ["kind", "line"],
+                "additionalProperties": false
+            },
+            {
+                "type": "object",
+                "properties": {"kind": {"const": "note"}, "line": {"type": "integer"}},
+                "required": ["kind"],
+                "additionalProperties": false
+            }
+        ]}},
+        "required": ["item"],
+        "additionalProperties": false
+    });
+    let (structured, _) = structured_with(
+        "codex-nulls-union",
+        schema.clone(),
+        r#"{"item": {"kind": "note", "line": null}}"#,
+    );
+    assert_eq!(structured, Some(json!({"item": {"kind": "note"}})));
+    let (structured, _) = structured_with(
+        "codex-nulls-union-bug",
+        schema.clone(),
+        r#"{"item": {"kind": "bug", "line": 3}}"#,
+    );
+    assert_eq!(
+        structured,
+        Some(json!({"item": {"kind": "bug", "line": 3}}))
+    );
+    let setup = Setup::replaying("codex-nulls-union-bad", "answer.jsonl");
+    let mut spec = setup.spec();
+    spec.answer_schema = Some(schema);
+    setup.answers(r#"{"item": {"kind": "bug", "line": null}}"#);
+    let error = run(&spec, "Rate it.").unwrap_err();
+    assert_eq!(error.kind, Kind::AnswerInvalid, "{error}");
+}
+
+#[test]
+fn optional_nulls_are_dropped_in_a_recursive_schema() {
+    let (structured, _) = structured_with(
+        "codex-nulls-tree",
+        json!({
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "note": {"type": "string"},
+                "children": {"type": "array", "items": {"$ref": "#"}}
+            },
+            "required": ["name", "children"],
+            "additionalProperties": false
+        }),
+        r#"{"name": "root", "note": null, "children": [
+            {"name": "a", "note": null, "children": [
+                {"name": "b", "note": "kept", "children": []}
+            ]}
+        ]}"#,
+    );
+    assert_eq!(
+        structured,
+        Some(json!({"name": "root", "children": [
+            {"name": "a", "children": [{"name": "b", "note": "kept", "children": []}]}
+        ]}))
+    );
+}
+
+#[test]
+fn optional_nulls_inside_array_items_are_dropped() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"items": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}, "note": {"type": "string"}},
+            "required": ["name"],
+            "additionalProperties": false
+        }}},
+        "required": ["items"],
+        "additionalProperties": false
+    });
+    let (structured, _) = structured_with(
+        "codex-nulls-array",
+        schema,
+        r#"{"items": [{"name": "a", "note": null}, {"name": "b", "note": "x"}]}"#,
+    );
+    assert_eq!(
+        structured,
+        Some(json!({"items": [{"name": "a"}, {"name": "b", "note": "x"}]}))
+    );
+}
+
+#[test]
+fn an_optional_typed_const_can_be_left_out() {
+    // Pydantic writes `Literal["low"]` as a const with a type.
+    let (structured, strict) = structured_with(
+        "codex-optional-typed-const",
+        json!({
+            "type": "object",
+            "properties": {
+                "score": {"type": "number"},
+                "severity": {"type": "string", "const": "low"}
+            },
+            "required": ["score"]
+        }),
+        r#"{"score": 1, "severity": null}"#,
+    );
+    assert!(
+        jsonschema::is_valid(&strict, &json!({"score": 1, "severity": null})),
+        "Codex's strict schema forbids null for the optional field: {strict}"
+    );
+    assert_eq!(structured, Some(json!({"score": 1})));
+}

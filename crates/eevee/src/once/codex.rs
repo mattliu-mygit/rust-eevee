@@ -34,7 +34,7 @@
 //!
 //! An answer schema goes to Codex as its strict mode takes it ([`strict_schema`]), in a file in the
 //! run's folder (`--output-schema`); the answer is checked against the schema as given, after the
-//! nulls Codex gives for fields the schema left optional are dropped ([`drop_optional_nulls`]).
+//! nulls Codex gives for fields the schema left optional are dropped ([`without_optional_nulls`]).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -345,42 +345,76 @@ fn nullable(mut schema: Value) -> Value {
     schema
 }
 
-/// Takes out of `answer` each null `schema` (as given) left optional, which [`strict_schema`] let
-/// Codex give for a field it would have left out. It follows what [`strict_schema`] changed: a
-/// local `$ref` (`#/$defs/…`, `#/definitions/…`) and `allOf`, `anyOf`, and `oneOf`. A null is
-/// dropped when some schema that applies to its object lists the field and none requires it;
-/// under `anyOf` and `oneOf` every branch counts, whichever the answer fits.
-pub(crate) fn drop_optional_nulls(answer: &mut Value, schema: &Value) {
-    drop_nulls(answer, &[schema], schema);
+/// `answer` less the nulls [`strict_schema`] let Codex give for fields `schema` (as given) left
+/// optional, which it would have left out. It follows what [`strict_schema`] changed: a local
+/// `$ref` (`#`, `#/$defs/…`, `#/definitions/…`) and `allOf`, `anyOf`, and `oneOf`. Of the
+/// schemas that apply to an object, under every branch of a union, first a null is dropped where
+/// none of those that list its field requires it; when that answer doesn't `fit` the schema, as
+/// when the branch Codex chose leaves optional a field another requires, a null is dropped where
+/// any of them leaves it optional. When neither fits, the first is the answer, whose check then
+/// says why.
+pub(crate) fn without_optional_nulls(
+    answer: Value,
+    schema: &Value,
+    fits: &dyn Fn(&Value) -> bool,
+) -> Value {
+    let mut kept = answer.clone();
+    drop_nulls(&mut kept, &[schema], schema, NullRule::OptionalInAll);
+    if fits(&kept) {
+        return kept;
+    }
+    let mut dropped = answer;
+    drop_nulls(&mut dropped, &[schema], schema, NullRule::OptionalInAny);
+    if fits(&dropped) { dropped } else { kept }
 }
 
-/// [`drop_optional_nulls`] with `schemas` applying to `answer`, `$ref`s resolved in `root`.
-fn drop_nulls(answer: &mut Value, schemas: &[&Value], root: &Value) {
+/// Which nulls [`drop_nulls`] drops: of a field that every schema listing it leaves optional, or
+/// that any does.
+#[derive(Clone, Copy)]
+enum NullRule {
+    OptionalInAll,
+    OptionalInAny,
+}
+
+/// Drops `answer`'s nulls by `rule`, with `schemas` applying to it, `$ref`s resolved in `root`.
+fn drop_nulls(answer: &mut Value, schemas: &[&Value], root: &Value, rule: NullRule) {
     let mut applying = Vec::new();
     for schema in schemas {
         applicable(schema, root, &mut applying, 0);
     }
     match answer {
         Value::Object(fields) => {
-            let lists = |name: &str| {
+            let listing = |name: &str| {
                 applying
                     .iter()
-                    .filter_map(|schema| schema.get("properties")?.get(name))
+                    .filter(|schema| {
+                        schema
+                            .get("properties")
+                            .is_some_and(|properties| properties.get(name).is_some())
+                    })
+                    .copied()
                     .collect::<Vec<&Value>>()
             };
-            let required = |name: &str| {
-                applying.iter().any(|schema| {
-                    schema
-                        .as_object()
-                        .is_some_and(|schema| required_names(schema).iter().any(|r| r == name))
-                })
+            let requires = |schema: &Value, name: &str| {
+                schema
+                    .as_object()
+                    .is_some_and(|schema| required_names(schema).iter().any(|r| r == name))
             };
-            fields
-                .retain(|name, value| !value.is_null() || lists(name).is_empty() || required(name));
+            fields.retain(|name, value| {
+                let listing = listing(name);
+                let optional = match rule {
+                    NullRule::OptionalInAll => listing.iter().all(|schema| !requires(schema, name)),
+                    NullRule::OptionalInAny => listing.iter().any(|schema| !requires(schema, name)),
+                };
+                !(value.is_null() && !listing.is_empty() && optional)
+            });
             for (name, value) in fields.iter_mut() {
-                let properties = lists(name);
+                let properties: Vec<&Value> = applying
+                    .iter()
+                    .filter_map(|schema| schema.get("properties")?.get(name.as_str()))
+                    .collect();
                 if !properties.is_empty() {
-                    drop_nulls(value, &properties, root);
+                    drop_nulls(value, &properties, root, rule);
                 }
             }
         }
@@ -391,7 +425,7 @@ fn drop_nulls(answer: &mut Value, schemas: &[&Value], root: &Value) {
                 .collect();
             if !item_schemas.is_empty() {
                 for item in items.iter_mut() {
-                    drop_nulls(item, &item_schemas, root);
+                    drop_nulls(item, &item_schemas, root, rule);
                 }
             }
         }
@@ -400,9 +434,9 @@ fn drop_nulls(answer: &mut Value, schemas: &[&Value], root: &Value) {
 }
 
 /// Adds `schema` and every schema it brings in, through a local `$ref` and `allOf`, `anyOf`,
-/// and `oneOf`, to `into`; `depth` stops a `$ref` cycle.
+/// and `oneOf`, to `into`, once each; `depth` bounds the walk.
 fn applicable<'a>(schema: &'a Value, root: &'a Value, into: &mut Vec<&'a Value>, depth: usize) {
-    if depth > 32 {
+    if depth > 32 || into.iter().any(|seen| std::ptr::eq(*seen, schema)) {
         return;
     }
     into.push(schema);
@@ -425,9 +459,13 @@ fn applicable<'a>(schema: &'a Value, root: &'a Value, into: &mut Vec<&'a Value>,
     }
 }
 
-/// The schema a local `$ref` names in `root`: `#/$defs/…` or `#/definitions/…`, a JSON pointer.
+/// The schema a local `$ref` names in `root`: `#` itself, or `#/$defs/…` or `#/definitions/…`, a
+/// JSON pointer.
 fn local_ref<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
     let pointer = reference.strip_prefix('#')?;
+    if pointer.is_empty() {
+        return Some(root);
+    }
     if !(pointer.starts_with("/$defs/") || pointer.starts_with("/definitions/")) {
         return None;
     }
