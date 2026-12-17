@@ -87,7 +87,7 @@ pub(crate) fn command_line(
 
     let mut args: Vec<String> = vec!["-p".into(), "--output-format".into(), "stream-json".into()];
     if let Some(model) = model {
-        args.extend(["--model".into(), model.to_string()]);
+        args.push(format!("--model={model}"));
     }
     args.extend(
         ["--mode", "ask", "--trust", "--disable-auto-update"]

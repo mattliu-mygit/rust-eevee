@@ -1498,3 +1498,62 @@ fn a_timeout_too_far_off_to_say_is_no_deadline() {
     assert_eq!(outcome.end, EndReason::Completed);
     assert_eq!(outcome.exit_code, Some(0));
 }
+
+#[test]
+fn a_flag_shaped_or_blank_id_or_model_is_refused() {
+    // `--resume` takes an optional value, so a value starting with `-` would be read as a flag.
+    let setup = Setup::replaying("claude-flag-values", "resumed.jsonl");
+    let mut base = setup.spec();
+    base.profile.keep_session = true;
+    for bad in [
+        "",
+        "--dangerously-skip-permissions",
+        "-r",
+        "a b",
+        "a\nb",
+        "a\u{7}",
+    ] {
+        let mut spec = base.clone();
+        spec.resume = Some(bad.into());
+        let error = spec.check().unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{bad:?}: {error}");
+        assert!(error.message.contains("resume"), "{bad:?}: {error}");
+        assert_eq!(run(&spec, "Go.").unwrap_err().kind, Kind::Refused);
+        let mut spec = base.clone();
+        set_model(&mut spec, bad);
+        let error = spec.check().unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{bad:?}: {error}");
+        assert!(error.message.contains("model"), "{bad:?}: {error}");
+    }
+    // A folder or a tool rule shaped like a flag would be read as one after `--add-dir` or
+    // `--allowedTools`.
+    let mut spec = base.clone();
+    spec.profile.folders = vec![PathBuf::from("-x")];
+    let error = spec.check().unwrap_err();
+    assert!(error.message.contains("profile.folders"), "{error}");
+    for rules in [
+        |o: &mut ClaudeOptions| o.allowed_tools = strings(&["--dangerously-skip-permissions"]),
+        |o: &mut ClaudeOptions| o.disallowed_tools = strings(&["-x"]),
+        |o: &mut ClaudeOptions| o.tools = Some(strings(&["-Read"])),
+    ] {
+        let mut spec = base.clone();
+        spec.profile.level = Level::ReadOnly;
+        rules(options(&mut spec));
+        let error = spec.check().unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+    }
+    assert!(!setup.ran());
+    // Good ones go as one argument each, `--flag=value`.
+    let mut spec = base.clone();
+    spec.resume = Some("s-1".into());
+    spec.system_prompt = Some("-starts with a dash".into());
+    run(&spec, "Go.").unwrap();
+    let argv = setup.recorded().argv;
+    for arg in [
+        "--resume=s-1",
+        "--model=claude-model",
+        "--system-prompt=-starts with a dash",
+    ] {
+        assert!(argv.iter().any(|a| a == arg), "{arg} in {argv:?}");
+    }
+}

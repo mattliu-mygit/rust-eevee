@@ -756,7 +756,7 @@ fn resume_loads_the_session() {
     assert_eq!(events[0], started("turn-1", "old-session", Some(READ)));
     // The turn's Claude resumes it from the first turn on.
     let mut argv = source_argv("--resume=old-session");
-    argv.extend(["--model".into(), "sonnet".into()]);
+    argv.push("--model=sonnet".into());
     assert_eq!(setup.argvs(), [argv]);
     assert_eq!(setup.read()[1]["session_id"], "old-session");
 
@@ -1059,8 +1059,7 @@ fn each_level_and_setting_maps_to_claudes_command_line() {
             "--strict-mcp-config",
             "--mcp-config",
             r#"{"mcpServers":{"notes":{"command":"notes-server","args":["--stdio"],"env":{"NOTES":"1"}}}}"#,
-            "--model",
-            "opus",
+            "--model=opus",
             "--settings",
             r#"{"autoCompactEnabled":true,"autoCompactWindow":300000,"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"","DISABLE_AUTO_COMPACT":"0","DISABLE_COMPACT":"0"}}"#,
             "--tools",
@@ -1073,8 +1072,7 @@ fn each_level_and_setting_maps_to_claudes_command_line() {
             "mcp__chat__*",
             "--max-budget-usd",
             "2.5",
-            "--system-prompt",
-            "Be brief.",
+            "--system-prompt=Be brief.",
             "--extra",
         ])
     );
@@ -1719,4 +1717,15 @@ fn a_turn_dropped_right_after_a_steers_turn_ended_stops_the_steered_turn() {
         );
         session.stop().unwrap();
     }
+}
+
+#[test]
+fn a_flag_shaped_session_id_is_refused() {
+    let setup = Setup::new("claude-session-flag-id");
+    for bad in ["", "--dangerously-skip-permissions", "a b"] {
+        let error = Session::resume(&setup.spec(), bad).map(|_| ()).unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{bad:?}: {error}");
+        assert!(error.message.contains("resume"), "{bad:?}: {error}");
+    }
+    assert!(setup.argvs().is_empty());
 }

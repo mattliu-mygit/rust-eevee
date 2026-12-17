@@ -147,7 +147,7 @@ fn turn(export: &Value, events: &mut Vec<Event>) -> Option<Usage> {
                         let cached = count(&metrics["cached_tokens"]);
                         let written = count(&metrics["extra"]["cache_creation_input_tokens"]);
                         TokenCounts {
-                            input_tokens: prompt.saturating_sub(cached + written),
+                            input_tokens: prompt.saturating_sub(cached.saturating_add(written)),
                             output_tokens: count(&metrics["completion_tokens"]),
                             cache_read_tokens: cached,
                             cache_write_tokens: written,
@@ -161,10 +161,14 @@ fn turn(export: &Value, events: &mut Vec<Event>) -> Option<Usage> {
                         cache_write_tokens: 0,
                         cost_usd: None,
                     });
-                    total.input_tokens += counts.input_tokens;
-                    total.output_tokens += counts.output_tokens;
-                    total.cache_read_tokens += counts.cache_read_tokens;
-                    total.cache_write_tokens += counts.cache_write_tokens;
+                    total.input_tokens = total.input_tokens.saturating_add(counts.input_tokens);
+                    total.output_tokens = total.output_tokens.saturating_add(counts.output_tokens);
+                    total.cache_read_tokens = total
+                        .cache_read_tokens
+                        .saturating_add(counts.cache_read_tokens);
+                    total.cache_write_tokens = total
+                        .cache_write_tokens
+                        .saturating_add(counts.cache_write_tokens);
                 }
                 agent_step(step, counts, events);
             }
@@ -280,5 +284,37 @@ fn agent_step(step: &Value, usage: Option<TokenCounts>, events: &mut Vec<Event>)
                     .cloned(),
             }),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huge_token_counts_in_an_export_saturate() {
+        let dir = std::env::temp_dir().join(format!("eevee-devin-counts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let export = dir.join("export.json");
+        let step = |id: u64| {
+            serde_json::json!({"step_id": id, "source": "agent", "message": "hi",
+                "metrics": {"prompt_tokens": u64::MAX, "completion_tokens": u64::MAX,
+                            "cached_tokens": u64::MAX,
+                            "extra": {"cache_creation_input_tokens": 1}}})
+        };
+        let doc = serde_json::json!({"session_id": "s", "agent": {"name": "devin"},
+            "steps": [{"step_id": 0, "source": "user", "message": "go"}, step(1), step(2)]});
+        std::fs::write(&export, doc.to_string()).unwrap();
+        let events = DevinStream::new(export, true).exited(true);
+        let _ = std::fs::remove_dir_all(&dir);
+        let counts = events.iter().rev().find_map(|event| match event {
+            Event::Usage {
+                output_tokens,
+                cache_read_tokens,
+                ..
+            } => Some((*output_tokens, *cache_read_tokens)),
+            _ => None,
+        });
+        assert_eq!(counts, Some((u64::MAX, u64::MAX)), "{events:?}");
     }
 }

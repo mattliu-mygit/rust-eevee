@@ -160,6 +160,15 @@ impl CommandLine {
         let mut flags: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut current: Option<String> = None;
         for arg in argv.iter().map(AsRef::as_ref) {
+            // `--flag=value` is `--flag value`.
+            if let Some((flag, value)) = arg.split_once('=').filter(|_| arg.starts_with("--")) {
+                flags
+                    .entry(flag.to_string())
+                    .or_default()
+                    .push(value.to_string());
+                current = Some(flag.to_string());
+                continue;
+            }
             if arg.len() > 1 && arg.starts_with('-') {
                 flags.entry(arg.to_string()).or_default();
                 current = Some(arg.to_string());

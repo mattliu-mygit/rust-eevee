@@ -297,7 +297,7 @@ fn a_turn_streams_messages_and_tool_steps() {
     // The preset's command line, in the workdir; level auto is Devin's smart mode, set before
     // the prompt; a new session's first prompt opens with the system prompt.
     let log = setup.log();
-    assert_eq!(log[0]["argv"], json!(["--model", "devin-model", "acp"]));
+    assert_eq!(log[0]["argv"], json!(["--model=devin-model", "acp"]));
     assert_eq!(
         Path::new(log[0]["cwd"].as_str().unwrap())
             .canonicalize()
@@ -421,7 +421,7 @@ fn a_question_waits_for_respond_text() {
     let log = setup.log();
     assert_eq!(
         log[0]["argv"],
-        json!(["--cursor", "--model", "cursor-model", "acp"])
+        json!(["--cursor", "--model=cursor-model", "acp"])
     );
     assert_eq!(
         setup.logged("authenticate")[0]["params"],

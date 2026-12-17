@@ -54,7 +54,8 @@ if os.environ.get("STAND_IN_MODES"):
     MODES = os.environ["STAND_IN_MODES"].split(",")
     mode = MODES[0]
 args = sys.argv[1:]
-model = args[args.index("--model") + 1] if "--model" in args else "default-model"
+model = next((a.split("=", 1)[1] for a in args if a.startswith("--model=")),
+             args[args.index("--model") + 1] if "--model" in args else "default-model")
 MODELS = ["default-model", "old-model", model]
 
 

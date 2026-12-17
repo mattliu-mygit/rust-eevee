@@ -171,7 +171,7 @@ fn spec(workdir: &Path, level: Level, placement: Placement, login: Login) -> Run
         answer_schema: None,
         resume: None,
         timeout: Duration::from_secs(60),
-        transcript_dir: PathBuf::new(),
+        transcript_dir: workdir.with_file_name("transcripts"),
         allow_full_locally: false,
         parent_env: None,
     }

@@ -275,8 +275,9 @@ What runs where today (anything else is refused):
   still load, so on this machine `settings: none` is refused under one: Codex's
   `.codex/config.toml` and Cursor's files in any folder from the workdir up to the repository's
   root, and Devin's config, hooks, and MCP files, and the files it imports from Claude, Cursor,
-  OpenCode, and Zed, from the workdir up to the repository's root (`.git` or `.jj`), or up to `/`
-  outside a repository. Claude reads project settings only from its workdir.
+  OpenCode, and Zed, from the workdir up to the repository's root (`.git` or `.jj`), or, outside a
+  repository, up to `/`, stopping below the user's home, whose `.claude` and `.devin` are the
+  user's own config, not a project's. Claude reads project settings only from its workdir.
 - `folders`: extra folders the run may use besides its workdir.
 - `network`: whether the agent's commands may reach the network. `network: false` covers the
   user's MCP servers too, whose tools can reach the network: Claude at `ask`, `auto`, and `full`

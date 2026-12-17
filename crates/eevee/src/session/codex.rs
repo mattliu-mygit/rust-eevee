@@ -1220,7 +1220,7 @@ impl Conn {
                 ];
                 let usage = reader(state).usage.get_or_insert([0; 4]);
                 for (total, more) in usage.iter_mut().zip(add) {
-                    *total += more;
+                    *total = total.saturating_add(more);
                 }
             }
             "error" => {

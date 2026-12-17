@@ -1566,3 +1566,47 @@ fn project_config_above_the_workdir_is_refused_at_none() {
     spec.workdir = repo.join("empty");
     assert_eq!(spec.check(), Ok(()));
 }
+
+#[test]
+fn the_users_own_config_in_their_home_isnt_a_projects() {
+    // Outside a repository the walk stops below the user's home, whose `.claude` and `.devin`
+    // are the user's own config, which the run's isolated home replaces.
+    let setup = Setup::new("devin-home-config");
+    let home = setup.path().join("home");
+    for file in [".claude/settings.json", ".devin/config.json", ".mcp.json"] {
+        std::fs::create_dir_all(home.join(file).parent().unwrap()).unwrap();
+        std::fs::write(home.join(file), "{}").unwrap();
+    }
+    let mut spec = setup.spec();
+    spec.parent_env = Some(BTreeMap::from([(
+        "HOME".to_string(),
+        home.display().to_string(),
+    )]));
+    spec.workdir = home.join("scratch/empty");
+    std::fs::create_dir_all(&spec.workdir).unwrap();
+    assert_eq!(spec.check(), Ok(()));
+    // A project's own between the home and the workdir is still refused.
+    std::fs::create_dir_all(home.join("scratch/.devin")).unwrap();
+    std::fs::write(home.join("scratch/.devin/hooks.v1.json"), "{}").unwrap();
+    let error = spec.check().unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("hooks.v1.json"), "{error}");
+}
+
+#[test]
+fn a_transcript_dir_that_isnt_a_plain_absolute_path_is_refused() {
+    // A relative one, or one through `..`, can land the run folder inside the workdir, which
+    // the "outside the workdir" check, comparing paths, can't see.
+    let setup = Setup::new("devin-transcript-dir");
+    for dir in [
+        PathBuf::from("transcripts"),
+        setup.path().join("missing/../work/transcripts"),
+    ] {
+        let mut spec = setup.spec();
+        spec.transcript_dir = dir.clone();
+        let error = spec.check().unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{dir:?}: {error}");
+        assert!(error.message.contains("transcript_dir"), "{dir:?}: {error}");
+    }
+    assert!(!setup.workdir().join("transcripts").exists());
+}

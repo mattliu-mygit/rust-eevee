@@ -487,7 +487,7 @@ pub(super) fn command_line(
         Opening::Resume(id) => format!("--resume={id}"),
     });
     if let Some(model) = model {
-        args.extend(["--model".into(), model.to_string()]);
+        args.push(format!("--model={model}"));
     }
     // As the source writes them (its JSON's keys sorted), and mirrored in the environment,
     // which Claude's startup can apply again.
@@ -522,7 +522,7 @@ pub(super) fn command_line(
     }
     // An empty system prompt leaves Claude's own.
     if let Some(system) = spec.system_prompt.as_ref().filter(|s| !s.is_empty()) {
-        args.extend(["--system-prompt".into(), system.clone()]);
+        args.push(format!("--system-prompt={system}"));
     }
     args.extend(options.extra_args_unchecked.iter().cloned());
 

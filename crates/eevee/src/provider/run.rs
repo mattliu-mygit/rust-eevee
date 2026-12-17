@@ -1514,11 +1514,14 @@ fn run_command(
 /// A provider's exit code as the exit status a process on this machine would have had, so a
 /// run's messages and its `exit_code` and `signal` read the same in both places: `128 + N` for
 /// `N` from 1 to 64 is how a shell, and the contract, report a process signal `N` ended, so it
-/// becomes that signal; any other code is an exit with it.
+/// becomes that signal; any other code from 0 to 255 is an exit with it, and one outside that,
+/// which no process exits with, a failure, read as 255.
 fn exit_status(code: i32) -> ExitStatus {
-    match code - 128 {
-        signal @ 1..=64 => ExitStatus::from_raw(signal),
-        _ => ExitStatus::from_raw((code & 0xff) << 8),
+    match (code, code.saturating_sub(128)) {
+        (_, signal @ 1..=64) => ExitStatus::from_raw(signal),
+        (0..=255, _) => ExitStatus::from_raw(code << 8),
+        // No process exits so: a failure, as 255, never a success its low bits would make.
+        _ => ExitStatus::from_raw(255 << 8),
     }
 }
 
@@ -1609,6 +1612,17 @@ mod tests {
     use super::*;
     use crate::once::Transcript;
     use crate::streams::claude::ClaudeStream;
+
+    #[test]
+    fn an_exit_code_outside_0_to_255_isnt_success() {
+        for code in [256, 512, -256, -1, 1000] {
+            let status = exit_status(code);
+            assert!(!status.success(), "{code} reads as success");
+        }
+        assert!(exit_status(0).success());
+        assert_eq!(exit_status(3).code(), Some(3));
+        assert_eq!(exit_status(137).signal(), Some(9));
+    }
 
     #[test]
     fn nothing_reaches_the_run_after_the_sinks_end() {

@@ -59,7 +59,7 @@ pub(crate) fn command_line(
         args.push("--include-partial-messages".into());
     }
     if let Some(model) = model {
-        args.extend(["--model".into(), model.to_string()]);
+        args.push(format!("--model={model}"));
     }
     if let Some(effort) = profile.effort {
         args.extend(["--effort".into(), effort_value(effort)?.into()]);
@@ -158,7 +158,7 @@ pub(crate) fn command_line(
         args.extend(["--max-budget-usd".into(), budget.to_string()]);
     }
     if let Some(session) = &spec.resume {
-        args.extend(["--resume".into(), session.clone()]);
+        args.push(format!("--resume={session}"));
     }
     if !profile.keep_session {
         args.push("--no-session-persistence".into());
@@ -174,7 +174,7 @@ pub(crate) fn command_line(
     }
     // An empty system prompt leaves Claude's own.
     if let Some(system) = spec.system_prompt.as_ref().filter(|s| !s.is_empty()) {
-        args.extend(["--system-prompt".into(), system.clone()]);
+        args.push(format!("--system-prompt={system}"));
     }
     args.extend(options.extra_args_unchecked.iter().cloned());
 

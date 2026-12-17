@@ -825,7 +825,7 @@ impl Conn {
         match &spec.agent {
             Agent::Devin { model, options } => {
                 if let Some(model) = model {
-                    args.extend(["--model".into(), model.clone()]);
+                    args.push(format!("--model={model}"));
                 }
                 // The run's rules go in a copy of the user's config, which Devin may rewrite.
                 if !options.allow.is_empty() || !options.deny.is_empty() {
@@ -855,7 +855,7 @@ impl Conn {
             }
             Agent::Cursor { model, options } => {
                 if let Some(model) = model {
-                    args.extend(["--model".into(), model.clone()]);
+                    args.push(format!("--model={model}"));
                 }
                 args.push("acp".into());
                 args.extend(options.extra_args_unchecked.iter().cloned());

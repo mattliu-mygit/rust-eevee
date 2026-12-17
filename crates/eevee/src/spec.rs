@@ -63,9 +63,11 @@ impl RunSpec {
     /// environment holds nothing of the user's: Devin's `settings: none` above level `none`, and
     /// Claude's `auto` with `settings: none`. A path it would turn into text that isn't valid
     /// UTF-8, and a permission rule that is empty or padded with whitespace, are refused, by
-    /// name, rather than guessed at.
+    /// name, rather than guessed at; so are a session id, model name, folder, or rule a CLI
+    /// would read as a flag, and a `transcript_dir` that is relative or goes through `..`.
     pub fn check(&self) -> Result<(), Error> {
         check_utf8(self)?;
+        check_cli_values(self)?;
         check_placement(self)?;
         if let (Level::Full, Placement::Local) = (self.profile.level, &self.placement)
             && !self.allow_full_locally
@@ -84,8 +86,71 @@ impl RunSpec {
             Agent::Cursor { .. } => check_cursor(self),
             Agent::Acp { .. } => check_acp(&self.profile),
         }?;
+        // The run folder is made under it, which checks that it is outside the workdir by
+        // comparing paths: a relative one, or one through `..`, could land it inside.
+        if !self.transcript_dir.is_absolute()
+            || self
+                .transcript_dir
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(refused(format!(
+                "transcript_dir {} must be an absolute path without ..",
+                self.transcript_dir.display()
+            )));
+        }
         check_isolated_env(self)
     }
+}
+
+/// The values a CLI's command line carries after a flag, or as a positional argument, are read as
+/// values: a session id or model name is refused when empty, starting with `-`, or holding
+/// whitespace or a control character; a folder or Claude tool name starting with `-` is refused.
+/// (Those that a CLI takes as `--flag=value` go that way too.)
+fn check_cli_values(spec: &RunSpec) -> Result<(), Error> {
+    let word = |field: &str, value: &str| {
+        if value.is_empty()
+            || value.starts_with('-')
+            || value.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(refused(format!(
+                "{field} {value:?} is empty, starts with -, or holds whitespace or a control \
+                 character; the CLI could read it as a flag"
+            )));
+        }
+        Ok(())
+    };
+    if let Some(id) = &spec.resume {
+        word("resume", id)?;
+    }
+    let model = match &spec.agent {
+        Agent::Claude { model, .. }
+        | Agent::Codex { model, .. }
+        | Agent::Devin { model, .. }
+        | Agent::Cursor { model, .. } => model.as_deref(),
+        Agent::Acp { .. } => None,
+    };
+    if let Some(model) = model {
+        word("model", model)?;
+    }
+    let dashed = |field: &str, value: &str| {
+        if value.starts_with('-') {
+            return Err(refused(format!(
+                "{field} {value:?} starts with -, which the CLI would read as a flag"
+            )));
+        }
+        Ok(())
+    };
+    dashed("workdir", &spec.workdir.to_string_lossy())?;
+    for folder in &spec.profile.folders {
+        dashed("profile.folders", &folder.to_string_lossy())?;
+    }
+    if let Agent::Claude { options, .. } = &spec.agent {
+        for tool in options.tools.iter().flatten() {
+            dashed("claude: options.tools", tool.trim())?;
+        }
+    }
+    Ok(())
 }
 
 /// Every path eevee turns into text for a CLI's flags, config, or environment, or for a
@@ -150,10 +215,11 @@ fn check_utf8(spec: &RunSpec) -> Result<(), Error> {
 fn check_rules(cli: &str, field: &str, rules: &[String]) -> Result<(), Error> {
     match rules
         .iter()
-        .find(|rule| rule.is_empty() || rule.trim() != rule.as_str())
+        .find(|rule| rule.is_empty() || rule.trim() != rule.as_str() || rule.starts_with('-'))
     {
         Some(rule) => Err(refused(format!(
-            "{cli}: {field} holds the rule {rule:?}, which is empty or has whitespace around it"
+            "{cli}: {field} holds the rule {rule:?}, which is empty, has whitespace around it, \
+             or starts with -, which the CLI would read as a flag"
         ))),
         None => Ok(()),
     }
@@ -640,7 +706,7 @@ fn check_codex(spec: &RunSpec, options: &CodexOptions) -> Result<(), Error> {
     // folder between the repository's root and the workdir. On a provider only the workdir goes.
     if !settings_user {
         let folders = match spec.placement {
-            Placement::Local => project_folders(&spec.workdir, &[".git"], false),
+            Placement::Local => project_folders(spec, &[".git"], false),
             Placement::Provider(_) => vec![spec.workdir.clone()],
         };
         if let Some(found) = folders
@@ -803,7 +869,7 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
     // So would a project's, from every folder up to the repository's root (on a provider only
     // the workdir goes).
     if settings_none && spec.placement == Placement::Local {
-        for folder in project_folders(&spec.workdir, &[".git", ".jj"], true) {
+        for folder in project_folders(spec, &[".git", ".jj"], true) {
             if let Some(found) = DEVIN_PROJECT_FILES
                 .iter()
                 .find_map(|file| project_config(&folder, file))
@@ -1080,7 +1146,7 @@ fn check_cursor(spec: &RunSpec) -> Result<(), Error> {
             "cursor takes no effort; its model's name carries it".into(),
         ));
     }
-    for folder in project_folders(&spec.workdir, &[".git"], false) {
+    for folder in project_folders(spec, &[".git"], false) {
         for file in CURSOR_PROJECT_FILES {
             if let Some(found) = project_config(&folder, file) {
                 return Err(refused(format!(
@@ -1155,25 +1221,67 @@ fn refused(message: String) -> Error {
     Error::new(Kind::Refused, message)
 }
 
-/// The folders a CLI started in `workdir` loads project config from: the workdir and each folder
-/// above it up to the repository's root, the nearest holding one of `markers` (such as `.git`).
-/// Outside a repository, every folder up to `/` when `to_top`, as for a CLI that may look that
-/// far, else the workdir alone.
-fn project_folders(workdir: &Path, markers: &[&str], to_top: bool) -> Vec<PathBuf> {
-    let workdir = workdir
-        .canonicalize()
-        .unwrap_or_else(|_| workdir.to_path_buf());
+/// The folders a CLI started in `spec`'s workdir loads project config from: the workdir and
+/// each folder above it up to the repository's root, the nearest holding one of `markers` (such
+/// as `.git`). Outside a repository, every folder up to `/` when `to_top`, as for a CLI that may
+/// look that far, else the workdir alone; either way, under the user's home (the run's, or this
+/// process's), none from the home up, whose `.claude`, `.devin`, and `.codex` are the user's own config, which a run with
+/// `settings: none` replaces with its isolated home, not a project's.
+fn project_folders(spec: &RunSpec, markers: &[&str], to_top: bool) -> Vec<PathBuf> {
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let workdir = canonical(&spec.workdir);
     let root = workdir
         .ancestors()
         .find(|a| markers.iter().any(|m| a.join(m).symlink_metadata().is_ok()));
-    match root {
-        Some(root) => workdir
+    if let Some(root) = root {
+        return workdir
             .ancestors()
             .take_while(|a| a.starts_with(root))
             .map(Path::to_path_buf)
-            .collect(),
-        None if to_top => workdir.ancestors().map(Path::to_path_buf).collect(),
-        None => vec![workdir],
+            .collect();
+    }
+    // The run's user's home, this process's, and the account's, when they differ.
+    let homes: Vec<PathBuf> = [
+        Some(crate::home::user_home_in(&crate::env::parent_of(spec))),
+        std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from),
+        account_home(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|home| canonical(&home))
+    .collect();
+    let below_home = |folder: &&Path| !homes.iter().any(|home| home == folder);
+    let folders = workdir.ancestors().take_while(below_home);
+    if to_top {
+        folders.map(Path::to_path_buf).collect()
+    } else {
+        folders.take(1).map(Path::to_path_buf).collect()
+    }
+}
+
+/// The home folder the user database gives this process's user, whatever `HOME` says.
+fn account_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buffer = vec![0 as libc::c_char; 16 * 1024];
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: every pointer is to a live local of the size given, and `pw_dir` is read only
+    // while `buffer`, which holds it, is alive.
+    unsafe {
+        let code = libc::getpwuid_r(
+            libc::getuid(),
+            &mut entry,
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut found,
+        );
+        if code != 0 || found.is_null() || entry.pw_dir.is_null() {
+            return None;
+        }
+        let dir = std::ffi::CStr::from_ptr(entry.pw_dir);
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
     }
 }
 

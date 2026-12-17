@@ -108,7 +108,7 @@ pub(crate) fn command_line(
     }
     args.push("--json".into());
     if let Some(model) = model {
-        args.extend(["--model".into(), model.to_string()]);
+        args.push(format!("--model={model}"));
     }
     if let Some(effort) = profile.effort {
         config(

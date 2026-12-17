@@ -185,7 +185,7 @@ pub(crate) fn command_line(
     };
     let mut args: Vec<String> = vec!["-p".into()];
     if let Some(model) = model {
-        args.extend(["--model".into(), model.to_string()]);
+        args.push(format!("--model={model}"));
     }
     args.extend([
         "--config".into(),
@@ -200,7 +200,7 @@ pub(crate) fn command_line(
         folder.join(EXPORT_FILE).display().to_string(),
     ]);
     if let Some(session) = &spec.resume {
-        args.extend(["--resume".into(), session.clone()]);
+        args.push(format!("--resume={session}"));
     }
     args.extend(options.extra_args_unchecked.iter().cloned());
     let mut env = BTreeMap::new();
