@@ -49,7 +49,7 @@ impl RunSpec {
             ));
         }
         match &self.agent {
-            Agent::Claude { options, .. } => check_claude(&self.profile, options, &self.workdir),
+            Agent::Claude { options, .. } => check_claude(&self.profile, options),
             Agent::Codex { options, .. } => {
                 check_codex(&self.profile, options, self.resume.is_some(), &self.workdir)
             }
@@ -96,10 +96,7 @@ const CLAUDE_COMMAND_TOOLS: [&str; 2] = ["Bash", "PowerShell"];
 /// Claude's web search and fetch tools.
 pub(crate) const CLAUDE_WEB_TOOLS: [&str; 2] = ["WebFetch", "WebSearch"];
 
-/// The project settings files Claude reads from a workdir's `.claude`.
-const CLAUDE_PROJECT_SETTINGS: [&str; 2] = ["settings.json", "settings.local.json"];
-
-fn check_claude(profile: &Profile, options: &ClaudeOptions, workdir: &Path) -> Result<(), Error> {
+fn check_claude(profile: &Profile, options: &ClaudeOptions) -> Result<(), Error> {
     let tools = options.tools.as_deref();
     let names = |set: &[&str]| -> Vec<String> {
         tools
@@ -130,20 +127,9 @@ fn check_claude(profile: &Profile, options: &ClaudeOptions, workdir: &Path) -> R
                 .into(),
         ));
     }
-    // Settings off at a level with tools loads only the workdir's project settings, which must
-    // hold none: their allow rules would approve commands and their hooks would run.
-    if profile.level != Level::None && profile.settings == Settings::None {
-        for file in CLAUDE_PROJECT_SETTINGS {
-            let path = workdir.join(".claude").join(file);
-            if path.symlink_metadata().is_ok() {
-                return Err(refused(format!(
-                    "claude can't keep settings: none in a workdir with settings of its own: {} \
-                     would load, with its allow rules and hooks",
-                    path.display()
-                )));
-            }
-        }
-    }
+    // A workdir's own project settings matter only to the forms that load them, run_once's
+    // `--setting-sources project`, which refuses them there (`once::claude`); a session with
+    // settings off loads no settings files at all (`--setting-sources=`).
     if let Some(budget) = options.budget_usd
         && !(budget.is_finite() && budget >= 0.0)
     {
@@ -683,10 +669,12 @@ pub enum Settings {
     /// The user's own settings, rules, MCP servers, and plugins.
     User,
     /// None of them: Codex, Devin, and Cursor get an isolated home holding only the stored
-    /// login; Claude, which always runs in the user's home, turns them off by flags. At a level
-    /// with tools Claude still reads the workdir's own project settings, so a Claude run with
-    /// tools needs a workdir without `.claude/settings.json` or `.claude/settings.local.json`
-    /// (refused otherwise), and Claude refuses `settings: none` at `auto`. Codex's isolated home,
+    /// login; Claude, which always runs in the user's home, turns them off by flags. A Claude
+    /// `run_once` at a level with tools (`read_only`) still loads the workdir's own project
+    /// settings (`--setting-sources project`, so a product can give it skills), so it needs a
+    /// workdir without `.claude/settings.json` or `.claude/settings.local.json` (refused
+    /// otherwise); a Claude session loads no settings files (`--setting-sources=`) and starts in
+    /// any workdir. Claude refuses `settings: none` at `auto`. Codex's isolated home,
     /// where it keeps its sessions, goes when the run ends, so Codex refuses `settings: none`
     /// with `keep_session` or `resume`, and in a workdir holding `.codex/config.toml`, which
     /// would still load. Devin runs `settings: none` only at level `none`, which needs an empty

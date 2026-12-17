@@ -1042,3 +1042,26 @@ fn each_level_and_setting_maps_to_claudes_command_line() {
     }
     assert_eq!(setup.argvs().len(), before);
 }
+
+#[test]
+fn a_workdirs_own_settings_dont_stop_a_session_that_loads_none() {
+    // A session with settings off loads no settings files (`--setting-sources=`), so a workdir's
+    // own `.claude/settings.json` and `.claude/settings.local.json`, which run_once's
+    // `--setting-sources project` would load, don't keep it from starting.
+    let setup = Setup::new("claude-session-project-settings");
+    let claude = setup.workdir().join(".claude");
+    std::fs::create_dir_all(&claude).unwrap();
+    for file in ["settings.json", "settings.local.json"] {
+        std::fs::write(claude.join(file), r#"{"permissions": {"allow": ["Bash"]}}"#).unwrap();
+    }
+    let spec = setup.spec();
+    assert_eq!(spec.check(), Ok(()));
+    let session = Session::start(&spec).unwrap();
+    let id = session.id().to_string();
+    assert_eq!(setup.argvs(), [source_argv(&format!("--session-id={id}"))]);
+    let turn = session.turn("Hello?").unwrap();
+    assert_eq!(
+        until(&turn, ended).last(),
+        Some(&end(EndReason::Completed, None))
+    );
+}

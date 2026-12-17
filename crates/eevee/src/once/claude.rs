@@ -22,10 +22,12 @@
 //! too); at `read_only` it loads only the workdir's project settings
 //! (`--setting-sources project`), so no allow rule of the user's approves a command while a
 //! product can still give the run skills in the workdir's `.claude/skills`; a workdir holding
-//! settings of its own is refused. `read_only` with `settings: user` and `auto` with
+//! settings of its own (`.claude/settings.json` or `.claude/settings.local.json`) is refused here,
+//! since this form loads them. `read_only` with `settings: user` and `auto` with
 //! `settings: none` are refused ([`crate::spec::RunSpec::check`]).
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use super::CommandLine;
 use crate::error::{Error, Kind};
@@ -114,6 +116,7 @@ pub(crate) fn command_line(
             args.extend(["--setting-sources", "user"].map(String::from));
         }
         (_, Settings::None) => {
+            refuse_project_settings(&spec.workdir)?;
             args.extend(["--setting-sources", "project"].map(String::from));
         }
         (_, Settings::User) => {}
@@ -164,6 +167,28 @@ pub(crate) fn command_line(
         env,
         answer_file: None,
     })
+}
+
+/// The project settings files Claude reads from a workdir's `.claude`.
+const PROJECT_SETTINGS: [&str; 2] = ["settings.json", "settings.local.json"];
+
+/// Refuses a workdir holding project settings of its own, which `--setting-sources project`
+/// would load: their allow rules would approve commands and their hooks would run.
+fn refuse_project_settings(workdir: &Path) -> Result<(), Error> {
+    for file in PROJECT_SETTINGS {
+        let path = workdir.join(".claude").join(file);
+        if path.symlink_metadata().is_ok() {
+            return Err(Error {
+                kind: Kind::Refused,
+                message: format!(
+                    "claude can't keep settings: none in a workdir with settings of its own: {} \
+                     would load, with its allow rules and hooks",
+                    path.display()
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The value Claude's `--effort` takes for `effort`; Claude Code 2.1.314 takes all five.

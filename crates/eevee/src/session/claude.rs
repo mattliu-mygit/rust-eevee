@@ -31,7 +31,9 @@
 //!   passes it.
 //!
 //! `settings: none` is the source's form: no setting sources (`--setting-sources=`) and only
-//! the spec's MCP servers (`--strict-mcp-config --mcp-config <json>`); `settings: user` loads the
+//! the spec's MCP servers (`--strict-mcp-config --mcp-config <json>`), so it loads no settings
+//! files, a workdir's own `.claude/settings.json` included, and starts in any workdir (unlike
+//! `run_once`'s `--setting-sources project`); `settings: user` loads the
 //! user's settings, with the spec's MCP servers added. Effort goes in `CLAUDE_CODE_EFFORT_LEVEL`,
 //! as the source sets it (`--effort` can persist as the user's preference); the other shared
 //! settings and [`ClaudeOptions`] map as in `run_once`.
