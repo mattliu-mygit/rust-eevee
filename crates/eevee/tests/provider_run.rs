@@ -1068,3 +1068,40 @@ fn the_clis_exit_code_comes_back() {
     assert_eq!(error.kind, Kind::Sandbox(ErrorKind::Auth), "{error}");
     assert_eq!(error.exit_code, None);
 }
+
+#[test]
+fn devins_hosts_come_from_the_parent_envs_home() {
+    if !hermetic("devins_hosts_come_from_the_parent_envs_home") {
+        return;
+    }
+    // This process's home names devin.example.com; the parent environment's names another.
+    let world = World::new("parent-env-hosts");
+    let home = world.path().join("parent-home");
+    let login = home.join(".local/share/devin");
+    std::fs::create_dir_all(&login).unwrap();
+    std::fs::write(
+        login.join("credentials.toml"),
+        "devin_api_key = \"the-parents-own-key-never-sent\"\n\
+         api_server_url = \"https://devin.parent.example.org/api\"\n",
+    )
+    .unwrap();
+    world.stand_in("devin", DEVIN_LEAKING);
+    std::fs::write(world.path().join("expected-login"), devin_secret()).unwrap();
+    let provider = world.provider();
+    let mut spec = world.spec(devin(), Level::None, &provider);
+    spec.parent_env = Some(BTreeMap::from([(
+        "HOME".to_string(),
+        home.display().to_string(),
+    )]));
+    let outcome = run(&spec, "Go.").0.unwrap();
+    assert_eq!(outcome.answer, "the answer", "{outcome:?}");
+    let created = world.sent("create");
+    assert_eq!(
+        created[0]["definition"]["network"],
+        json!({"mode": "allow", "hosts": ["api.devin.ai", "app.devin.ai", "devin.parent.example.org"]})
+    );
+    let messages = world.messages();
+    assert!(!messages.contains("the-parents-own-key-never-sent"));
+    assert!(!messages.contains("the-users-own-key-never-sent"));
+    assert!(world.environments().is_empty());
+}

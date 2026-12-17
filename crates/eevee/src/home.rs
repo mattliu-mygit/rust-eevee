@@ -1,5 +1,6 @@
 //! A run's home: the user's own, or an isolated one holding only the CLI's stored login.
 
+use std::collections::BTreeMap;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -139,6 +140,15 @@ fn logins(cli: Cli) -> &'static [(&'static str, &'static str)] {
 /// The user's home: `HOME`, or `/` without one.
 pub(crate) fn user_home() -> PathBuf {
     std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// The user's home a parent environment names: its `HOME`, or `/` without one.
+pub(crate) fn user_home_in(parent: &BTreeMap<String, String>) -> PathBuf {
+    parent
+        .get("HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))

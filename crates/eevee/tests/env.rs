@@ -436,6 +436,7 @@ fn spec(level: Level) -> RunSpec {
         timeout: Duration::from_secs(60),
         transcript_dir: PathBuf::from("/transcripts"),
         allow_full_locally: false,
+        parent_env: None,
     }
 }
 

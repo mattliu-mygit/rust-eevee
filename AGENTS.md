@@ -201,7 +201,10 @@ what they read. A stand-in never reads a login: an isolated home only links the 
 Cursor's tests, whose isolated home copies the user's own Cursor settings, run in a child test
 process whose `HOME` is a temporary folder (`hermetic` in `tests/once_cursor.rs`); do the same
 for any new test that would read the user's files. Never run a real login command, which can
-replace the user's stored login, or a paid model call.
+replace the user's stored login, or a paid model call. A test whose run may fall back to this
+process's `PATH`, such as one checking that `parent_env` replaces it (`tests/parent_env.rs`),
+gives its child process and its runs only the stand-ins' `bin/` and `/usr/bin:/bin`, which hold
+no agent CLI, so a regression finds no real CLI to start.
 
 ### The golden record
 

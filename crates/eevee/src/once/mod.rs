@@ -29,10 +29,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use crate::env::run_env;
+use crate::env::{parent_of, run_env_from};
 use crate::error::{Error, Kind};
 use crate::events::{EndReason, Event};
-use crate::home::{RunHome, user_home};
+use crate::home::{RunHome, user_home_in};
 use crate::process::{GRACE, POLL, exited, run_folder, signal_group, stop, tail};
 use crate::registry::Cli;
 use crate::spec::{Agent, Placement, RunSpec, Settings};
@@ -231,14 +231,17 @@ fn run_here(
     validator: Option<jsonschema::Validator>,
 ) -> Result<Outcome, Error> {
     // Claude always runs in the user's home; Codex, Devin, and Cursor without the user's settings
-    // in an isolated one, removed when the run ends, on every path.
+    // in an isolated one, removed when the run ends, on every path. The user's home is the one
+    // the parent environment names.
+    let parent = parent_of(spec);
+    let user_home = user_home_in(&parent);
     let home = match (cli, spec.profile.settings) {
         (Cli::Codex | Cli::Devin | Cli::Cursor, Settings::None) => {
-            RunHome::isolated(cli, &spec.workdir)?
+            RunHome::isolated_from(&user_home, cli, &spec.workdir)?
         }
-        _ => RunHome::user(),
+        _ => RunHome::user_at(&user_home),
     };
-    let mut env = run_env(&home, cli, &spec.additions);
+    let mut env = run_env_from(&home, cli, &spec.additions, &parent);
     let binary = cli.check(env.get("PATH").map(String::as_str).unwrap_or("").as_ref())?;
     let folder = run_folder(spec, cli.binary())?;
     let line = match (&spec.agent, claude_line) {
@@ -265,7 +268,7 @@ fn run_here(
             model.as_deref(),
             options,
             home.path(),
-            &cursor::user_settings(&user_home()),
+            &cursor::user_settings(&user_home),
         )?,
         _ => unreachable!("every other agent was refused above"),
     };

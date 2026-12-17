@@ -36,6 +36,16 @@ pub struct RunSpec {
     /// Lets level `full` run on this machine ([`Placement::Local`]), which is otherwise refused.
     /// A product sets it only from an explicit setting of the user's, never by default.
     pub allow_full_locally: bool,
+    /// The environment the run is filtered from, in place of this process's: `None` is this
+    /// process's environment. eevee keeps only the platform essentials and the login variables
+    /// of it, as from its own, and its `HOME` names the user's home for everything eevee reads
+    /// there: the stored logins an isolated home links, the home Claude and a run with
+    /// `settings: user` get, Devin's and Cursor's user settings, and on a provider the servers
+    /// Devin's stored login names. With it set, nothing of this process's environment or home
+    /// reaches the run, in `run_once`, sessions, and provider runs. A `HOME` missing or empty
+    /// names `/`, as for this process. eevee's own temporary folders, such as isolated homes,
+    /// still go in this process's temporary folder.
+    pub parent_env: Option<BTreeMap<String, String>>,
 }
 
 impl RunSpec {

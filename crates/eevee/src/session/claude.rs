@@ -76,10 +76,10 @@ use super::{
     Answer, Conn, Done, Link, Pending as Waiting, Reader as AnyReader, Session, State, failed,
     refused, text_block, transcript_in,
 };
-use crate::env::run_env;
+use crate::env::{parent_of, run_env_from};
 use crate::error::{Error, Kind};
 use crate::events::{AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, Question};
-use crate::home::RunHome;
+use crate::home::{RunHome, user_home_in};
 use crate::once::claude::effort_value;
 use crate::once::{CommandLine, Transcript};
 use crate::process::run_folder;
@@ -110,7 +110,9 @@ pub(super) enum Opening {
 /// each turn starts its own ([`Host::turn`]).
 pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Error> {
     // Claude must be there, as a turn would find out.
-    let env = run_env(&RunHome::user(), Cli::Claude, &spec.additions);
+    let parent = parent_of(spec);
+    let home = RunHome::user_at(&user_home_in(&parent));
+    let env = run_env_from(&home, Cli::Claude, &spec.additions, &parent);
     Cli::Claude.check(env.get("PATH").map(String::as_str).unwrap_or("").as_ref())?;
     let id = match resume {
         Some(id) => id.to_string(),

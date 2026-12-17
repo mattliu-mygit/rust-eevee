@@ -171,6 +171,7 @@ fn spec(workdir: &Path, level: Level, placement: Placement, login: Login) -> Run
         timeout: Duration::from_secs(60),
         transcript_dir: PathBuf::new(),
         allow_full_locally: false,
+        parent_env: None,
     }
 }
 

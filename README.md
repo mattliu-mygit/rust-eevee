@@ -89,6 +89,7 @@ fn main() -> Result<(), eevee::error::Error> {
         timeout: Duration::from_secs(300),
         transcript_dir: "/tmp/rate/transcripts".into(),
         allow_full_locally: false,
+        parent_env: None,
     };
     let cancel = AtomicBool::new(false);
     let outcome = run_once(&spec, "Rate this run: 12 passed.", &cancel, None)?;
@@ -145,6 +146,7 @@ fn main() -> Result<(), eevee::error::Error> {
         timeout: Duration::from_secs(1800),
         transcript_dir: "/tmp/transcripts".into(),
         allow_full_locally: false,
+        parent_env: None,
     };
     let session = Session::start(&spec)?;
     let turn = session.turn("Make the failing test pass.")?;
@@ -256,6 +258,15 @@ custom ACP agent's spec names; the variables a CLI's own options set (such as Cl
 isolated home, `additions.env` may not set `HOME`, `CODEX_HOME`, `DEVIN_SESSIONS_DIR`,
 `XDG_CONFIG_HOME`, or `XDG_DATA_HOME`, which would point the CLI back at the user's files.
 
+The parent is this process's environment unless the spec gives one of its own in `parent_env`,
+such as the environment of the user's login shell. eevee then filters that map instead, by the
+same rules, and its `HOME` is the user's home for everything eevee reads there: the stored logins
+an isolated home links, the home Claude and a run with `settings: user` get, Devin's and Cursor's
+user settings, and on a provider the servers Devin's stored login names. Nothing of this
+process's environment or home reaches the run then, in `run_once`, sessions, and provider runs
+alike. eevee's own temporary folders, such as isolated homes, still go in this process's
+temporary folder.
+
 ## Running on a provider
 
 `run_once` can run in an environment a provider creates for the run (`Placement::Provider`)
@@ -349,6 +360,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         timeout: Duration::from_secs(1800),
         transcript_dir: "/tmp/fix/transcripts".into(),
         allow_full_locally: false,
+        parent_env: None,
     };
     let cancel = AtomicBool::new(false);
     let outcome = run_once(&spec, "Make the tests in tests/ pass.", &cancel, None)?;

@@ -199,6 +199,7 @@ fn golden_scenario() {
         timeout: Duration::from_secs(30),
         transcript_dir: tmp.join("transcripts"),
         allow_full_locally: false,
+        parent_env: None,
     };
     // Only what the CLI received matters here, not how the stand-in's answer reads; the result
     // goes to stderr for a failure's message.

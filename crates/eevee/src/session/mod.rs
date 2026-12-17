@@ -72,10 +72,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::env::{acp_env, run_env};
+use crate::env::{acp_env_from, parent_of, run_env_from};
 use crate::error::{Error, Kind};
 use crate::events::{AgentInfo, EndReason, Event};
-use crate::home::RunHome;
+use crate::home::{RunHome, user_home_in};
 use crate::once::Transcript;
 use crate::once::devin;
 use crate::process::{self, GRACE, POLL, exited, signal_group, tail};
@@ -733,15 +733,18 @@ impl Conn {
         claude: Option<&claude::Opening>,
         resumed: Option<&Transcript>,
     ) -> Result<(Arc<Conn>, Transcript), Error> {
-        // Claude always runs in the user's home, its settings turned off by flags.
+        // Claude always runs in the user's home, its settings turned off by flags. The user's
+        // home is the one the parent environment names.
+        let parent = parent_of(spec);
+        let user_home = user_home_in(&parent);
         let home = match (preset, spec.profile.settings) {
-            (Some(Cli::Claude), _) => RunHome::user(),
-            (Some(cli), Settings::None) => RunHome::isolated(cli, &spec.workdir)?,
-            _ => RunHome::user(),
+            (Some(Cli::Claude), _) => RunHome::user_at(&user_home),
+            (Some(cli), Settings::None) => RunHome::isolated_from(&user_home, cli, &spec.workdir)?,
+            _ => RunHome::user_at(&user_home),
         };
         let mut env = match (&spec.agent, preset) {
-            (Agent::Acp { env, .. }, _) => acp_env(&home, env, &spec.additions),
-            (_, Some(cli)) => run_env(&home, cli, &spec.additions),
+            (Agent::Acp { env, .. }, _) => acp_env_from(&home, env, &spec.additions, &parent),
+            (_, Some(cli)) => run_env_from(&home, cli, &spec.additions, &parent),
             _ => unreachable!("refused before"),
         };
         let path = env.get("PATH").cloned().unwrap_or_default();

@@ -82,9 +82,10 @@ use eevee_sandbox::types::{
 
 use super::redact::{REDACT_LIMIT, redact_command, redacted_files, too_large};
 use super::{full, login};
+use crate::env::parent_of;
 use crate::error::{Error, Kind};
 use crate::events::{EndReason, Event};
-use crate::home::user_home;
+use crate::home::user_home_in;
 use crate::once::{
     CommandLine, Ended, Outcome, Ran, Shared, codex, cursor, devin, finish, stream, transcript,
 };
@@ -412,7 +413,7 @@ fn create_request(
     cli: Cli,
     layout: &Layout,
 ) -> Result<CreateRequest, Error> {
-    let mut hosts = cli.hosts(&user_home())?;
+    let mut hosts = cli.hosts(&user_home_in(&parent_of(spec)))?;
     for host in &spec.additions.hosts {
         if !hosts.contains(host) {
             hosts.push(host.clone());

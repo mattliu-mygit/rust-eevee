@@ -1,12 +1,13 @@
 //! A run's environment: only platform essentials, the run's home, the login's variables, and
 //! what the spec adds. Nothing else of the parent's, such as a GitHub token or a
-//! proxy, reaches a CLI.
+//! proxy, reaches a CLI. The parent is the spec's [`crate::spec::RunSpec::parent_env`] when it
+//! gives one, else this process's environment.
 
 use std::collections::BTreeMap;
 
 use crate::home::RunHome;
 use crate::registry::Cli;
-use crate::spec::Additions;
+use crate::spec::{Additions, RunSpec};
 
 /// The platform essentials a run keeps from its parent, when set and not empty. eevee doesn't
 /// give a CLI a terminal, so `TERM` isn't kept.
@@ -88,6 +89,12 @@ pub fn acp_env_from(
     env.extend(agent_env.clone());
     env.extend(additions.env.clone());
     env
+}
+
+/// The environment `spec`'s run is filtered from: its [`RunSpec::parent_env`], else this
+/// process's.
+pub(crate) fn parent_of(spec: &RunSpec) -> BTreeMap<String, String> {
+    spec.parent_env.clone().unwrap_or_else(parent_env)
 }
 
 /// This process's environment, without the variables whose name or value isn't UTF-8, which no

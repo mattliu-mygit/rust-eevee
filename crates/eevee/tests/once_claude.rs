@@ -105,6 +105,7 @@ impl Setup {
             timeout: Duration::from_secs(30),
             transcript_dir: self.path().join("transcripts"),
             allow_full_locally: false,
+            parent_env: None,
         }
     }
 }
