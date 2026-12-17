@@ -539,3 +539,30 @@ fn the_old_config_variable_is_an_error_until_renamed() {
         &[],
     );
 }
+
+#[test]
+fn a_config_path_that_is_a_link_to_nothing_is_an_error() {
+    if in_child() {
+        // The old file is still there, and the new path links nowhere: neither runs every job
+        // locally.
+        let error = Config::load().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
+        assert!(error.message.contains("link"), "{error:?}");
+        return;
+    }
+    let home = Folder::new();
+    let old = home.0.join(".config/execution-providers");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("config.toml"), EXAMPLE).unwrap();
+    let new = home.0.join(".config/eevee");
+    std::fs::create_dir_all(&new).unwrap();
+    std::os::unix::fs::symlink(home.0.join("nowhere.toml"), new.join("config.toml")).unwrap();
+    // Read directly, too.
+    let error = Config::load_from(&new.join("config.toml")).unwrap_err();
+    assert_invalid(error, &new.join("config.toml"), "link");
+    run_in_child(
+        "a_config_path_that_is_a_link_to_nothing_is_an_error",
+        &[("HOME", &home.0)],
+        &["EEVEE_CONFIG", "EXECUTION_PROVIDERS_CONFIG"],
+    );
+}

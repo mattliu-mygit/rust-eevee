@@ -90,10 +90,20 @@ impl Config {
         Config::load_from(&path)
     }
 
-    /// Reads the config file at `path`. A missing file means everything runs locally.
+    /// Reads the config file at `path`. A missing file means everything runs locally; a link
+    /// there to a file that is missing is an error, rather than run every job locally.
     pub fn load_from(path: &Path) -> Result<Config, Error> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && exists(path) => {
+                return Err(invalid(format!(
+                    "{} is a link to {}, which doesn't exist",
+                    path.display(),
+                    std::fs::read_link(path)
+                        .map(|target| target.display().to_string())
+                        .unwrap_or_else(|_| "nothing".into())
+                )));
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Config {
                     path: path.to_path_buf(),

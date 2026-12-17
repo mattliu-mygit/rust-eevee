@@ -1665,3 +1665,62 @@ fn a_provider_that_died_isnt_retried() {
         started.elapsed()
     );
 }
+
+/// A provider in `sh` that answers initialize (0) and then each of `answers`, one request
+/// each, then closes its stdin, staying alive with its stdout open, as one whose stdin reader
+/// died would.
+fn provider_that_stops_taking_messages(answers: &[&str]) -> Arc<eevee_sandbox::client::Provider> {
+    let mut script = String::from(
+        r#"read -r line
+echo '{"jsonrpc":"2.0","id":0,"result":{"contract_versions":[1],"capabilities":{"snapshots":false,"network_allowlist":true,"services":false,"stdin":true,"max_lifetime_seconds":3600,"max_cpu":null,"max_memory":null}}}'
+"#,
+    );
+    for (id, result) in answers.iter().enumerate() {
+        script.push_str(&format!(
+            "read -r line\necho '{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{result}}}'\n",
+            id + 1
+        ));
+    }
+    script.push_str("exec 0<&-\nsleep 20\n");
+    let command = ["sh", "-c", &script, "sh-provider"].map(String::from);
+    Arc::new(eevee_sandbox::client::Provider::spawn(&command, &json!({}), &[]).unwrap())
+}
+
+#[test]
+fn a_command_that_never_went_out_is_the_providers_error_not_a_timeout() {
+    // Claude's command, after create (1) and put (2), and Codex's login step, after create
+    // (1): none of the exec reaches the provider, 0 s into a 600 s run.
+    for (name, agent, answers, step) in [
+        ("cli", claude(), &[r#"{"id":"env-1"}"#, "{}"][..], "the CLI"),
+        (
+            "login",
+            codex(),
+            &[r#"{"id":"env-1"}"#][..],
+            "the login step",
+        ),
+    ] {
+        let world = World::new("unsent-exec");
+        world.stand_in("claude", "cat >/dev/null");
+        world.stand_in("codex", "cat >/dev/null");
+        let provider = provider_that_stops_taking_messages(answers);
+        let mut spec = world.spec(agent, Level::None, &provider);
+        spec.timeout = Duration::from_secs(600);
+        let started = Instant::now();
+        let (result, events) = run(&spec, "Go.");
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.kind,
+            Kind::Sandbox(ErrorKind::NoResponse),
+            "{name}: {error}"
+        );
+        assert!(error.message.contains(step), "{name}: {error}");
+        assert!(
+            error.message.contains("closed its stdin"),
+            "{name}: {error}"
+        );
+        assert!(!error.message.contains("ran past"), "{name}: {error}");
+        // Its connection is gone, so nothing retries.
+        assert_eq!(retries(&events), Vec::<&str>::new(), "{name}");
+        assert!(started.elapsed() < Duration::from_secs(10), "{name}");
+    }
+}

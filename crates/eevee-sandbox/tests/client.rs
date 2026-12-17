@@ -759,3 +759,16 @@ fn a_provider_that_exited_is_closed() {
     assert!(provider.check().is_err());
     assert!(provider.is_closed());
 }
+
+#[test]
+fn a_provider_that_closed_its_stdin_is_closed_saying_so() {
+    // It answers initialize, then closes its stdin and stays alive with its stdout open.
+    let provider = sh_provider("exec 0<&-\nsleep 20\n");
+    std::thread::sleep(Duration::from_millis(200));
+    let started = Instant::now();
+    let error = provider.check().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NoResponse, "{error}");
+    assert!(error.message.contains("closed its stdin"), "{error}");
+    assert!(provider.is_closed());
+    assert!(started.elapsed() < Duration::from_secs(2));
+}

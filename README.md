@@ -626,7 +626,8 @@ is replaced then.
 ### Retries
 
 A provider's `no_response` and `quota` errors on the steps before the CLI's command starts
-(creating the environment, the login step, and the puts) are passing: the run tries again, up to
+(creating the environment, the login step, the puts, and a start of the CLI's command the provider
+took none of) are passing: the run tries again, up to
 3 times, each time in a new environment, after 1, 2, then 4 seconds or the provider's
 `retry_after_seconds`, whichever is longer; a wait over 10 minutes fails the run instead. Before
 each retry the run sends `Event::Status` with text `retrying: <kind>: <cli> couldn't <step> on the

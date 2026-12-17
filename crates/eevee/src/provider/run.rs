@@ -990,7 +990,8 @@ impl Job<'_> {
                     doing: format!("{step} the CLI"),
                     error,
                     exited: None,
-                    cli_started: true,
+                    // A start that failed never reached the provider whole: no command ran.
+                    cli_started: step != "start",
                 });
             }
         };
@@ -1392,7 +1393,8 @@ enum Command {
 /// own steps, which give `until`, eevee cancels the command and stops waiting at once at a
 /// cancel or at `until`. The request itself, waiting for the provider's stdin behind another
 /// message, stops at the cancel, ending `Cancelled`, and at `until` or the command's timeout,
-/// ending `TimedOut`. Once the command ends, or eevee stops it, eevee stops waiting for the
+/// ending `TimedOut`; one that fails before then, as when the provider took none of it, is the
+/// provider's error at step `start`, the command not started. Once the command ends, or eevee stops it, eevee stops waiting for the
 /// stdin's write (a message the provider read part of goes on out in the client: its docs say
 /// why), and `behind` says whether it still is. An error says which step failed (`start`,
 /// `send stdin to`, or `run`) and the provider's error.
@@ -1413,10 +1415,14 @@ fn run_command(
         Some(until) => until.saturating_duration_since(Instant::now()),
         None => Duration::from_secs(request.timeout_seconds),
     };
+    let bound = Instant::now().checked_add(wait);
     let running = match provider.start_within(id, request, wait, cancelled) {
         Ok(running) => Arc::new(running),
         Err(_) if cancelled() => return Ok(Command::Cancelled),
-        Err(e) if e.kind == ErrorKind::NoResponse && !provider.is_closed() => {
+        // Only the bound running out is a timeout. A request the provider took none of before
+        // then, as when it stopped reading or closed its stdin, is the provider's error: the
+        // command never started.
+        Err(_) if bound.is_some_and(|bound| Instant::now() >= bound) => {
             return Ok(Command::TimedOut);
         }
         Err(e) => return Err(("start", e)),

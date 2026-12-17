@@ -19,7 +19,8 @@
 //! the client then closes the connection, and every waiting and later call fails with
 //! `no_response`. A call waiting for the stdin behind such a message stops at its deadline, and
 //! [`Provider::put_within`]'s and [`Provider::start_within`]'s at their cancel too;
-//! [`Running::cancel`] returns at once and goes out when it can.
+//! [`Running::cancel`] returns at once and goes out when it can. A provider that closed its
+//! stdin can take no message again, so that closes the connection too.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -92,6 +93,8 @@ const STDOUT_GRACE: Duration = Duration::from_millis(500);
 const WRITE_STALL: Duration = Duration::from_secs(60);
 /// How often a write waiting on the provider checks its caller's deadline and cancel.
 const WRITE_POLL: Duration = Duration::from_millis(50);
+/// Why every call fails once the provider's stdin broke.
+const CLOSED_STDIN: &str = "the provider closed its stdin, so no message can reach it";
 /// Why every call fails once a write stopped partway.
 const STOPPED_READING: &str = "the provider stopped reading its stdin, so the client stopped \
                                writing a message partway, after which no message can follow";
@@ -863,7 +866,8 @@ impl Connection {
     /// Writes one message as one line, waiting on the provider to read it, until `bound` stops
     /// waiting: as the module's docs say, a line none of which is out then isn't sent, and one
     /// partly out goes on out on a thread of its own, the caller getting `no_response`. A write
-    /// that stalls or fails with part of its line out closes the connection.
+    /// that stalls with part of its line out, or that finds the provider's stdin closed, closes
+    /// the connection.
     fn write(
         self: &Arc<Self>,
         message: &Value,
@@ -905,10 +909,16 @@ impl Connection {
                      it goes on out",
                 ))
             }
-            Wrote::Stalled | Wrote::Broken if written > 0 => {
+            Wrote::Stalled if written > 0 => {
                 // Part of a line is in the provider's stdin: nothing can follow it.
                 drop(stdin);
                 self.close(STOPPED_READING.to_string());
+                Err(self.no_response())
+            }
+            // The provider closed its stdin, or the client did: nothing can reach it again.
+            Wrote::Broken => {
+                drop(stdin);
+                self.close(CLOSED_STDIN.to_string());
                 Err(self.no_response())
             }
             Wrote::Unsent => {
@@ -924,10 +934,6 @@ impl Connection {
                     "the provider read none of a message for {} seconds",
                     WRITE_STALL.as_secs()
                 )))
-            }
-            Wrote::Broken => {
-                self.give_back(stdin);
-                Err(self.no_response())
             }
         }
     }
