@@ -473,10 +473,11 @@ Providers are installed each in a folder of its own, named after the provider, i
 `~/.local/share/eevee` or the folder `$EEVEE_PROVIDERS_HOME` names
 (`installed::providers_dir()`). `installed::list(dir)` reads each folder's `provider.json` and
 leaves out folders whose names start with `.` (a staging folder) and any whose manifest doesn't fit
-`schema/provider-manifest-v1.json`, names another folder, or is named `local`; each
-`InstalledProvider` carries its command with the program as an absolute path. `installed::read`
-reads one folder and says what is wrong with it. Downloading, checking, and unpacking an archive
-are the product's.
+`schema/provider-manifest-v1.json`, is named `local`, or names a provider other than its folder;
+each `InstalledProvider` carries its command with the program as an absolute path.
+`installed::read` reads one folder of any name, such as a staging folder before it is moved into
+place, and says what is wrong with it. Downloading, checking, and unpacking an archive, and
+refusing a provider that doesn't speak contract version 1, are the product's.
 
 ### The placement
 

@@ -73,8 +73,8 @@ pub fn providers_dir() -> PathBuf {
 }
 
 /// The providers installed in `dir`, by name. Folders whose names start with `.`, such as a
-/// staging folder, are left out, and so is any folder [`read`] refuses; a missing `dir` holds
-/// none.
+/// staging folder, are left out, and so is any folder [`read`] refuses or whose manifest names a
+/// provider other than the folder's name; a missing `dir` holds none.
 pub fn list(dir: &Path) -> Vec<InstalledProvider> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -84,16 +84,17 @@ pub fn list(dir: &Path) -> Vec<InstalledProvider> {
         .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .filter_map(|entry| read(&entry.path()).ok())
+        .filter(|provider| provider.folder.file_name() == Some(provider.name.as_ref()))
         .collect();
     providers.sort_by(|a, b| a.name.cmp(&b.name));
     providers
 }
 
 /// Reads the provider in `folder` from its `provider.json`. It is refused when the manifest is
-/// missing, isn't JSON, or doesn't fit the schema (the message names each problem's place), when
-/// its `name` isn't the folder's name, and when it is named `local`, which the config reserves
-/// for a product's own code path. Whether it speaks a contract version the caller speaks is the
-/// caller's to check.
+/// missing, isn't JSON, or doesn't fit the schema (the message names each problem's place), and
+/// when it is named `local`, which the config reserves for a product's own code path. The folder
+/// may have any name, such as a staging folder's before it is moved into place. Whether it
+/// speaks a contract version the caller speaks is the caller's to check.
 pub fn read(folder: &Path) -> Result<InstalledProvider, Error> {
     let path = folder.join(MANIFEST);
     let text = std::fs::read_to_string(&path)
@@ -117,13 +118,6 @@ pub fn read(folder: &Path) -> Result<InstalledProvider, Error> {
         return Err(invalid(format!(
             "{} names the provider `local`, which is reserved for a product's own code path",
             path.display()
-        )));
-    }
-    if folder.file_name() != Some(manifest.name.as_ref()) {
-        return Err(invalid(format!(
-            "{} names the provider `{}`, but its folder is named otherwise",
-            path.display(),
-            manifest.name
         )));
     }
     let folder = std::path::absolute(folder)

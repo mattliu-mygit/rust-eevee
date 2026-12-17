@@ -134,6 +134,15 @@ fn read_names_what_is_wrong_with_a_manifest() {
 }
 
 #[test]
+fn read_accepts_a_folder_of_any_name_such_as_a_staging_one() {
+    let dir = Folder::new();
+    let folder = dir.provider("0193-staging", &manifest("example"));
+    let provider = installed::read(&folder).unwrap();
+    assert_eq!(provider.name, "example");
+    assert_eq!(provider.folder, folder);
+}
+
+#[test]
 fn providers_dir_is_the_variable_else_under_the_home() {
     // Only this test touches the variable.
     unsafe { std::env::set_var("EEVEE_PROVIDERS_HOME", "/tmp/eevee-providers-test") };
