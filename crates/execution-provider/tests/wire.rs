@@ -391,6 +391,46 @@ fn commands_find_the_environments_root_in_fake_provider_root() {
 }
 
 #[test]
+fn a_put_read_only_folder_stays_read_only_and_its_environment_is_removed_whole() {
+    use base64::Engine;
+    let mut session = Session::start();
+    let env = session.create(definition());
+
+    // The folder's entry comes first, with mode 0555, before the file it holds.
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut folder = tar::Header::new_gnu();
+    folder.set_entry_type(tar::EntryType::Directory);
+    folder.set_mode(0o555);
+    folder.set_size(0);
+    builder
+        .append_data(&mut folder, "skill", std::io::empty())
+        .unwrap();
+    let mut file = tar::Header::new_gnu();
+    file.set_mode(0o444);
+    file.set_size(3);
+    builder
+        .append_data(&mut file, "skill/SKILL.md", &b"hi\n"[..])
+        .unwrap();
+    let tar = base64::engine::general_purpose::STANDARD.encode(builder.into_inner().unwrap());
+    session.call("put", json!({"id": env, "path": "/", "tar_base64": tar}));
+    let (code, stdout) = session.sh(
+        &env,
+        r#"cd "$FAKE_PROVIDER_ROOT/skill" && [ ! -w . ] && [ ! -w SKILL.md ] && cat SKILL.md"#,
+    );
+    assert_eq!((code, stdout.as_str()), (0, "hi\n"));
+
+    session.call("delete", json!({"id": env}));
+    for kind in ["envs", "trash"] {
+        let left: Vec<_> = std::fs::read_dir(session.state.join(kind))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        assert!(left.is_empty(), "{kind}: {left:?}");
+    }
+}
+
+#[test]
 fn a_snapshot_restores_the_workdir_into_a_new_environment() {
     let mut session = Session::start();
     let env = session.create(definition());

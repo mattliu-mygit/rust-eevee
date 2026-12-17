@@ -65,7 +65,7 @@ impl Store {
         fs::create_dir_all(&store.envs)?;
         fs::create_dir_all(&store.snapshots)?;
         // Folders an earlier provider couldn't remove; nothing runs in them now.
-        let _ = fs::remove_dir_all(&store.trash);
+        let _ = remove_all(&store.trash);
         fs::create_dir_all(&store.trash)?;
         Ok(store)
     }
@@ -189,7 +189,7 @@ impl Store {
     /// Removes a trashed folder once nothing runs in it. A failure only leaves the folder until
     /// the next provider starts, so it is logged, not returned.
     pub(super) fn empty_trash(&self, trashed: &Path) {
-        if let Err(e) = fs::remove_dir_all(trashed) {
+        if let Err(e) = remove_all(trashed) {
             eprintln!("fake-provider: left {trashed:?}: {e}");
         }
     }
@@ -229,7 +229,7 @@ impl Store {
     }
 
     pub(super) fn delete_snapshot(&self, id: &SnapshotId) -> Result<(), Error> {
-        match self.snapshot_folder(id).map(fs::remove_dir_all) {
+        match self.snapshot_folder(id).as_deref().map(remove_all) {
             None | Some(Ok(())) => Ok(()),
             Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Some(Err(e)) => Err(provider(format!("can't remove {}: {e}", id.0))),
@@ -409,6 +409,32 @@ fn is_id(id: &str, prefix: &str) -> bool {
     id.strip_prefix(prefix)
         .and_then(|rest| rest.strip_prefix('-'))
         .is_some_and(|hex| !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Removes `folder` and everything in it. Its folders are made writable by their owner first:
+/// a `put` keeps each entry's mode, so a folder can be read-only, and the entries of a read-only
+/// folder can't be removed.
+fn remove_all(folder: &Path) -> io::Result<()> {
+    make_writable(folder);
+    fs::remove_dir_all(folder)
+}
+
+/// Adds the owner's permissions to `folder` and every folder in it, following no symlink.
+fn make_writable(folder: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(metadata) = fs::symlink_metadata(folder) else {
+        return;
+    };
+    if !metadata.is_dir() {
+        return;
+    }
+    let mode = metadata.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        let _ = fs::set_permissions(folder, fs::Permissions::from_mode(mode | 0o700));
+    }
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        make_writable(&entry.path());
+    }
 }
 
 /// Copies the folder `from` to `to`, keeping files' modes and symlinks as symlinks.
