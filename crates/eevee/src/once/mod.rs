@@ -13,18 +13,18 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::env::run_env;
 use crate::error::{Error, Kind};
 use crate::events::{EndReason, Event};
 use crate::home::{RunHome, user_home};
+use crate::process::{GRACE, POLL, exited, run_folder, signal_group, stop, tail};
 use crate::registry::Cli;
 use crate::spec::{Agent, RunSpec, Settings};
 use crate::streams::Stream;
@@ -36,7 +36,7 @@ use crate::streams::devin::DevinStream;
 mod claude;
 mod codex;
 mod cursor;
-mod devin;
+pub(crate) mod devin;
 
 /// A CLI's command line after the binary, the variables it sets on top of the run's
 /// environment, and the file it writes its answer to, when it writes one.
@@ -107,12 +107,6 @@ pub struct Usage {
     pub cost_usd: Option<f64>,
 }
 
-/// How long a stopped CLI gets between `SIGTERM` and `SIGKILL`, and how long the stream's last
-/// lines get to arrive after the CLI exits.
-const GRACE: Duration = Duration::from_secs(2);
-/// How often the runner looks at the CLI, the clock, and `cancel`.
-const POLL: Duration = Duration::from_millis(20);
-
 /// Runs `spec`'s agent once on `prompt`, until it ends, `spec.timeout` passes, or `cancel` is
 /// set. Events go to `events` as they are read. Checks the spec first ([`RunSpec::check`]), and
 /// refuses what this run can't do. A structured answer that doesn't fit `answer_schema` is
@@ -153,7 +147,10 @@ pub fn run_once(
             devin::refuse(spec)?;
             (Cli::Devin, None)
         }
-        Agent::Cursor { .. } => (Cli::Cursor, None),
+        Agent::Cursor { .. } => {
+            cursor::refuse(spec)?;
+            (Cli::Cursor, None)
+        }
         Agent::Acp { .. } => {
             return Err(refused(
                 "run_once runs Claude, Codex, Devin, and Cursor; an ACP agent runs as a session"
@@ -178,7 +175,7 @@ pub fn run_once(
     };
     let mut env = run_env(&home, cli, &spec.additions);
     let binary = cli.check(env.get("PATH").map(String::as_str).unwrap_or("").as_ref())?;
-    let folder = run_folder(spec, cli)?;
+    let folder = run_folder(spec, cli.binary())?;
     let line = match (&spec.agent, claude_line) {
         (_, Some(line)) => line,
         (Agent::Codex { model, options }, None) => {
@@ -414,56 +411,6 @@ fn failed(message: String) -> Error {
     }
 }
 
-/// The last part of the CLI's stderr, for an error message.
-fn tail(stderr: &[u8]) -> String {
-    let text = String::from_utf8_lossy(stderr);
-    let text = text.trim();
-    let start = text
-        .char_indices()
-        .rev()
-        .nth(999)
-        .map_or(0, |(index, _)| index);
-    if text.is_empty() {
-        "no stderr".into()
-    } else {
-        text[start..].to_string()
-    }
-}
-
-/// A new folder for one run's transcript, only this user can read, inside the spec's
-/// `transcript_dir` (the workdir's parent when that is empty).
-fn run_folder(spec: &RunSpec, cli: Cli) -> Result<PathBuf, Error> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let base = if spec.transcript_dir.as_os_str().is_empty() {
-        spec.workdir.parent().unwrap_or(&spec.workdir).to_path_buf()
-    } else {
-        spec.transcript_dir.clone()
-    };
-    std::fs::create_dir_all(&base)
-        .map_err(|e| failed(format!("can't create {}: {e}", base.display())))?;
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    for _ in 0..16 {
-        let path = base.join(format!(
-            "{}-{seconds}-{}-{}",
-            cli.binary(),
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        match std::fs::DirBuilder::new().mode(0o700).create(&path) {
-            Ok(()) => return Ok(path),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(failed(format!("can't create {}: {e}", path.display()))),
-        }
-    }
-    Err(failed(format!(
-        "can't create a run folder in {}: every name was taken",
-        base.display()
-    )))
-}
-
 /// A CLI to start.
 struct Process {
     binary: PathBuf,
@@ -643,35 +590,4 @@ impl Process {
             stderr,
         })
     }
-}
-
-/// Stops a CLI's process group: `SIGTERM`, then `SIGKILL` once the CLI exits or the grace
-/// passes, and reaps the CLI.
-fn stop(pid: u32, child: &mut std::process::Child) {
-    signal_group(pid, libc::SIGTERM);
-    let since = Instant::now();
-    while !exited(pid) && since.elapsed() < GRACE {
-        std::thread::sleep(POLL);
-    }
-    signal_group(pid, libc::SIGKILL);
-    let _ = child.wait();
-}
-
-fn signal_group(pid: u32, signal: i32) {
-    // The CLI leads its own process group, whose id is its pid. Until the CLI is reaped its pid
-    // can't be reused, so the signal can't reach another process.
-    unsafe {
-        libc::killpg(pid as libc::pid_t, signal);
-    }
-}
-
-/// Whether the CLI has exited, without reaping it (see [`signal_group`]).
-fn exited(pid: u32) -> bool {
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-    if unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) } == -1 {
-        // Already reaped, or not our child: either way it isn't running.
-        return true;
-    }
-    info.si_signo != 0
 }

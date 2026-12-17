@@ -63,9 +63,9 @@ pub(crate) const CONFIG_FILE: &str = "devin-config.json";
 /// Where level `none`'s config goes in the run's isolated home.
 const NONE_CONFIG: &str = ".config/devin/config.json";
 /// The user's config, under the user's home.
-const USER_CONFIG: &str = ".config/devin/config.json";
+pub(crate) const USER_CONFIG: &str = ".config/devin/config.json";
 /// The variable that moves Devin's session store.
-const SESSIONS_DIR: &str = "DEVIN_SESSIONS_DIR";
+pub(crate) const SESSIONS_DIR: &str = "DEVIN_SESSIONS_DIR";
 
 /// How long `devin rm` and `devin list` may take.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -182,7 +182,11 @@ fn prompt_text(spec: &RunSpec, prompt: &str) -> String {
 /// The user's config at `path` (none when it doesn't exist) with the run's rules: at
 /// `read_only` only [`DevinOptions::allow`] allowed (and fetches with `web`), at `auto` and
 /// `full` those added to the user's; [`DevinOptions::deny`] added to the user's deny rules.
-fn user_config(path: &Path, spec: &RunSpec, options: &DevinOptions) -> Result<Value, Error> {
+pub(crate) fn user_config(
+    path: &Path,
+    spec: &RunSpec,
+    options: &DevinOptions,
+) -> Result<Value, Error> {
     let unusable = |why: String| {
         refused(format!(
             "devin can't keep the user's settings: {} {why}, so eevee can't add the run's rules \
@@ -275,7 +279,7 @@ fn listed_sessions(binary: &Path, env: &BTreeMap<String, String>, workdir: &Path
 
 /// Runs `devin args` in `cwd`, in a process group of its own, for at most
 /// [`CLEANUP_TIMEOUT`]; its stdout when it exits 0.
-fn quietly(
+pub(crate) fn quietly(
     binary: &Path,
     args: &[&str],
     env: &BTreeMap<String, String>,
@@ -302,7 +306,7 @@ fn quietly(
     // Until it is reaped its id can't be reused, so the signal reaches only its group.
     let pid = child.id();
     let in_time = loop {
-        if super::exited(pid) {
+        if crate::process::exited(pid) {
             break true;
         }
         if Instant::now() >= deadline {

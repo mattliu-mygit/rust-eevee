@@ -417,9 +417,27 @@ fn a_setting_cursor_cant_enforce_is_refused() {
     std::fs::write(claude_repo.join(".claude/settings.json"), "{}").unwrap();
     std::fs::create_dir_all(claude_repo.join("work")).unwrap();
     let mut cases: Vec<(RunSpec, Vec<String>)> = Vec::new();
-    // Only level none without the user's settings runs; nothing else has a source yet.
+    // Only level none without the user's settings runs; nothing else has a source yet. Level ask
+    // with the user's settings is a session's, which the check allows and run_once refuses.
+    let ask = with(&|s| {
+        s.profile.level = Level::Ask;
+        s.profile.settings = Settings::User;
+        s.profile.network = true;
+        s.profile.web = true;
+    });
+    assert_eq!(ask.check(), Ok(()));
+    let error = run(&ask, "Go.").unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(
+        error.message.contains("cursor") && error.message.contains("session"),
+        "{error}"
+    );
+    assert!(!setup.ran(), "agent ran at ask");
     for level in [Level::ReadOnly, Level::Ask, Level::Auto, Level::Full] {
         for settings in [Settings::None, Settings::User] {
+            if (level, settings) == (Level::Ask, Settings::User) {
+                continue;
+            }
             cases.push((
                 with(&|s| {
                     s.profile.level = level;

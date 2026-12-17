@@ -1,10 +1,11 @@
 //! Cursor's print-mode command line (`agent -p`) for a run spec.
 //!
 //! The only form is level `none` with `settings: none` ([`crate::spec::RunSpec::check`] refuses
-//! every other): Cursor's tools are off only by its settings, so `none` is four things: its
-//! read-only ask mode (`--mode ask`); an isolated home that links only Cursor's login and holds
-//! the user's own `cli-config.json` with permissions that deny every shell command, read, and
-//! write ([`none_config`]); an empty workdir; and a prompt that opens by saying there are no tools
+//! every other but `ask`, which runs only as a session, and [`refuse`] refuses that): Cursor's
+//! tools are off only by its settings, so `none` is four things: its read-only ask mode
+//! (`--mode ask`); an isolated home that links only Cursor's login and holds the user's own
+//! `cli-config.json` with permissions that deny every shell command, read, and write
+//! ([`none_config`]); an empty workdir; and a prompt that opens by saying there are no tools
 //! ([`NO_TOOLS`]). Every run prints its stream (`--output-format stream-json`), takes its prompt on
 //! stdin, with the system prompt opening it, trusts its workdir (`--trust`), which print mode
 //! would otherwise ask about, and turns auto-update off (`--disable-auto-update`): a fresh home
@@ -22,7 +23,7 @@ use serde_json::{Map, Value, json};
 use super::{CommandLine, NO_TOOLS};
 use crate::error::{Error, Kind};
 use crate::home::RunHome;
-use crate::spec::{CursorOptions, RunSpec};
+use crate::spec::{CursorOptions, Level, RunSpec};
 
 /// Cursor's settings, under a home.
 const CONFIG: &str = ".cursor/cli-config.json";
@@ -41,6 +42,21 @@ fn none_config(user: &Value) -> Value {
         json!({"allow": [], "deny": ["Shell(*)", "Read(**)", "Write(**)"]}),
     );
     Value::Object(config)
+}
+
+/// Refuses what a one-shot Cursor run can't do, before anything is written: every level but
+/// `none` ([`crate::spec::RunSpec::check`] allows `ask` for a session).
+pub(crate) fn refuse(spec: &RunSpec) -> Result<(), Error> {
+    match spec.profile.level {
+        Level::None => Ok(()),
+        level => Err(Error {
+            kind: Kind::Refused,
+            message: format!(
+                "cursor runs only level none in run_once, not {}; ask runs as a session",
+                level.name()
+            ),
+        }),
+    }
 }
 
 /// Cursor's command line for `spec`, writing level `none`'s settings into the run's isolated

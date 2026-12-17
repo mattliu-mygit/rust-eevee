@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""A stand-in ACP agent for eevee's session tests, run as `python3 acp-agent [--cursor] [args]`.
+
+It speaks the messages `devin acp` sends, one JSON-RPC 2.0 object per line: initialize
+(loadSession true, after a `_vendor/hello` notification), session/new (offering Devin's modes),
+session/load (replaying an old reply and the user's message first; a loaded session keeps its
+old model), session/set_mode, session/set_config_option (its mode or its model), session/prompt, and session/cancel. What a prompt does depends on
+its last block's text:
+
+- "approve": asks permission (request 101) to run a command; an answer selecting an option adds
+  a chunk naming it and ends the turn; a cancelled answer ends it cancelled.
+- "slow": holds its turn until session/cancel.
+- "children": starts a child that sleeps, writes its own and the child's ids to pids.json, and
+  holds its turn, reading nothing more; the agent ignores SIGTERM and its stdin closing, so only
+  SIGKILL stops it.
+- anything else: a thought, two text chunks, a tool call and its completed update, a request for
+  fs/read_text_file (which the client must refuse), a plan, an update kind nobody knows, and the
+  end of the turn, with its usage.
+
+With --cursor it acts as Cursor's `agent acp` is documented to: initialize lists the
+cursor_login auth method, session/new fails with "Authentication required" until the client
+calls authenticate, and session/new offers Cursor's modes (agent, plan, ask). A prompt then
+sends a vendor notification and asks cursor/ask_question (request 201); its answer brings
+cursor/create_plan (request 202), and the plan's answer adds a chunk naming its outcome and ends
+the turn.
+
+STAND_IN_MODES, a comma-separated list, replaces the modes it offers.
+
+It appends what it saw to agent-log.jsonl in its working folder: its start (argv, the folder,
+the environment), each session it opened, each mode it was set to, each prompt's blocks, each
+authenticate, each cancel, and each answer it got.
+"""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+SESSION = "session-1"
+CURSOR = "--cursor" in sys.argv[1:]
+signed_in = not CURSOR
+
+if CURSOR:
+    MODES = ["agent", "plan", "ask"]
+else:
+    MODES = ["accept-edits", "smart", "ask", "plan", "bypass"]
+mode = MODES[0]
+if os.environ.get("STAND_IN_MODES"):
+    MODES = os.environ["STAND_IN_MODES"].split(",")
+    mode = MODES[0]
+args = sys.argv[1:]
+model = args[args.index("--model") + 1] if "--model" in args else "default-model"
+MODELS = ["default-model", "old-model", model]
+
+
+def send(message):
+    message["jsonrpc"] = "2.0"
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+
+
+def update(body):
+    send({"method": "session/update", "params": {"sessionId": SESSION, "update": body}})
+
+
+def chunk(text):
+    update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
+
+
+def log(entry):
+    with open("agent-log.jsonl", "a") as out:
+        out.write(json.dumps(entry) + "\n")
+
+
+def modes():
+    return {
+        "modes": {"currentModeId": mode,
+                  "availableModes": [{"id": m, "name": m.title()} for m in MODES]},
+        "configOptions": [
+            {"id": "mode", "name": "Session Mode", "category": "mode", "type": "select",
+             "currentValue": mode, "options": [{"value": m, "name": m.title()} for m in MODES]},
+            {"id": "model", "name": "Model", "category": "model", "type": "select",
+             "currentValue": model, "options": [{"value": m, "name": m} for m in MODELS]}],
+    }
+
+
+log({"event": "started", "argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ)})
+prompt_id = None
+for line in sys.stdin:
+    message = json.loads(line)
+    method = message.get("method")
+    if method == "initialize":
+        send({"method": "_vendor/hello", "params": {}})
+        methods = [{"id": "cursor_login", "name": "Cursor login"}] if CURSOR else []
+        send({"id": message["id"], "result": {
+            "protocolVersion": 1, "agentCapabilities": {"loadSession": True},
+            "authMethods": methods,
+            "agentInfo": {"name": "stand-in", "version": "1.2.3"}}})
+    elif method == "authenticate":
+        log({"event": "authenticate", "params": message["params"]})
+        signed_in = True
+        send({"id": message["id"], "result": {}})
+    elif method == "session/new":
+        log({"event": "new", "params": message["params"]})
+        if not signed_in:
+            send({"id": message["id"],
+                  "error": {"code": -32000, "message": "Authentication required"}})
+            continue
+        send({"id": message["id"], "result": dict(sessionId=SESSION, **modes())})
+    elif method == "session/load":
+        log({"event": "load", "params": message["params"]})
+        SESSION = message["params"]["sessionId"]
+        # A loaded session keeps the model it was created with.
+        model = "old-model"
+        update({"sessionUpdate": "user_message_chunk",
+                "content": {"type": "text", "text": "an old question"}})
+        chunk("(an old reply, replayed)")
+        send({"id": message["id"], "result": modes()})
+    elif method == "session/set_config_option" and message["params"]["configId"] == "model":
+        log({"event": "config", "params": message["params"]})
+        model = message["params"]["value"]
+        send({"id": message["id"], "result": modes()})
+    elif method in ("session/set_mode", "session/set_config_option"):
+        params = message["params"]
+        wanted = params.get("modeId", params.get("value"))
+        log({"event": "mode", "method": method, "params": params})
+        if wanted not in MODES:
+            send({"id": message["id"], "error": {"code": -32602, "message": "no such mode"}})
+            continue
+        mode = wanted
+        update({"sessionUpdate": "current_mode_update", "currentModeId": mode})
+        send({"id": message["id"], "result": {} if method == "session/set_mode" else modes()})
+    elif method == "session/prompt":
+        prompt_id = message["id"]
+        blocks = message["params"]["prompt"]
+        log({"event": "prompt", "prompt": blocks, "mode": mode, "model": model})
+        text = blocks[-1]["text"]
+        if "slow" in text:
+            continue
+        if "children" in text:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            child = subprocess.Popen(["/bin/sleep", "300"])
+            with open("pids.json", "w") as out:
+                json.dump({"agent": os.getpid(), "child": child.pid}, out)
+            # Deaf to its stdin closing, too.
+            while True:
+                time.sleep(60)
+        if CURSOR:
+            send({"method": "cursor/update_todos",
+                  "params": {"sessionId": SESSION, "todos": [{"content": "Build"}]}})
+            send({"id": 201, "method": "cursor/ask_question", "params": {
+                "sessionId": SESSION, "toolCallId": "ask-1", "questions": [
+                    {"id": "q1", "prompt": "Which target?",
+                     "options": [{"id": "dev", "label": "Dev"}, {"id": "prod", "label": "Prod"}]}]}})
+            continue
+        if "approve" in text:
+            update({"sessionUpdate": "tool_call", "toolCallId": "call-2",
+                    "title": "Run make build", "kind": "execute", "status": "pending",
+                    "rawInput": {"command": "make build"}})
+            send({"id": 101, "method": "session/request_permission", "params": {
+                "sessionId": SESSION,
+                "toolCall": {"toolCallId": "call-2"},
+                "options": [{"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+                            {"optionId": "reject", "name": "Reject", "kind": "reject_once"}]}})
+            continue
+        update({"sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": "Looking "}})
+        update({"sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": "around."}})
+        chunk("Hello ")
+        chunk("world.")
+        update({"sessionUpdate": "tool_call", "toolCallId": "call-1", "title": "Read notes.txt",
+                "kind": "read", "status": "pending", "rawInput": {"path": "notes.txt"},
+                "_meta": {"cognition.ai/inferenceToolName": "read_file"}})
+        update({"sessionUpdate": "tool_call_update", "toolCallId": "call-1",
+                "status": "completed", "rawOutput": {"content": "two lines", "exit": 0},
+                "content": [{"type": "content", "content": {"type": "text", "text": "two lines"}}]})
+        send({"id": 100, "method": "fs/read_text_file",
+              "params": {"sessionId": SESSION, "path": "/etc/hosts"}})
+        update({"sessionUpdate": "plan", "entries": [
+            {"content": "Read the notes", "priority": "high", "status": "completed"},
+            {"content": "Answer", "priority": "medium", "status": "in_progress"}]})
+        update({"sessionUpdate": "mystery_update", "detail": 7})
+        chunk("Done.")
+        send({"id": prompt_id, "result": {"stopReason": "end_turn", "usage": {
+            "totalTokens": 180, "inputTokens": 120, "outputTokens": 60,
+            "cachedReadTokens": 20, "cachedWriteTokens": 10}}})
+        prompt_id = None
+    elif method == "session/cancel":
+        log({"event": "cancel", "params": message.get("params")})
+        if prompt_id is not None:
+            send({"id": prompt_id, "result": {"stopReason": "cancelled"}})
+            prompt_id = None
+    elif method is None and "id" in message:
+        log({"event": "answer", "id": message["id"], "result": message.get("result"),
+             "error": message.get("error")})
+        if message["id"] == 101 and prompt_id is not None:
+            outcome = message["result"]["outcome"]
+            if outcome["outcome"] == "selected":
+                chunk("Chose " + outcome["optionId"] + ".")
+                send({"id": prompt_id, "result": {"stopReason": "end_turn"}})
+            else:
+                send({"id": prompt_id, "result": {"stopReason": "cancelled"}})
+            prompt_id = None
+        elif message["id"] == 201 and prompt_id is not None:
+            send({"id": 202, "method": "cursor/create_plan", "params": {
+                "sessionId": SESSION, "name": "Release", "overview": "Two steps.",
+                "plan": "1. Build\n2. Ship"}})
+        elif message["id"] == 202 and prompt_id is not None:
+            chunk("Plan " + message["result"]["outcome"]["outcome"] + ".")
+            send({"id": prompt_id, "result": {"stopReason": "end_turn"}})
+            prompt_id = None
+    elif "id" in message:
+        send({"id": message["id"], "error": {"code": -32601, "message": "unknown " + method}})

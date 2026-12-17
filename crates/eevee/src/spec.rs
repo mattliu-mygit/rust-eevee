@@ -415,21 +415,39 @@ const CURSOR_PROJECT_FILES: [&str; 5] = [
     ".claude/settings.local.json",
 ];
 
-/// Cursor runs only level `none` with `settings: none`, the one form a product runs: its tools
-/// are off only by its settings and an empty workdir, so anything else would need rules no source
-/// has yet.
+/// Cursor runs level `none` with `settings: none`, the one form a print-mode run takes: its
+/// tools are off only by its settings and an empty workdir. A session runs it at `ask`, its
+/// `agent` mode, with the user's settings. It has no mode for `auto` (none of its modes runs
+/// what it judges safe without asking) or `full`, and `read_only` and anything else would need
+/// rules no source has yet.
 fn check_cursor(spec: &RunSpec) -> Result<(), Error> {
     let profile = &spec.profile;
-    if profile.level != Level::None || profile.settings != Settings::None {
-        return Err(refused(format!(
-            "cursor runs only level none with settings: none, not {} with settings: {}: no run \
-             needs it yet",
-            profile.level.name(),
-            match profile.settings {
-                Settings::User => "user",
-                Settings::None => "none",
-            }
-        )));
+    let settings = match profile.settings {
+        Settings::User => "user",
+        Settings::None => "none",
+    };
+    match profile.level {
+        Level::None if profile.settings == Settings::None => {}
+        Level::Ask if profile.settings == Settings::User => return check_cursor_ask(profile),
+        Level::Auto => {
+            return Err(refused(
+                "cursor has no mode for auto: its modes (agent, plan, ask) ask before what its \
+                 permissions don't allow, or don't act; use ask"
+                    .into(),
+            ));
+        }
+        Level::Full => {
+            return Err(refused(
+                "cursor has no mode for full: none of its modes allows everything".into(),
+            ));
+        }
+        level => {
+            return Err(refused(format!(
+                "cursor runs level none with settings: none and level ask with settings: user, \
+                 not {} with settings: {settings}: no run needs it yet",
+                level.name()
+            )));
+        }
     }
     // An isolated home, where Cursor keeps its chat, is removed when the run ends.
     if profile.keep_session {
@@ -500,6 +518,35 @@ fn check_cursor(spec: &RunSpec) -> Result<(), Error> {
             "cursor's transcript would sit inside the workdir {}, which it reads",
             spec.workdir.display()
         )));
+    }
+    Ok(())
+}
+
+/// Cursor at `ask` (a session, in its `agent` mode, with the user's settings): what it can't
+/// enforce there.
+fn check_cursor_ask(profile: &Profile) -> Result<(), Error> {
+    if !profile.network {
+        return Err(refused(
+            "cursor can't enforce network: false at level ask: its commands can reach the network"
+                .into(),
+        ));
+    }
+    if !profile.web {
+        return Err(refused(
+            "cursor can't keep web: false at level ask: it searches and fetches the web as it \
+             does any other call"
+                .into(),
+        ));
+    }
+    if !profile.folders.is_empty() {
+        return Err(refused(
+            "cursor can't give folders besides its workdir: it has no flag for them".into(),
+        ));
+    }
+    if profile.effort.is_some() {
+        return Err(refused(
+            "cursor takes no effort; its model's name carries it".into(),
+        ));
     }
     Ok(())
 }
@@ -602,9 +649,10 @@ pub enum Settings {
     /// with `keep_session` or `resume`, and in a workdir holding `.codex/config.toml`, which
     /// would still load. Devin runs `settings: none` only at level `none`, which needs an empty
     /// workdir (a workdir's `.devin` config would load), and refuses it with `keep_session`,
-    /// `resume`, or a `sessions_dir`. Cursor runs only level `none`, and only with
-    /// `settings: none`, in an empty workdir with no project config of Cursor's or Claude's between
-    /// it and its repository's root, and refuses it with `keep_session` or `resume`.
+    /// `resume`, or a `sessions_dir`. Cursor runs level `none` only with `settings: none`, in an
+    /// empty workdir with no project config of Cursor's or Claude's between it and its
+    /// repository's root, and refuses it with `keep_session` or `resume`; its other level, `ask`
+    /// (a session), runs only with the user's settings.
     None,
 }
 
@@ -677,7 +725,8 @@ pub struct DevinOptions {
 }
 
 /// Cursor's `agent`'s own options. The default adds nothing to the command line or the
-/// environment. Cursor runs only level `none` with `settings: none` so far.
+/// environment. Cursor runs level `none` with `settings: none`, and in a session level `ask`
+/// with the user's settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CursorOptions {
     /// Appended to the command line as given, for a flag eevee doesn't support yet.

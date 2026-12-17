@@ -1,0 +1,1225 @@
+//! Sessions: an agent that stays up between turns, over ACP (the Agent Client Protocol), for
+//! Devin (`devin [--model M] acp`), Cursor (`agent [--model M] acp`), and any ACP command
+//! ([`Agent::Acp`]).
+//!
+//! [`Session::start`] checks the spec ([`RunSpec::check`]), starts the agent in its workdir, in
+//! a process group of its own, with the run's minimal environment ([`crate::env`]), and opens a
+//! session: `initialize`, then `session/new` (or `session/load` to resume), after
+//! `authenticate` when Cursor asks for its login. Then it sets the mode the spec's level needs:
+//!
+//! | Level  | Devin          | Cursor  | Custom ACP command   |
+//! | ------ | -------------- | ------- | -------------------- |
+//! | `ask`  | `accept-edits` | `agent` | its default mode     |
+//! | `auto` | `smart`        | refused | its default mode     |
+//! | `full` | `bypass`       | refused | its default mode     |
+//!
+//! `ask` is each CLI's default mode, which asks before what its permissions don't allow:
+//! Devin's and Cursor's still run reads and edits in the workspace without asking. `auto` is
+//! Devin's smart mode, where a fast model runs the calls it judges safe; Cursor has no such
+//! mode. `full` (only with [`RunSpec::allow_full_locally`] on this machine) is Devin's bypass
+//! mode, which approves every call its organization's policy doesn't make it ask about. Levels
+//! `none` and `read_only` have no session yet. eevee can't know a custom command's modes, so it
+//! runs in its own default mode whatever the level. An agent that doesn't offer the mode a
+//! level needs, or refuses it, is refused (`Refused`) and stopped, rather than run in another.
+//!
+//! [`Session::turn`] sends a prompt; its [`Turn`] streams the turn's events ([`acp::Updates`]
+//! says how `session/update`s become events). Every `session/request_permission` becomes an
+//! [`Event::ApprovalRequested`] and Cursor's questions an [`Event::QuestionAsked`], which wait
+//! for [`Turn::respond`]. [`Turn::interrupt`] cancels the turn (`session/cancel`), and
+//! [`Turn::steer`] cancels it and sends its text as the next turn once the cancel lands. A turn
+//! ending by a cancel, a timeout, or the session's stop answers the requests still waiting
+//! `cancelled`, never as an approval. Each turn ends with exactly one [`Event::TurnEnded`]. A
+//! turn that runs past the spec's `timeout` is cancelled and ends interrupted, and
+//! [`Turn::wait`] says `Timeout`; an agent that doesn't end its turn within 30 s of a cancel is
+//! stopped.
+//!
+//! The session keeps its transcript in a folder of its own in the spec's `transcript_dir`:
+//! every JSON-RPC line both ways (`stream.jsonl`), the turns' events (`events.jsonl`), and the
+//! agent's stderr. [`Session::stop`], or dropping the session, stops the agent and everything it
+//! started: `SIGTERM` to its process group, `SIGKILL` after a 2 s grace.
+//!
+//! With `settings: user` the agent runs in the user's home with the user's own config. Devin's
+//! [`crate::spec::DevinOptions::allow`] and `deny` rules, when given, go in a copy of the user's
+//! config (`--config`), as in `run_once`, and its `sessions_dir` moves its session store. A
+//! Devin session that doesn't keep its session (`keep_session: false`) deletes it once stopped;
+//! one that does asks Devin to keep it before its first prompt.
+
+mod acp;
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::env::{acp_env, run_env};
+use crate::error::{Error, Kind};
+use crate::events::{AgentInfo, EndReason, Event};
+use crate::home::RunHome;
+use crate::once::Transcript;
+use crate::once::devin;
+use crate::process::{self, GRACE, POLL, exited, signal_group, tail};
+use crate::registry::{Cli, which};
+use crate::spec::{Agent, Level, RunSpec, Settings};
+
+/// How long `initialize`, `session/new`, `session/load`, and setting the mode may take: the
+/// agent connects the user's MCP servers first.
+const SETUP_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the agent may take to end its turn after `session/cancel`.
+const CANCEL_GRACE: Duration = Duration::from_secs(30);
+
+/// The user's answer to an [`Event::ApprovalRequested`] or an [`Event::QuestionAsked`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// One of an approval's options, by its `option_id`.
+    Option(String),
+    /// A question's answers, one per question, each one of its options.
+    Text(Vec<String>),
+    /// No answer: the request is cancelled.
+    Cancel,
+}
+
+/// A running agent and its session. Dropping it stops the agent ([`Session::stop`]).
+pub struct Session {
+    conn: Arc<Conn>,
+    id: String,
+    transcript: Transcript,
+}
+
+/// One turn of a session, from [`Session::turn`] until the agent ends it, through any turns
+/// [`Turn::steer`] starts after it. Dropping it doesn't end the turn.
+pub struct Turn {
+    conn: Arc<Conn>,
+    events: mpsc::Receiver<Event>,
+    done: Arc<Done>,
+}
+
+impl Session {
+    /// Starts `spec`'s agent and opens a new session, or resumes `spec.resume` when it names
+    /// one.
+    pub fn start(spec: &RunSpec) -> Result<Session, Error> {
+        match &spec.resume {
+            Some(id) => Session::open(spec, Some(id)),
+            None => Session::open(spec, None),
+        }
+    }
+
+    /// Starts `spec`'s agent and loads its session `session_id`.
+    pub fn resume(spec: &RunSpec, session_id: &str) -> Result<Session, Error> {
+        Session::open(spec, Some(session_id))
+    }
+
+    /// The agent's session id, which [`Session::resume`] takes.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The session's transcript files, written as it goes.
+    pub fn transcript(&self) -> &Transcript {
+        &self.transcript
+    }
+
+    /// Sends `input` as the next turn's prompt. A new session's first prompt opens with the
+    /// spec's system prompt. Refused while another turn runs or after the session stopped;
+    /// `Failed` once the agent has exited.
+    pub fn turn(&self, input: &str) -> Result<Turn, Error> {
+        let conn = &self.conn;
+        let mut state = conn.lock();
+        if state.stopped {
+            return Err(refused("the session has stopped".into()));
+        }
+        if let Some(why) = &state.closed {
+            return Err(failed(why.clone()));
+        }
+        if state.turn.is_some() {
+            return Err(refused(
+                "a turn is running; interrupt or steer it, or wait for it to end".into(),
+            ));
+        }
+        let (sender, events) = mpsc::channel();
+        let done = Arc::new(Done::default());
+        let mut blocks = std::mem::take(&mut state.preamble);
+        blocks.push(text_block(input));
+        conn.prompt(&mut state, blocks, sender, Arc::clone(&done));
+        drop(state);
+        Ok(Turn {
+            conn: Arc::clone(conn),
+            events,
+            done,
+        })
+    }
+
+    /// Stops the agent and everything it started, ending a running turn interrupted.
+    pub fn stop(self) -> Result<(), Error> {
+        self.conn.shutdown();
+        Ok(())
+    }
+
+    fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Error> {
+        spec.check()?;
+        let preset = refuse(spec)?;
+        let workdir = spec.workdir.display().to_string();
+        let (conn, transcript) = Conn::spawn(spec, preset)?;
+        // From here on, dropping the session stops the agent.
+        let mut session = Session {
+            conn,
+            id: String::new(),
+            transcript,
+        };
+        let conn = Arc::clone(&session.conn);
+        let name = conn.name.clone();
+        let hello = json!({
+            "protocolVersion": acp::PROTOCOL_VERSION,
+            "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false},
+                                   "terminal": false},
+            "clientInfo": {"name": "eevee", "version": env!("CARGO_PKG_VERSION")},
+        });
+        let initialized = conn.call("initialize", hello)?;
+        let info = &initialized["agentInfo"];
+        let version = info["version"].as_str().map(str::to_string);
+        let agent = match preset {
+            Some(Cli::Cursor) => "cursor-agent".to_string(),
+            Some(cli) => cli.binary().to_string(),
+            None => info["name"].as_str().unwrap_or(&name).to_string(),
+        };
+        let login = acp::login_method(&initialized);
+        let servers = mcp_servers(spec);
+        let opened = match resume {
+            Some(id) => {
+                if initialized["agentCapabilities"]["loadSession"] != json!(true) {
+                    return Err(refused(format!("{name} can't load an earlier session")));
+                }
+                // `--model` names only a new session's model: a session nobody keeps, as none
+                // without a prompt is, says what it means, and the loaded one is switched to it.
+                let wanted = match (preset, &spec.agent) {
+                    (Some(Cli::Devin), Agent::Devin { model: Some(_), .. }) => conn
+                        .call(
+                            "session/new",
+                            json!({"cwd": workdir, "mcpServers": servers}),
+                        )
+                        .ok(),
+                    _ => None,
+                };
+                conn.lock().loading = true;
+                let loaded = conn.open(
+                    login,
+                    "session/load",
+                    json!({"sessionId": id, "cwd": workdir, "mcpServers": servers}),
+                );
+                conn.lock().loading = false;
+                let mut current = loaded
+                    .map_err(|e| failed(format!("{name} couldn't load the session {id}: {e}")))?;
+                if let Some(wanted) = wanted {
+                    current = switch_model(&conn, id, &wanted, current);
+                }
+                session.id = id.to_string();
+                current
+            }
+            None => {
+                let mut params = json!({"cwd": workdir, "mcpServers": servers});
+                if preset == Some(Cli::Devin) && spec.profile.keep_session {
+                    params["_meta"] = json!({"cognition.ai/persistOnCreate": true});
+                }
+                let created = conn.open(login, "session/new", params)?;
+                session.id = created["sessionId"]
+                    .as_str()
+                    .ok_or_else(|| protocol(format!("{name} created a session without an id")))?
+                    .to_string();
+                created
+            }
+        };
+        if let Some(mode) = mode(preset, spec.profile.level) {
+            set_mode(&conn, &session.id, spec.profile.level, mode, &opened)?;
+        }
+        let mut state = conn.lock();
+        state.session_id = session.id.clone();
+        state.agent = AgentInfo {
+            name: agent,
+            version,
+        };
+        if resume.is_none()
+            && let Some(system) = spec.system_prompt.as_deref().filter(|s| !s.is_empty())
+        {
+            state.preamble = vec![text_block(system)];
+        }
+        drop(state);
+        Ok(session)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.conn.shutdown();
+    }
+}
+
+impl Turn {
+    /// The turn's events as the agent reports them, through the last turn's
+    /// [`Event::TurnEnded`].
+    pub fn events(&self) -> &mpsc::Receiver<Event> {
+        &self.events
+    }
+
+    /// Cancels the turn and sends `text` as the next turn's prompt once the cancel lands; the
+    /// next turn's events follow on this turn's channel. Text steered twice before then is
+    /// sent together. Refused once the turn has ended.
+    pub fn steer(&self, text: &str) -> Result<(), Error> {
+        let mut state = self.conn.lock();
+        let Some(active) = state
+            .turn
+            .as_mut()
+            .filter(|a| Arc::ptr_eq(&a.done, &self.done))
+        else {
+            return Err(refused(
+                "the turn has ended; start the next one with Session::turn".into(),
+            ));
+        };
+        active.steer = Some(match active.steer.take() {
+            Some(held) => format!("{held}\n\n{text}"),
+            None => text.to_string(),
+        });
+        self.conn.cancel(&mut state);
+        Ok(())
+    }
+
+    /// Answers the waiting request `request_id` (an [`Event::ApprovalRequested`]'s or an
+    /// [`Event::QuestionAsked`]'s). Refused for a request that isn't waiting, or an answer that
+    /// doesn't fit it.
+    pub fn respond(&self, request_id: &str, answer: Answer) -> Result<(), Error> {
+        let mut state = self.conn.lock();
+        let active = state
+            .turn
+            .as_mut()
+            .filter(|a| Arc::ptr_eq(&a.done, &self.done))
+            .ok_or_else(|| refused(format!("no request {request_id} is waiting")))?;
+        let pending = active
+            .pending
+            .get(request_id)
+            .ok_or_else(|| refused(format!("no request {request_id} is waiting")))?;
+        let result = pending.answer(&answer).map_err(refused)?;
+        let pending = active.pending.remove(request_id).expect("found above");
+        self.conn
+            .send(json!({"jsonrpc": "2.0", "id": pending.rpc_id, "result": result}));
+        Ok(())
+    }
+
+    /// Cancels the turn, which ends interrupted; nothing once it has ended.
+    pub fn interrupt(&self) -> Result<(), Error> {
+        let mut state = self.conn.lock();
+        if state
+            .turn
+            .as_ref()
+            .is_some_and(|a| Arc::ptr_eq(&a.done, &self.done))
+        {
+            self.conn.cancel(&mut state);
+        }
+        Ok(())
+    }
+
+    /// Waits for the turn, and any turn steered after it, to end, and says how the last one
+    /// ended: `Timeout` when it ran past the spec's `timeout`, `Failed` when the agent exited
+    /// during it.
+    pub fn wait(&self) -> Result<EndReason, Error> {
+        self.done.wait()
+    }
+}
+
+/// How a turn ended, once it has.
+#[derive(Default)]
+struct Done {
+    result: Mutex<Option<Result<EndReason, Error>>>,
+    ready: Condvar,
+}
+
+impl Done {
+    fn set(&self, result: Result<EndReason, Error>) {
+        let mut held = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_none() {
+            *held = Some(result);
+        }
+        self.ready.notify_all();
+    }
+
+    fn wait(&self) -> Result<EndReason, Error> {
+        let mut held = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(result) = held.as_ref() {
+                return result.clone();
+            }
+            held = self.ready.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// The agent's process and connection, which the session, its turns, and its threads share.
+struct Conn {
+    state: Mutex<State>,
+    /// Lines for the writer thread, which owns the agent's stdin; `None` once closed.
+    outgoing: Mutex<Option<mpsc::Sender<String>>>,
+    raw: Mutex<File>,
+    pid: u32,
+    /// The agent, reaped only when the session stops.
+    child: Mutex<Option<Child>>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    stderr_done: Mutex<mpsc::Receiver<()>>,
+    /// The agent's name in messages.
+    name: String,
+    timeout: Duration,
+    /// What runs once the agent has stopped, such as deleting a Devin session nobody keeps.
+    cleanup: Mutex<Option<Cleanup>>,
+    /// The agent's home, removed (when isolated) once it has stopped.
+    home: Mutex<Option<RunHome>>,
+}
+
+/// Deletes a Devin session nobody keeps: Devin's binary, the run's environment, and the folder
+/// `devin rm` runs in.
+struct Cleanup {
+    binary: PathBuf,
+    env: BTreeMap<String, String>,
+    folder: PathBuf,
+}
+
+struct State {
+    next_id: i64,
+    /// The client's requests waiting for their responses, by id.
+    calls: HashMap<i64, mpsc::Sender<Result<Value, Value>>>,
+    session_id: String,
+    agent: AgentInfo,
+    updates: acp::Updates,
+    events: File,
+    turns: u32,
+    turn: Option<Active>,
+    /// While `session/load` replays the session's history, which isn't a turn's.
+    loading: bool,
+    /// Why the agent takes no more requests: it exited, or was stopped mid-turn.
+    closed: Option<String>,
+    stopped: bool,
+    /// Whether what the agent left running in its group has been killed since it exited.
+    swept: bool,
+    /// What a new session's first prompt opens with.
+    preamble: Vec<Value>,
+}
+
+/// The turn running now.
+struct Active {
+    prompt_id: i64,
+    sender: mpsc::Sender<Event>,
+    done: Arc<Done>,
+    /// The requests waiting for the user's answer, by request id.
+    pending: BTreeMap<String, acp::Pending>,
+    cancelled_at: Option<Instant>,
+    /// The text to send as the next turn once this one ends.
+    steer: Option<String>,
+    /// When the turn runs past the spec's timeout; `None` for a timeout too far off to say.
+    deadline: Option<Instant>,
+    timed_out: bool,
+}
+
+impl State {
+    /// Sends `event` to the running turn and the events file.
+    fn emit(&mut self, event: Event) {
+        if let Ok(mut json) = serde_json::to_vec(&event) {
+            json.push(b'\n');
+            let _ = self.events.write_all(&json);
+        }
+        if let Some(active) = &self.turn {
+            let _ = active.sender.send(event);
+        }
+    }
+
+    fn emit_all(&mut self, events: Vec<Event>) {
+        for event in events {
+            self.emit(event);
+        }
+    }
+}
+
+impl Conn {
+    /// Starts the agent `spec` names (`preset`, else its ACP command) and the threads that talk
+    /// to it.
+    fn spawn(spec: &RunSpec, preset: Option<Cli>) -> Result<(Arc<Conn>, Transcript), Error> {
+        let home = match (preset, spec.profile.settings) {
+            (Some(cli), Settings::None) => RunHome::isolated(cli, &spec.workdir)?,
+            _ => RunHome::user(),
+        };
+        let mut env = match (&spec.agent, preset) {
+            (Agent::Acp { env, .. }, _) => acp_env(&home, env, &spec.additions),
+            (_, Some(cli)) => run_env(&home, cli, &spec.additions),
+            _ => unreachable!("refused before"),
+        };
+        let path = env.get("PATH").cloned().unwrap_or_default();
+        let (binary, name) = match (&spec.agent, preset) {
+            (Agent::Acp { command, .. }, _) => {
+                let program = &command[0];
+                let binary = if program.contains('/') {
+                    PathBuf::from(program)
+                } else {
+                    which(program, path.as_ref()).ok_or_else(|| Error {
+                        kind: Kind::CliMissing,
+                        message: format!("`{program}` isn't on PATH"),
+                    })?
+                };
+                let name = Path::new(program)
+                    .file_name()
+                    .map_or_else(|| program.clone(), |n| n.to_string_lossy().into_owned());
+                (binary, name)
+            }
+            (_, Some(cli)) => (cli.check(path.as_ref())?, cli.binary().to_string()),
+            _ => unreachable!("refused before"),
+        };
+        let folder = process::run_folder(spec, if preset.is_some() { &name } else { "acp" })?;
+        let mut args: Vec<String> = Vec::new();
+        let mut cleanup = None;
+        match &spec.agent {
+            Agent::Devin { model, options } => {
+                if let Some(model) = model {
+                    args.extend(["--model".into(), model.clone()]);
+                }
+                // The run's rules go in a copy of the user's config, which Devin may rewrite.
+                if !options.allow.is_empty() || !options.deny.is_empty() {
+                    let user_home = PathBuf::from(env.get("HOME").cloned().unwrap_or_default());
+                    let config =
+                        devin::user_config(&user_home.join(devin::USER_CONFIG), spec, options)?;
+                    let mut text = serde_json::to_string_pretty(&config)
+                        .map_err(|e| failed(format!("can't write Devin's config: {e}")))?;
+                    text.push('\n');
+                    let file = folder.join(devin::CONFIG_FILE);
+                    std::fs::write(&file, text)
+                        .map_err(|e| failed(format!("can't write {}: {e}", file.display())))?;
+                    args.extend(["--config".into(), file.display().to_string()]);
+                }
+                args.push("acp".into());
+                args.extend(options.extra_args_unchecked.iter().cloned());
+                if let Some(dir) = &options.sessions_dir {
+                    env.insert(devin::SESSIONS_DIR.into(), dir.display().to_string());
+                }
+                if !spec.profile.keep_session {
+                    cleanup = Some(Cleanup {
+                        binary: binary.clone(),
+                        env: env.clone(),
+                        folder: folder.clone(),
+                    });
+                }
+            }
+            Agent::Cursor { model, options } => {
+                if let Some(model) = model {
+                    args.extend(["--model".into(), model.clone()]);
+                }
+                args.push("acp".into());
+                args.extend(options.extra_args_unchecked.iter().cloned());
+            }
+            Agent::Acp { command, .. } => args.extend(command[1..].iter().cloned()),
+            Agent::Claude { .. } | Agent::Codex { .. } => unreachable!("refused before"),
+        }
+        let transcript = Transcript {
+            raw: folder.join("stream.jsonl"),
+            events: folder.join("events.jsonl"),
+            stderr: folder.join("stderr.log"),
+            export: None,
+        };
+        let create = |path: &Path| {
+            File::create(path).map_err(|e| failed(format!("can't write {}: {e}", path.display())))
+        };
+        let raw = create(&transcript.raw)?;
+        let events = create(&transcript.events)?;
+        let mut stderr_file = create(&transcript.stderr)?;
+        let mut child = Command::new(&binary)
+            .args(&args)
+            .env_clear()
+            .envs(&env)
+            .current_dir(&spec.workdir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .map_err(|e| {
+                failed(format!(
+                    "can't start {name} in {}: {e}",
+                    spec.workdir.display()
+                ))
+            })?;
+        let pid = child.id();
+        let mut stdin = child.stdin.take().expect("stdin is piped");
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let mut errors = child.stderr.take().expect("stderr is piped");
+
+        // The writer owns stdin, so nobody waits on a full pipe while holding the state.
+        let (outgoing, lines) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for line in lines {
+                if stdin.write_all(line.as_bytes()).is_err() || stdin.flush().is_err() {
+                    break;
+                }
+            }
+        });
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let (stderr_tx, stderr_done) = mpsc::channel();
+        let collected = Arc::clone(&stderr);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            while let Ok(read @ 1..) = errors.read(&mut chunk) {
+                let _ = stderr_file.write_all(&chunk[..read]);
+                let mut all = collected.lock().unwrap_or_else(|e| e.into_inner());
+                all.extend_from_slice(&chunk[..read]);
+                let excess = all.len().saturating_sub(64 * 1024);
+                all.drain(..excess);
+            }
+            let _ = stderr_tx.send(());
+        });
+        let conn = Arc::new(Conn {
+            state: Mutex::new(State {
+                next_id: 1,
+                calls: HashMap::new(),
+                session_id: String::new(),
+                agent: AgentInfo {
+                    name: name.clone(),
+                    version: None,
+                },
+                updates: acp::Updates::default(),
+                events,
+                turns: 0,
+                turn: None,
+                loading: false,
+                closed: None,
+                stopped: false,
+                swept: false,
+                preamble: Vec::new(),
+            }),
+            outgoing: Mutex::new(Some(outgoing)),
+            raw: Mutex::new(raw),
+            pid,
+            child: Mutex::new(Some(child)),
+            stderr,
+            stderr_done: Mutex::new(stderr_done),
+            name,
+            timeout: spec.timeout,
+            cleanup: Mutex::new(cleanup),
+            home: Mutex::new(Some(home)),
+        });
+        let reader = Arc::clone(&conn);
+        std::thread::spawn(move || {
+            let mut stdout = BufReader::new(stdout);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match stdout.read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => reader.incoming(&line),
+                }
+            }
+            reader.exited();
+        });
+        let watched = Arc::downgrade(&conn);
+        std::thread::spawn(move || watch(watched));
+        Ok((conn, transcript))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Writes `message` to the agent and the raw transcript.
+    fn send(&self, message: Value) {
+        let mut line = message.to_string();
+        line.push('\n');
+        let _ = self
+            .raw
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_all(line.as_bytes());
+        if let Some(outgoing) = self
+            .outgoing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let _ = outgoing.send(line);
+        }
+    }
+
+    /// Sends a request and waits at most [`SETUP_TIMEOUT`] for its result; its error's message
+    /// when it fails.
+    fn call(&self, method: &str, params: Value) -> Result<Value, Error> {
+        let (sender, receiver) = mpsc::channel();
+        let id = {
+            let mut state = self.lock();
+            if let Some(why) = &state.closed {
+                return Err(failed(why.clone()));
+            }
+            let id = state.next_id;
+            state.next_id += 1;
+            state.calls.insert(id, sender);
+            id
+        };
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        match receiver.recv_timeout(SETUP_TIMEOUT) {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(error)) => Err(failed(format!(
+                "{method} failed: {}",
+                acp::error_text(&error)
+            ))),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.lock().calls.remove(&id);
+                Err(Error {
+                    kind: Kind::Timeout,
+                    message: format!(
+                        "{} didn't answer {method} within {} s",
+                        self.name,
+                        SETUP_TIMEOUT.as_secs()
+                    ),
+                })
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let why = self.lock().closed.clone();
+                Err(failed(why.unwrap_or_else(|| {
+                    format!("{} stopped before answering {method}", self.name)
+                })))
+            }
+        }
+    }
+
+    /// Opens a session with `session/new` or `session/load`. When that fails because the agent
+    /// wants a login and it offers `login` (Cursor's), signs in with `authenticate` and asks once
+    /// more; an agent already signed in never gets `authenticate`.
+    fn open(&self, login: Option<&str>, method: &str, params: Value) -> Result<Value, Error> {
+        match (self.call(method, params.clone()), login) {
+            (Err(error), Some(login)) if acp::needs_login(&error.message) => {
+                self.call("authenticate", json!({"methodId": login}))
+                    .map_err(|e| {
+                        failed(format!(
+                            "{}; authenticate with {login}: {}",
+                            error.message, e.message
+                        ))
+                    })?;
+                self.call(method, params)
+            }
+            (result, _) => result,
+        }
+    }
+
+    /// Sends a prompt of `blocks` as a new turn, whose events go to `sender`.
+    fn prompt(
+        &self,
+        state: &mut State,
+        blocks: Vec<Value>,
+        sender: mpsc::Sender<Event>,
+        done: Arc<Done>,
+    ) {
+        state.turns += 1;
+        let prompt_id = state.next_id;
+        state.next_id += 1;
+        state.turn = Some(Active {
+            prompt_id,
+            sender,
+            done,
+            pending: BTreeMap::new(),
+            cancelled_at: None,
+            steer: None,
+            deadline: Instant::now().checked_add(self.timeout),
+            timed_out: false,
+        });
+        let started = Event::TurnStarted {
+            turn_id: format!("turn-{}", state.turns),
+            session_id: Some(state.session_id.clone()),
+            agent: Some(state.agent.clone()),
+        };
+        state.emit(started);
+        self.send(
+            json!({"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt",
+                         "params": {"sessionId": state.session_id, "prompt": blocks}}),
+        );
+    }
+
+    /// Cancels the running turn once: `session/cancel`, and the requests still waiting answered
+    /// cancelled.
+    fn cancel(&self, state: &mut State) {
+        let Some(active) = state.turn.as_mut() else {
+            return;
+        };
+        if active.cancelled_at.is_some() {
+            return;
+        }
+        active.cancelled_at = Some(Instant::now());
+        let pending = std::mem::take(&mut active.pending);
+        self.send(json!({"jsonrpc": "2.0", "method": "session/cancel",
+                         "params": {"sessionId": state.session_id}}));
+        for (_, asked) in pending {
+            self.send(json!({"jsonrpc": "2.0", "id": asked.rpc_id, "result": acp::cancelled()}));
+        }
+    }
+
+    /// One line the agent wrote.
+    fn incoming(&self, bytes: &[u8]) {
+        let _ = self
+            .raw
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_all(bytes);
+        let text = String::from_utf8_lossy(bytes);
+        let text = text.trim_end_matches(['\n', '\r']);
+        let mut state = self.lock();
+        let Some(message) = acp::parse_line(text) else {
+            if state.turn.is_some() && !text.trim().is_empty() {
+                let events = state.updates.other(Value::String(text.to_string()));
+                state.emit_all(events);
+            }
+            return;
+        };
+        match message {
+            acp::Incoming::Response { id, outcome } => {
+                let id = id.as_i64();
+                if let Some(sender) = id.and_then(|id| state.calls.remove(&id)) {
+                    let _ = sender.send(outcome);
+                } else if id.is_some() && state.turn.as_ref().map(|a| a.prompt_id) == id {
+                    self.end_prompt(&mut state, outcome);
+                }
+            }
+            acp::Incoming::Request { id, method, params } => {
+                self.request(&mut state, id, &method, params);
+            }
+            acp::Incoming::Notification { method, params } => {
+                if state.loading || state.turn.is_none() {
+                    return;
+                }
+                let events = if method == "session/update" {
+                    state.updates.update(&params)
+                } else {
+                    state
+                        .updates
+                        .other(json!({"method": method, "params": params}))
+                };
+                state.emit_all(events);
+            }
+        }
+    }
+
+    /// A request of the agent's: one the user answers waits for [`Turn::respond`], or is
+    /// cancelled when no turn can take it; any other is refused.
+    fn request(&self, state: &mut State, id: Value, method: &str, params: Value) {
+        let taking = state
+            .turn
+            .as_ref()
+            .is_some_and(|active| active.cancelled_at.is_none());
+        let asked = state.updates.asked(&id, method, &params);
+        match asked {
+            Some(_) if !taking => {
+                self.send(json!({"jsonrpc": "2.0", "id": id, "result": acp::cancelled()}));
+            }
+            Some((event, pending)) => {
+                let mut events = state.updates.interrupted();
+                events.push(event);
+                state
+                    .turn
+                    .as_mut()
+                    .expect("taking")
+                    .pending
+                    .insert(acp::request_key(&id), pending);
+                state.emit_all(events);
+            }
+            None => {
+                let message = format!("the client doesn't offer {method}");
+                self.send(json!({"jsonrpc": "2.0", "id": id,
+                                 "error": {"code": acp::METHOD_NOT_FOUND, "message": message}}));
+                if state.turn.is_some() {
+                    let events = state
+                        .updates
+                        .other(json!({"id": id, "method": method, "params": params}));
+                    state.emit_all(events);
+                }
+            }
+        }
+    }
+
+    /// The prompt's response: the turn ends, and a steered turn's next prompt goes out.
+    fn end_prompt(&self, state: &mut State, outcome: Result<Value, Value>) {
+        let (reason, error, usage) = match &outcome {
+            Ok(result) => {
+                let (reason, error) = acp::stop_reason(result);
+                (reason, error, acp::usage(result))
+            }
+            Err(error) => (
+                EndReason::Failed,
+                Some(format!("the turn failed: {}", acp::error_text(error))),
+                None,
+            ),
+        };
+        let timed_out = state.turn.as_ref().is_some_and(|a| a.timed_out);
+        if timed_out {
+            let error = format!("timed out after {}s", self.timeout.as_secs_f64());
+            self.end_turn(
+                state,
+                EndReason::Interrupted,
+                Some(error.clone()),
+                usage,
+                Err(Error {
+                    kind: Kind::Timeout,
+                    message: format!("{} {error}", self.name),
+                }),
+            );
+            return;
+        }
+        let steer = state.turn.as_mut().and_then(|a| a.steer.take());
+        match steer {
+            Some(text) if state.closed.is_none() && !state.stopped => {
+                let active = state.turn.as_ref().expect("a turn");
+                let (sender, done) = (active.sender.clone(), Arc::clone(&active.done));
+                self.close_turn(state, reason, error, usage);
+                self.prompt(state, vec![text_block(&text)], sender, done);
+            }
+            _ => self.end_turn(state, reason, error, usage, Ok(reason)),
+        }
+    }
+
+    /// Ends the running turn with `reason` and `error`, and its wait with `result`.
+    fn end_turn(
+        &self,
+        state: &mut State,
+        reason: EndReason,
+        error: Option<String>,
+        usage: Option<Event>,
+        result: Result<EndReason, Error>,
+    ) {
+        if let Some(done) = self.close_turn(state, reason, error, usage) {
+            done.set(result);
+        }
+    }
+
+    /// The running turn's last events: what the turn's end closes, its usage, and its
+    /// [`Event::TurnEnded`], after answering the requests still waiting cancelled.
+    fn close_turn(
+        &self,
+        state: &mut State,
+        reason: EndReason,
+        error: Option<String>,
+        usage: Option<Event>,
+    ) -> Option<Arc<Done>> {
+        let pending = std::mem::take(&mut state.turn.as_mut()?.pending);
+        for (_, asked) in pending {
+            self.send(json!({"jsonrpc": "2.0", "id": asked.rpc_id, "result": acp::cancelled()}));
+        }
+        let events = state.updates.finish();
+        state.emit_all(events);
+        if let Some(usage) = usage {
+            state.emit(usage);
+        }
+        state.emit(Event::TurnEnded { reason, error });
+        state.turn.take().map(|active| active.done)
+    }
+
+    /// The agent closed its stdout: it exited.
+    fn exited(&self) {
+        // Its last stderr, briefly.
+        let _ = self
+            .stderr_done
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recv_timeout(GRACE);
+        let stderr = tail(&self.stderr.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut state = self.lock();
+        if state.stopped {
+            return;
+        }
+        let why = format!("{} exited: {stderr}", self.name);
+        state.closed.get_or_insert(why.clone());
+        state.calls.clear();
+        let error = format!("{} exited during the turn: {stderr}", self.name);
+        self.end_turn(
+            &mut state,
+            EndReason::Failed,
+            Some(error.clone()),
+            None,
+            Err(failed(error)),
+        );
+    }
+
+    /// One look at the agent: kills what it left running once it has exited, cancels a turn
+    /// past its deadline, and stops an agent that doesn't end its turn within
+    /// [`CANCEL_GRACE`] of a cancel. False once the session has stopped.
+    fn watch(&self) -> bool {
+        let mut state = self.lock();
+        if state.stopped {
+            return false;
+        }
+        // Unreaped until the session stops (which sets `stopped` first), so the group is its.
+        if !state.swept && exited(self.pid) {
+            state.swept = true;
+            signal_group(self.pid, libc::SIGKILL);
+        }
+        let Some(active) = state.turn.as_mut() else {
+            return true;
+        };
+        if !active.timed_out && active.deadline.is_some_and(|at| Instant::now() >= at) {
+            active.timed_out = true;
+            active.steer = None;
+            self.cancel(&mut state);
+            return true;
+        }
+        let Some(cancelled_at) = active.cancelled_at else {
+            return true;
+        };
+        if cancelled_at.elapsed() <= CANCEL_GRACE {
+            return true;
+        }
+        let timed_out = active.timed_out;
+        let why = format!(
+            "{} didn't end its turn within {} s of the cancel, so eevee stopped it",
+            self.name,
+            CANCEL_GRACE.as_secs()
+        );
+        state.closed = Some(why.clone());
+        state.calls.clear();
+        signal_group(self.pid, libc::SIGKILL);
+        let result = if timed_out {
+            Err(Error {
+                kind: Kind::Timeout,
+                message: format!(
+                    "{} timed out after {}s; {why}",
+                    self.name,
+                    self.timeout.as_secs_f64()
+                ),
+            })
+        } else {
+            Ok(EndReason::Interrupted)
+        };
+        self.end_turn(&mut state, EndReason::Interrupted, Some(why), None, result);
+        true
+    }
+
+    /// Stops the agent and everything it started, once: ends a running turn interrupted, closes
+    /// its stdin, stops its process group, and runs the cleanup.
+    fn shutdown(&self) {
+        {
+            let mut state = self.lock();
+            if state.stopped {
+                return;
+            }
+            state.stopped = true;
+            state.calls.clear();
+            self.end_turn(
+                &mut state,
+                EndReason::Interrupted,
+                Some("the session stopped".into()),
+                None,
+                Ok(EndReason::Interrupted),
+            );
+        }
+        self.outgoing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            process::stop(self.pid, &mut child);
+        }
+        let session_id = self.lock().session_id.clone();
+        if let Some(cleanup) = self
+            .cleanup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            && !session_id.is_empty()
+        {
+            let _ = devin::quietly(
+                &cleanup.binary,
+                &["rm", &session_id, "--force"],
+                &cleanup.env,
+                &cleanup.folder,
+            );
+        }
+        self.home.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+/// Looks at the agent every [`POLL`] until the session stops or is gone.
+fn watch(conn: Weak<Conn>) {
+    loop {
+        std::thread::sleep(POLL);
+        match conn.upgrade() {
+            Some(conn) if conn.watch() => {}
+            _ => return,
+        }
+    }
+}
+
+/// Refuses what a session can't run, before anything starts; the preset CLI it runs, `None` for
+/// a custom ACP command.
+fn refuse(spec: &RunSpec) -> Result<Option<Cli>, Error> {
+    let preset = match &spec.agent {
+        Agent::Devin { options, .. } => {
+            if options.answer_file.is_some() {
+                return Err(refused(
+                    "devin: a session has no answer file; its turns' messages are its answers"
+                        .into(),
+                ));
+            }
+            Some(Cli::Devin)
+        }
+        Agent::Cursor { .. } => Some(Cli::Cursor),
+        Agent::Acp { command, .. } => {
+            if command
+                .first()
+                .is_none_or(|program| program.trim().is_empty())
+            {
+                return Err(refused("an ACP agent's command must name a program".into()));
+            }
+            if spec.profile.settings == Settings::None {
+                return Err(refused(
+                    "an ACP agent runs only with settings: user: eevee can't know where its \
+                     settings live"
+                        .into(),
+                ));
+            }
+            None
+        }
+        Agent::Claude { .. } => {
+            return Err(refused(
+                "claude has no session yet: sessions run Devin, Cursor, and ACP agents".into(),
+            ));
+        }
+        Agent::Codex { .. } => {
+            return Err(refused(
+                "codex has no session yet: sessions run Devin, Cursor, and ACP agents".into(),
+            ));
+        }
+    };
+    if matches!(spec.profile.level, Level::None | Level::ReadOnly) {
+        return Err(refused(format!(
+            "a session runs levels ask, auto, and full; {} has no session yet",
+            spec.profile.level.name()
+        )));
+    }
+    if spec.answer_schema.is_some() {
+        return Err(refused(
+            "a session takes no answer_schema: its turns' messages are its answers".into(),
+        ));
+    }
+    if !spec.additions.files.is_empty() {
+        return Err(refused(
+            "a session doesn't write additions.files yet".into(),
+        ));
+    }
+    Ok(preset)
+}
+
+/// The mode a preset runs `level` in; `None` for a custom command, which runs in its default
+/// mode. Levels a preset has no mode for were refused by [`RunSpec::check`].
+fn mode(preset: Option<Cli>, level: Level) -> Option<&'static str> {
+    match (preset?, level) {
+        (Cli::Devin, Level::Ask) => Some("accept-edits"),
+        (Cli::Devin, Level::Auto) => Some("smart"),
+        (Cli::Devin, Level::Full) => Some("bypass"),
+        (Cli::Cursor, Level::Ask) => Some("agent"),
+        _ => None,
+    }
+}
+
+/// Puts the session `id` in `mode`, which `level` needs: refused when the agent's session
+/// (`opened`, its `session/new` or `session/load` result) offers other modes but not it, or the
+/// agent refuses it.
+fn set_mode(conn: &Conn, id: &str, level: Level, mode: &str, opened: &Value) -> Result<(), Error> {
+    let name = &conn.name;
+    let modes = acp::modes(opened);
+    if !modes.offered.is_empty() && !modes.offered.iter().any(|m| m == mode) {
+        return Err(refused(format!(
+            "{name} doesn't offer the mode {mode} that level {} needs; it offers {}",
+            level.name(),
+            modes.offered.join(", ")
+        )));
+    }
+    if modes.current.as_deref() == Some(mode) {
+        return Ok(());
+    }
+    // Without a list of modes, only a mode config option, the option sets it; with neither,
+    // the agent says whether it has the mode by setting it.
+    let set = if modes.listed || modes.offered.is_empty() {
+        conn.call("session/set_mode", json!({"sessionId": id, "modeId": mode}))
+    } else {
+        conn.call(
+            "session/set_config_option",
+            json!({"sessionId": id, "configId": "mode", "value": mode}),
+        )
+    };
+    set.map(|_| ()).map_err(|e| {
+        refused(format!(
+            "{name} refused the mode {mode} that level {} needs: {}",
+            level.name(),
+            e.message
+        ))
+    })
+}
+
+/// Switches a loaded session (whose configuration is `current`) to the model, thought level,
+/// and speed a new session gets (`wanted`), each one the session offers; the configuration the
+/// last switch returned. A switch that fails leaves that setting as it was.
+fn switch_model(conn: &Conn, id: &str, wanted: &Value, mut current: Value) -> Value {
+    for key in ["model", "thought_level", "speed"] {
+        let Some(value) = acp::config_value(wanted, key) else {
+            continue;
+        };
+        // Switching the model can drop or reset the others, so each is checked against the
+        // configuration the last switch returned.
+        if !acp::offers(&current, key, &value)
+            || acp::config_value(&current, key).as_deref() == Some(&value)
+        {
+            continue;
+        }
+        if let Ok(changed) = conn.call(
+            "session/set_config_option",
+            json!({"sessionId": id, "configId": key, "value": value}),
+        ) {
+            current = changed;
+        }
+    }
+    current
+}
+
+/// The spec's MCP servers as `session/new` and `session/load` take them.
+fn mcp_servers(spec: &RunSpec) -> Value {
+    spec.additions
+        .mcp_servers
+        .iter()
+        .map(|server| {
+            let env: Vec<Value> = server
+                .env
+                .iter()
+                .map(|(name, value)| json!({"name": name, "value": value}))
+                .collect();
+            json!({
+                "name": server.name,
+                "command": server.command.first().cloned().unwrap_or_default(),
+                "args": server.command.iter().skip(1).collect::<Vec<_>>(),
+                "env": env,
+            })
+        })
+        .collect()
+}
+
+fn text_block(text: &str) -> Value {
+    json!({"type": "text", "text": text})
+}
+
+fn refused(message: String) -> Error {
+    Error {
+        kind: Kind::Refused,
+        message,
+    }
+}
+
+fn failed(message: String) -> Error {
+    Error {
+        kind: Kind::Failed,
+        message,
+    }
+}
+
+fn protocol(message: String) -> Error {
+    Error {
+        kind: Kind::Protocol,
+        message,
+    }
+}

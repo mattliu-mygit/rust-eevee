@@ -33,14 +33,7 @@ pub fn run_env_from(
     parent: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
     let passed = |key: &str| parent.get(key).filter(|value| !value.is_empty());
-    let mut env: BTreeMap<String, String> = parent
-        .iter()
-        .filter(|(key, value)| !value.is_empty() && ESSENTIALS.contains(&key.as_str()))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    env.entry("PATH".into())
-        .or_insert_with(|| DEFAULT_PATH.into());
-    env.insert("HOME".into(), home.path().display().to_string());
+    let mut env = essentials(home, parent);
     match cli {
         // An isolated home holds Codex's login in Codex's own home, outside the run's; the
         // user's home keeps the user's `CODEX_HOME`, if any.
@@ -70,5 +63,42 @@ pub fn run_env_from(
         Cli::Devin => {}
     }
     env.extend(additions.env.clone());
+    env
+}
+
+/// The environment a custom ACP agent runs with in `home`, from this process's environment: the
+/// platform essentials, its home, the variables its command names (`agent_env`), and the spec's
+/// additions, last.
+pub fn acp_env(
+    home: &RunHome,
+    agent_env: &BTreeMap<String, String>,
+    additions: &Additions,
+) -> BTreeMap<String, String> {
+    acp_env_from(home, agent_env, additions, &std::env::vars().collect())
+}
+
+/// [`acp_env`] with the parent's environment `parent`.
+pub fn acp_env_from(
+    home: &RunHome,
+    agent_env: &BTreeMap<String, String>,
+    additions: &Additions,
+    parent: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut env = essentials(home, parent);
+    env.extend(agent_env.clone());
+    env.extend(additions.env.clone());
+    env
+}
+
+/// The platform essentials `parent` sets, `PATH` defaulted, and `HOME` the run's home.
+fn essentials(home: &RunHome, parent: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = parent
+        .iter()
+        .filter(|(key, value)| !value.is_empty() && ESSENTIALS.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    env.entry("PATH".into())
+        .or_insert_with(|| DEFAULT_PATH.into());
+    env.insert("HOME".into(), home.path().display().to_string());
     env
 }

@@ -31,16 +31,20 @@ impl Cli {
     /// The CLI's binary: the first executable file named [`Cli::binary`] in the folders of
     /// `path`, a `PATH` value; `CliMissing` naming the binary when none is.
     pub fn check(self, path: &OsStr) -> Result<PathBuf, Error> {
-        std::env::split_paths(path)
-            .filter(|folder| !folder.as_os_str().is_empty())
-            .map(|folder| folder.join(self.binary()))
-            .find(|candidate| {
-                std::fs::metadata(candidate)
-                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-            })
-            .ok_or_else(|| Error {
-                kind: Kind::CliMissing,
-                message: format!("`{}` isn't on PATH", self.binary()),
-            })
+        which(self.binary(), path).ok_or_else(|| Error {
+            kind: Kind::CliMissing,
+            message: format!("`{}` isn't on PATH", self.binary()),
+        })
     }
+}
+
+/// The first executable file named `name` in the folders of `path`, a `PATH` value.
+pub(crate) fn which(name: &str, path: &OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .map(|folder| folder.join(name))
+        .find(|candidate| {
+            std::fs::metadata(candidate)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
 }
