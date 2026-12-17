@@ -104,6 +104,7 @@ impl Setup {
             resume: None,
             timeout: Duration::from_secs(30),
             transcript_dir: self.path().join("transcripts"),
+            allow_full_locally: false,
         }
     }
 }
@@ -1092,4 +1093,53 @@ fn cancel_stops_it() {
     let error = run_once(&setup.spec(), "Go.", &AtomicBool::new(true), None).unwrap_err();
     assert_eq!(error.kind, Kind::Cancelled);
     assert!(!setup.ran());
+}
+
+#[test]
+fn the_events_file_ends_with_the_runs_real_end() {
+    use support::{assert_ends, run_with_events};
+
+    // A run that went well ends completed.
+    let setup = Setup::replaying("claude-end-ok", "resumed.jsonl");
+    let (result, sent, written) = run_with_events(&setup.spec(), "Go.");
+    assert_eq!(result.unwrap().end, EndReason::Completed);
+    assert_ends(&sent, &written, EndReason::Completed, None);
+
+    // An answer that doesn't fit the schema fails the run after its result said it completed.
+    let setup = Setup::replaying("claude-end-unfit", "structured-unfit.jsonl");
+    let mut spec = setup.spec();
+    spec.answer_schema = Some(schema());
+    let (result, sent, written) = run_with_events(&spec, "Rate it.");
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, Kind::AnswerInvalid);
+    assert_ends(&sent, &written, EndReason::Failed, Some(&error.message));
+
+    // A non-zero exit after a result that said it succeeded.
+    let setup = Setup::bare("claude-end-exit");
+    recording_stand_in(
+        &setup.folder.bin(),
+        "claude",
+        &setup.record(),
+        &format!(
+            "/bin/cat '{}'\necho 'claude: lost the session file' >&2\nexit 2",
+            fixture("resumed.jsonl").display()
+        ),
+    );
+    let (result, sent, written) = run_with_events(&setup.spec(), "Go.");
+    assert_eq!(result.unwrap().end, EndReason::Failed);
+    assert_ends(
+        &sent,
+        &written,
+        EndReason::Failed,
+        Some("claude: lost the session file"),
+    );
+
+    // A CLI that dies without a result.
+    let setup = Setup::running(
+        "claude-end-crash",
+        "echo 'cannot reach the model' >&2\nexit 3",
+    );
+    let (result, sent, written) = run_with_events(&setup.spec(), "Go.");
+    let error = result.unwrap_err();
+    assert_ends(&sent, &written, EndReason::Failed, Some(&error.message));
 }

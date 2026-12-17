@@ -134,6 +134,7 @@ impl Setup {
             resume: None,
             timeout: Duration::from_secs(30),
             transcript_dir: self.path().join("transcripts"),
+            allow_full_locally: false,
         }
     }
 }
@@ -1153,4 +1154,51 @@ fn timeout_and_cancel_end_it_and_clean_its_session() {
             error: Some("cancelled".into())
         }
     );
+}
+
+#[test]
+fn the_events_file_ends_with_the_runs_real_end() {
+    use support::{assert_ends, run_with_events};
+
+    let setup = Setup::replaying("codex-end-ok", "answer.jsonl");
+    let (result, sent, written) = run_with_events(&setup.spec(), "Go.");
+    assert_eq!(result.unwrap().end, EndReason::Completed);
+    assert_ends(&sent, &written, EndReason::Completed, None);
+
+    // A non-zero exit after the turn completed.
+    let setup = Setup::bare("codex-end-exit");
+    recording_stand_in(
+        &setup.folder.bin(),
+        "codex",
+        &setup.record(),
+        &format!(
+            "/bin/cat '{}'\necho 'codex: could not save the session' >&2\nexit 3",
+            fixture("answer.jsonl").display()
+        ),
+    );
+    let (result, sent, written) = run_with_events(&setup.spec(), "Go.");
+    assert_eq!(result.unwrap().end, EndReason::Failed);
+    assert_ends(
+        &sent,
+        &written,
+        EndReason::Failed,
+        Some("codex: could not save the session"),
+    );
+
+    // A completed turn with no answer.
+    let setup = Setup::replaying("codex-end-no-answer", "no-answer.jsonl");
+    let (result, sent, written) = run_with_events(&setup.spec(), "Go.");
+    let outcome = result.unwrap();
+    assert_ends(&sent, &written, EndReason::Failed, outcome.error.as_deref());
+    assert!(outcome.error.unwrap().contains("no answer"));
+
+    // An answer that doesn't fit the schema.
+    let setup = Setup::replaying("codex-end-unfit", "answer.jsonl");
+    setup.answers(r#"{"score": "high"}"#);
+    let mut spec = setup.spec();
+    spec.answer_schema = Some(schema());
+    let (result, sent, written) = run_with_events(&spec, "Rate it.");
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, Kind::AnswerInvalid);
+    assert_ends(&sent, &written, EndReason::Failed, Some(&error.message));
 }

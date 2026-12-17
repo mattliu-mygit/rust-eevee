@@ -244,9 +244,8 @@ pub fn run_once(
     } = ran;
     let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
     if let Ended::Exited(status) = &ended {
-        for event in shared.stream.exited(status.success()) {
-            shared.send(event);
-        }
+        let said = shared.stream.exited(status.success());
+        shared.forward(said);
     }
     if let Some(forget) = forget {
         forget();
@@ -255,7 +254,7 @@ pub fn run_once(
     let place = format!("transcript in {}", folder.display());
     let status = match ended {
         Ended::Cancelled => {
-            shared.interrupted("cancelled".into());
+            shared.ended(EndReason::Interrupted, Some("cancelled".into()));
             return Err(Error {
                 kind: Kind::Cancelled,
                 message: format!("{name} was cancelled ({place})"),
@@ -263,7 +262,7 @@ pub fn run_once(
         }
         Ended::TimedOut => {
             let reason = format!("timed out after {}s", spec.timeout.as_secs_f64());
-            shared.interrupted(reason.clone());
+            shared.ended(EndReason::Interrupted, Some(reason.clone()));
             return Err(Error {
                 kind: Kind::Timeout,
                 message: format!("{name} {reason} ({place})"),
@@ -328,9 +327,11 @@ pub fn run_once(
     }
     if let (Some(validator), EndReason::Completed) = (&validator, finished.end) {
         let Some(structured) = &finished.structured else {
+            let message = format!("{name} gave no structured answer ({place})");
+            shared.ended(EndReason::Failed, Some(message.clone()));
             return Err(Error {
                 kind: Kind::AnswerInvalid,
-                message: format!("{name} gave no structured answer ({place})"),
+                message,
             });
         };
         let problems: Vec<String> = validator
@@ -339,12 +340,14 @@ pub fn run_once(
             .map(|e| format!("{e} at {}", e.instance_path()))
             .collect();
         if !problems.is_empty() {
+            let message = format!(
+                "{name}'s structured answer doesn't fit answer_schema: {} ({place})",
+                problems.join("; ")
+            );
+            shared.ended(EndReason::Failed, Some(message.clone()));
             return Err(Error {
                 kind: Kind::AnswerInvalid,
-                message: format!(
-                    "{name}'s structured answer doesn't fit answer_schema: {} ({place})",
-                    problems.join("; ")
-                ),
+                message,
             });
         }
     }
@@ -354,6 +357,7 @@ pub fn run_once(
             Some(finished.error.clone().unwrap_or_else(|| tail(&stderr)))
         }
     };
+    shared.ended(finished.end, error.clone());
     Ok(Outcome {
         error,
         answer: finished.answer,
@@ -456,6 +460,8 @@ struct Shared {
     raw: File,
     events: File,
     sender: Option<mpsc::Sender<Event>>,
+    /// Whether the run's last event, its [`Event::TurnEnded`], went out.
+    ended: bool,
 }
 
 impl Shared {
@@ -464,8 +470,17 @@ impl Shared {
         let text = String::from_utf8_lossy(bytes);
         let text = text.strip_suffix('\n').unwrap_or(&text);
         let text = text.strip_suffix('\r').unwrap_or(text);
-        for event in self.stream.line(text) {
-            self.send(event);
+        let said = self.stream.line(text);
+        self.forward(said);
+    }
+
+    /// Sends what the stream said, but for how the turn ended: the run's end is known only once
+    /// `run_once` has checked the exit and the answer ([`Shared::ended`]).
+    fn forward(&mut self, events: Vec<Event>) {
+        for event in events {
+            if !matches!(event, Event::TurnEnded { .. }) {
+                self.send(event);
+            }
         }
     }
 
@@ -479,13 +494,10 @@ impl Shared {
         }
     }
 
-    /// Ends the turn the runner stopped, unless the stream already ended it.
-    fn interrupted(&mut self, error: String) {
-        self.ended(EndReason::Interrupted, Some(error));
-    }
-
+    /// Sends the run's last event, how it ended, once: what `run_once` returns, with its error.
     fn ended(&mut self, reason: EndReason, error: Option<String>) {
-        if self.stream.result().is_none() {
+        if !self.ended {
+            self.ended = true;
             self.send(Event::TurnEnded { reason, error });
         }
     }
@@ -509,6 +521,7 @@ impl Process {
             raw: create(&transcript.raw)?,
             events: create(&transcript.events)?,
             sender,
+            ended: false,
         }));
         let mut stderr_file = create(&transcript.stderr)?;
         let name = cli.binary();

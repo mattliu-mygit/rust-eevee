@@ -434,6 +434,7 @@ fn spec(level: Level) -> RunSpec {
         resume: None,
         timeout: Duration::from_secs(60),
         transcript_dir: PathBuf::from("/transcripts"),
+        allow_full_locally: false,
     }
 }
 
@@ -441,8 +442,21 @@ fn spec(level: Level) -> RunSpec {
 fn full_locally_is_refused() {
     let error = spec(Level::Full).check().unwrap_err();
     assert_eq!(error.kind, Kind::Refused);
-    assert_eq!(error.message, "full needs a provider placement");
+    assert!(
+        error.message.starts_with("full needs a provider placement"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("allow_full_locally"),
+        "{}",
+        error.message
+    );
     for level in [Level::None, Level::ReadOnly, Level::Ask, Level::Auto] {
         assert_eq!(spec(level).check(), Ok(()), "{level:?}");
     }
+    // Only by the user's own choice, which the product passes on.
+    let mut chosen = spec(Level::Full);
+    chosen.allow_full_locally = true;
+    assert_eq!(chosen.check(), Ok(()));
 }

@@ -100,7 +100,11 @@ pub(crate) fn command_line(
                  use a session",
             ));
         }
-        Level::Full => return Err(refused("full needs a provider placement")),
+        Level::Full => {
+            return Err(refused(
+                "claude: run_once has no level full for claude yet; it needs a provider placement",
+            ));
+        }
     }
     match (profile.level, profile.settings) {
         (Level::None, Settings::None) => {

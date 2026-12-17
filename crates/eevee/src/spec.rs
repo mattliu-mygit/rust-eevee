@@ -18,7 +18,9 @@ pub struct RunSpec {
     pub additions: Additions,
     /// The system prompt, replacing the CLI's own (Claude's `--system-prompt`).
     pub system_prompt: Option<String>,
-    /// A JSON Schema the run's answer must fit.
+    /// A JSON Schema the run's answer must fit. Claude and Codex are given it; Devin has no way
+    /// to take one, so eevee only checks Devin's answer against it, and the product's prompt must
+    /// tell Devin what to answer.
     pub answer_schema: Option<serde_json::Value>,
     /// The CLI's session id to continue.
     pub resume: Option<String>,
@@ -26,15 +28,25 @@ pub struct RunSpec {
     /// Where a run's transcript goes: each run gets a folder of its own inside it. Empty means
     /// the workdir's parent.
     pub transcript_dir: PathBuf,
+    /// Lets level `full` run on this machine ([`Placement::Local`]), which is otherwise refused.
+    /// A product sets it only from an explicit setting of the user's, never by default.
+    pub allow_full_locally: bool,
 }
 
 impl RunSpec {
-    /// Refuses what the spec's placement doesn't allow (level `Full` runs only on a provider),
-    /// and any setting the chosen CLI can't enforce, naming the CLI and the setting, rather than
-    /// running with a weaker restriction than the spec asks for.
+    /// Refuses what the spec's placement doesn't allow (level `Full` runs only on a provider,
+    /// unless [`RunSpec::allow_full_locally`] says the user chose it on this machine), and any
+    /// setting the chosen CLI can't enforce, naming the CLI and the setting, rather than running
+    /// with a weaker restriction than the spec asks for.
     pub fn check(&self) -> Result<(), Error> {
-        if let (Level::Full, Placement::Local) = (self.profile.level, &self.placement) {
-            return Err(refused("full needs a provider placement".into()));
+        if let (Level::Full, Placement::Local) = (self.profile.level, &self.placement)
+            && !self.allow_full_locally
+        {
+            return Err(refused(
+                "full needs a provider placement, or allow_full_locally from the user's own \
+                 setting"
+                    .into(),
+            ));
         }
         match &self.agent {
             Agent::Claude { options, .. } => check_claude(&self.profile, options, &self.workdir),
@@ -224,7 +236,7 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
                     .into(),
             ));
         }
-        (Level::ReadOnly | Level::Auto | Level::Ask, Settings::None) => {
+        (Level::ReadOnly | Level::Auto | Level::Ask | Level::Full, Settings::None) => {
             return Err(refused(format!(
                 "devin runs settings: none only at level none, not at {level}: no run needs it \
                  yet, and a workdir's own config and the account's team plugins would still load"
@@ -343,6 +355,17 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
             "devin can't give folders besides its workdir: it has no flag for them".into(),
         ));
     }
+    // An answer file from an earlier run would become this run's answer.
+    if let Some(file) = &options.answer_file {
+        let path = spec.workdir.join(file);
+        if path.symlink_metadata().is_ok() {
+            return Err(refused(format!(
+                "devin's answer file {} already exists: an earlier run's answer could become \
+                 this run's",
+                path.display()
+            )));
+        }
+    }
     if profile.effort.is_some() {
         return Err(refused(
             "devin takes no effort; its model's name carries it, such as a model ending -high"
@@ -420,7 +443,10 @@ pub struct Profile {
     pub web: bool,
     /// The model's reasoning effort; `None` is the CLI's default.
     pub effort: Option<Effort>,
-    /// Whether the CLI keeps the session, so a later run can resume it.
+    /// Whether the CLI keeps the session, so a later run can resume it. Devin keeps every
+    /// session, so without this eevee deletes the one the run's export names; a Devin run with
+    /// `settings: user` stopped before it exported anything names none, and its session is left
+    /// in the store.
     pub keep_session: bool,
 }
 
@@ -436,7 +462,7 @@ pub enum Level {
     /// The CLI's own safe mode; anything it doesn't allow becomes an approval request, or is
     /// refused when nobody can answer.
     Auto,
-    /// Everything allowed; refused unless the run is on a provider.
+    /// Everything allowed; refused on this machine unless [`RunSpec::allow_full_locally`] is set.
     Full,
 }
 
@@ -527,11 +553,13 @@ pub struct DevinOptions {
     /// The file the prompt asks Devin to write its answer to, relative to the workdir or
     /// absolute: its text is the run's answer, and the run has none without it. `None`: what
     /// Devin prints is the answer. Devin has no flag for an answer file, so the prompt must name
-    /// it.
+    /// it, and say what to write: eevee doesn't give Devin the answer schema. A file that already
+    /// exists when the run starts is refused, since it could become the run's answer.
     pub answer_file: Option<PathBuf>,
     /// Where Devin keeps the run's session (`DEVIN_SESSIONS_DIR`: its session store at
     /// `<dir>/cli/sessions.db`, the login and plugins staying where they are); `None` is the
-    /// home's own store. Only with `settings: user`.
+    /// home's own store. Only with `settings: user`. A run that doesn't keep its session deletes
+    /// it from there when its export names it; one stopped before exporting leaves it.
     pub sessions_dir: Option<PathBuf>,
     /// Appended to the command line as given, for a flag eevee doesn't support yet.
     pub extra_args_unchecked: Vec<String>,

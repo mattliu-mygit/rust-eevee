@@ -22,8 +22,10 @@
 //!   URL), and nobody approves the rest.
 //! - `auto`: smart mode, where a fast model runs the calls it judges safe, and nobody approves
 //!   the rest; the user's config with [`DevinOptions::allow`] added.
-//! - `ask` needs someone to answer approvals, which a one-shot run hasn't, and `full` (Devin's
-//!   dangerous mode) a provider; both are refused.
+//! - `full`: Devin's dangerous mode, which approves every call but those the deny rules name,
+//!   with the config `auto` gets; on this machine only with
+//!   [`crate::spec::RunSpec::allow_full_locally`], the user's own opt-in.
+//! - `ask` needs someone to answer approvals, which a one-shot run hasn't, and is refused.
 //!
 //! With `settings: user` the config is the user's own `~/.config/devin/config.json` (under the
 //! run's `HOME`) with [`DevinOptions::deny`] added to its deny rules, written to the run's
@@ -31,8 +33,12 @@
 //! is refused rather than dropped. `settings: none` runs in an isolated home holding only
 //! Devin's login.
 //!
-//! Devin keeps every session. A run with `keep_session: false` deletes its own once it ends,
-//! after a timeout or a cancel too ([`forget_session`]).
+//! Devin keeps every session. A run with `keep_session: false` deletes the one its export names
+//! once it ends, after a timeout or a cancel too ([`forget_session`]). A run stopped before Devin
+//! exported anything has named none: with `settings: none` its sessions are those its isolated
+//! home holds, found with `devin list`; with `settings: user` its session is left in the store.
+//!
+//! eevee doesn't tell Devin the answer schema: the product's prompt must say what to answer.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -92,8 +98,8 @@ pub(crate) fn refuse(spec: &RunSpec) -> Result<(), Error> {
              session"
                 .into(),
         )),
-        Level::Full => Err(refused("full needs a provider placement".into())),
-        Level::None | Level::ReadOnly | Level::Auto => Ok(()),
+        // Whether full may run here is RunSpec::check's to say.
+        Level::None | Level::ReadOnly | Level::Auto | Level::Full => Ok(()),
     }
 }
 
@@ -129,7 +135,8 @@ pub(crate) fn command_line(
         Level::None => "auto",
         Level::ReadOnly => "accept-edits",
         Level::Auto => "smart",
-        Level::Ask | Level::Full => unreachable!("refused above"),
+        Level::Full => "dangerous",
+        Level::Ask => unreachable!("refused above"),
     };
     let mut args: Vec<String> = vec!["-p".into()];
     if let Some(model) = model {
@@ -177,8 +184,8 @@ fn prompt_text(spec: &RunSpec, prompt: &str) -> String {
 }
 
 /// The user's config at `path` (none when it doesn't exist) with the run's rules: at
-/// `read_only` only [`DevinOptions::allow`] allowed (and fetches with `web`), at `auto` those
-/// added to the user's; [`DevinOptions::deny`] added to the user's deny rules.
+/// `read_only` only [`DevinOptions::allow`] allowed (and fetches with `web`), at `auto` and
+/// `full` those added to the user's; [`DevinOptions::deny`] added to the user's deny rules.
 fn user_config(path: &Path, spec: &RunSpec, options: &DevinOptions) -> Result<Value, Error> {
     let unusable = |why: String| {
         refused(format!(
@@ -310,18 +317,22 @@ fn quietly(
         out
     });
     let deadline = Instant::now() + CLEANUP_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            _ => break None,
+    // Until it is reaped its id can't be reused, so the signal reaches only its group.
+    let pid = child.id();
+    let in_time = loop {
+        if super::exited(pid) {
+            break true;
         }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     };
     // Whatever it left running goes with it.
     unsafe {
-        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+        libc::killpg(pid as libc::pid_t, libc::SIGKILL);
     }
-    let _ = child.wait();
+    let status = child.wait().ok().filter(|_| in_time);
     let out = reader.join().unwrap_or_default();
     status.filter(|s| s.success()).map(|_| out)
 }

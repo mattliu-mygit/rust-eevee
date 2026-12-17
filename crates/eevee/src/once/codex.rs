@@ -72,7 +72,9 @@ pub(crate) fn refuse(spec: &RunSpec) -> Result<(), Error> {
             "codex: level ask needs someone to answer approvals, which run_once hasn't; use a \
              session",
         )),
-        Level::Full => Err(refused("full needs a provider placement")),
+        Level::Full => Err(refused(
+            "codex: run_once has no level full for codex yet; it needs a provider placement",
+        )),
         Level::None | Level::ReadOnly | Level::Auto => Ok(()),
     }
 }

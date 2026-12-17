@@ -4,7 +4,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -160,4 +160,66 @@ pub fn assert_same_command_line<A: AsRef<str>, E: AsRef<str>>(actual: &[A], expe
     for (flag, values) in &expected.flags {
         assert_eq!(&actual.flags[flag], values, "the values of {flag}");
     }
+}
+
+/// Runs `spec` once on `prompt` with an events channel, and returns `run_once`'s result, the
+/// events the channel got, and the events the run's events file holds.
+pub fn run_with_events(
+    spec: &eevee::spec::RunSpec,
+    prompt: &str,
+) -> (
+    Result<eevee::once::Outcome, eevee::error::Error>,
+    Vec<eevee::events::Event>,
+    Vec<eevee::events::Event>,
+) {
+    let folders = |dir: &Path| -> BTreeSet<PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|entries| entries.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default()
+    };
+    let before = folders(&spec.transcript_dir);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let result = eevee::once::run_once(
+        spec,
+        prompt,
+        &std::sync::atomic::AtomicBool::new(false),
+        Some(&sender),
+    );
+    drop(sender);
+    let sent = receiver.iter().collect();
+    let new: Vec<PathBuf> = folders(&spec.transcript_dir)
+        .difference(&before)
+        .cloned()
+        .collect();
+    assert_eq!(new.len(), 1, "{new:?}");
+    let written = std::fs::read_to_string(new[0].join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    (result, sent, written)
+}
+
+/// Asserts the events, as both the channel and the events file have them, end with one
+/// `TurnEnded`, the only one, saying `reason` and `error`.
+#[track_caller]
+pub fn assert_ends(
+    sent: &[eevee::events::Event],
+    written: &[eevee::events::Event],
+    reason: eevee::events::EndReason,
+    error: Option<&str>,
+) {
+    assert_eq!(sent, written, "the channel and the events file");
+    let ends: Vec<&eevee::events::Event> = sent
+        .iter()
+        .filter(|e| matches!(e, eevee::events::Event::TurnEnded { .. }))
+        .collect();
+    assert_eq!(ends.len(), 1, "{sent:?}");
+    assert_eq!(
+        sent.last(),
+        Some(&eevee::events::Event::TurnEnded {
+            reason,
+            error: error.map(str::to_string),
+        })
+    );
 }

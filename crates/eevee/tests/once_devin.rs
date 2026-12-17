@@ -193,6 +193,7 @@ impl Setup {
             resume: None,
             timeout: Duration::from_secs(30),
             transcript_dir: self.path().join("transcripts"),
+            allow_full_locally: false,
         }
     }
 
@@ -277,6 +278,13 @@ fn user_config(allow: Value, deny: Value) -> Value {
 /// A form's command line, given the run's folder.
 type Argv = Box<dyn Fn(&Path) -> Vec<String>>;
 
+/// The user's deny rules with `more` added.
+fn user_deny(more: &[&str]) -> Value {
+    let mut deny = vec![json!("Exec(sudo)")];
+    deny.extend(more.iter().map(|d| json!(d)));
+    Value::Array(deny)
+}
+
 /// One source form: the spec that expresses it, its command line given its run folder, and the
 /// config it gets.
 struct Form {
@@ -320,11 +328,6 @@ fn forms(setup: &Setup) -> Vec<Form> {
                 &file("export.json"),
             ])
         }
-    };
-    let user_deny = |more: &[&str]| {
-        let mut deny = vec![json!("Exec(sudo)")];
-        deny.extend(more.iter().map(|d| json!(d)));
-        Value::Array(deny)
     };
 
     // A poll: accept-edits in its empty folder, where it writes its answer, none of the user's
@@ -388,8 +391,28 @@ fn forms(setup: &Setup) -> Vec<Form> {
     resumed.resume = Some("s-prev".into());
     let resumed_tail = tail("smart");
 
+    // A review: smart mode in the user's config, with its own read command allowed and the
+    // chat servers' tools denied; it writes its findings itself, and prints its answer.
+    let mut review = base(Level::Auto);
+    set_model(&mut review, "review-model");
+    review.profile.network = true;
+    review.profile.web = true;
+    options(&mut review).allow = strings(&["Exec(my-tool read)"]);
+    options(&mut review).deny = strings(&CHAT);
+    let review_tail = tail("smart");
+
     let user = serde_json::from_str::<Value>(USER_CONFIG).unwrap();
     vec![
+        Form {
+            name: "review",
+            spec: review,
+            argv: Box::new(move |folder| review_tail("review-model", folder)),
+            config: user_config(
+                json!(["Exec(ls)", "Read(**)", "Exec(my-tool read)"]),
+                user_deny(&CHAT),
+            ),
+            keeps_session: false,
+        },
         Form {
             name: "poll",
             spec: poll,
@@ -459,12 +482,26 @@ fn each_source_form_keeps_its_command_line() {
     for form in forms(&setup) {
         println!("form {}", form.name);
         setup.reset();
-        let answer = form.spec.workdir.join(match &form.spec.agent {
-            Agent::Devin { options, .. } => options.answer_file.clone().unwrap(),
+        // The answer file the prompt names, or, with none, what Devin prints.
+        let answer = match &form.spec.agent {
+            Agent::Devin { options, .. } => options.answer_file.clone(),
             _ => unreachable!(),
-        });
-        setup.answers("The answer.", &answer.display().to_string());
+        }
+        .map(|file| form.spec.workdir.join(file));
+        match &answer {
+            Some(file) => {
+                setup.prints("");
+                setup.answers("The answer.", &file.display().to_string());
+            }
+            None => {
+                setup.no_answer();
+                setup.prints("The answer.\n");
+            }
+        }
         let outcome = run(&form.spec, "What changed?").unwrap();
+        if let Some(file) = &answer {
+            std::fs::remove_file(file).unwrap();
+        }
         assert_eq!(outcome.end, EndReason::Completed, "{:?}", outcome.error);
         assert_eq!(outcome.answer, "The answer.");
         let seen = setup.recorded();
@@ -504,18 +541,56 @@ fn each_source_form_keeps_its_command_line() {
         );
     }
 
-    // A review runs Devin's dangerous mode, which approves every call but those its deny rules
-    // name: level full, which needs a provider.
+    // A review the user opted into Devin's dangerous mode for, which approves every call but
+    // those its deny rules name: level full, which runs on this machine only when the user's own
+    // setting says so.
     let mut review = setup.user_spec(Level::Full);
+    set_model(&mut review, "review-model");
     review.profile.network = true;
     review.profile.web = true;
     options(&mut review).allow = strings(&["Exec(my-tool read)"]);
     options(&mut review).deny = strings(&CHAT);
     setup.reset();
+    setup.no_answer();
+    setup.prints("The answer.\n");
     let error = run(&review, "Review it.").unwrap_err();
     assert_eq!(error.kind, Kind::Refused, "{error}");
-    assert!(error.message.contains("full needs a provider"), "{error}");
+    assert!(error.message.contains("allow_full_locally"), "{error}");
     assert!(!setup.ran());
+    review.allow_full_locally = true;
+    assert!(review.check().is_ok());
+    let outcome = run(&review, "Review it.").unwrap();
+    assert_eq!(outcome.answer, "The answer.");
+    let seen = setup.recorded();
+    let folder = run_folder(&setup, &seen);
+    let file = |name: &str| folder.join(name).display().to_string();
+    assert_same_command_line(
+        &seen.argv,
+        &strings(&[
+            "-p",
+            "--prompt-file",
+            &file("prompt.txt"),
+            "--config",
+            &file("devin-config.json"),
+            "--model",
+            "review-model",
+            "--permission-mode",
+            "dangerous",
+            "--respect-workspace-trust",
+            "false",
+            "--export",
+            &file("export.json"),
+        ]),
+    );
+    let config: Value = serde_json::from_str(&setup.read("config").unwrap()).unwrap();
+    assert_eq!(
+        config,
+        user_config(
+            json!(["Exec(ls)", "Read(**)", "Exec(my-tool read)"]),
+            user_deny(&CHAT),
+        )
+    );
+    assert_eq!(setup.removed(), ["s-answer"]);
 }
 
 #[test]
@@ -1022,7 +1097,7 @@ fn the_stream_becomes_events() {
         events.last(),
         Some(&Event::TurnEnded {
             reason: EndReason::Failed,
-            error: None
+            error: Some("Error: rate limit reached (429)".into())
         })
     );
     assert_eq!(outcome.end, EndReason::Failed);
@@ -1151,4 +1226,77 @@ fn timeout_and_cancel_end_it_and_clean_its_session() {
     let error = cancelled(&setup, &spec);
     assert_eq!(error.kind, Kind::Cancelled, "{error}");
     assert_eq!(setup.removed(), Vec::<String>::new());
+}
+
+#[test]
+fn the_events_file_ends_with_the_runs_real_end() {
+    use support::{assert_ends, run_with_events};
+
+    let setup = Setup::new("devin-end");
+    setup.exports("answer.export.json");
+    setup.prints("The answer.\n");
+    let (result, sent, written) = run_with_events(&setup.spec(), "Go.");
+    assert_eq!(result.unwrap().end, EndReason::Completed);
+    assert_ends(&sent, &written, EndReason::Completed, None);
+
+    // A failed exit, with only its stderr to say why.
+    setup.reset();
+    setup.prints("");
+    setup.write("stderr", "Error: rate limit reached (429)\n");
+    setup.write("code", "1");
+    let (result, sent, written) = run_with_events(&setup.spec(), "Go.");
+    assert_eq!(result.unwrap().end, EndReason::Failed);
+    assert_ends(
+        &sent,
+        &written,
+        EndReason::Failed,
+        Some("Error: rate limit reached (429)"),
+    );
+
+    // An answer that doesn't fit the schema.
+    setup.reset();
+    std::fs::remove_file(setup.path().join("code")).unwrap();
+    std::fs::remove_file(setup.path().join("stderr")).unwrap();
+    setup.prints("{\"score\": \"high\"}\n");
+    let mut spec = setup.spec();
+    spec.answer_schema = Some(schema());
+    let (result, sent, written) = run_with_events(&spec, "Rate it.");
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, Kind::AnswerInvalid);
+    assert_ends(&sent, &written, EndReason::Failed, Some(&error.message));
+
+    // No answer at all.
+    setup.reset();
+    setup.prints("");
+    let (result, sent, written) = run_with_events(&setup.spec(), "Go.");
+    let outcome = result.unwrap();
+    assert!(outcome.error.as_deref().unwrap().contains("no answer"));
+    assert_ends(&sent, &written, EndReason::Failed, outcome.error.as_deref());
+}
+
+#[test]
+fn an_answer_file_that_already_exists_is_refused() {
+    // A stale answer could become the run's.
+    let setup = Setup::new("devin-stale");
+    setup.exports("answer.export.json");
+    let answers = setup.path().join("asks");
+    std::fs::create_dir_all(&answers).unwrap();
+    let stale = answers.join("answer.md");
+    std::fs::write(&stale, "An answer from an earlier run.").unwrap();
+    let mut spec = setup.user_spec(Level::Auto);
+    spec.profile.network = true;
+    spec.profile.web = true;
+    options(&mut spec).answer_file = Some(stale.clone());
+    let error = run(&spec, "Go.").unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    for word in ["devin", "answer file", &stale.display().to_string()] {
+        assert!(error.message.contains(word), "{word:?} in {error}");
+    }
+    assert!(!setup.ran());
+
+    // Once it's gone, the run writes its own.
+    std::fs::remove_file(&stale).unwrap();
+    setup.answers("A fresh answer.", &stale.display().to_string());
+    let outcome = run(&spec, "Go.").unwrap();
+    assert_eq!(outcome.answer, "A fresh answer.");
 }
