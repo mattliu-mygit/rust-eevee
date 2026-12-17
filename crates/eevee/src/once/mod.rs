@@ -140,18 +140,32 @@ pub fn status_env(
     Ok((home, env))
 }
 
-/// `text` with a code fence around the whole of it dropped, when what it holds is one JSON
-/// object, as Devin and Cursor often write one.
+/// The JSON in `text`'s one code fence, as Devin and Cursor often write their answer: tagged
+/// `json` in any case or not at all, holding one object or array, with any text before or after
+/// the fence. `text` as it is when it is JSON itself (starts with `{` or `[`), or holds no such
+/// fence, or more than one.
 pub(crate) fn unfenced(text: &str) -> &str {
     let trimmed = text.trim();
-    let inner = trimmed
-        .strip_prefix("```")
-        .and_then(|rest| rest.strip_suffix("```"))
-        .map(|rest| rest.strip_prefix("json").unwrap_or(rest).trim());
-    match inner {
-        Some(inner) if inner.starts_with('{') && inner.ends_with('}') => inner,
-        _ => text,
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return text;
     }
+    let fenced = || {
+        let (_, rest) = trimmed.split_once("```")?;
+        let (tag, rest) = rest.split_once('\n')?;
+        let tag = tag.trim();
+        if !(tag.is_empty() || tag.eq_ignore_ascii_case("json")) {
+            return None;
+        }
+        let (inner, after) = rest.split_once("```")?;
+        if after.contains("```") {
+            return None;
+        }
+        let inner = inner.trim();
+        let object = inner.starts_with('{') && inner.ends_with('}');
+        let array = inner.starts_with('[') && inner.ends_with(']');
+        (object || array).then_some(inner)
+    };
+    fenced().unwrap_or(text)
 }
 
 /// How a run went.
@@ -851,6 +865,38 @@ impl Process {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fenced_json_answer_is_unfenced() {
+        let parsed = |text: &str| serde_json::from_str::<serde_json::Value>(unfenced(text)).ok();
+        let object = serde_json::json!({"a": 1});
+        for text in [
+            "{\"a\": 1}",
+            "```json\n{\"a\": 1}\n```",
+            "```JSON\n{\"a\": 1}\n```",
+            "```Json\n{\"a\": 1}\n```",
+            "```\n{\"a\": 1}\n```",
+            "Here it is:\n```json\n{\"a\": 1}\n```",
+            "Here it is:\n```json\n{\"a\": 1}\n```\nThat's all.",
+            "  ```json\n  {\"a\": 1}\n  ```  ",
+        ] {
+            assert_eq!(parsed(text), Some(object.clone()), "{text:?}");
+        }
+        assert_eq!(
+            parsed("```json\n[1, 2]\n```"),
+            Some(serde_json::json!([1, 2]))
+        );
+        // A fence the JSON itself holds stays; two answers, or another language, aren't one.
+        let inside = "{\"code\": \"```json\\n{}\\n```\"}";
+        assert_eq!(unfenced(inside), inside);
+        for text in [
+            "```json\n{\"a\": 1}\n```\n```json\n{\"a\": 2}\n```",
+            "```python\n{\"a\": 1}\n```",
+            "```json\n{\"a\": 1}",
+        ] {
+            assert_eq!(parsed(text), None, "{text:?}");
+        }
+    }
 
     #[test]
     fn nothing_goes_out_after_the_runs_end() {

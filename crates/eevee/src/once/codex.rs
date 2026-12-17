@@ -321,9 +321,17 @@ fn required_names(schema: &Map<String, Value>) -> Vec<String> {
         .collect()
 }
 
-/// `schema` that also allows null: "null" added to its type, or, for one with no type, such as
-/// an enum, either it or null.
+/// `schema` that also allows null: "null" added to its type and to its `enum`, since a value
+/// must fit both; or, for one with no type or with a `const`, either it or null.
 fn nullable(mut schema: Value) -> Value {
+    if schema.get("const").is_some() {
+        return json!({"anyOf": [schema, {"type": "null"}]});
+    }
+    if let Some(Value::Array(values)) = schema.get_mut("enum")
+        && !values.contains(&Value::Null)
+    {
+        values.push(Value::Null);
+    }
     match schema.get_mut("type") {
         Some(Value::String(kind)) if kind == "null" => {}
         Some(kind @ Value::String(_)) => *kind = json!([kind.clone(), "null"]),
@@ -338,32 +346,92 @@ fn nullable(mut schema: Value) -> Value {
 }
 
 /// Takes out of `answer` each null `schema` (as given) left optional, which [`strict_schema`] let
-/// Codex give for a field it would have left out.
+/// Codex give for a field it would have left out. It follows what [`strict_schema`] changed: a
+/// local `$ref` (`#/$defs/…`, `#/definitions/…`) and `allOf`, `anyOf`, and `oneOf`. A null is
+/// dropped when some schema that applies to its object lists the field and none requires it;
+/// under `anyOf` and `oneOf` every branch counts, whichever the answer fits.
 pub(crate) fn drop_optional_nulls(answer: &mut Value, schema: &Value) {
-    let Value::Object(answer) = answer else {
-        return;
-    };
-    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
-        return;
-    };
-    let required = schema.as_object().map(required_names).unwrap_or_default();
-    answer.retain(|name, value| !value.is_null() || required.contains(name));
-    for (name, value) in answer.iter_mut() {
-        let Some(property) = properties.get(name) else {
-            continue;
-        };
-        match value {
-            Value::Object(_) => drop_optional_nulls(value, property),
-            Value::Array(items) => {
-                if let Some(item) = property.get("items") {
-                    for inner in items.iter_mut() {
-                        drop_optional_nulls(inner, item);
-                    }
+    drop_nulls(answer, &[schema], schema);
+}
+
+/// [`drop_optional_nulls`] with `schemas` applying to `answer`, `$ref`s resolved in `root`.
+fn drop_nulls(answer: &mut Value, schemas: &[&Value], root: &Value) {
+    let mut applying = Vec::new();
+    for schema in schemas {
+        applicable(schema, root, &mut applying, 0);
+    }
+    match answer {
+        Value::Object(fields) => {
+            let lists = |name: &str| {
+                applying
+                    .iter()
+                    .filter_map(|schema| schema.get("properties")?.get(name))
+                    .collect::<Vec<&Value>>()
+            };
+            let required = |name: &str| {
+                applying.iter().any(|schema| {
+                    schema
+                        .as_object()
+                        .is_some_and(|schema| required_names(schema).iter().any(|r| r == name))
+                })
+            };
+            fields
+                .retain(|name, value| !value.is_null() || lists(name).is_empty() || required(name));
+            for (name, value) in fields.iter_mut() {
+                let properties = lists(name);
+                if !properties.is_empty() {
+                    drop_nulls(value, &properties, root);
                 }
             }
-            _ => {}
+        }
+        Value::Array(items) => {
+            let item_schemas: Vec<&Value> = applying
+                .iter()
+                .filter_map(|schema| schema.get("items"))
+                .collect();
+            if !item_schemas.is_empty() {
+                for item in items.iter_mut() {
+                    drop_nulls(item, &item_schemas, root);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Adds `schema` and every schema it brings in, through a local `$ref` and `allOf`, `anyOf`,
+/// and `oneOf`, to `into`; `depth` stops a `$ref` cycle.
+fn applicable<'a>(schema: &'a Value, root: &'a Value, into: &mut Vec<&'a Value>, depth: usize) {
+    if depth > 32 {
+        return;
+    }
+    into.push(schema);
+    if let Some(target) = schema
+        .get("$ref")
+        .and_then(Value::as_str)
+        .and_then(|reference| local_ref(root, reference))
+    {
+        applicable(target, root, into, depth + 1);
+    }
+    for key in ["allOf", "anyOf", "oneOf"] {
+        for branch in schema
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            applicable(branch, root, into, depth + 1);
         }
     }
+}
+
+/// The schema a local `$ref` names in `root`: `#/$defs/…` or `#/definitions/…`, a JSON pointer.
+fn local_ref<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
+    let pointer = reference.strip_prefix('#')?;
+    if !(pointer.starts_with("/$defs/") || pointer.starts_with("/definitions/")) {
+        return None;
+    }
+    root.pointer(pointer)
 }
 
 fn refused(message: &str) -> Error {

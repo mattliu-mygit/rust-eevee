@@ -1440,3 +1440,107 @@ fn network_false_with_the_users_mcp_servers_is_refused() {
     spec.profile.network = true;
     assert_eq!(spec.check(), Ok(()));
 }
+
+/// Runs Codex with `schema`, answering `answer`, and returns the structured answer and the
+/// strict schema Codex got.
+fn structured_with(name: &str, schema: Value, answer: &str) -> (Option<Value>, Value) {
+    let setup = Setup::replaying(name, "answer.jsonl");
+    let mut spec = setup.spec();
+    spec.answer_schema = Some(schema);
+    setup.answers(answer);
+    let outcome = run(&spec, "Rate it.").unwrap_or_else(|e| panic!("{name}: {e}"));
+    let written = std::fs::read_to_string(setup.record().join("schema")).unwrap();
+    (outcome.structured, serde_json::from_str(&written).unwrap())
+}
+
+#[test]
+fn optional_nulls_are_dropped_through_refs_and_combinators() {
+    // Codex's strict schema makes every optional field required and nullable, wherever it is;
+    // the nulls it gives for them are dropped before the answer is checked against the schema
+    // as given.
+    let item = json!({
+        "type": "object",
+        "properties": {"name": {"type": "string"}, "note": {"type": "string"}},
+        "required": ["name"],
+        "additionalProperties": false
+    });
+    let other = json!({
+        "type": "object",
+        "properties": {"count": {"type": "number"}, "why": {"type": "string"}},
+        "required": ["count"],
+        "additionalProperties": false
+    });
+    let wrapped = |inner: Value, defs: Option<(&str, Value)>| {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"item": inner},
+            "required": ["item"],
+            "additionalProperties": false
+        });
+        if let Some((key, value)) = defs {
+            schema[key] = value;
+        }
+        schema
+    };
+    let cases = [
+        (
+            "ref-defs",
+            wrapped(
+                json!({"$ref": "#/$defs/Item"}),
+                Some(("$defs", json!({"Item": item}))),
+            ),
+        ),
+        (
+            "ref-definitions",
+            wrapped(
+                json!({"$ref": "#/definitions/Item"}),
+                Some(("definitions", json!({"Item": item}))),
+            ),
+        ),
+        ("any-of", wrapped(json!({"anyOf": [other, item]}), None)),
+        ("one-of", wrapped(json!({"oneOf": [other, item]}), None)),
+        ("all-of", wrapped(json!({"allOf": [item]}), None)),
+    ];
+    for (name, schema) in cases {
+        let (structured, strict) = structured_with(
+            &format!("codex-nulls-{name}"),
+            schema,
+            r#"{"item": {"name": "a", "note": null}}"#,
+        );
+        assert!(
+            jsonschema::is_valid(&strict, &json!({"item": {"name": "a", "note": null}})),
+            "{name}: Codex's strict schema forbids the null: {strict}"
+        );
+        assert_eq!(structured, Some(json!({"item": {"name": "a"}})), "{name}");
+    }
+}
+
+#[test]
+fn an_optional_enum_or_const_can_be_left_out() {
+    // Codex must give every field; null is how it leaves an optional one out, so an optional
+    // enum or const field allows null in its strict schema, and the null is dropped.
+    for (name, field) in [
+        ("enum", json!({"type": "string", "enum": ["low", "high"]})),
+        ("enum-untyped", json!({"enum": ["low", "high"]})),
+        ("const", json!({"const": "low"})),
+    ] {
+        let (structured, strict) = structured_with(
+            &format!("codex-optional-{name}"),
+            json!({
+                "type": "object",
+                "properties": {"score": {"type": "number"}, "severity": field},
+                "required": ["score"]
+            }),
+            r#"{"score": 1, "severity": null}"#,
+        );
+        assert!(
+            jsonschema::is_valid(&strict, &json!({"score": 1, "severity": null})),
+            "{name}: Codex's strict schema forbids null for the optional field: {strict}"
+        );
+        assert!(
+            !jsonschema::is_valid(&strict, &json!({"score": 1, "severity": "medium"})),
+            "{name}: {strict}"
+        );
+        assert_eq!(structured, Some(json!({"score": 1})), "{name}");
+    }
+}
