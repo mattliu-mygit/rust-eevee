@@ -40,7 +40,7 @@ fn each_cli_names_its_secret_and_hosts() {
 
     // A home with no stored logins: each CLI's own hosts only.
     let home = Folder::new("hosts-home");
-    let hosts = |cli: Cli| cli.hosts(home.path());
+    let hosts = |cli: Cli| cli.hosts(home.path()).unwrap();
     assert_eq!(hosts(Cli::Claude), ["api.anthropic.com"]);
     assert_eq!(hosts(Cli::Codex), ["api.openai.com", "chatgpt.com"]);
     assert_eq!(hosts(Cli::Devin), ["api.devin.ai", "app.devin.ai"]);
@@ -68,7 +68,7 @@ fn devin_hosts_include_its_logins_servers() {
     )
     .unwrap();
     assert_eq!(
-        Cli::Devin.hosts(home.path()),
+        Cli::Devin.hosts(home.path()).unwrap(),
         [
             "api.devin.ai",
             "app.devin.ai",
@@ -79,10 +79,41 @@ fn devin_hosts_include_its_logins_servers() {
     );
     // Only Devin's login names servers; the other CLIs' hosts don't read it.
     assert_eq!(
-        Cli::Codex.hosts(home.path()),
+        Cli::Codex.hosts(home.path()).unwrap(),
         ["api.openai.com", "chatgpt.com"]
     );
-    assert_eq!(Cli::Claude.hosts(home.path()), ["api.anthropic.com"]);
+    assert_eq!(
+        Cli::Claude.hosts(home.path()).unwrap(),
+        ["api.anthropic.com"]
+    );
+}
+
+#[test]
+fn devin_hosts_fail_on_a_login_that_cant_be_read() {
+    // Only a missing login means no extra hosts; one that exists but can't be read is an error
+    // naming it, rather than an allowlist missing the servers it names.
+    for (name, write) in [
+        (
+            "not-utf8",
+            (|path: &Path| std::fs::write(path, [0xff, 0xfe, 0x00]).unwrap()) as fn(&Path),
+        ),
+        ("a-folder", |path: &Path| {
+            std::fs::create_dir_all(path).unwrap()
+        }),
+    ] {
+        let home = Folder::new(name);
+        let login = home.path().join(".local/share/devin/credentials.toml");
+        std::fs::create_dir_all(login.parent().unwrap()).unwrap();
+        write(&login);
+        let error = Cli::Devin.hosts(home.path()).unwrap_err();
+        assert_eq!(error.kind, Kind::Failed, "{name}: {error}");
+        assert!(
+            error.message.contains(&login.display().to_string()),
+            "{name}: {error}"
+        );
+        // The other CLIs don't read it.
+        Cli::Codex.hosts(home.path()).unwrap();
+    }
 }
 
 /// A stand-in provider: answers `initialize`, then waits for its stdin to close. Nothing else is
@@ -200,11 +231,11 @@ fn mismatched_login_and_placement_are_refused() {
         assert!(message.contains(&format!("{key:?}")), "{message}");
     }
 
-    // Hosts are added to a provider environment's allowlist; a local run has none to add to.
+    // Hosts widen a provider environment's allowlist; a local run has none, so it ignores them,
+    // and a product keeps one `Additions` for both placements.
     let mut local = spec(&workdir, Level::None, Placement::Local, Login::Stored);
     local.additions.hosts = vec!["pypi.org".into()];
-    let message = refusal(&local);
-    assert!(message.contains("additions.hosts"), "{message}");
+    local.check().unwrap();
     let mut remote = spec(&workdir, Level::None, on_provider(), Login::Secret);
     remote.additions.hosts = vec!["pypi.org".into()];
     remote.check().unwrap();
@@ -320,6 +351,21 @@ fn login_scripts_read_only_the_environment_variable() {
             "{cli:?}: {}",
             String::from_utf8_lossy(&printed)
         );
+
+        // Nothing but the login file was written: list every file under the folder.
+        let mut files = Vec::new();
+        let mut folders = vec![root.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    files.push(path.strip_prefix(root).unwrap().to_path_buf());
+                }
+            }
+        }
+        assert_eq!(files, [PathBuf::from(file)], "{cli:?}");
 
         let written = root.join(file);
         assert_eq!(std::fs::read_to_string(&written).unwrap(), fake, "{cli:?}");

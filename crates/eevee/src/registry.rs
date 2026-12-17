@@ -58,15 +58,16 @@ impl Cli {
     /// and `app.devin.ai`, then each server its stored login in `home` names in
     /// `api_server_url`, `devin_webapp_host`, or `devin_api_url` (an enterprise account's Devin
     /// fails without them); Cursor `api2.cursor.sh` and `api2direct.cursor.sh`. Only Devin reads
-    /// `home`.
-    pub fn hosts(self, home: &Path) -> Vec<String> {
+    /// `home`: a missing login adds no hosts, and one that exists but can't be read (permissions,
+    /// not UTF-8) is `Failed`, naming the file.
+    pub fn hosts(self, home: &Path) -> Result<Vec<String>, Error> {
         let own: &[&str] = match self {
             Cli::Claude => &login::CLAUDE_HOSTS,
             Cli::Codex => &login::CODEX_HOSTS,
             Cli::Devin => return login::devin_hosts(home),
             Cli::Cursor => &login::CURSOR_HOSTS,
         };
-        own.iter().map(|host| host.to_string()).collect()
+        Ok(own.iter().map(|host| host.to_string()).collect())
     }
 
     /// The `sh` script that writes the CLI's login into place from its [`Cli::secret`] in a

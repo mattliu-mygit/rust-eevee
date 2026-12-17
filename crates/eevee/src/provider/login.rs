@@ -7,7 +7,10 @@
 //! login preambles of the experiment calls' secret mode, with one difference on purpose: a script
 //! whose secret is unset or empty fails (`${NAME:?}`) rather than write an empty login.
 
+use std::io::ErrorKind;
 use std::path::Path;
+
+use crate::error::{Error, Kind};
 
 /// The provider secret holding each CLI's login.
 pub(crate) const CLAUDE_SECRET: &str = "CLAUDE_CODE_OAUTH_TOKEN";
@@ -22,6 +25,8 @@ pub(crate) const CODEX_HOSTS: [&str; 2] = ["api.openai.com", "chatgpt.com"];
 /// Devin's API host, and its login and session service.
 pub(crate) const DEVIN_HOSTS: [&str; 2] = ["api.devin.ai", "app.devin.ai"];
 pub(crate) const CURSOR_HOSTS: [&str; 2] = ["api2.cursor.sh", "api2direct.cursor.sh"];
+
+// The scripts rely on `printf` being an `sh` builtin, so the secret is never in a process's argv.
 
 /// Writes Codex's `auth.json` in `$CODEX_HOME` from `CODEX_AUTH_JSON`.
 pub(crate) const CODEX_LOGIN_SCRIPT: &str = "set -e; umask 077; : \"${CODEX_AUTH_JSON:?}\"; \
@@ -41,10 +46,25 @@ pub(crate) const DEVIN_LOGIN: &str = ".local/share/devin/credentials.toml";
 const LOGIN_SERVER_KEYS: [&str; 3] = ["api_server_url", "devin_webapp_host", "devin_api_url"];
 
 /// Devin's hosts: its own, then each server its stored login in `home` names in a
-/// [`LOGIN_SERVER_KEYS`] value. A home without Devin's login adds none.
-pub(crate) fn devin_hosts(home: &Path) -> Vec<String> {
-    let login = std::fs::read_to_string(home.join(DEVIN_LOGIN)).unwrap_or_default();
-    allowed_hosts(&DEVIN_HOSTS, &login)
+/// [`LOGIN_SERVER_KEYS`] value. A home without Devin's login adds none; a login that exists but
+/// can't be read (permissions, not UTF-8) is `Failed`, naming the file, rather than an allowlist
+/// missing the servers it names.
+pub(crate) fn devin_hosts(home: &Path) -> Result<Vec<String>, Error> {
+    let path = home.join(DEVIN_LOGIN);
+    let login = match std::fs::read_to_string(&path) {
+        Ok(login) => login,
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(Error::new(
+                Kind::Failed,
+                format!(
+                    "Devin's login could not be read from {}: {e}",
+                    path.display()
+                ),
+            ));
+        }
+    };
+    Ok(allowed_hosts(&DEVIN_HOSTS, &login))
 }
 
 /// `own`, then each plain host name (letters, digits, `.`, and `-`, with a dot) a

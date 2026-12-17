@@ -42,10 +42,10 @@ impl RunSpec {
     /// Refuses what the spec's placement doesn't allow (level `Full` runs only on a provider,
     /// unless [`RunSpec::allow_full_locally`] says the user chose it on this machine; a provider
     /// needs [`Login::Secret`] and labels that fit the contract's rule, and this machine
-    /// [`Login::Stored`] and no `additions.hosts`), and any setting the chosen CLI can't enforce,
-    /// naming the CLI and the setting, rather than running with a weaker restriction than the
-    /// spec asks for. Its workdir checks read the local workdir, which a provider run puts in
-    /// its environment.
+    /// [`Login::Stored`]), and any setting the chosen CLI can't enforce, naming the CLI and the
+    /// setting, rather than running with a weaker restriction than the spec asks for. A local
+    /// run ignores `additions.hosts`, which only widen a provider's allowlist. Its workdir checks
+    /// read the local workdir, which a provider run puts in its environment.
     pub fn check(&self) -> Result<(), Error> {
         check_placement(self)?;
         if let (Level::Full, Placement::Local) = (self.profile.level, &self.placement)
@@ -71,9 +71,8 @@ impl RunSpec {
 }
 
 /// A login fits its placement: a secret exists only in a provider's environment, which can't
-/// reach the login stored on this machine; a custom ACP agent has no secret to sign in with; a
-/// provider's labels fit the contract's rule; and `additions.hosts` extends a provider's
-/// allowlist, which a local run doesn't have.
+/// reach the login stored on this machine; a custom ACP agent has no secret to sign in with; and
+/// a provider's labels fit the contract's rule.
 fn check_placement(spec: &RunSpec) -> Result<(), Error> {
     match (&spec.placement, &spec.login) {
         (Placement::Local, Login::Secret) => Err(refused(
@@ -84,11 +83,6 @@ fn check_placement(spec: &RunSpec) -> Result<(), Error> {
         (Placement::Provider(_), Login::Stored) => Err(refused(
             "a provider placement needs a secret login: the login stored on this machine doesn't \
              reach a provider's environment"
-                .into(),
-        )),
-        (Placement::Local, _) if !spec.additions.hosts.is_empty() => Err(refused(
-            "additions.hosts adds hosts to a provider environment's allowlist; a run on this \
-             machine has no allowlist to add them to"
                 .into(),
         )),
         (Placement::Provider(_), Login::Secret) if matches!(spec.agent, Agent::Acp { .. }) => {
@@ -906,7 +900,7 @@ pub struct ProviderPlacement {
     pub image: String,
     /// The environment's labels, such as the product and the job, so a product can list and
     /// clean up its environments. Each must fit the contract's label rule
-    /// (`eevee_sandbox::types::label_problem`); [`RunSpec::check`] refuses one that doesn't.
+    /// ([`eevee_sandbox::types::labels_problem`]); [`RunSpec::check`] refuses one that doesn't.
     pub labels: BTreeMap<String, String>,
     /// CPU as a Kubernetes quantity, such as `"2"`.
     pub cpu: String,
@@ -966,8 +960,9 @@ pub struct Additions {
     pub files: Vec<(PathBuf, Vec<u8>, u32)>,
     pub mcp_servers: Vec<McpServer>,
     /// Hosts a provider's environment may reach besides its CLI's own
-    /// ([`crate::registry::Cli::hosts`]), such as a package registry. Only with
-    /// [`Placement::Provider`]; a run on this machine refuses them.
+    /// ([`crate::registry::Cli::hosts`]), such as a package registry. A run on this machine has
+    /// no allowlist, so it ignores them, which is never weaker: a product keeps one `Additions`
+    /// for both placements.
     pub hosts: Vec<String>,
 }
 
