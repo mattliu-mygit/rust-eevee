@@ -75,10 +75,10 @@ Prompting Time bridges into tokio with one small module of its own.
 
 A run is described by:
 
-- **agent**: Claude, Codex, or ACP (the Devin or Cursor preset, or a command), and a model.
-- **profile**: `none`, `ask`, `auto`, or `full` (below), plus `user_setup` (load the user's own
-  settings, MCP servers, and plugins, or use an isolated home holding only the stored login) and
-  `deny` (extra denials, such as every Slack write).
+- **agent**: Claude, Codex, Devin, Cursor, or a custom ACP command, with a model and that CLI's own
+  options (below).
+- **profile**: a level (`none`, `read_only`, `ask`, `auto`, `full`) and the settings every CLI can
+  honor (below).
 - **workdir**: where the run starts.
 - **placement**: local, or a provider placement from the config file.
 - **login**: stored, or a provider secret.
@@ -121,16 +121,53 @@ provider events, so its runtime keeps working as it does.
 
 ## Profiles
 
-| Profile | Meaning | Used by today |
+How a run is restricted is described in three layers, from most used to least. A setting means the
+same thing on every CLI that accepts it; when a CLI can't enforce what a run asks for, eevee refuses
+the run (`refused`, naming the CLI and the setting) rather than running it with a weaker
+restriction.
+
+**Levels**, presets every product chooses from:
+
+| Level | Meaning | Used by today |
 | --- | --- | --- |
-| `none` | No tools: an isolated home, deny-all configs, Devin's tool-blocking hook, an empty workspace, a prompt that opens by saying there are no tools | Golem's draft and judge calls |
+| `none` | No tools: deny-all configs, Devin's tool-blocking hook, an empty workspace, a prompt that opens by saying there are no tools | Golem's draft and judge calls, Whooper's polls |
+| `read_only` | Reading tools, plus anything the CLI's own options allow by name; everything else is refused without asking (Claude's `dontAsk`, Codex's read-only sandbox, Devin's deny rules) | Whooper's Read runs and resolutions |
 | `ask` | Every action waits for an approval | Prompting Time chats |
-| `auto` | The CLI's own safe mode: Claude's auto mode, Devin's smart mode, Codex's workspace-write sandbox; anything the mode doesn't allow becomes an approval request | Whooper's Ask, Golem's chat |
+| `auto` | The CLI's own safe mode: Claude's auto mode, Devin's smart mode, Codex's workspace-write sandbox; anything the mode doesn't allow becomes an approval request, or is refused when nobody can answer (`run_once`) | Whooper's reviews and asks, Golem's chat |
 | `full` | Everything allowed; refused unless the run is on a provider | Golem's tool-using calls |
 
-Each profile's mapping onto each CLI is ported from the product that does it today and pinned by
-that product's tests: `none` from Golem's experiment calls (with its golden fixtures), `ask` from
-Prompting Time, `auto` from Whooper's Ask and Golem's chat.
+**Shared settings**, which every CLI supports in some form:
+
+- `settings`: `user` (the user's own settings, rules, MCP servers, and plugins load) or `none` (they
+  don't; on Codex, Devin, and Cursor an isolated home holds only the stored login; Claude always runs
+  in the user's home and turns its settings off by flags).
+- `folders`: extra folders the run may use besides its workdir.
+- `network`: whether the agent's commands may reach the network.
+- `web`: whether its web search and fetch tools are on.
+- `effort`: the model's reasoning effort.
+- `keep_session`: whether the CLI keeps the session so a later run can resume it.
+
+**Each CLI's own options**, typed, for what the CLIs enforce differently. Claude and Devin allow or
+deny a command by name; Codex can't, and limits every command through its sandbox instead, so a
+shared "allow" list would be enforced on some CLIs and ignored on others. eevee still owns the flag
+spelling and tests it:
+
+- Claude: allowed and denied tool rules (such as `Bash(gh pr view *)`, `mcp__slack__*`), a spending
+  limit, turning off auto memory or project instructions (`CLAUDE.md`), and partial messages in the
+  stream.
+- Codex: MCP servers to turn off by name.
+- Devin: allow and deny permission rules.
+- Cursor: none yet.
+
+Every CLI's options also hold `extra_args_unchecked`, appended to the command line as given: an
+escape hatch for a flag a CLI added before eevee supports it. Nothing uses it in version 1, and a
+review should question any use.
+
+Each level's mapping onto each CLI is ported from the product that does it today and pinned by that
+product's tests: `none` from Golem's experiment calls (with its golden fixtures) and Whooper's polls,
+`read_only` from Whooper's Read runs and resolutions, `ask` from Prompting Time, `auto` from
+Whooper's reviews and asks and Golem's chat. When a source's command line has a flag the three
+layers don't express, it becomes a typed option of that CLI, not an `extra_args_unchecked` entry.
 
 Every run starts from a minimal environment (platform essentials and the login's location); products
 add variables explicitly. Nothing else reaches the CLI, GitHub tokens included.
@@ -138,7 +175,7 @@ add variables explicitly. Nothing else reaches the CLI, GitHub tokens included.
 ## Logins and sandboxes
 
 On the Mac, a run uses the CLI's stored login, linked into an isolated home or used in place (with
-`user_setup`).
+`settings: user`).
 
 On a provider, the login is a provider secret (`CLAUDE_CODE_OAUTH_TOKEN`, `CODEX_AUTH_JSON`,
 `DEVIN_CREDS`, `CURSOR_API_KEY`), written into place by a short setup step inside the environment.
@@ -157,8 +194,8 @@ replacing Golem's per-CLI converters; Golem's golden tests move into eevee to pi
 
 eevee's errors carry the provider contract's kinds when a provider caused them, plus: `cli_missing`
 (the CLI isn't installed), `cli_version` (not the pinned version), `login_missing`, `protocol` (the CLI
-said something its adapter can't read), `refused` (a profile the placement doesn't allow, such as
-`full` locally), and `answer_invalid` (the structured answer doesn't fit its schema).
+said something its adapter can't read), `refused` (a profile the placement or the CLI can't enforce,
+such as `full` locally), and `answer_invalid` (the structured answer doesn't fit its schema).
 
 ## Order of work
 
