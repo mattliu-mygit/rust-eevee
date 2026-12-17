@@ -137,7 +137,7 @@ fn a_check_home_holds_the_files_a_none_run_gets() {
         (Cli::Cursor, ".cursor/cli-config.json"),
     ] {
         let ran = run_none(&folder, cli, &parent);
-        let isolated = RunHome::isolated_from(&home, cli, &check).unwrap();
+        let isolated = RunHome::isolated_from(&parent, cli, &check).unwrap();
         write_none_home(cli, &isolated, &home).unwrap();
         let written = std::fs::read(isolated.path().join(file)).unwrap();
         assert_eq!(
@@ -148,14 +148,14 @@ fn a_check_home_holds_the_files_a_none_run_gets() {
         );
     }
     // Devin's keeps its first-run banner off stdout; Cursor's keeps the user's sign-in details.
-    let devin = RunHome::isolated_from(&home, Cli::Devin, &check).unwrap();
+    let devin = RunHome::isolated_from(&parent, Cli::Devin, &check).unwrap();
     write_none_home(Cli::Devin, &devin, &home).unwrap();
     let config: serde_json::Value = serde_json::from_slice(
         &std::fs::read(devin.path().join(".config/devin/config.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(config["shell"]["setup_complete"], true);
-    let cursor = RunHome::isolated_from(&home, Cli::Cursor, &check).unwrap();
+    let cursor = RunHome::isolated_from(&parent, Cli::Cursor, &check).unwrap();
     write_none_home(Cli::Cursor, &cursor, &home).unwrap();
     let config: serde_json::Value = serde_json::from_slice(
         &std::fs::read(cursor.path().join(".cursor/cli-config.json")).unwrap(),
@@ -171,10 +171,10 @@ fn a_check_home_holds_the_files_a_none_run_gets() {
 #[test]
 fn codex_gets_no_files_and_the_users_home_is_refused() {
     let folder = Folder::new("none-home-other");
-    let (home, _) = setup(&folder);
+    let (home, parent) = setup(&folder);
     let check = folder.path().join("check");
     std::fs::create_dir_all(&check).unwrap();
-    let codex = RunHome::isolated_from(&home, Cli::Codex, &check).unwrap();
+    let codex = RunHome::isolated_from(&parent, Cli::Codex, &check).unwrap();
     let before = tree(codex.path());
     write_none_home(Cli::Codex, &codex, &home).unwrap();
     assert_eq!(tree(codex.path()), before);
@@ -234,4 +234,29 @@ fn status_env_is_the_home_and_environment_a_none_run_gets() {
     let path = devin.path().to_path_buf();
     drop(devin);
     assert!(!path.exists());
+}
+
+#[test]
+fn codexs_isolated_home_links_the_login_in_the_users_codex_home() {
+    // A user who keeps Codex under `CODEX_HOME` has its login there, not in `~/.codex`.
+    let folder = Folder::new("status-env-codex-home");
+    let codex_home = folder.path().join("elsewhere/codex");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    std::fs::write(codex_home.join("auth.json"), "{}").unwrap();
+    let parent = BTreeMap::from([
+        ("HOME".to_string(), String::new()),
+        ("CODEX_HOME".to_string(), codex_home.display().to_string()),
+    ]);
+
+    let (codex, env) = status_env(Cli::Codex, &parent).unwrap();
+    let linked = codex.codex_home().unwrap().join("auth.json");
+    assert_eq!(
+        std::fs::read_link(&linked).unwrap(),
+        codex_home.join("auth.json")
+    );
+    // The run's CODEX_HOME is still its own home, never the user's.
+    assert_eq!(
+        env["CODEX_HOME"],
+        codex.codex_home().unwrap().display().to_string()
+    );
 }

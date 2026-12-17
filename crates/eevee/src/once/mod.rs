@@ -130,7 +130,7 @@ pub fn status_env(
     let home = match cli {
         Cli::Claude => RunHome::user_at(&user_home),
         Cli::Codex | Cli::Devin | Cli::Cursor => {
-            let home = RunHome::isolated_for(&user_home, cli, None)?;
+            let home = RunHome::isolated_for(parent_env, cli, None)?;
             write_none_home(cli, &home, &user_home)?;
             home
         }
@@ -303,7 +303,7 @@ fn run_here(
     let user_home = user_home_in(&parent);
     let home = match (cli, spec.profile.settings) {
         (Cli::Codex | Cli::Devin | Cli::Cursor, Settings::None) => {
-            RunHome::isolated_from(&user_home, cli, &spec.workdir)?
+            RunHome::isolated_from(&parent, cli, &spec.workdir)?
         }
         _ => RunHome::user_at(&user_home),
     };

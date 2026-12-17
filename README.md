@@ -329,11 +329,11 @@ Devin's and Cursor's level `none` prompts open with.
 The parent is this process's environment unless the spec gives one of its own in `parent_env`,
 such as the environment of the user's login shell. eevee then filters that map instead, by the
 same rules, and its `HOME` is the user's home for everything eevee reads there: the stored logins
-an isolated home links, the home Claude and a run with `settings: user` get, Devin's and Cursor's
-user settings, and on a provider the servers Devin's stored login names. Nothing of this
-process's environment or home reaches the run then, in `run_once`, sessions, and provider runs
-alike. eevee's own temporary folders, such as isolated homes, still go in this process's
-temporary folder.
+an isolated home links (Codex's in its `CODEX_HOME` when the parent sets one), the home Claude and
+a run with `settings: user` get, Devin's and Cursor's user settings, and on a provider the servers
+Devin's stored login names. Nothing of this process's environment or home reaches the run then,
+in `run_once`, sessions, and provider runs alike. eevee's own temporary folders, such as isolated
+homes, still go in this process's temporary folder.
 
 ## Running on a provider
 

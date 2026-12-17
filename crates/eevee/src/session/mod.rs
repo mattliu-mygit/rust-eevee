@@ -759,7 +759,7 @@ impl Conn {
         let user_home = user_home_in(&parent);
         let home = match (preset, spec.profile.settings) {
             (Some(Cli::Claude), _) => RunHome::user_at(&user_home),
-            (Some(cli), Settings::None) => RunHome::isolated_from(&user_home, cli, &spec.workdir)?,
+            (Some(cli), Settings::None) => RunHome::isolated_from(&parent, cli, &spec.workdir)?,
             _ => RunHome::user_at(&user_home),
         };
         let mut env = match (&spec.agent, preset) {

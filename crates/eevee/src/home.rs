@@ -1,4 +1,6 @@
-//! A run's home: the user's own, or an isolated one holding only the CLI's stored login.
+//! A run's home: the user's own, or an isolated one holding only the CLI's stored login. An
+//! isolated home finds that login where the parent environment says the user keeps it: under its
+//! `HOME`, or for Codex in its `CODEX_HOME` when it sets one, as Codex itself does.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::DirBuilderExt;
@@ -21,20 +23,25 @@ pub struct RunHome {
 }
 
 impl RunHome {
-    /// A fresh temporary home linking only `cli`'s stored login under the user's home `real`
-    /// (the parent environment's `HOME`), removed when dropped. Refused when it would sit inside
-    /// `workdir`, where the run could read its login as part of its workspace, and for Claude,
-    /// which always runs in the user's home. Codex's login goes in a home of Codex's own
-    /// ([`RunHome::codex_home`], its `CODEX_HOME`), and the run's home is an empty folder inside
-    /// that, so a command that reads the run's home can't reach the login.
-    pub fn isolated_from(real: &Path, cli: Cli, workdir: &Path) -> Result<RunHome, Error> {
-        RunHome::isolated_for(real, cli, Some(workdir))
+    /// A fresh temporary home linking only `cli`'s stored login, found where the parent
+    /// environment `parent` (such as [`crate::env::process_env`]) says the user keeps it, removed
+    /// when dropped. Refused when it would sit inside `workdir`, where the run could read its
+    /// login as part of its workspace, and for Claude, which always runs in the user's home.
+    /// Codex's login goes in a home of Codex's own ([`RunHome::codex_home`], its `CODEX_HOME`),
+    /// and the run's home is an empty folder inside that, so a command that reads the run's home
+    /// can't reach the login.
+    pub fn isolated_from(
+        parent: &BTreeMap<String, String>,
+        cli: Cli,
+        workdir: &Path,
+    ) -> Result<RunHome, Error> {
+        RunHome::isolated_for(parent, cli, Some(workdir))
     }
 
     /// [`RunHome::isolated_from`], checked against `workdir` when the home is for a run that has
     /// one; a sign-in check has none.
     pub(crate) fn isolated_for(
-        real: &Path,
+        parent: &BTreeMap<String, String>,
         cli: Cli,
         workdir: Option<&Path>,
     ) -> Result<RunHome, Error> {
@@ -75,11 +82,12 @@ impl RunHome {
             home.path = path;
             home.codex_home = Some(home.root.clone());
         }
-        for (login, linked) in logins(cli) {
-            link_login(&real.join(login), &home.root.join(linked)).map_err(|e| {
+        for (login, linked) in logins(cli, parent) {
+            link_login(&login, &home.root.join(linked)).map_err(|e| {
                 failed(format!(
-                    "can't link {}'s login {login} into its home: {e}",
-                    cli.binary()
+                    "can't link {}'s login {} into its home: {e}",
+                    cli.binary(),
+                    login.display()
                 ))
             })?;
         }
@@ -121,21 +129,29 @@ impl Drop for RunHome {
     }
 }
 
-/// Each CLI's stored login, relative to the user's home, and where an isolated home links it,
-/// relative to the isolated home's root. Codex keeps its login in `~/.codex/auth.json`, linked
-/// at the root of Codex's own home (the run's `CODEX_HOME`); Devin in
-/// `~/.local/share/devin/credentials.toml`, and Cursor's `agent`, on a Mac, in the user's
-/// keychain, which it finds under `HOME`, both linked at the same place. Claude never gets an
-/// isolated home.
-fn logins(cli: Cli) -> &'static [(&'static str, &'static str)] {
+/// Each CLI's stored login, where the parent environment `parent` says the user keeps it, and
+/// where an isolated home links it, relative to the isolated home's root. Codex keeps its login
+/// in `auth.json` in the user's `CODEX_HOME`, or `~/.codex` without one, linked at the root of
+/// Codex's own home (the run's `CODEX_HOME`); Devin in `~/.local/share/devin/credentials.toml`,
+/// and Cursor's `agent`, on a Mac, in the user's keychain, which it finds under `HOME`, both
+/// linked at the same place. `~` is the parent's `HOME`. Claude never gets an isolated home.
+fn logins(cli: Cli, parent: &BTreeMap<String, String>) -> Vec<(PathBuf, &'static str)> {
+    let home = user_home_in(parent);
     match cli {
-        Cli::Claude => &[],
-        Cli::Codex => &[(".codex/auth.json", "auth.json")],
-        Cli::Devin => &[(
-            ".local/share/devin/credentials.toml",
+        Cli::Claude => Vec::new(),
+        Cli::Codex => {
+            let codex_home = parent
+                .get("CODEX_HOME")
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".codex"));
+            vec![(codex_home.join("auth.json"), "auth.json")]
+        }
+        Cli::Devin => vec![(
+            home.join(".local/share/devin/credentials.toml"),
             ".local/share/devin/credentials.toml",
         )],
-        Cli::Cursor => &[("Library/Keychains", "Library/Keychains")],
+        Cli::Cursor => vec![(home.join("Library/Keychains"), "Library/Keychains")],
     }
 }
 

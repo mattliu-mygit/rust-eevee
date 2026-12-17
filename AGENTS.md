@@ -64,9 +64,12 @@ the document, the schema, and the types together.
   `$EXECUTION_PROVIDERS_CONFIG` without `$EEVEE_CONFIG`, is an error; `default` and any job set
   to `local` mean the product's own code path, not a provider.
 - Nothing is pushed or published without the owner's say-so.
-- The repository holds no internal or work details, in files or in history: no product names in
-  eevee's code, tests, or docs (outside the design records in `docs/superpowers/`), no personal
-  paths, organizations, repositories, hostnames, people, or tokens. Example names are neutral
+- The repository holds no internal or work details, in files or in history: no employer or work
+  internals, organizations, hostnames, or people; no personal paths such as `/Users/<name>`; no
+  secrets or tokens; no real IDs; and no private repository names. Golem, Whooper, and Prompting
+  Time are the owner's public open-source products, so their names may appear anywhere, history
+  included, and the design records in `docs/superpowers/` may name home-relative checkout paths
+  such as `~/golem-ep`. Fixtures and examples still use neutral names
   (`example-org/example-repo`, `/home/user`).
 - An environment definition takes a registry `image` only. Building from a Dockerfile waits until a
   product needs it; until then images are built and pushed to a registry by hand.

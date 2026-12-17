@@ -103,7 +103,7 @@ fn the_environment_holds_only_the_allowlist_and_additions() {
     ];
 
     for cli in ISOLATED {
-        let isolated = RunHome::isolated_from(&real, cli, &workdir).unwrap();
+        let isolated = RunHome::isolated_from(&parent_env, cli, &workdir).unwrap();
         let env = run_env_from(&isolated, cli, &additions(), &parent_env);
         let mut expected: BTreeSet<&str> = essentials.into();
         match cli {
@@ -184,8 +184,8 @@ fn the_environment_holds_only_the_allowlist_and_additions() {
     let bin = folder.bin();
     let record = folder.path().join("record");
     recording_stand_in(&bin, "codex", &record, "");
-    let isolated = RunHome::isolated_from(&real, Cli::Codex, &workdir).unwrap();
     let path = format!("{}:/usr/bin:/bin", bin.display());
+    let isolated = RunHome::isolated_from(&parent(&path, &real), Cli::Codex, &workdir).unwrap();
     let env = run_env_from(&isolated, Cli::Codex, &additions(), &parent(&path, &real));
     let status = Command::new(bin.join("codex"))
         .arg("exec")
@@ -243,6 +243,11 @@ fn logins(cli: Cli) -> &'static [(&'static str, &'static str)] {
         )],
         Cli::Cursor => &[("Library/Keychains", "Library/Keychains")],
     }
+}
+
+/// A parent environment holding only `HOME`, so each CLI's login is under `home`.
+fn home_env(home: &Path) -> BTreeMap<String, String> {
+    BTreeMap::from([("HOME".to_string(), home.display().to_string())])
 }
 
 /// Where an isolated home keeps `cli`'s login: Codex's own home (`CODEX_HOME`), outside the
@@ -310,7 +315,7 @@ fn an_isolated_home_links_only_the_clis_stored_login() {
     }
 
     for cli in ISOLATED {
-        let home = RunHome::isolated_from(&real, cli, &workdir).unwrap();
+        let home = RunHome::isolated_from(&home_env(&real), cli, &workdir).unwrap();
         let root = home.path().to_path_buf();
         let stored = store(&home, cli);
         for folder in [&root, &stored] {
@@ -337,7 +342,7 @@ fn an_isolated_home_links_only_the_clis_stored_login() {
 
         // A second run gets a home of its own; dropping a home removes it and leaves the
         // user's login in place.
-        let other = RunHome::isolated_from(&real, cli, &workdir).unwrap();
+        let other = RunHome::isolated_from(&home_env(&real), cli, &workdir).unwrap();
         assert_ne!(other.path(), root);
         drop(home);
         assert!(!root.exists());
@@ -351,12 +356,12 @@ fn an_isolated_home_links_only_the_clis_stored_login() {
     let empty = folder.path().join("empty-home");
     std::fs::create_dir_all(&empty).unwrap();
     for cli in ISOLATED {
-        let home = RunHome::isolated_from(&empty, cli, &workdir).unwrap();
+        let home = RunHome::isolated_from(&home_env(&empty), cli, &workdir).unwrap();
         assert_eq!(entries(&store(&home, cli)), BTreeSet::new(), "{cli:?}");
     }
 
     // A home inside the workdir would let the run read its login as workspace: refused.
-    let inside = RunHome::isolated_from(&real, Cli::Codex, Path::new("/")).unwrap_err();
+    let inside = RunHome::isolated_from(&home_env(&real), Cli::Codex, Path::new("/")).unwrap_err();
     assert_eq!(inside.kind, Kind::Refused);
 }
 
@@ -368,7 +373,7 @@ fn claudes_isolated_home_is_refused() {
     std::fs::create_dir_all(real.join(".claude")).unwrap();
     std::fs::write(real.join(".claude/.credentials.json"), "login").unwrap();
     std::fs::create_dir_all(&workdir).unwrap();
-    let error = RunHome::isolated_from(&real, Cli::Claude, &workdir).unwrap_err();
+    let error = RunHome::isolated_from(&home_env(&real), Cli::Claude, &workdir).unwrap_err();
     assert_eq!(error.kind, Kind::Refused);
     assert_eq!(
         error.message,
