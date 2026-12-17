@@ -67,7 +67,9 @@
 //! 10-minute deadlines: a create given up on goes on in a thread of its own, which deletes the
 //! environment once its id comes ([`Job::create`]). The CLI's stdin is written on a thread of
 //! its own, so a provider that stops reading it holds off neither the timeout nor the cancel
-//! ([`run_command`]).
+//! ([`run_command`]); one still going out once the CLI has ended leaves its output unread, as
+//! the redaction would wait behind it. No attempt is retried once the provider's connection has
+//! closed.
 //!
 //! An environment is deleted when its run ends, on every path. A provider that can't answer the
 //! delete, as one whose process died mid-run, leaves the environment to its lifetime, the run's
@@ -91,7 +93,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use eevee_sandbox::client::Provider;
+use eevee_sandbox::client::{Provider, StdinBehind};
 use eevee_sandbox::error::{Error as SandboxError, ErrorKind};
 use eevee_sandbox::types::{
     CreateRequest, EnvironmentDefinition, EnvironmentId, ExecRequest, Network, Resources, Stream,
@@ -278,7 +280,11 @@ pub(crate) fn run_once(
                 let message = provider_message(cli, &doing, &error);
                 // Once the CLI's command started, the CLI may have acted (pushed, paid for its
                 // model), and a `no_response` may leave it running: never again elsewhere.
-                if !passing || cli_started || attempt >= RETRIES || wait > MAX_RETRY_WAIT {
+                // A provider whose connection closed, as when its process exited, fails every
+                // later call before sending it.
+                let closed = provider.is_closed();
+                if !passing || cli_started || closed || attempt >= RETRIES || wait > MAX_RETRY_WAIT
+                {
                     lock(&shared).ended(EndReason::Failed, Some(message.clone()));
                     return Err(Error::new(Kind::Sandbox(error.kind), message)
                         .with_transcript(&transcript)
@@ -723,8 +729,9 @@ type Attempted = (Ran, BTreeMap<PathBuf, Option<Vec<u8>>>);
 /// An environment, deleted when dropped, on every path, a panic included. A provider that can't
 /// delete it, such as one that died, leaves it until its lifetime ends; the run says so in an
 /// [`Event::Status`], and its labels let a product find it with `list`. A run that its cancel
-/// or its timeout ended waits at most [`DELETE_WAIT`] for the delete, which then goes on after
-/// the run, as when the provider's stdin is still taking a message it paused reading.
+/// or its timeout ended, or whose prompt the provider stopped reading (`hurry`), waits at most
+/// [`DELETE_WAIT`] for the delete, which then goes on after the run, as when the provider's
+/// stdin is still taking a message it paused reading.
 struct Environment<'a> {
     provider: &'a Arc<Provider>,
     id: EnvironmentId,
@@ -732,6 +739,9 @@ struct Environment<'a> {
     cancel: &'a AtomicBool,
     /// When the run's time is up.
     deadline: Option<Instant>,
+    /// Set when the provider stopped reading the run's messages: the delete waits as after a
+    /// cancel.
+    hurry: std::cell::Cell<bool>,
 }
 
 impl Drop for Environment<'_> {
@@ -743,7 +753,8 @@ impl Drop for Environment<'_> {
                 let _ = send.send(provider.delete(&id));
             }
         });
-        let stopped = self.cancel.load(Ordering::SeqCst)
+        let stopped = self.hurry.get()
+            || self.cancel.load(Ordering::SeqCst)
             || self
                 .deadline
                 .is_some_and(|deadline| Instant::now() >= deadline);
@@ -809,6 +820,7 @@ impl Job<'_> {
             shared,
             cancel: self.cancel,
             deadline,
+            hurry: std::cell::Cell::new(false),
         };
         let id = &environment.id;
 
@@ -947,6 +959,8 @@ impl Job<'_> {
             dropped: 0,
             ended: false,
         }));
+        // Whether the CLI's prompt is still going out once the CLI has ended.
+        let mut behind = None;
         let command = {
             let sink = Arc::clone(&sink);
             self.command(
@@ -954,6 +968,7 @@ impl Job<'_> {
                 &run,
                 stdin.as_bytes().to_vec(),
                 None,
+                &mut behind,
                 move |stream, data| {
                     let mut sink = sink.lock().unwrap_or_else(|e| e.into_inner());
                     match (to_files, stream) {
@@ -992,8 +1007,26 @@ impl Job<'_> {
             Ended::Exited(status) => Some(*status),
             Ended::TimedOut | Ended::Cancelled => None,
         };
+        // A prompt the provider stopped reading partway is still going out, and the redaction
+        // would wait behind it: the output can't be read back, and the environment is deleted
+        // without waiting long, as the provider isn't reading.
+        let stuck = behind.as_ref().is_some_and(StdinBehind::going_out);
+        if stuck {
+            environment.hurry.set(true);
+        }
         if !files.is_empty() && !matches!(ended, Ended::Cancelled) {
-            match self.redact(id, &files) {
+            let read = match stuck {
+                true => Err(Failure::Final(Error::new(
+                    Kind::Unreadable,
+                    format!(
+                        "{}'s output couldn't be read back: the provider stopped reading its \
+                         prompt partway, and the rest is still going out",
+                        self.cli.binary()
+                    ),
+                ))),
+                false => self.redact(id, &files),
+            };
+            match read {
                 Ok(read) => outputs = files.into_iter().zip(read).collect(),
                 // A run that already timed out keeps its timeout.
                 Err(_) if matches!(ended, Ended::TimedOut) => {}
@@ -1238,6 +1271,7 @@ impl Job<'_> {
                         shared,
                         cancel: self.cancel,
                         deadline,
+                        hurry: std::cell::Cell::new(false),
                     });
                 }
                 return Ok(None);
@@ -1252,10 +1286,20 @@ impl Job<'_> {
         request: &ExecRequest,
         stdin: Vec<u8>,
         until: Option<Instant>,
+        behind: &mut Option<StdinBehind>,
         output: impl FnMut(Stream, Vec<u8>) + Send + 'static,
     ) -> Result<Command, (&'static str, SandboxError)> {
         let cancel = || self.cancelled();
-        run_command(self.provider, id, request, stdin, &cancel, until, output)
+        run_command(
+            self.provider,
+            id,
+            request,
+            stdin,
+            &cancel,
+            until,
+            behind,
+            output,
+        )
     }
 
     /// One of eevee's own steps, the login or the redaction, in environment `id`: `argv` from
@@ -1279,7 +1323,7 @@ impl Job<'_> {
             timeout_seconds: (left.as_secs_f64().ceil() as u64).clamp(1, STEP_TIMEOUT_SECONDS),
             stdin: false,
         };
-        self.command(id, &step, Vec::new(), Some(until), output)
+        self.command(id, &step, Vec::new(), Some(until), &mut None, output)
     }
 }
 
@@ -1346,10 +1390,13 @@ enum Command {
 /// overruns the timeout by a minute, eevee cancels the command itself; if a cancel goes
 /// unanswered for 30 seconds, or can't go out within a second, eevee stops waiting. For eevee's
 /// own steps, which give `until`, eevee cancels the command and stops waiting at once at a
-/// cancel or at `until`. Once the command ends, or eevee stops it,
-/// eevee stops waiting for the stdin's write (a message the provider read part of goes on out
-/// in the client: its docs say why). An error says which step failed (`start`, `send stdin
-/// to`, or `run`) and the provider's error.
+/// cancel or at `until`. The request itself, waiting for the provider's stdin behind another
+/// message, stops at the cancel, ending `Cancelled`, and at `until` or the command's timeout,
+/// ending `TimedOut`. Once the command ends, or eevee stops it, eevee stops waiting for the
+/// stdin's write (a message the provider read part of goes on out in the client: its docs say
+/// why), and `behind` says whether it still is. An error says which step failed (`start`,
+/// `send stdin to`, or `run`) and the provider's error.
+#[allow(clippy::too_many_arguments)]
 fn run_command(
     provider: &Provider,
     id: &EnvironmentId,
@@ -1357,9 +1404,24 @@ fn run_command(
     stdin: Vec<u8>,
     cancelled: &dyn Fn() -> bool,
     until: Option<Instant>,
+    behind: &mut Option<StdinBehind>,
     mut output: impl FnMut(Stream, Vec<u8>) + Send + 'static,
 ) -> Result<Command, (&'static str, SandboxError)> {
-    let running = Arc::new(provider.start(id, request).map_err(|e| ("start", e))?);
+    // The request may wait for the provider's stdin behind another message: no longer than
+    // the step's bound, or the command's own timeout, and not past a cancel.
+    let wait = match until {
+        Some(until) => until.saturating_duration_since(Instant::now()),
+        None => Duration::from_secs(request.timeout_seconds),
+    };
+    let running = match provider.start_within(id, request, wait, cancelled) {
+        Ok(running) => Arc::new(running),
+        Err(_) if cancelled() => return Ok(Command::Cancelled),
+        Err(e) if e.kind == ErrorKind::NoResponse && !provider.is_closed() => {
+            return Ok(Command::TimedOut);
+        }
+        Err(e) => return Err(("start", e)),
+    };
+    *behind = Some(running.stdin_behind());
     // Set when the command ends or eevee stops it: the stdin's write then gives up.
     let stop_writing = Arc::new(AtomicBool::new(false));
     let writer = request.stdin.then(|| {
@@ -1383,16 +1445,11 @@ fn run_command(
         .and_then(|wait| Instant::now().checked_add(wait));
     // When eevee asked the provider to stop it, and whether for a cancel.
     let mut stopped: Option<(Instant, bool)> = None;
-    // The cancel goes out on a thread of its own: it waits for the provider's stdin, which a
+    // The cancel returns at once, and goes out once the provider's stdin takes it, which a
     // message the provider paused reading may still hold.
-    let cancel_sent = Arc::new(AtomicBool::new(false));
     let stop = |by_cancel: bool| {
         stop_writing.store(true, Ordering::SeqCst);
-        let (running, sent) = (Arc::clone(&running), Arc::clone(&cancel_sent));
-        std::thread::spawn(move || {
-            let _ = running.cancel();
-            sent.store(true, Ordering::SeqCst);
-        });
+        let _ = running.cancel();
         Some((Instant::now(), by_cancel))
     };
     while !reader.is_finished() {
@@ -1415,8 +1472,7 @@ fn run_command(
             // reading its stdin; its reader ends when the provider does.
             Some((at, by_cancel))
                 if at.elapsed() > CANCEL_GRACE
-                    || (at.elapsed() > UNSENT_CANCEL_GRACE
-                        && !cancel_sent.load(Ordering::SeqCst)) =>
+                    || (at.elapsed() > UNSENT_CANCEL_GRACE && !running.cancel_sent()) =>
             {
                 return Ok(match by_cancel {
                     true => Command::Cancelled,

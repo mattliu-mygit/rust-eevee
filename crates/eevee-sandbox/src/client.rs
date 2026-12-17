@@ -17,7 +17,9 @@
 //! paused, such as one parsing a large line, keeps its connection. A write the provider has
 //! read none of for 60 seconds gives up: with part of its line out, no message can follow, so
 //! the client then closes the connection, and every waiting and later call fails with
-//! `no_response`.
+//! `no_response`. A call waiting for the stdin behind such a message stops at its deadline, and
+//! [`Provider::put_within`]'s and [`Provider::start_within`]'s at their cancel too;
+//! [`Running::cancel`] returns at once and goes out when it can.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -285,7 +287,8 @@ impl Provider {
         output: &mut dyn FnMut(Stream, &[u8]),
         cancelled: &dyn Fn() -> bool,
     ) -> Result<i32, Error> {
-        let running = self.start(id, request)?;
+        // Waiting for the provider's stdin behind another message, it stops at a cancel too.
+        let running = self.start_within(id, request, Duration::MAX, cancelled)?;
         if request.stdin {
             running.close_stdin()?;
         }
@@ -315,20 +318,63 @@ impl Provider {
     /// Starts a command and returns it running, to write to its stdin (with `stdin: true`) and
     /// read its output.
     pub fn start(&self, id: &EnvironmentId, request: &ExecRequest) -> Result<Running, Error> {
+        self.start_within(id, request, Duration::MAX, &|| false)
+    }
+
+    /// `start`, whose request, when it waits for the provider's stdin behind another message,
+    /// stops waiting after `deadline`, failing with `no_response`, or once `cancelled`, asked
+    /// every millisecond or so, returns true, failing with kind `provider` and message
+    /// `cancelled`. A request none of which went out isn't sent.
+    pub fn start_within(
+        &self,
+        id: &EnvironmentId,
+        request: &ExecRequest,
+        deadline: Duration,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Running, Error> {
         let params = ExecParams {
             id: id.clone(),
             request: request.clone(),
         };
-        let (request_id, events) = self.process.connection.send("exec", params)?;
+        let connection = &self.process.connection;
+        let bound = Bound {
+            until: Instant::now().checked_add(deadline),
+            stop: cancelled,
+        };
+        let (request_id, events) = match connection.send_within("exec", params, &bound) {
+            Ok(sent) => sent,
+            Err(_) if cancelled() => return Err(error(ErrorKind::Provider, "cancelled")),
+            Err(e) if e.kind == ErrorKind::NoResponse && bound.over() => {
+                return Err(connection.lost(&format!(
+                    "the client stopped waiting to send exec after {} seconds",
+                    deadline.as_secs_f64()
+                )));
+            }
+            Err(e) => return Err(e),
+        };
         Ok(Running {
-            connection: self.process.connection.clone(),
+            connection: connection.clone(),
             request_id,
             receiving: Mutex::new(Receiving {
                 events,
                 answer: None,
             }),
             cancelled: AtomicBool::new(false),
+            cancel_sent: Arc::new(AtomicBool::new(false)),
+            stdin_behind: StdinBehind::default(),
         })
+    }
+
+    /// Whether the connection to the provider has closed, as when its process exited or it
+    /// stopped reading its stdin: every call fails with `no_response` from then on.
+    pub fn is_closed(&self) -> bool {
+        self.process
+            .connection
+            .calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed
+            .is_some()
     }
 
     /// Unpacks `tar` into the folder `path` in the environment.
@@ -487,8 +533,23 @@ pub struct Running {
     connection: Arc<Connection>,
     request_id: u64,
     receiving: Mutex<Receiving>,
-    /// `cancel` was sent.
+    /// `cancel` was asked for.
     cancelled: AtomicBool,
+    /// The cancel went out, or failed to.
+    cancel_sent: Arc<AtomicBool>,
+    stdin_behind: StdinBehind,
+}
+
+/// Whether a message to a command's stdin that its caller stopped waiting for is still going out
+/// ([`Running::stdin_behind`]); every message after it waits for it.
+#[derive(Clone, Debug, Default)]
+pub struct StdinBehind(Arc<AtomicBool>);
+
+impl StdinBehind {
+    /// Whether that message is still going out.
+    pub fn going_out(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 struct Receiving {
@@ -536,21 +597,40 @@ impl Running {
             "method": "exec/stdin",
             "params": params,
         });
+        let bound = Bound { until: None, stop };
         self.connection
-            .write(&message, &Bound { until: None, stop })
+            .write(&message, &bound, Some(&self.stdin_behind))
+    }
+
+    /// Says, as long as the command's handle is kept, whether a message to its stdin that
+    /// [`Running::write_stdin`]'s caller stopped waiting for is still going out.
+    pub fn stdin_behind(&self) -> StdinBehind {
+        self.stdin_behind.clone()
+    }
+
+    /// Whether the cancel [`Running::cancel`] asked for went out, or failed to.
+    pub fn cancel_sent(&self) -> bool {
+        self.cancel_sent.load(Ordering::SeqCst)
     }
 
     /// Asks the provider to stop the command; [`Running::wait`] then fails with kind `provider`
-    /// and message `cancelled`.
+    /// and message `cancelled`. Returns at once: the cancel goes out on a thread of its own as
+    /// soon as the provider's stdin takes it, behind any message going out
+    /// ([`Running::cancel_sent`]); one that can't, as the provider is gone, leaves the command's
+    /// answer to say so. Fails with `no_response` when the connection has already closed.
     pub fn cancel(&self) -> Result<(), Error> {
         self.cancelled.store(true, Ordering::Relaxed);
-        // The command's answer confirms the cancel, so `cancel`'s own answer is dropped.
-        self.connection.send(
-            "cancel",
-            CancelParams {
-                request_id: self.request_id,
-            },
-        )?;
+        if self.connection.calls.lock().unwrap().closed.is_some() {
+            self.cancel_sent.store(true, Ordering::SeqCst);
+            return Err(self.connection.no_response());
+        }
+        let (connection, request_id) = (Arc::clone(&self.connection), self.request_id);
+        let sent = Arc::clone(&self.cancel_sent);
+        std::thread::spawn(move || {
+            // The command's answer confirms the cancel, so `cancel`'s own answer is dropped.
+            let _ = connection.send("cancel", CancelParams { request_id });
+            sent.store(true, Ordering::SeqCst);
+        });
         Ok(())
     }
 
@@ -771,6 +851,7 @@ impl Connection {
                 "params": params,
             }),
             bound,
+            None,
         );
         if let Err(e) = sent {
             self.calls.lock().unwrap().waiting.remove(&id);
@@ -783,7 +864,12 @@ impl Connection {
     /// waiting: as the module's docs say, a line none of which is out then isn't sent, and one
     /// partly out goes on out on a thread of its own, the caller getting `no_response`. A write
     /// that stalls or fails with part of its line out closes the connection.
-    fn write(self: &Arc<Self>, message: &Value, bound: &Bound) -> Result<(), Error> {
+    fn write(
+        self: &Arc<Self>,
+        message: &Value,
+        bound: &Bound,
+        behind: Option<&StdinBehind>,
+    ) -> Result<(), Error> {
         let mut line = serde_json::to_vec(message).expect("contract types encode to JSON");
         line.push(b'\n');
         let mut stdin = self.take_stdin(bound)?;
@@ -796,6 +882,10 @@ impl Connection {
             }
             Wrote::Left => {
                 let connection = Arc::clone(self);
+                let behind = behind.cloned();
+                if let Some(behind) = &behind {
+                    behind.0.store(true, Ordering::SeqCst);
+                }
                 std::thread::spawn(move || {
                     let mut stdin = stdin;
                     let mut written = written;
@@ -805,6 +895,9 @@ impl Connection {
                             drop(stdin);
                             connection.close(STOPPED_READING.to_string());
                         }
+                    }
+                    if let Some(behind) = behind {
+                        behind.0.store(false, Ordering::SeqCst);
                     }
                 });
                 Err(self.lost(

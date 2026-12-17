@@ -1600,3 +1600,68 @@ fn a_lost_redaction_ends_by_its_own_minute() {
     assert!(took < Duration::from_secs(70), "after {took:?}");
     assert_eq!(cli_runs(&world), 1);
 }
+
+#[test]
+fn a_prompt_still_going_out_at_read_back_ends_the_run_without_the_redaction() {
+    // At `read_only` the CLI's output comes back through the redaction. The provider passes
+    // the CLI's command on, then reads nothing more, so the 1 MiB prompt is still going out
+    // when the CLI ends: the redaction would wait behind it.
+    for (name, body, expected) in [
+        // The fake times the CLI out at 3 s; a cancel comes at 6 s.
+        ("timeout", counting_replay(), Kind::Timeout),
+        // The CLI exits without reading its prompt.
+        (
+            "exit",
+            "echo ran >>\"$dir/runs\"".to_string(),
+            Kind::Unreadable,
+        ),
+    ] {
+        let world = World::new("stalled-prompt-read-back");
+        world.stand_in("claude", &body);
+        let provider = world.provider_with(
+            json!([{"method": "exec", "argv": "claude", "stall": true}]),
+            json!({}),
+        );
+        let mut spec = world.spec(claude(), Level::ReadOnly, &provider);
+        spec.timeout = Duration::from_secs(3);
+        let (result, took) =
+            run_bounded(spec, "x".repeat(1024 * 1024), Some(Duration::from_secs(6)));
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, expected, "{name}: {error}");
+        // The CLI's end, plus the delete's 5 s wait, with slack.
+        assert!(took < Duration::from_secs(12), "{name}: after {took:?}");
+        let redactions = world
+            .sent("exec")
+            .iter()
+            .filter(|exec| exec["argv"][0] == "perl")
+            .count();
+        assert_eq!(redactions, 0, "{name}");
+        std::mem::forget(world);
+    }
+}
+
+#[test]
+fn a_provider_that_died_isnt_retried() {
+    // The provider process dies just after Codex's login step, during the put: every later
+    // call fails before anything is sent, so a retry can't succeed.
+    let world = World::new("died-login");
+    world.stand_in("codex", &counting_replay());
+    let provider = world.provider_with(
+        json!([{"method": "exec", "argv": "sh", "die": true}]),
+        json!({}),
+    );
+    let spec = world.spec(codex(), Level::None, &provider);
+    let started = Instant::now();
+    let (result, events) = run(&spec, "Go.");
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, Kind::Sandbox(ErrorKind::NoResponse), "{error}");
+    // The step the provider died during, not a retry's.
+    assert!(error.message.contains("put the run's files"), "{error}");
+    assert!(error.message.contains("provider exited"), "{error}");
+    assert_eq!(retries(&events), Vec::<&str>::new());
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+}

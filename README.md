@@ -636,7 +636,9 @@ transcripts start again. Once the CLI's command has been started, a provider err
 the redaction after it, fails the run with `Kind::Sandbox(kind)` and no retry: the CLI may
 already have acted (pushed a branch, paid for its model), and after a `no_response` it may still
 be running. Its environment is still deleted, and nothing comes back but through the redaction.
-Any other kind fails the run with `Kind::Sandbox(kind)`, except `command_timeout`, which is a
+Nor is a run retried once its `Provider`'s connection has closed, as when the provider's process
+exited: every later call would fail before reaching it, so the run fails at once with the error of
+the step it failed at. Any other kind fails the run with `Kind::Sandbox(kind)`, except `command_timeout`, which is a
 timeout. A login step or a redaction that fails on its own, rather than through a provider error,
 fails the run at once.
 
@@ -655,7 +657,11 @@ stdin as the command runs, so a provider that stops reading its stdin holds off 
 the provider had read part of when the run stopped waiting goes on out after it, and later calls on
 that `Provider` wait for it, so other runs sharing a provider that only paused go on; a provider
 that reads none of a message for 60 seconds loses its connection, and every call on it then fails
-with `no_response` (`eevee_sandbox`'s client docs say more).
+with `no_response` (`eevee_sandbox`'s client docs say more). Each request waiting behind such a
+message, the CLI's and eevee's own steps' included, stops waiting at the run's cancel and at its
+step's bound. A prompt the provider stopped reading that is still going out once the CLI has ended
+leaves the output unread, since the redaction would wait behind it: the run ends as a timeout when
+the CLI timed out, and as `Kind::Unreadable` otherwise.
 
 ### Cleanup
 
@@ -663,7 +669,8 @@ The environment is deleted when its run ends, on every path: an answer, an error
 cancel, and a panic (a drop guard deletes it). A provider that can't answer the delete, such as
 one whose process died mid-run, leaves the environment until its lifetime ends, the run's timeout
 plus 5 minutes, when the provider ends it; the run sends `Event::Status` with text `couldn't
-delete environment <id>: <kind>` before its end. A run its cancel or its timeout ended waits at
+delete environment <id>: <kind>` before its end. A run its cancel or its timeout ended, or whose
+prompt the provider stopped reading, waits at
 most 5 seconds for the delete, which then goes on after it, saying `still deleting environment
 <id> after 5s; the delete goes on after the run`; whether that delete succeeds isn't reported. A
 product sweeps such leftovers when it starts:

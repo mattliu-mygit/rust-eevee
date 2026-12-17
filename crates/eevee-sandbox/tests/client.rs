@@ -659,3 +659,103 @@ while read -r line; do :; done
     let (deleted, _) = within_10s(move || provider.delete(&id));
     deleted.unwrap();
 }
+
+#[test]
+fn a_start_or_cancel_behind_a_message_going_out_honours_its_caller() {
+    // A put given up on leaves the rest of its line going out to a provider that reads
+    // nothing more; what follows waits for the stdin.
+    let provider = stalled_provider(Deadlines::default());
+    let id = EnvironmentId("env-1".to_string());
+    let (result, _) = within_10s({
+        let (provider, id) = (std::sync::Arc::clone(&provider), id.clone());
+        move || {
+            provider.put_within(
+                &id,
+                "/workspace",
+                &vec![0; MEBIBYTE],
+                Duration::from_millis(100),
+                &|| false,
+            )
+        }
+    });
+    assert!(result.is_err());
+    // A start stops at its deadline, and at its cancel.
+    let (result, took) = within_10s({
+        let (provider, id) = (std::sync::Arc::clone(&provider), id.clone());
+        move || {
+            provider
+                .start_within(
+                    &id,
+                    &command(&["true"]),
+                    Duration::from_millis(300),
+                    &|| false,
+                )
+                .map(|_| ())
+        }
+    });
+    assert_eq!(result.unwrap_err().kind, ErrorKind::NoResponse);
+    assert!(took < Duration::from_secs(2), "took {took:?}");
+    let (result, took) = within_10s({
+        let (provider, id) = (std::sync::Arc::clone(&provider), id.clone());
+        move || {
+            let started = Instant::now();
+            provider
+                .start_within(&id, &command(&["true"]), Duration::from_secs(600), &|| {
+                    started.elapsed() > Duration::from_millis(300)
+                })
+                .map(|_| ())
+        }
+    });
+    let error = result.unwrap_err();
+    assert_eq!(
+        (error.kind, error.message.as_str()),
+        (ErrorKind::Provider, "cancelled")
+    );
+    assert!(took < Duration::from_secs(2), "took {took:?}");
+    assert!(!provider.is_closed());
+}
+
+#[test]
+fn a_cancel_returns_at_once_and_says_when_it_went_out() {
+    // It reads the exec, request 1, then pauses 2 s before reading on.
+    let provider = sh_provider(
+        r#"
+read -r line
+sleep 2
+while read -r line; do :; done
+"#,
+    );
+    let id = EnvironmentId("env-1".to_string());
+    let mut request = command(&["cat"]);
+    request.stdin = true;
+    let running = std::sync::Arc::new(provider.start(&id, &request).unwrap());
+    // The stdin's message holds the provider's stdin while the provider pauses.
+    let writer = {
+        let running = std::sync::Arc::clone(&running);
+        std::thread::spawn(move || running.write(&vec![0; MEBIBYTE]))
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    let started = Instant::now();
+    running.cancel().unwrap();
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(
+        !running.cancel_sent(),
+        "the cancel went out past the stdin's message"
+    );
+    writer.join().unwrap().unwrap();
+    let since = Instant::now();
+    while !running.cancel_sent() {
+        assert!(
+            since.elapsed() < Duration::from_secs(5),
+            "the cancel never went out"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_provider_that_exited_is_closed() {
+    let provider = sh_provider("exit 0\n");
+    assert!(provider.check().is_err());
+    assert!(provider.is_closed());
+}
