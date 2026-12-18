@@ -1491,7 +1491,23 @@ impl Job<'_> {
                         ),
                     ))));
                 }
-                Ok(Command::TimedOut) => return Err(Ok(Ended::TimedOut)),
+                // The setup's time ran out.
+                Ok(Command::TimedOut) if deadline.is_some_and(|d| Instant::now() >= d) => {
+                    return Err(Ok(Ended::TimedOut));
+                }
+                // A provider that timed the command out before its timeout, which is what is
+                // left of the setup's time, broke the contract: not the setup's timeout.
+                Ok(Command::TimedOut) => {
+                    return Err(Err(Failure::Final(Error::new(
+                        Kind::Failed,
+                        format!(
+                            "before command {} of {total} timed out on the provider before its \
+                             timeout of {}s, what was left of the setup's time",
+                            index + 1,
+                            request.timeout_seconds
+                        ),
+                    ))));
+                }
                 Ok(Command::Cancelled) => return Err(Ok(Ended::Cancelled)),
                 Err((step, error)) => {
                     return Err(Err(Failure::Provider {

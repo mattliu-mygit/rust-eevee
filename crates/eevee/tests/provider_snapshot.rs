@@ -827,3 +827,22 @@ fn a_cancel_while_a_failed_before_commands_output_is_read_back_is_a_cancel() {
     assert_eq!(error.kind, Kind::Cancelled, "{error}");
     assert!(world.environments().is_empty());
 }
+
+#[test]
+fn a_before_command_the_provider_times_out_early_isnt_called_the_setups_timeout() {
+    // A provider that breaks the contract times the command out long before the setup's time,
+    // which is 10 minutes: the run fails naming the command, not as a setup timeout.
+    let world = World::new("before-early-timeout");
+    world.stand_in("claude", &claude_then(""));
+    let provider = world.provider_with(
+        json!([{"method": "exec", "argv": "sleep 0", "kind": "command_timeout"}]),
+        json!({}),
+    );
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    spec.before = vec!["sleep 0".into()];
+    let error = run(&spec, "Go.").0.unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+    assert!(error.message.contains("before command 1 of 1"), "{error}");
+    assert!(!error.message.contains("setup_timeout"), "{error}");
+    assert!(world.environments().is_empty());
+}
