@@ -94,7 +94,10 @@ pub fn python() -> PathBuf {
 }
 
 /// A temporary folder holding the stand-ins' `bin/`, a workdir, the transcripts, the fake's
-/// state, and the provider double's logs.
+/// state, and the provider double's logs. Dropping it, even as a test panics, stops every
+/// provider double it started and the fake behind each ([`stop_providers`]), which a run may
+/// still hold, such as one whose environment's delete goes on after it, and fails the test
+/// when any is still running after that.
 pub struct World {
     pub folder: Folder,
     /// Where the test's sockets on this machine go: a short path, whatever `TMPDIR` says.
@@ -311,6 +314,46 @@ impl World {
             );
         }
     }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let left = stop_providers(&self.path().join("log/pids"));
+        if !left.is_empty() && !std::thread::panicking() {
+            panic!("the provider double left processes running: {left:?}");
+        }
+    }
+}
+
+/// Whether process `pid` still runs (or is yet to be reaped).
+fn alive(pid: i32) -> bool {
+    // SAFETY: kill(2) with signal 0 sends nothing and touches no memory of ours.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Stops each provider double in `pids` (the proxy's `$PROXY_LOG/pids`: its pid and the fake's
+/// on each line) by SIGTERM, which makes it close the fake's stdin, so the fake stops its
+/// commands and exits; waits up to 10 seconds for both; kills what is left; and returns it.
+pub fn stop_providers(pids: &Path) -> Vec<i32> {
+    let pids: Vec<i32> = std::fs::read_to_string(pids)
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|pid| pid.parse().ok())
+        .collect();
+    for pair in pids.chunks(2) {
+        // SAFETY: as in `alive`.
+        unsafe { libc::kill(pair[0], libc::SIGTERM) };
+    }
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while pids.iter().any(|&pid| alive(pid)) && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let left: Vec<i32> = pids.into_iter().filter(|&pid| alive(pid)).collect();
+    for &pid in &left {
+        // SAFETY: as in `alive`.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    left
 }
 
 pub fn claude() -> Agent {

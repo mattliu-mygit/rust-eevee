@@ -218,6 +218,12 @@ change to `src/provider/` (`README.md`'s "Running on a provider" says why for us
   `eevee-fake-provider` behind `tests/fixtures/provider-proxy` (`tests/support/provider.rs`),
   which records every message each way, and give the fake made-up secrets as
   `FAKE_PROVIDER_SECRET_<NAME>`; they check that no secret value appears in any message.
+- **Tests stop what they start.** Every process a test starts ends with it, even when it
+  panics: a guard that stops it on drop, such as `World`'s, which stops each provider double it
+  started and the fake behind it and fails the test when one is still running; never
+  `std::mem::forget` one. The provider double also shuts down once the test process is gone.
+  `scripts/test-leaves-nothing` runs the tests and fails if a fake provider, a fixture, or
+  anything in a test's folder is left running.
 
 ### Tests never run a real CLI or login
 

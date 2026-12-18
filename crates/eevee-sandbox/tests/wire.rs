@@ -6,14 +6,15 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 /// A running `fake-provider serve` with its own state folder.
 struct Session {
     child: Child,
-    stdin: ChildStdin,
+    /// Taken when dropped, which makes the fake stop its commands and exit.
+    stdin: Option<ChildStdin>,
     lines: Receiver<Value>,
     state: PathBuf,
     next_id: u64,
@@ -56,7 +57,7 @@ impl Session {
         });
         Session {
             child,
-            stdin,
+            stdin: Some(stdin),
             lines,
             state,
             next_id: 0,
@@ -65,8 +66,9 @@ impl Session {
 
     /// Writes one raw line to the provider's stdin.
     fn write(&mut self, message: Value) {
-        writeln!(self.stdin, "{message}").unwrap();
-        self.stdin.flush().unwrap();
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{message}").unwrap();
+        stdin.flush().unwrap();
     }
 
     /// Sends a request and returns its id.
@@ -147,7 +149,14 @@ impl Session {
 }
 
 impl Drop for Session {
+    /// Closes the fake's stdin, which stops every command it runs, and kills it only if it
+    /// hasn't exited 5 seconds later, since a kill would leave its commands running.
     fn drop(&mut self) {
+        drop(self.stdin.take());
+        let until = Instant::now() + Duration::from_secs(5);
+        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.state);
@@ -717,8 +726,9 @@ fn unknown_methods_and_unreadable_lines_are_errors() {
     let mut session = Session::start();
     assert_eq!(kind(&session.error("resize", json!({}))), "unsupported");
 
-    writeln!(session.stdin, "not json").unwrap();
-    session.stdin.flush().unwrap();
+    let stdin = session.stdin.as_mut().unwrap();
+    writeln!(stdin, "not json").unwrap();
+    stdin.flush().unwrap();
     let line = session.next_line();
     assert_eq!(line["id"], Value::Null, "{line}");
     assert_eq!(kind(&line["error"]), "invalid", "{line}");

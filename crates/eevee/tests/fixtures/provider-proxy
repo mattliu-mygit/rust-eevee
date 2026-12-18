@@ -25,12 +25,19 @@ times (default 1). Its `kind` and `retry_after` make the contract error it answe
 - with `stall`, the proxy passes the request on, then stops reading the client's messages for
   good, staying alive, as a provider whose stdin reader hung;
 - with `drop`, the proxy neither passes the request on nor answers it, as a provider that lost it.
+
+The proxy appends its pid and the fake's to `$PROXY_LOG/pids`, one line each run, so a test can
+stop both (`World`'s drop in `tests/support/provider.rs`). At SIGTERM, or once the process that
+started it has gone, it closes the fake's stdin, which stops every command the fake runs, waits
+up to 3 seconds for the fake to exit, kills it if it hasn't, and exits; a provider that dies
+(`die`) closes the fake's stdin the same way, so nothing either started outlives the test.
 """
 
 import base64
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -48,6 +55,39 @@ kept = {
 fake = subprocess.Popen(
     [target, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=kept
 )
+with open(os.path.join(log, "pids"), "a") as pids:
+    pids.write(f"{os.getpid()} {fake.pid}\n")
+
+
+def stop_fake():
+    """Closes the fake's stdin, which makes it stop its commands and exit, and kills it if it
+    hasn't within 3 seconds."""
+    try:
+        os.close(fake.stdin.fileno())
+    except OSError:
+        pass
+    try:
+        fake.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        fake.kill()
+        fake.wait()
+
+
+def shut_down(*_):
+    stop_fake()
+    os._exit(0)
+
+
+signal.signal(signal.SIGTERM, shut_down)
+started_by = os.getppid()
+
+
+def watch_parent():
+    """Shuts down once the process that started the proxy has gone."""
+    while os.getppid() == started_by:
+        time.sleep(0.2)
+    os.kill(os.getpid(), signal.SIGTERM)
+
 
 lock = threading.Lock()
 requests = open(os.path.join(log, "requests.log"), "a")
@@ -124,7 +164,8 @@ def act(message, line, fault):
         if fault.get("forward", True):
             to_fake(line)
             time.sleep(fault.get("after", 0.5))
-        fake.kill()
+        os.close(sys.stdout.fileno())
+        stop_fake()
         os._exit(1)
     elif "inject" in fault:
         to_fake(line)
@@ -151,6 +192,7 @@ def act(message, line, fault):
         to_fake(line)
 
 
+threading.Thread(target=watch_parent, daemon=True).start()
 threading.Thread(target=from_client, daemon=True).start()
 for raw in fake.stdout:
     line = raw.decode().rstrip("\n")

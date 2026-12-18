@@ -1639,7 +1639,6 @@ fn a_prompt_still_going_out_at_read_back_ends_the_run_without_the_redaction() {
             .filter(|exec| exec["argv"][0] == "perl")
             .count();
         assert_eq!(redactions, 0, "{name}");
-        std::mem::forget(world);
     }
 }
 

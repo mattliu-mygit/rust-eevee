@@ -206,13 +206,27 @@ fn create_exec_put_get_snapshot_list_delete_against_the_fake() {
     assert_eq!(ids(fake.list(&labels).unwrap()), []);
 }
 
+/// Kills, when dropped, every process whose command line holds its marker.
+struct Leftover(&'static str);
+
+impl Drop for Leftover {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("pkill")
+            .args(["-KILL", "-f", self.0])
+            .status();
+    }
+}
+
 #[test]
 fn a_provider_that_dies_fails_every_pending_and_later_call_with_no_response() {
     let fake = Fake::start();
+    // The fake dies by SIGKILL, which leaves its command running: stopped by its marker when
+    // the test ends, however it ends.
+    let _command = Leftover("sleep 60.4242");
     let id = fake.create(&create_request(&labels())).unwrap();
     std::thread::scope(|scope| {
         let pending = scope.spawn(|| {
-            let result = run(&fake, &id, &command(&["sleep", "60"]));
+            let result = run(&fake, &id, &command(&["sleep", "60.4242"]));
             (result, Instant::now())
         });
         std::thread::sleep(Duration::from_millis(500));

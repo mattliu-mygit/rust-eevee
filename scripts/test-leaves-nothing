@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Runs the workspace's tests and fails if they left a process of theirs running:
+#   scripts/test-leaves-nothing [cargo test arguments]   default: --workspace --all-features
+# A process of theirs is a fake provider (`eevee-fake-provider serve`, `fake-provider serve`)
+# or a test fixture (the provider double `provider-proxy`, the Python stand-ins) started from
+# this checkout, or anything in a test's temporary folder (`eevee-test-…`), that didn't run
+# before the tests began. Shells, `sleep`s, and scripts orphaned meanwhile, which is what the
+# stand-ins run, are listed as a warning, since another program may have left them.
+set -uo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+pattern="$root/target/.*fake-provider serve|$root/crates/eevee/tests/fixtures/|eevee-test-"
+before=$(pgrep -f "$pattern" | sort)
+orphans() {
+  ps -axo pid=,ppid=,comm= | awk '$2 == 1 && $3 ~ /(^|\/)(sh|bash|sleep|perl|cat|[Pp]ython[0-9.]*)$/ {print $1}' | sort
+}
+orphans_before=$(orphans)
+
+if [[ $# -eq 0 ]]; then set -- --workspace --all-features; fi
+(cd "$root" && cargo test "$@")
+status=$?
+
+# Let what the tests stopped finish exiting.
+sleep 3
+left=$(comm -13 <(echo "$before") <(pgrep -f "$pattern" | sort) | sed '/^$/d')
+orphans=$(comm -13 <(echo "$orphans_before") <(orphans) | sed '/^$/d')
+if [[ -n "$orphans" ]]; then
+  echo "test-leaves-nothing: processes orphaned while the tests ran (maybe not theirs):" >&2
+  ps -o pid=,command= -p "$(echo "$orphans" | paste -sd, -)" >&2 || true
+fi
+if [[ -n "$left" ]]; then
+  echo "test-leaves-nothing: the tests left these running:" >&2
+  ps -o pid=,ppid=,command= -p "$(echo "$left" | paste -sd, -)" >&2 || true
+  exit 1
+fi
+exit "$status"
