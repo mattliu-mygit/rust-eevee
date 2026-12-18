@@ -1031,3 +1031,39 @@ fn a_before_commands_processes_are_stopped_before_the_start_check() {
     );
     assert!(world.environments().is_empty());
 }
+
+#[test]
+fn a_before_command_that_left_processes_running_says_they_were_stopped() {
+    // A product that started its database in a before command would otherwise lose it with no
+    // word: the run goes on, and says what was stopped and where to start it instead.
+    let world = World::new("before-left-running");
+    world.stand_in(
+        "claude",
+        &format!(
+            "cat >/dev/null\ncat '{}'",
+            fixture("claude/text-blocks.jsonl").display()
+        ),
+    );
+    let provider = world.provider();
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    spec.before = vec![
+        "true".into(),
+        "sleep 60 </dev/null >/dev/null 2>&1 &".into(),
+    ];
+    let (result, events) = run(&spec, "Go.");
+    result.unwrap();
+    let statuses: Vec<&str> = (events.iter())
+        .filter_map(|event| match event {
+            Event::Status { text } if text.contains("before command") => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(statuses.len(), 1, "{statuses:?}");
+    assert!(
+        statuses[0].starts_with("before command 2 of 2 "),
+        "{statuses:?}"
+    );
+    assert!(statuses[0].contains("stopped"), "{statuses:?}");
+    assert!(statuses[0].contains("services"), "{statuses:?}");
+    assert!(world.environments().is_empty());
+}

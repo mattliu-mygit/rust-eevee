@@ -576,7 +576,10 @@ secret; puts the run's files at `/tmp/eevee-run-<random>`: the local workdir's c
 command line names, such as Devin's prompt and Codex's schema), and a fresh home (`home/`);
 starts the socket bridges, if any; runs the before commands, if any; starts the services, if
 any; with a `start_in`, before commands, or services, checks the start folder; fails if the
-socket bridges ended meanwhile; with services, checks the start folder again; runs the CLI in `work/`, or in `start_in`; reads its output back through the redaction step; and deletes the environment. The CLI's environment there is its home (and Codex's `CODEX_HOME`), the spec's
+socket bridges ended meanwhile; with services, checks the start folder again; runs the CLI in
+`work/`, or in `start_in`; reads its output back through the redaction step; cancels the
+services' commands; and deletes the environment. The CLI's environment there is its home (and
+Codex's `CODEX_HOME`), the spec's
 `additions.env`, and what its command line sets; the image's `PATH` and locale apply, and nothing
 of this machine's environment is passed on.
 
@@ -636,14 +639,17 @@ ends eevee kills every process still in that session, such as one it left in the
 before the next command or the check below runs, so nothing it started can change the workdir
 after that check. A service the agent needs, such as a database, goes in `RunSpec::services`
 instead; a process that leaves the session itself, as a daemon does with `setsid`, isn't
-stopped, and the check can't vouch for what it does later. Their stdout and stderr go to a file in the run's folder, never streamed back. One that
-exits non-zero fails the run with `Kind::Failed`, naming it, such as `before command 2 of 3
+stopped, and the check can't vouch for what it does later. When a command left processes
+running, the run goes on and sends an `Event::Status` saying that `before command 2 of 3`
+left processes running, which were stopped, and that what must keep running goes in
+`services`. Their stdout and stderr go to a file in the run's folder, never streamed back. One
+that exits non-zero fails the run with `Kind::Failed`, naming it, such as `before command 2 of 3
 exited 3`, and quoting the last 4 KiB of their output, read back through the redaction like
 every output; neither the commands after it nor the CLI run. When that output can't be read
 back, as when the redaction refuses the file or the provider loses its answer, the error still
 names the command and says why instead, and the run isn't retried. They count against the run's
-`setup_timeout` and honour its cancel, and a provider's `no_response` or `quota` on one is retried in a
-new environment, as on the other steps before the CLI starts (see [Retries](#retries)).
+`setup_timeout` and honour its cancel, and a provider's `no_response` or `quota` on one is
+retried in a new environment, as on the other steps before the CLI starts (see [Retries](#retries)).
 
 The before commands run after eevee checked the local workdir, and could leave there what it
 refuses, such as a clone's `.codex/config.toml`. So after them, without a `start_in`, eevee
@@ -654,6 +660,11 @@ or `read_only` and for Cursor, that `work/` is still empty; it refuses the run
 too, so those count there.
 
 On this machine, `RunSpec::check` refuses before commands: run them before `run_once` instead.
+
+**Upgrading from a version without services:** what a before command left running used to keep
+running while the CLI ran. Now it is stopped when the command ends, so a product that starts a
+database or another server in `before` must move that command to `services`. Until it does,
+its runs still succeed, without the server, and say so in the `Event::Status` above.
 
 ### Services
 
@@ -877,9 +888,9 @@ fails the run at once.
 A run on a provider has two budgets. The placement's `setup_timeout` (`DEFAULT_SETUP_TIMEOUT`, 10
 minutes) covers everything before the CLI's command, in every attempt but not the waits between
 them: creating the environment (pulling its image included), the login step, the puts, starting
-the socket bridges, the before commands, and starting the services. The run's `timeout` covers only the CLI's command,
-from when it starts, so a slow image pull or a slow before command never eats into the agent's
-time. A run therefore ends by `setup_timeout` plus `timeout`, plus the waits between attempts,
+the socket bridges, the before commands, starting the services, and the start checks. The run's
+`timeout` covers only the CLI's command, from when it starts, so a slow image pull or a slow
+before command never eats into the agent's time. A run therefore ends by `setup_timeout` plus `timeout`, plus the waits between attempts,
 and then only the redaction and the delete follow. A setup that runs out of its budget ends the
 run as `Kind::Timeout` with `stage` `Stage::Setup`, saying the setup timed out and after how
 long, before the CLI started (a CLI that runs past `timeout` is `Stage::Cli`); a retry with no

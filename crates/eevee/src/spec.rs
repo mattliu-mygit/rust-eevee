@@ -54,20 +54,23 @@ pub struct RunSpec {
     /// still go in this process's temporary folder.
     pub parent_env: Option<BTreeMap<String, String>>,
     /// Shell commands run in a provider's environment, in order, before the CLI, such as one
-    /// installing what the agent's tests need: each as `sh -c <command>` in the run's
-    /// workdir there, with the run's environment (its home, `additions.env`, and what the CLI's
+    /// installing what the agent's tests need: each as `sh -c <command>` in the folder the CLI
+    /// starts in there, with the run's environment (its home, `additions.env`, and what the CLI's
     /// command line sets) minus the login's variable. They run after the run's files are put
     /// and its socket bridges listen, and count against the run's setup timeout
     /// ([`ProviderPlacement::setup_timeout`]) and honour its cancel. Nothing a command starts
     /// outlives it: when it ends, eevee stops every process still in its session, such as one
     /// it left in the background, and only then runs the next command or the check below; so
     /// a service the agent needs, such as a database, goes in [`RunSpec::services`] instead (a
-    /// process that leaves the session, as a daemon does with `setsid`, isn't stopped). What they leave can't
-    /// loosen the run: after them, eevee checks the folder the CLI starts in, as it does a
-    /// start folder in the snapshot ([`ProviderPlacement::start_in`]), and refuses the run
-    /// ([`Kind::Refused`]) at the project config the CLI would load there, a link, an answer
-    /// file already there, or, for a CLI that needs one, a workdir no longer empty. Their output goes to a file there, never streamed back; one that exits non-zero
-    /// fails the run with [`Kind::Failed`], quoting the last 4 KiB of their output as the
+    /// process that leaves the session, as a daemon does with `setsid`, isn't stopped). A
+    /// command that left processes running doesn't fail the run: an
+    /// [`crate::events::Event::Status`] names it, says they were stopped, and points to
+    /// `services`. What they leave can't loosen the run: after them, eevee checks the folder
+    /// the CLI starts in, as it does a start folder in the snapshot
+    /// ([`ProviderPlacement::start_in`]), and refuses the run ([`Kind::Refused`]) at the project
+    /// config the CLI would load there, a link, an answer file already there, or, for a CLI
+    /// that needs one, a workdir no longer empty. Their output goes to a file there, never
+    /// streamed back; one that exits non-zero fails the run with [`Kind::Failed`], quoting the last 4 KiB of their output as the
     /// redaction prints it. A provider's `no_response` or `quota` on one is retried in a new
     /// environment, as for the other steps before the CLI starts. On this machine
     /// they are refused: run them before `run_once` instead.
@@ -2008,15 +2011,18 @@ pub struct ProviderPlacement {
     /// provider without snapshots refuses it before anything is created.
     pub from_snapshot: Option<String>,
     /// How long the run's setup may take before its CLI starts: creating the environment,
-    /// writing the login, putting the run's files and mounts, starting the socket bridges, and
-    /// running the before commands, across every attempt, not counting the waits between them.
+    /// writing the login, putting the run's files and mounts, starting the socket bridges,
+    /// running the before commands, starting the services, and the start checks, across every
+    /// attempt, not counting the waits between them.
     /// The run's [`RunSpec::timeout`] then covers only the CLI's command, so a slow image pull
     /// never eats into the agent's time, and a run ends by `setup_timeout` plus `timeout` (and
     /// the waits between attempts, the redaction, and the delete). A setup that runs past it
-    /// ends the run as [`crate::error::Kind::Timeout`], saying so. The environment lives both
+    /// ends the run as [`crate::error::Kind::Timeout`] at [`crate::error::Stage::Setup`],
+    /// saying so. The environment lives both
     /// plus 5 minutes. [`DEFAULT_SETUP_TIMEOUT`] is 10 minutes.
     pub setup_timeout: Duration,
-    /// Where the CLI starts, and the before commands run, instead of the run's own workdir: a
+    /// Where the CLI starts, and the before commands and services run, instead of the run's
+    /// own workdir: a
     /// folder in the snapshot ([`SNAPSHOT_FOLDER`] or one in it), such as a checkout's, so a
     /// level that writes, such as `auto`, writes there. `None` starts in the run's own workdir,
     /// which holds the local workdir's contents. [`RunSpec::check`] refuses one that isn't a
@@ -2025,7 +2031,7 @@ pub struct ProviderPlacement {
     ///
     /// The snapshot's files are on the provider, where eevee's checks of the local workdir
     /// can't see them, so eevee checks the start folder in the environment, just before the
-    /// CLI's command, after the before commands: it refuses the run ([`Kind::Refused`]) when
+    /// CLI's command, after the before commands and the services: it refuses the run ([`Kind::Refused`]) when
     /// the start folder is missing or isn't a plain folder, when any folder from it up to
     /// [`SNAPSHOT_FOLDER`] is a link, when project config the CLI loads at the run's level and
     /// that would loosen the run is in any of them (Claude's `.claude/settings.json` and

@@ -39,7 +39,7 @@
 //! checked too.
 //!
 //! The before commands (`RunSpec::before`) run as the CLI does, without the secret's variable,
-//! each in the run's workdir with the CLI's environment ([`BEFORE`]), in a session of its own
+//! each in the folder the CLI starts in, with the CLI's environment ([`BEFORE`]), in a session of its own
 //! whose processes are all stopped when it ends ([`BEFORE_SCRIPT`]), so nothing it started
 //! changes the workdir after the start check; their stdout and stderr go
 //! to `before.log` in the run's folder, read back only through the redaction, and only when one
@@ -48,8 +48,9 @@
 //! cancelled. The services (`RunSpec::services`) run after them the same way ([`SERVICE`]), each
 //! as a command eevee keeps running until the run ends, waited for until its own command has
 //! returned, their output to `services.log`, read back as the before commands' is; the start
-//! check runs after them, and again just before the CLI's command. The socket bridges are `super::bridge`'s; a relay that ended before the CLI's
-//! command starts fails the run, never retried, rather than run the CLI without its bridges.
+//! check runs after them, and again just before the CLI's command. The socket bridges are
+//! `super::bridge`'s; a relay that ended before the CLI's command starts fails the run, never
+//! retried, rather than run the CLI without its bridges.
 //!
 //! eevee's own steps (the login, the CLI's wrapper, the redaction) run from `/` with paths
 //! relative to it, so a provider that runs commands outside the environment's own `/`, as the
@@ -91,13 +92,14 @@
 //!
 //! The placement's setup timeout (`ProviderPlacement::setup_timeout`) covers the steps before
 //! the CLI's command in all its attempts, but not the waits between them: create, login, put,
-//! the bridges' relay, and the before commands. A setup that runs past it ends the run as a
-//! timeout saying so, and one with none left for a retry ends as a timeout rather than retry,
+//! the bridges' relay, the before commands, the services, and the start checks. A setup that
+//! runs past it ends the run as a timeout at `Stage::Setup`, saying so, and one with none left for a retry ends as a timeout rather than retry,
 //! its message naming the provider's error. The run's own timeout covers only the CLI's command,
 //! from its start, so the CLI's command ends by the setup timeout plus the run's timeout plus
 //! the waits; the redaction and the delete after it take their own time, the redaction at most
 //! its minute. Create, the login step (at most its minute), each put, the wait for the bridges'
-//! relay to listen (at most its minute), and each before command stop at the setup's bound and
+//! relay to listen (at most its minute), each before command, each service's start, and each
+//! start check stop at the setup's bound and
 //! the run's cancel, not the client's
 //! 10-minute deadlines: a create given up on goes on in a thread of its own, which deletes the
 //! environment once its id comes ([`Job::create`]). The CLI's stdin is written on a thread of
@@ -197,28 +199,31 @@ const PUT_LIMIT: usize = 64 * 1024 * 1024;
 
 /// Runs a before command (`$4`) in the folder `$3` with the login's variable `$1` unset, its
 /// stdout and stderr added to the file `$2`, all relative to `/`, where it starts, through
-/// [`BEFORE_SCRIPT`] (`$5`), which stops every process it left once it ends.
-const BEFORE: &str =
-    "unset \"$1\" && exec >>\"$2\" 2>&1 && cd \"$3\" && exec perl -e \"$5\" -- \"$4\"";
+/// [`BEFORE_SCRIPT`] (`$5`), which stops every process it left once it ends, and says so on
+/// the step's own stdout, the only thing it prints there.
+const BEFORE: &str = "unset \"$1\" && exec 3>&1 >>\"$2\" 2>&1 && cd \"$3\" && \
+                      exec perl -e \"$5\" -- \"$4\"";
 /// Runs the command `$ARGV[0]` as `sh -c` in a session of its own, waits for it, then stops
 /// every process still in that session, such as one it left in the background, and exits as
 /// the command did (`128 + n` at signal `n`), so nothing a before command started can change
 /// the environment after the start check ([`START_CHECK`]). The session's processes are found
 /// in `/proc` (Linux); without it (the fake provider on macOS) only the session's first
-/// process group is. They are killed until none is left, for at most 2 seconds. A watcher in
-/// the session, told by a pipe from this process when this process ends, does the same when
-/// the provider kills this process first, at a timeout or a cancel, since the session is out
-/// of the process group a provider kills. A process that leaves the session (`setsid`, such
-/// as a daemon detaching) isn't stopped.
+/// process group is. They are killed until none is left, for at most 2 seconds. When it stopped
+/// any, it prints `stopped` on file descriptor 3, the step's stdout, which the command never
+/// has. A watcher in the session, told by a pipe from this process when this process ends,
+/// stops what is left the same way when the provider kills this process first, at a timeout
+/// or a cancel, since the session is out of the process group a provider kills. A process that
+/// leaves the session (`setsid`, such as a daemon detaching) isn't stopped.
 const BEFORE_SCRIPT: &str = r#"use strict;
 use POSIX qw(setsid setpgid _exit);
 my ($command) = @ARGV;
 sub stop {
-  my ($session) = @_;
+  my ($session, $skip) = @_;
+  my $stopped = 0;
   for (1 .. 100) {
     my @left;
     if (opendir(my $proc, '/proc')) {
-      for my $pid (grep { /^\d+$/ && $_ != $$ } readdir $proc) {
+      for my $pid (grep { /^\d+$/ && $_ != $$ && $_ != $skip } readdir $proc) {
         open(my $stat, '<', "/proc/$pid/stat") or next;
         my $line = <$stat>;
         next unless defined $line && $line =~ /^.*\) (\S+) \S+ \S+ (\d+)/;
@@ -228,33 +233,42 @@ sub stop {
     } else {
       @left = (1) if kill 'KILL', -$session;
     }
-    return unless @left;
+    return $stopped unless @left;
+    $stopped = 1;
     select undef, undef, undef, 0.02;
   }
+  return $stopped;
 }
 pipe(my $ended, my $alive) or exit 125;
+pipe(my $told, my $tell) or exit 125;
 my $child = fork;
 exit 125 unless defined $child;
 if (!$child) {
+  POSIX::close(3);
   setsid();
   my $session = $$;
   my $watcher = fork;
   if (defined $watcher && !$watcher) {
-    close $alive;
+    close $alive; close $tell;
     setpgid(0, 0);
     my $byte;
     sysread($ended, $byte, 1);
-    stop($session);
+    stop($session, 0);
     _exit(0);
   }
-  close $ended; close $alive;
+  syswrite($tell, ($watcher || 0) . "\n");
+  close $ended; close $alive; close $tell;
   exec 'sh', '-c', $command;
   _exit(127);
 }
-close $ended;
+close $ended; close $tell;
+my $watcher = <$told>;
+$watcher = (defined $watcher && $watcher =~ /^(\d+)$/) ? $1 : 0;
 waitpid($child, 0);
 my $status = $?;
-stop($child);
+if (stop($child, $watcher) && open(my $out, '>&=', 3)) {
+  syswrite($out, 'stopped');
+}
 exit(($status & 127) ? 128 + ($status & 127) : $status >> 8);
 "#;
 /// How much of the before commands' output a failing one's error quotes.
@@ -965,8 +979,8 @@ struct Job<'a> {
     cancel: &'a AtomicBool,
     /// The placement's setup timeout, which the steps before the CLI's command share.
     setup_timeout: Duration,
-    /// Where the CLI starts and the before commands run: the placement's `start_in`, else the
-    /// run's own workdir.
+    /// Where the CLI starts and the before commands and services run: the placement's
+    /// `start_in`, else the run's own workdir.
     start: PathBuf,
     /// Whether the start folder is the placement's, in the snapshot, which eevee checks there
     /// before the CLI starts ([`START_CHECK`]), as it does the run's own workdir after before
@@ -998,13 +1012,21 @@ enum Failure {
 type Attempted = (Ran, BTreeMap<PathBuf, Option<Vec<u8>>>, Vec<String>);
 
 /// The run's services' commands ([`SERVICE`]), cancelled when dropped, just before the
-/// environment's delete, which ends whatever is left.
+/// environment's delete, which ends whatever is left. A cancel goes out on a thread of its own,
+/// so the drop waits until each has gone out, for at most [`UNSENT_CANCEL_GRACE`], so that the
+/// delete goes out after them.
 struct Services(Vec<Arc<Running>>);
 
 impl Drop for Services {
     fn drop(&mut self) {
         for service in &self.0 {
             let _ = service.cancel();
+        }
+        let since = Instant::now();
+        while !self.0.iter().all(|service| service.cancel_sent())
+            && since.elapsed() < UNSENT_CANCEL_GRACE
+        {
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 }
@@ -1253,7 +1275,7 @@ impl Job<'_> {
             Ok(how) => ended(how),
             Err(failure) => Err(failure),
         };
-        if let Err(stop) = self.before(id, deadline) {
+        if let Err(stop) = self.before(id, deadline, shared) {
             return stopped(stop);
         }
         // Kept running until this returns, before the environment is deleted.
@@ -1559,11 +1581,14 @@ impl Job<'_> {
 
     /// Runs the spec's before commands in environment `id`, in order, until the run's deadline.
     /// `Err(Ok(..))` is how the run ended meanwhile; one that exits non-zero fails the run with
-    /// the end of their output, read through the redaction.
+    /// the end of their output, read through the redaction. One that left processes running,
+    /// which were stopped, is said in an [`Event::Status`] pointing to `services`, since a
+    /// product may have meant it to start something the agent needs.
     fn before(
         &self,
         id: &EnvironmentId,
         deadline: Option<Instant>,
+        shared: &Arc<Mutex<Shared>>,
     ) -> Result<(), Result<Ended, Failure>> {
         let log = self.layout.folder().join(BEFORE_FILE);
         let total = self.spec.before.len();
@@ -1593,9 +1618,30 @@ impl Job<'_> {
                 timeout_seconds: whole_seconds(left).clamp(1, self.lifetime()),
                 stdin: false,
             };
-            // Their output is in the file; whatever comes back on the command is dropped unread.
-            match self.command(id, &request, Vec::new(), deadline, &mut None, |_, _| {}) {
-                Ok(Command::Exited(0)) => {}
+            // Their output is in the file. The step prints only `stopped`, when it stopped what
+            // the command left running; the rest of what comes back is dropped unread.
+            let stopped = Arc::new(AtomicBool::new(false));
+            let output = {
+                let stopped = Arc::clone(&stopped);
+                move |stream, data: Vec<u8>| {
+                    if stream == Stream::Stdout && !data.is_empty() {
+                        stopped.store(true, Ordering::Relaxed);
+                    }
+                }
+            };
+            match self.command(id, &request, Vec::new(), deadline, &mut None, output) {
+                Ok(Command::Exited(0)) => {
+                    if stopped.load(Ordering::Relaxed) {
+                        lock(shared).send(Event::Status {
+                            text: format!(
+                                "before command {} of {total} left processes running, which \
+                                 were stopped when it ended; start what must keep running for \
+                                 the run, such as a database, in services instead",
+                                index + 1
+                            ),
+                        });
+                    }
+                }
                 Ok(Command::Exited(code)) => {
                     let exited = format!("before command {} of {total} exited {code}", index + 1);
                     return Err(self.failed_with_output(id, &log, &exited, "before commands"));
