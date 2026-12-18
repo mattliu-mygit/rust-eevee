@@ -29,8 +29,14 @@
 //! the placement's `start_in`, a folder of the snapshot, which eevee checks there just before
 //! the CLI's command ([`START_CHECK`], read by its exit code only), as it can't see the
 //! snapshot from here: refused when it isn't a plain folder, a folder above it up to the
-//! snapshot's is a link, the CLI's project config is in one of them, or Devin's answer file
-//! is there already.
+//! snapshot's is a link, the project config the CLI loads at its level is in one of them, or
+//! Devin's answer file is there already.
+//!
+//! Before commands run before the CLI and could leave what the local checks refused in the
+//! workdir, such as a clone's `.codex/config.toml`, so after them the run's own workdir, when
+//! the CLI starts there, gets the same check, up to the run's folder, and must still be empty
+//! for Devin at `none` and `read_only` and for Cursor; any answer file the CLI writes is
+//! checked too.
 //!
 //! The before commands (`RunSpec::before`) run as the CLI does, without the secret's variable,
 //! each in the run's workdir with the CLI's environment ([`BEFORE`]); their stdout and stderr go
@@ -189,17 +195,18 @@ const BEFORE_TAIL: usize = 4 * 1024;
 /// The file the before commands' output goes to, in the run's folder.
 const BEFORE_FILE: &str = "before.log";
 
-/// Checks, from `/`, what a CLI started in the snapshot would load, without the login's
-/// variable `$1`: from the start folder `$3` up to the snapshot's folder `$2` (all relative to
-/// `/`), that each folder is a plain folder, not a link (the snapshot's own folder aside, which
-/// is the provider's), and that none holds any of the project config files `$5` on, nor a
-/// folder on the way to one that is a link or not a folder; then that the answer file `$4`
-/// isn't there yet. An empty `$3` or `$4` skips that part. It prints nothing eevee reads: it
-/// exits 0 when all is well, 3 when a folder on the way isn't one, 4 at a link, 5 when the
-/// answer file is there, and `10 + i` at the config file `$(5 + i)`.
+/// Checks, from `/`, what a CLI would load where it starts, without the login's variable `$1`:
+/// from the start folder `$3` up to the folder `$2` (all relative to `/`), the snapshot's or the
+/// run's own, that each folder is a plain folder, not a link (`$2` aside, which is the
+/// provider's or eevee's), and that none holds any of the project config files `$6` on, nor a
+/// folder on the way to one that is a link or not a folder; that the start folder is empty
+/// when `$5` is `1`; then that the answer file `$4` isn't there yet. An empty `$3` or `$4`
+/// skips that part. It prints nothing eevee reads: it exits 0 when all is well, 3 when a folder
+/// on the way isn't one, 4 at a link, 5 when the answer file is there, 6 when the start folder
+/// isn't empty, and `10 + i` at the config file `$(6 + i)`.
 const START_CHECK: &str = r#"unset "$1"
-top=$2 start=$3 answer=$4
-shift 4
+top=$2 start=$3 answer=$4 empty=$5
+shift 5
 if [ -n "$start" ]; then
   d=$start
   while :; do
@@ -225,27 +232,45 @@ if [ -n "$start" ]; then
     [ "$d" = "$top" ] && break
     d=${d%/*}
   done
+  if [ "$empty" = 1 ]; then
+    for f in "$start"/* "$start"/.*; do
+      case ${f##*/} in .|..) continue ;; esac
+      if [ -e "$f" ] || [ -L "$f" ]; then exit 6; fi
+    done
+  fi
 fi
 if [ -n "$answer" ] && { [ -e "$answer" ] || [ -L "$answer" ]; }; then exit 5; fi
 exit 0
 "#;
 
-/// The project config a CLI started in a folder would load from it or a folder above it, and
-/// that would loosen a run with `settings: none`, as the local checks name it: Claude's project
-/// settings, Codex's project config, and Devin's own folder and the other tools' files it
-/// imports. Cursor never starts in the snapshot.
-fn project_names(cli: Cli) -> Vec<&'static str> {
+/// The project config a CLI at `level` would load from the folder it starts in or a folder
+/// above it, and that would loosen a run with `settings: none`, as the local checks name it:
+/// Claude's project settings, which its safe mode at `none` doesn't load; Codex's project
+/// config; Devin's own folder, and at `none` the other tools' files it imports, which its
+/// config at the levels with tools turns off; and Cursor's.
+fn project_names(cli: Cli, level: Level) -> Vec<&'static str> {
     match cli {
+        Cli::Claude if level == Level::None => Vec::new(),
         Cli::Claude => vec![".claude/settings.json", ".claude/settings.local.json"],
         Cli::Codex => vec![".codex/config.toml"],
-        Cli::Devin => std::iter::once(".devin")
+        Cli::Devin if level == Level::None => std::iter::once(".devin")
             .chain(
                 (crate::spec::DEVIN_PROJECT_FILES.iter().copied())
                     .filter(|file| !file.starts_with(".devin/")),
             )
             .collect(),
-        Cli::Cursor => Vec::new(),
+        Cli::Devin => vec![".devin"],
+        Cli::Cursor => crate::spec::CURSOR_PROJECT_FILES.to_vec(),
     }
+}
+
+/// Whether the CLI at `level` needs an empty folder to start in, as it can't turn its reading
+/// tools off: Devin at `none` and `read_only`, and Cursor.
+fn needs_empty(cli: Cli, level: Level) -> bool {
+    matches!(
+        (cli, level),
+        (Cli::Devin, Level::None | Level::ReadOnly) | (Cli::Cursor, _)
+    )
 }
 
 /// The files the CLI's output goes to ([`through_files`]), in the run's folder.
@@ -839,7 +864,8 @@ struct Job<'a> {
     /// run's own workdir.
     start: PathBuf,
     /// Whether the start folder is the placement's, in the snapshot, which eevee checks there
-    /// before the CLI starts ([`START_CHECK`]).
+    /// before the CLI starts ([`START_CHECK`]), as it does the run's own workdir after before
+    /// commands.
     check_start: bool,
 }
 
@@ -1454,18 +1480,27 @@ impl Job<'_> {
         Ok(())
     }
 
-    /// Checks, in environment `id`, what eevee can't see from here when the CLI starts in the
-    /// snapshot, or writes its answer there ([`START_CHECK`]): the start folder, the folders
-    /// above it up to the snapshot's, the CLI's project config in them, and the answer file.
-    /// Only the step's exit code is read. `Err(Ok(..))` is how the run ended meanwhile.
+    /// Checks, in environment `id`, what eevee can't see from here ([`START_CHECK`]): when the
+    /// CLI starts in the snapshot, the start folder and the folders above it up to the
+    /// snapshot's; after before commands, which may have changed the run's own workdir, that
+    /// folder and the run's folder above it, and whether it is still empty for a CLI that needs
+    /// it so; in either, the CLI's project config in them, and its answer file. Only the step's
+    /// exit code is read. `Err(Ok(..))` is how the run ended meanwhile.
     fn check_start(
         &self,
         id: &EnvironmentId,
         deadline: Option<Instant>,
     ) -> Result<(), Result<Ended, Failure>> {
         let snapshot = Path::new(SNAPSHOT_FOLDER);
-        let answer = (self.line.answer_file.as_ref()).filter(|file| file.starts_with(snapshot));
-        if !self.check_start && answer.is_none() {
+        let before = !self.spec.before.is_empty();
+        let answer =
+            (self.line.answer_file.as_ref()).filter(|file| before || file.starts_with(snapshot));
+        let top = match (self.check_start, before) {
+            (true, _) => Some(snapshot.to_path_buf()),
+            (false, true) => Some(self.layout.root.clone()),
+            (false, false) => None,
+        };
+        if top.is_none() && answer.is_none() {
             return Ok(());
         }
         if self.cancelled() {
@@ -1474,21 +1509,25 @@ impl Job<'_> {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(Ok(Ended::TimedOut));
         }
-        let names = project_names(self.cli);
-        let start = match self.check_start {
-            true => relative(&self.start),
-            false => String::new(),
-        };
+        let level = self.spec.profile.level;
+        let names = project_names(self.cli, level);
+        let empty = top.is_some() && needs_empty(self.cli, level);
         let mut argv = ["sh", "-c", START_CHECK, "sh"].map(String::from).to_vec();
         argv.extend([
             self.cli.secret().to_string(),
-            relative(snapshot),
-            start,
+            top.as_deref().map(relative).unwrap_or_default(),
+            match top {
+                Some(_) => relative(&self.start),
+                None => String::new(),
+            },
             answer.map(|file| relative(file)).unwrap_or_default(),
+            if empty { "1" } else { "" }.to_string(),
         ]);
         argv.extend(names.iter().map(|name| name.to_string()));
         let name = self.cli.binary();
         let start = self.start.display();
+        let top = top.unwrap_or_default();
+        let top = top.display();
         let refuse = |message: String| Err(Err(Failure::Final(refused(message))));
         // Its output is dropped unread: only its exit code says what it found.
         match self.step(id, argv, BTreeMap::new(), deadline, |_, _| {}) {
@@ -1497,8 +1536,8 @@ impl Job<'_> {
                 "{name} can't start in {start}: it isn't a folder in the environment"
             )),
             Ok(Command::Exited(4)) => refuse(format!(
-                "{name} can't start in {start}: it, or a folder above it in {SNAPSHOT_FOLDER}, \
-                 is a link, so what would load from it can't be checked"
+                "{name} can't start in {start}: it, or a folder above it in {top}, is a link, \
+                 so what would load from it can't be checked"
             )),
             Ok(Command::Exited(5)) => refuse(format!(
                 "{name}'s answer file {} is already in the environment, where an earlier run's \
@@ -1507,11 +1546,16 @@ impl Job<'_> {
                     .map(|file| file.display().to_string())
                     .unwrap_or_default()
             )),
+            Ok(Command::Exited(6)) => refuse(format!(
+                "{name}'s level {} needs an empty workdir, since it can't turn its reading tools \
+                 off, and the before commands left files in {start}",
+                level.name()
+            )),
             Ok(Command::Exited(code)) if (10..10 + names.len() as i32).contains(&code) => {
                 refuse(format!(
-                    "{name} can't keep settings: none under the snapshot's own config: {} in \
-                     {start} or a folder above it up to {SNAPSHOT_FOLDER} would load, or a \
-                     folder on the way to it is a link",
+                    "{name} can't keep settings: none under project config in the environment: \
+                     {} in {start} or a folder above it up to {top} would load, or a folder on \
+                     the way to it is a link",
                     names[(code - 10) as usize]
                 ))
             }

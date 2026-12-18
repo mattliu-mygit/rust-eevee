@@ -658,3 +658,147 @@ fn the_snapshots_own_config_where_the_cli_starts_is_refused() {
         world.assert_no_secret();
     }
 }
+
+/// A Devin stand-in that notes it ran, writes its export, and answers.
+const DEVIN_RAN: &str = r#"echo ran >>"$dir/ran"
+root="${FAKE_PROVIDER_ROOT:?runs only in a fake provider environment}"
+prev=""
+for arg in "$@"; do
+  [ "$prev" = "--export" ] && export="$root$arg"
+  prev="$arg"
+done
+printf '{"schema_version":"ATIF-v1.7","agent":{"name":"devin","version":"1"},"session_id":"d1","steps":[{"step_id":1,"source":"user","message":"hi"},{"step_id":2,"source":"agent","message":"done"}]}' >"$export"
+echo "the answer"
+"#;
+
+#[test]
+fn only_the_config_the_cli_loads_at_its_level_is_refused_where_it_starts() {
+    // Devin at a level with tools imports no other tool's config there, and Claude's safe mode
+    // at `none` loads no project settings: a checkout holding them runs.
+    for (name, agent, level) in [
+        ("devin-auto", devin(), Level::Auto),
+        ("claude-none", claude(), Level::None),
+    ] {
+        let world = World::new(&format!("start-in-loads-{name}"));
+        world.stand_in("devin", DEVIN_RAN);
+        world.stand_in(
+            "claude",
+            &claude_then(&format!(
+                "echo ran >>'{}'",
+                world.path().join("ran").display()
+            )),
+        );
+        let provider = world.provider();
+        let snapshot = snapshot_of(
+            &provider,
+            "mkdir -p repo/.claude repo/.cursor && echo {} >repo/.claude/settings.json && \
+             echo {} >repo/.claude/settings.local.json && echo {} >repo/.mcp.json && \
+             echo {} >repo/.cursor/mcp.json && echo {} >repo/opencode.json",
+        );
+        let mut spec = world.spec(agent, level, &provider);
+        spec.profile.network = true;
+        spec.profile.web = true;
+        placement(&mut spec).from_snapshot = Some(snapshot.clone());
+        placement(&mut spec).start_in = Some("/workspace/repo".into());
+        let (result, _) = run(&spec, "Go.");
+        result.unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(
+            world.path().join("ran").exists(),
+            "{name}: the CLI didn't run"
+        );
+        assert!(world.environments().is_empty(), "{name}");
+        world.assert_no_secret();
+        provider.delete_snapshot(&SnapshotId(snapshot)).unwrap();
+    }
+}
+
+#[test]
+fn before_commands_cant_loosen_the_run_in_its_own_workdir() {
+    // Without start_in, the before commands run in the run's own workdir, which eevee checked
+    // on this machine before anything ran; what they leave there is checked again before the
+    // CLI starts, up to the run's own folder.
+    let devin_answer = || {
+        let mut agent = devin();
+        if let eevee::spec::Agent::Devin { options, .. } = &mut agent {
+            options.answer_file = Some("answer.json".into());
+        }
+        agent
+    };
+    for (name, agent, level, before, why) in [
+        (
+            "codex-config",
+            codex(),
+            Level::None,
+            "mkdir -p .codex && echo x >.codex/config.toml",
+            ".codex/config.toml",
+        ),
+        (
+            "codex-above",
+            codex(),
+            Level::None,
+            "mkdir -p ../.codex && echo x >../.codex/config.toml",
+            ".codex/config.toml",
+        ),
+        (
+            "claude-settings",
+            claude(),
+            Level::Auto,
+            "mkdir -p .claude && echo {} >.claude/settings.local.json",
+            ".claude/settings.local.json",
+        ),
+        (
+            "devin-folder",
+            devin(),
+            Level::Auto,
+            "mkdir .devin",
+            ".devin",
+        ),
+        (
+            "devin-none-imports",
+            devin(),
+            Level::None,
+            "echo {} >.mcp.json",
+            ".mcp.json",
+        ),
+        (
+            "devin-none-empty",
+            devin(),
+            Level::None,
+            "echo hi >notes.txt",
+            "empty",
+        ),
+        (
+            "devin-answer",
+            devin_answer(),
+            Level::Auto,
+            "echo stale >answer.json",
+            "answer.json",
+        ),
+        (
+            "linked-workdir",
+            claude(),
+            Level::Auto,
+            "cd .. && mv work real && ln -s real work",
+            "link",
+        ),
+    ] {
+        let world = World::new(&format!("before-loosens-{name}"));
+        let ran = world.path().join("ran");
+        for cli in ["claude", "codex", "devin"] {
+            world.stand_in(cli, &format!("echo ran >>'{}'", ran.display()));
+        }
+        let provider = world.provider();
+        let mut spec = world.spec(agent, level, &provider);
+        spec.profile.network = level != Level::None;
+        spec.profile.web = level != Level::None;
+        spec.before = vec![before.into()];
+        spec.check().unwrap_or_else(|e| panic!("{name}: {e}"));
+        let (result, _) = run(&spec, "Go.");
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{name}: {error}");
+        assert!(error.message.contains(why), "{name}: {error}");
+        assert!(!ran.exists(), "{name}: the CLI ran");
+        assert!(world.environments().is_empty(), "{name}");
+        world.assert_no_secret();
+    }
+}

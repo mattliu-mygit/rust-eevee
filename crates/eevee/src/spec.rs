@@ -58,7 +58,11 @@ pub struct RunSpec {
     /// workdir there, with the run's environment (its home, `additions.env`, and what the CLI's
     /// command line sets) minus the login's variable. They run after the run's files are put
     /// and its socket bridges listen, and count against the run's setup timeout
-    /// ([`ProviderPlacement::setup_timeout`]) and honour its cancel. Their output goes to a file there, never streamed back; one that exits non-zero
+    /// ([`ProviderPlacement::setup_timeout`]) and honour its cancel. What they leave can't
+    /// loosen the run: after them, eevee checks the folder the CLI starts in, as it does a
+    /// start folder in the snapshot ([`ProviderPlacement::start_in`]), and refuses the run
+    /// ([`Kind::Refused`]) at the project config the CLI would load there, a link, an answer
+    /// file already there, or, for a CLI that needs one, a workdir no longer empty. Their output goes to a file there, never streamed back; one that exits non-zero
     /// fails the run with [`Kind::Failed`], quoting the last 4 KiB of their output as the
     /// redaction prints it. A provider's `no_response` or `quota` on one is retried in a new
     /// environment, as for the other steps before the CLI starts; whatever a command left
@@ -1240,7 +1244,7 @@ fn transcripts_inside_workdir(spec: &RunSpec) -> bool {
 /// workdir (only the workdir outside a repository): its settings (`cli.json`, whose permissions
 /// would add to the run's), MCP servers, and hooks, and Claude's project settings, whose hooks
 /// it also runs.
-const CURSOR_PROJECT_FILES: [&str; 5] = [
+pub(crate) const CURSOR_PROJECT_FILES: [&str; 5] = [
     ".cursor/cli.json",
     ".cursor/mcp.json",
     ".cursor/hooks.json",
@@ -1789,10 +1793,11 @@ pub struct ProviderPlacement {
     /// can't see them, so eevee checks the start folder in the environment, just before the
     /// CLI's command, after the before commands: it refuses the run ([`Kind::Refused`]) when
     /// the start folder is missing or isn't a plain folder, when any folder from it up to
-    /// [`SNAPSHOT_FOLDER`] is a link, when the CLI's project config that would loosen the run
-    /// is in any of them (Claude's `.claude/settings.json` and `.claude/settings.local.json`,
-    /// Codex's `.codex/config.toml`, Devin's `.devin/` and the other tools' files it imports),
-    /// or when Devin's answer file is there already. That check reads only the step's exit
+    /// [`SNAPSHOT_FOLDER`] is a link, when project config the CLI loads at the run's level and
+    /// that would loosen the run is in any of them (Claude's `.claude/settings.json` and
+    /// `.claude/settings.local.json` at the levels with tools, Codex's `.codex/config.toml`,
+    /// Devin's `.devin/`, which at the levels with tools imports no other tool's config), or
+    /// when Devin's answer file is there already. That check reads only the step's exit
     /// code. What it doesn't cover stays the product's: instructions the CLI reads from the
     /// snapshot (`CLAUDE.md`, `AGENTS.md`) and anything a folder of `profile.folders` holds.
     pub start_in: Option<PathBuf>,
