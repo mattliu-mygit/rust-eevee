@@ -100,6 +100,7 @@ fn main() -> Result<(), eevee::error::Error> {
         parent_env: None,
         before: Vec::new(),
         services: Vec::new(),
+        after: Vec::new(),
     };
     let cancel = AtomicBool::new(false);
     let outcome = run_once(&spec, "Rate this run: 12 passed.", &cancel, None)?;
@@ -159,6 +160,7 @@ fn main() -> Result<(), eevee::error::Error> {
         parent_env: None,
         before: Vec::new(),
         services: Vec::new(),
+        after: Vec::new(),
     };
     let session = Session::start(&spec)?;
     let turn = session.turn("Make the failing test pass.")?;
@@ -471,6 +473,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         parent_env: None,
         before: Vec::new(),
         services: Vec::new(),
+        after: Vec::new(),
     };
     let cancel = AtomicBool::new(false);
     let outcome = run_once(&spec, "Make the tests in tests/ pass.", &cancel, None)?;
@@ -584,8 +587,8 @@ command line names, such as Devin's prompt and Codex's schema), and a fresh home
 starts the socket bridges, if any; runs the before commands, if any; starts the services, if
 any; with a `start_in`, before commands, or services, checks the start folder; fails if the
 socket bridges ended meanwhile; with services, checks the start folder again; runs the CLI in
-`work/`, or in `start_in`; reads its output back through the redaction step; cancels the
-services' commands; and deletes the environment. The CLI's environment there is its home (and
+`work/`, or in `start_in`; once it exited, runs the after commands, if any; reads its output
+back through the redaction step; cancels the services' commands; and deletes the environment. The CLI's environment there is its home (and
 Codex's `CODEX_HOME`), the spec's
 `additions.env`, and what its command line sets; the image's `PATH` and locale apply, and nothing
 of this machine's environment is passed on.
@@ -705,6 +708,28 @@ config the CLI loads after either check. Put in `services` only what you accept 
 On the fake provider, which runs on macOS, stopping a service kills only its command's process
 group: a process that leaves the group, as a daemon does, runs on until it exits. A real
 provider's delete ends everything in the environment.
+
+### After commands
+
+`RunSpec::after` holds shell commands a run on a provider runs once its CLI has exited, such as
+one packing what the agent changed into a file the product reads back:
+
+```rust,ignore
+spec.after = vec!["git diff --binary >/tmp/changes.patch".into()];
+placement.outputs = vec!["/tmp/changes.patch".into()];
+```
+
+Each runs as a before command does: `sh -c <command>` in the folder the CLI started in (`work/`
+or `start_in`), in order, with the CLI's environment minus the login's variable, in a session of
+its own whose processes are all stopped when it ends, its stdout and stderr in a file in the
+run's folder, never streamed back. They run before the CLI's output and the placement's
+`outputs` are read back, so the files they write come back through the redaction like the CLI's
+own. They share the run's `timeout` with the CLI's command and honour its cancel; a CLI that
+timed out or was cancelled runs none. One that exits non-zero fails the run with `Kind::Failed`
+at `Stage::Readback`, naming it, such as `after command 2 of 3 exited 4`, and quoting the last
+4 KiB of their output through the redaction; the commands after it don't run, and the run isn't
+retried, since the CLI has acted. On this machine, `RunSpec::check` refuses them: run them after
+`run_once`.
 
 ### Socket bridges
 

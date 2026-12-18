@@ -10,9 +10,10 @@
 //!               paths; start the socket bridges' relay and wait until it listens; run the
 //!               before commands, in order (all of that within the setup timeout); run the
 //!               CLI (Codex's and Devin's with the secret's variable unset), within the run's
-//!               timeout, then stop the bridges; read its output files there through the
-//!               redaction, which prints them without the login; delete the environment, on
-//!               every path, a panic included
+//!               timeout, then stop the bridges; once it exited, run the after commands, in
+//!               order, within what is left of its timeout; read its output files there
+//!               through the redaction, which prints them without the login; delete the
+//!               environment, on every path, a panic included
 //! ```
 //!
 //! The run's files sit in the environment as `work/` (the local workdir's contents, which the
@@ -48,7 +49,11 @@
 //! cancelled. The services (`RunSpec::services`) run after them the same way ([`SERVICE`]), each
 //! as a command eevee keeps running until the run ends, waited for until its own command has
 //! returned, their output to `services.log`, read back as the before commands' is; the start
-//! check runs after them, and again just before the CLI's command. The socket bridges are
+//! check runs after them, and again just before the CLI's command. The after commands
+//! (`RunSpec::after`) run as the before commands do ([`BEFORE`], output to `after.log`), once
+//! the CLI has exited, not after a timeout or a cancel, within what is left of the CLI's
+//! timeout; one that fails fails the run at `Stage::Readback`, naming it and quoting the end of
+//! their output, and isn't retried, as the CLI has acted. The socket bridges are
 //! `super::bridge`'s; a relay that ended before the CLI's command starts fails the run, never
 //! retried, rather than run the CLI without its bridges.
 //!
@@ -275,6 +280,34 @@ exit(($status & 127) ? 128 + ($status & 127) : $status >> 8);
 const BEFORE_TAIL: usize = 4 * 1024;
 /// The file the before commands' output goes to, in the run's folder.
 const BEFORE_FILE: &str = "before.log";
+/// The file the after commands' output goes to, in the run's folder.
+const AFTER_FILE: &str = "after.log";
+
+/// Which of the spec's command lists runs: `before` ([`RunSpec::before`]) or `after`
+/// ([`RunSpec::after`]), each through [`BEFORE`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Commands {
+    Before,
+    After,
+}
+
+impl Commands {
+    /// Their name in the run's messages.
+    fn name(self) -> &'static str {
+        match self {
+            Commands::Before => "before",
+            Commands::After => "after",
+        }
+    }
+
+    /// The file their output goes to, in the run's folder.
+    fn file(self) -> &'static str {
+        match self {
+            Commands::Before => BEFORE_FILE,
+            Commands::After => AFTER_FILE,
+        }
+    }
+}
 /// Starts a service (`$4`) in the folder `$3` with the login's variable `$1` unset, its stdout
 /// and stderr added to the file `$2`, all relative to `/`, where it starts; once its command
 /// has returned, prints `ready` on the step's own stdout, the only thing it prints there, and
@@ -1275,7 +1308,7 @@ impl Job<'_> {
             Ok(how) => ended(how),
             Err(failure) => Err(failure),
         };
-        if let Err(stop) = self.before(id, deadline, shared) {
+        if let Err(stop) = self.commands(Commands::Before, id, deadline, shared) {
             return stopped(stop);
         }
         // Kept running until this returns, before the environment is deleted.
@@ -1397,7 +1430,7 @@ impl Job<'_> {
                 ),
             });
         }
-        let ended = match command {
+        let mut ended = match command {
             Ok(Command::Exited(code)) => Ended::Exited(exit_status(code)),
             Ok(Command::TimedOut) => Ended::TimedOut,
             Ok(Command::Cancelled) => Ended::Cancelled,
@@ -1411,6 +1444,16 @@ impl Job<'_> {
                 });
             }
         };
+        // The after commands, once the CLI has exited, within what is left of its time; what
+        // they write is read back with its output below.
+        if matches!(ended, Ended::Exited(_)) && !self.spec.after.is_empty() {
+            self.stage.set(Some(Stage::Readback));
+            match self.commands(Commands::After, id, environment.deadline.get(), shared) {
+                Ok(()) => {}
+                Err(Ok(how)) => ended = how,
+                Err(Err(failure)) => return Err(failure),
+            }
+        }
 
         // Everything the CLI left comes back through the redaction, after any end but a cancel.
         let mut files: Vec<PathBuf> = Vec::new();
@@ -1579,20 +1622,27 @@ impl Job<'_> {
         }
     }
 
-    /// Runs the spec's before commands in environment `id`, in order, until the run's deadline.
+    /// Runs the spec's before or after commands (`which`) in environment `id`, in order, until
+    /// `deadline`: the setup's for before commands, the CLI's for after commands.
     /// `Err(Ok(..))` is how the run ended meanwhile; one that exits non-zero fails the run with
     /// the end of their output, read through the redaction. One that left processes running,
-    /// which were stopped, is said in an [`Event::Status`] pointing to `services`, since a
-    /// product may have meant it to start something the agent needs.
-    fn before(
+    /// which were stopped, is said in an [`Event::Status`]; for a before command it points to
+    /// `services`, since a product may have meant it to start something the agent needs.
+    fn commands(
         &self,
+        which: Commands,
         id: &EnvironmentId,
         deadline: Option<Instant>,
         shared: &Arc<Mutex<Shared>>,
     ) -> Result<(), Result<Ended, Failure>> {
-        let log = self.layout.folder().join(BEFORE_FILE);
-        let total = self.spec.before.len();
-        for (index, command) in self.spec.before.iter().enumerate() {
+        let name = which.name();
+        let log = self.layout.folder().join(which.file());
+        let list = match which {
+            Commands::Before => &self.spec.before,
+            Commands::After => &self.spec.after,
+        };
+        let total = list.len();
+        for (index, command) in list.iter().enumerate() {
             if self.cancelled() {
                 return Err(Ok(Ended::Cancelled));
             }
@@ -1632,44 +1682,56 @@ impl Job<'_> {
             match self.command(id, &request, Vec::new(), deadline, &mut None, output) {
                 Ok(Command::Exited(0)) => {
                     if stopped.load(Ordering::Relaxed) {
+                        let hint = match which {
+                            Commands::Before => {
+                                "; start what must keep running for the run, such as a \
+                                 database, in services instead"
+                            }
+                            Commands::After => "",
+                        };
                         lock(shared).send(Event::Status {
                             text: format!(
-                                "before command {} of {total} left processes running, which \
-                                 were stopped when it ended; start what must keep running for \
-                                 the run, such as a database, in services instead",
+                                "{name} command {} of {total} left processes running, which \
+                                 were stopped when it ended{hint}",
                                 index + 1
                             ),
                         });
                     }
                 }
                 Ok(Command::Exited(code)) => {
-                    let exited = format!("before command {} of {total} exited {code}", index + 1);
-                    return Err(self.failed_with_output(id, &log, &exited, "before commands"));
+                    let exited = format!("{name} command {} of {total} exited {code}", index + 1);
+                    let what = format!("{name} commands");
+                    return Err(self.failed_with_output(id, &log, &exited, &what));
                 }
-                // The setup's time ran out.
+                // The time ran out.
                 Ok(Command::TimedOut) if deadline.is_some_and(|d| Instant::now() >= d) => {
                     return Err(Ok(Ended::TimedOut));
                 }
                 // A provider that timed the command out before its timeout, which is what is
-                // left of the setup's time, broke the contract: not the setup's timeout.
+                // left of the time, broke the contract: not the run's timeout.
                 Ok(Command::TimedOut) => {
                     return Err(Err(Failure::Final(Error::new(
                         Kind::Failed,
                         format!(
-                            "before command {} of {total} timed out on the provider before its \
-                             timeout of {}s, what was left of the setup's time",
+                            "{name} command {} of {total} timed out on the provider before its \
+                             timeout of {}s, what was left of the {}'s time",
                             index + 1,
-                            request.timeout_seconds
+                            request.timeout_seconds,
+                            match which {
+                                Commands::Before => "setup",
+                                Commands::After => "run",
+                            }
                         ),
                     ))));
                 }
                 Ok(Command::Cancelled) => return Err(Ok(Ended::Cancelled)),
                 Err((step, error)) => {
                     return Err(Err(Failure::Provider {
-                        doing: format!("{step} before command {}", index + 1),
+                        doing: format!("{step} {name} command {}", index + 1),
                         error,
                         exited: None,
-                        cli_started: false,
+                        // After commands run once the CLI has acted: never again elsewhere.
+                        cli_started: which == Commands::After,
                     }));
                 }
             }

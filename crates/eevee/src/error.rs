@@ -55,8 +55,9 @@ pub enum Stage {
     /// a provider's failure while it ran, and an answer that doesn't fit `answer_schema`. The
     /// agent may have acted.
     Cli,
-    /// On a provider, reading the CLI's output back through the redaction once it ended, such
-    /// as [`Kind::Unreadable`], or a cancel or a provider's failure then.
+    /// On a provider, once the CLI ended: its after commands (`RunSpec::after`), and reading
+    /// its output back through the redaction, such as [`Kind::Unreadable`], or a cancel or a
+    /// provider's failure then.
     Readback,
 }
 

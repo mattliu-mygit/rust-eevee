@@ -169,6 +169,7 @@ impl World {
             parent_env: Some(self.parent_env()),
             before: Vec::new(),
             services: Vec::new(),
+            after: Vec::new(),
         }
     }
 

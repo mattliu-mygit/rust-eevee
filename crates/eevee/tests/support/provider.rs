@@ -221,6 +221,7 @@ impl World {
             parent_env: None,
             before: Vec::new(),
             services: Vec::new(),
+            after: Vec::new(),
         }
     }
 

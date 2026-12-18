@@ -179,6 +179,7 @@ fn spec(workdir: &Path, level: Level, placement: Placement, login: Login) -> Run
         parent_env: None,
         before: Vec::new(),
         services: Vec::new(),
+        after: Vec::new(),
     }
 }
 

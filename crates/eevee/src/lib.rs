@@ -78,6 +78,7 @@
 //!     parent_env: None,
 //!     before: Vec::new(),
 //!     services: Vec::new(),
+//!     after: Vec::new(),
 //! };
 //! let cancel = AtomicBool::new(false);
 //! let outcome = run_once(&spec, "Rate this run: 12 passed.", &cancel, None)?;
@@ -127,6 +128,7 @@
 //!     parent_env: None,
 //!     before: Vec::new(),
 //!     services: Vec::new(),
+//!     after: Vec::new(),
 //! };
 //! let session = Session::start(&spec)?;
 //! let turn = session.turn("Make the failing test pass.")?;

@@ -1797,6 +1797,7 @@ mod tests {
             parent_env: None,
             before: Vec::new(),
             services: Vec::new(),
+            after: Vec::new(),
         };
         let session = Session::start(&spec).unwrap();
         let conn = session.link.conn().unwrap();

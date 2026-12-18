@@ -105,6 +105,7 @@ fn run_none(folder: &Folder, cli: Cli, parent: &BTreeMap<String, String>) -> Vec
         parent_env: Some(parent.clone()),
         before: Vec::new(),
         services: Vec::new(),
+        after: Vec::new(),
     };
     run_once(&spec, "hi", &AtomicBool::new(false), None).unwrap();
     std::fs::read(folder.path().join("record").join(cli.binary())).unwrap()

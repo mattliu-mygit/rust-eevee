@@ -98,6 +98,19 @@ pub struct RunSpec {
     /// stops only its command's process group: a process that leaves it, as a daemon does,
     /// runs on there until it exits; a real provider's delete ends it.
     pub services: Vec<String>,
+    /// Shell commands run in a provider's environment, in order, once the CLI has exited, such
+    /// as one packing what the agent changed into a file named in
+    /// [`ProviderPlacement::outputs`]: each as `sh -c <command>` in the folder the CLI started
+    /// in, with the same environment as a before command (no login variable), in a session of
+    /// its own whose processes are all stopped when it ends. They run before the CLI's output
+    /// and the outputs are read back, so what they write comes back through the redaction like
+    /// the CLI's own files. They share the run's [`RunSpec::timeout`] with the CLI's command
+    /// and honour its cancel; a CLI that timed out or was cancelled runs none. Their output goes
+    /// to a file there, never streamed back; one that exits non-zero fails the run with
+    /// [`Kind::Failed`] at [`crate::error::Stage::Readback`], naming it and quoting the last
+    /// 4 KiB of their output as the redaction prints it, and is never retried, as the CLI has
+    /// acted. On this machine they are refused: run them after `run_once`.
+    pub after: Vec<String>,
 }
 
 impl RunSpec {
@@ -171,6 +184,7 @@ fn check_nul(spec: &RunSpec) -> Result<(), Error> {
     texts.extend((spec.system_prompt.iter()).map(|prompt| ("system_prompt", prompt.as_bytes())));
     texts.extend(strings("before", &spec.before));
     texts.extend(strings("services", &spec.services));
+    texts.extend(strings("after", &spec.after));
     texts.extend(paths("profile.folders", &spec.profile.folders));
     maps.extend(spec.parent_env.iter().map(|env| ("parent_env", env)));
     match &spec.agent {
@@ -459,6 +473,9 @@ fn check_placement(spec: &RunSpec) -> Result<(), Error> {
             "services run only in a provider's environment; on this machine, start them before \
              the run"
                 .into(),
+        )),
+        (Placement::Local, _) if !spec.after.is_empty() => Err(refused(
+            "after commands run on a provider only; on this machine, run them after the run".into(),
         )),
         (Placement::Local, Login::Secret) => Err(refused(
             "a secret login needs a provider placement: the provider holds the secret, and this \
