@@ -1918,7 +1918,8 @@ pub struct Additions {
 /// KiB unacknowledged per connection each way, so one slow connection holds up no other; at
 /// most 32 connections are open at once, and one more is closed as it comes. A connection
 /// `local_path` refuses is closed. Every connection here closes, and the relay ends, when the
-/// CLI ends, the run is cancelled, or it times out.
+/// CLI ends, the run is cancelled, or it times out. A relay that ends before the CLI starts,
+/// such as during the before commands, fails the run, and the CLI doesn't run.
 ///
 /// What the agent sends through a bridge reaches `local_path` as it sent it: it is the
 /// agent's, as anything it sends to a host it may reach, and may hold the login, which a CLI

@@ -42,7 +42,9 @@
 //! each in the run's workdir with the CLI's environment ([`BEFORE`]); their stdout and stderr go
 //! to `before.log` in the run's folder, read back only through the redaction, and only when one
 //! fails, whose error quotes its last 4 KiB, or says why it couldn't be read back, still
-//! naming the command, and isn't retried. The socket bridges are `super::bridge`'s.
+//! naming the command, and isn't retried; a cancel while it is read back ends the run as
+//! cancelled. The socket bridges are `super::bridge`'s; a relay that ended before the CLI's
+//! command starts fails the run, never retried, rather than run the CLI without its bridges.
 //!
 //! eevee's own steps (the login, the CLI's wrapper, the redaction) run from `/` with paths
 //! relative to it, so a provider that runs commands outside the environment's own `/`, as the
@@ -895,7 +897,8 @@ type Attempted = (Ran, BTreeMap<PathBuf, Option<Vec<u8>>>, Vec<String>);
 /// or its timeout ended, or whose prompt the provider stopped reading (`hurry`), waits at most
 /// [`DELETE_WAIT`] for the delete, which then goes on after the run, as when the provider's
 /// stdin is still taking a message it paused reading; a cancel or a timeout that comes while
-/// the drop waits for the delete does the same, [`DELETE_WAIT`] from when it came.
+/// the drop waits for the delete does the same, [`DELETE_WAIT`] from when it came, as does a
+/// delete the provider answers with a passing error, whose retries go on after the run.
 struct Environment<'a> {
     provider: &'a Arc<Provider>,
     id: EnvironmentId,
@@ -911,23 +914,27 @@ struct Environment<'a> {
 impl Drop for Environment<'_> {
     fn drop(&mut self) {
         let (send, deleted) = mpsc::channel();
+        // Set once the provider asked for the delete to be tried again.
+        let retrying = Arc::new(AtomicBool::new(false));
         std::thread::spawn({
             let (provider, id) = (Arc::clone(self.provider), self.id.clone());
+            let retrying = Arc::clone(&retrying);
             move || {
-                let _ = send.send(delete(&provider, &id));
+                let _ = send.send(delete(&provider, &id, &retrying));
             }
         });
         let stopped = || {
             self.hurry.get()
+                || retrying.load(Ordering::SeqCst)
                 || self.cancel.load(Ordering::SeqCst)
                 || self
                     .deadline
                     .get()
                     .is_some_and(|deadline| Instant::now() >= deadline)
         };
-        // Until the run is stopped, the delete's retries and the client's deadline for each
-        // delete bound the wait; once its cancel or its timeout comes, even mid-delete, it waits
-        // at most DELETE_WAIT more.
+        // Until the run is stopped, the client's deadline for the delete bounds the wait; once
+        // its cancel or its timeout comes, even mid-delete, or the provider asks for the delete
+        // to be tried again, which may be minutes off, it waits at most DELETE_WAIT more.
         let mut limit: Option<Instant> = None;
         let deleted = loop {
             let now = Instant::now();
@@ -965,8 +972,12 @@ impl Drop for Environment<'_> {
 /// before the CLI are: up to [`RETRIES`] times, after [`BACKOFF`], doubling, or the provider's
 /// `retry_after_seconds`, whichever is longer; not when that is over [`MAX_RETRY_WAIT`], nor
 /// once the provider's connection has closed. A retry's `not_found` means an earlier delete the
-/// provider didn't answer went through.
-fn delete(provider: &Provider, id: &EnvironmentId) -> Result<(), SandboxError> {
+/// provider didn't answer went through. `retrying` is set before the first retry's wait.
+fn delete(
+    provider: &Provider,
+    id: &EnvironmentId,
+    retrying: &AtomicBool,
+) -> Result<(), SandboxError> {
     let mut attempt = 0;
     loop {
         let error = match provider.delete(id) {
@@ -980,6 +991,7 @@ fn delete(provider: &Provider, id: &EnvironmentId) -> Result<(), SandboxError> {
         if !passing || attempt >= RETRIES || wait > MAX_RETRY_WAIT || provider.is_closed() {
             return Err(error);
         }
+        retrying.store(true, Ordering::SeqCst);
         std::thread::sleep(wait);
         attempt += 1;
     }
@@ -1134,6 +1146,18 @@ impl Job<'_> {
         }
         if self.cancelled() {
             return ended(Ended::Cancelled);
+        }
+        // A relay that ended during the setup ended every bridge: the CLI never starts without
+        // them.
+        if let Some(why) = bridges.as_ref().and_then(Bridges::ended) {
+            return Err(Failure::Final(Error::new(
+                Kind::Failed,
+                format!(
+                    "{}'s socket bridges ended before {} started: {why}",
+                    self.cli.binary(),
+                    self.cli.binary()
+                ),
+            )));
         }
 
         // The CLI, its output written to files there ([`through_files`]), else streamed back.
@@ -1438,6 +1462,8 @@ impl Job<'_> {
                     // final failure, as a retry would run the failed command again.
                     let read = match self.redact(id, std::slice::from_ref(&log)) {
                         Ok(read) => read,
+                        // A cancel while it was read back ends the run as cancelled.
+                        Err(_) if self.cancelled() => return Err(Ok(Ended::Cancelled)),
                         Err(failure) => {
                             let why = match failure {
                                 Failure::Final(error) => error.message,

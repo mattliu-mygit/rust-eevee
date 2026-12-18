@@ -629,3 +629,26 @@ fn a_bridge_outlives_the_setup_timeout() {
     assert_eq!(result(&world, "result"), "got 1000 bytes, same");
     assert_eq!(seen.lock().unwrap().received, 1000);
 }
+
+#[test]
+fn a_relay_that_ends_during_the_setup_fails_the_run_before_the_cli_starts() {
+    // A before command kills the relay: the CLI never runs without its bridges.
+    let world = World::new("bridge-relay-dies");
+    let ran = world.path().join("ran");
+    world.stand_in("claude", &format!("echo ran >>'{}'", ran.display()));
+    let provider = world.provider();
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    let name = format!("dies-{}", std::process::id());
+    spec.additions.sockets = vec![bridge(
+        &format!("/tmp/{name}.sock"),
+        world.path().join("never.sock"),
+    )];
+    // The pattern is put together inside sh, so sh's own argv doesn't hold it.
+    spec.before = vec![format!("p='{name}'; pkill -f \"tmp/$p.sock\"; sleep 1")];
+    let (result, _) = run(&spec, "Go.");
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+    assert!(error.message.contains("before claude started"), "{error}");
+    assert!(!ran.exists(), "the CLI ran with its bridges gone");
+    assert!(world.environments().is_empty());
+}

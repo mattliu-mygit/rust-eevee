@@ -802,3 +802,28 @@ fn before_commands_cant_loosen_the_run_in_its_own_workdir() {
         world.assert_no_secret();
     }
 }
+
+#[test]
+fn a_cancel_while_a_failed_before_commands_output_is_read_back_is_a_cancel() {
+    // The redaction that reads back the failed command's output is held back 4 seconds; the
+    // run is cancelled meanwhile.
+    let world = World::new("before-cancel-read");
+    world.stand_in("claude", &claude_then(""));
+    let provider = world.provider_with(
+        json!([{"method": "exec", "argv": "perl", "delay": 4}]),
+        json!({}),
+    );
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    spec.before = vec!["exit 3".into()];
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    std::thread::spawn({
+        let cancel = std::sync::Arc::clone(&cancel);
+        move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let error = run_cancelled(&spec, "Go.", &cancel).0.unwrap_err();
+    assert_eq!(error.kind, Kind::Cancelled, "{error}");
+    assert!(world.environments().is_empty());
+}

@@ -1786,3 +1786,25 @@ fn a_delete_answered_with_a_passing_error_is_retried() {
         );
     }
 }
+
+#[test]
+fn a_delete_the_provider_asks_to_retry_much_later_doesnt_hold_the_run() {
+    // The provider answers every delete with `quota`, asking for a minute's wait: the run, whose
+    // CLI has finished, waits at most DELETE_WAIT (5 s) past the first answer, and the retries go
+    // on after it.
+    let world = World::new("delete-quota-later");
+    world.stand_in("claude", &counting_replay());
+    let provider = world.provider_with(
+        json!([{"method": "delete", "kind": "quota", "retry_after": 60, "times": 3}]),
+        json!({}),
+    );
+    let spec = world.spec(claude(), Level::None, &provider);
+    let (result, took) = run_bounded(spec, "Go.".into(), None);
+    assert_eq!(cli_runs(&world), 1);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        took < Duration::from_secs(20),
+        "the finished run was held {took:?}"
+    );
+    assert_eq!(world.sent("delete").len(), 1);
+}

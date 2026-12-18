@@ -200,7 +200,9 @@ pub struct Outcome {
     /// On a provider, the `env_path` of each socket bridge ([`crate::spec::SocketBridge`]) that
     /// broke before the CLI ended, in the spec's order: a relay that ended early, or that broke
     /// the bridges' protocol, ends every bridge at once, so each is listed then. A connection
-    /// refused here isn't a broken bridge. Empty on this machine and when none broke.
+    /// refused here isn't a broken bridge. Empty on this machine and when none broke. Bridges
+    /// that broke before the CLI started fail the run ([`crate::error::Kind::Failed`]) instead:
+    /// the CLI never runs without them.
     pub bridges_failed: Vec<String>,
 }
 

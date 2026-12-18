@@ -372,6 +372,11 @@ pub(crate) fn start(
 }
 
 impl Bridges {
+    /// Why the bridges ended on their own, if they have; they go on otherwise.
+    pub(crate) fn ended(&self) -> Option<&'static str> {
+        *lock(&self.shared.ended)
+    }
+
     /// Stops the bridges: closes every connection on this machine and cancels the relay. Says
     /// why they had ended before, if they had.
     pub(crate) fn stop(&self) -> Option<&'static str> {
