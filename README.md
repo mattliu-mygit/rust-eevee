@@ -491,8 +491,8 @@ there. Either way it writes a temporary file in the same folder and renames it o
 the document then holds what was written. A
 provider's command is a slice of words: one word is written as a string, several as an array,
 the program and its leading arguments. Each setter returns an `Invalid` error, changing nothing,
-for a value holding a control character (such as a line break or a tab), an empty command,
-program, or provider name, a provider named `local`, and a setting in `[providers]` or
+for a value holding a control character (such as a line break or a tab), an empty command, an
+empty or blank program or provider name, a provider named `local`, and a setting in `[providers]` or
 `[default]`, which aren't a product's tables. Comments, blank lines, the order of keys,
 and keys the screen doesn't know are written back as they were, and a value that changes keeps
 the comment beside it. Clearing a key keeps the comment lines above it, on the key after it or,

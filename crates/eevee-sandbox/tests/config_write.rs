@@ -464,7 +464,17 @@ fn a_provider_named_local_or_an_empty_name_is_refused() {
             document.set_provider_command("", &words(&["/bin/p"])),
         ),
         ("program", document.set_provider_command("p", &words(&[""]))),
+        ("program", document.set_provider_command("p", &words(&[" "]))),
+        (
+            "name",
+            document.set_provider_command(" ", &words(&["/bin/p"])),
+        ),
         ("name", document.set_default(Some(""))),
+        ("name", document.set_default(Some(" "))),
+        (
+            "name",
+            document.set_job("example-product", "review", Some("  ")),
+        ),
         (
             "name",
             document.set_job("example-product", "review", Some("")),

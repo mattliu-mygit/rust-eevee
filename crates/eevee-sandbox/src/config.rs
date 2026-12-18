@@ -403,7 +403,7 @@ impl Document {
 
     /// Sets the top-level `default`, or removes it for `None`. A value holding a control
     /// character, such as a line break or a tab, is refused, and the document is left as it was.
-    /// An empty name is refused too.
+    /// An empty or blank name is refused too.
     pub fn set_default(&mut self, provider: Option<&str>) -> Result<(), Error> {
         if let Some(provider) = provider {
             plain("default", provider)?;
@@ -414,8 +414,8 @@ impl Document {
     }
 
     /// Sets the provider `product`'s `job` runs on, or removes the job's key for `None`, so the
-    /// job falls back to the defaults. A value holding a control character, or an empty one, is
-    /// refused, as for [`Document::set_setting`].
+    /// job falls back to the defaults. A value holding a control character, or an empty or blank
+    /// one, is refused, as for [`Document::set_setting`].
     pub fn set_job(
         &mut self,
         product: &str,
@@ -459,9 +459,9 @@ impl Document {
     }
 
     /// Sets `[providers.<name>] command`, keeping the rest of the provider's table: a string for
-    /// a program alone, an array for a program and its leading arguments. An empty command or
-    /// program, a word holding a control character, an empty name, and the name `local`, which
-    /// is the product's own code path, are refused.
+    /// a program alone, an array for a program and its leading arguments. An empty command, an
+    /// empty or blank program, a word holding a control character, an empty or blank name, and
+    /// the name `local`, which is the product's own code path, are refused.
     pub fn set_provider_command(&mut self, name: &str, command: &[String]) -> Result<(), Error> {
         plain("a provider's name", name)?;
         named("a provider", name)?;
@@ -481,7 +481,7 @@ impl Document {
                     "{key} can't be empty: it names the program"
                 )));
             }
-            Some(program) if program.is_empty() => {
+            Some(program) if program.trim().is_empty() => {
                 return Err(invalid(format!("{key} names an empty program")));
             }
             Some(_) => {}
@@ -732,9 +732,9 @@ fn plain(key: &str, value: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Refuses an empty `value` for `what`, which names a provider.
+/// Refuses an empty `value`, or one of only spaces, for `what`, which names a provider.
 fn named(what: &str, value: &str) -> Result<(), Error> {
-    if value.is_empty() {
+    if value.trim().is_empty() {
         return Err(invalid(format!("{what} can't be an empty name")));
     }
     Ok(())
