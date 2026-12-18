@@ -574,7 +574,9 @@ variable. Whatever a command leaves running, such as that database, keeps runnin
 does. Their stdout and stderr go to a file in the run's folder, never streamed back. One that
 exits non-zero fails the run with `Kind::Failed`, naming it, such as `before command 2 of 3
 exited 3`, and quoting the last 4 KiB of their output, read back through the redaction like
-every output; neither the commands after it nor the CLI run. They count against the run's
+every output; neither the commands after it nor the CLI run. When that output can't be read
+back, as when the redaction refuses the file or the provider loses its answer, the error still
+names the command and says why instead, and the run isn't retried. They count against the run's
 timeout and honour its cancel, and a provider's `no_response` or `quota` on one is retried in a
 new environment, as on the other steps before the CLI starts (see [Retries](#retries)).
 

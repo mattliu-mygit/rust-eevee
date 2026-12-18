@@ -179,6 +179,57 @@ fn before_commands_run_first_and_a_failing_one_fails_the_run() {
 }
 
 #[test]
+fn a_failing_before_command_is_named_when_its_output_cant_be_read_back() {
+    // The command fails and leaves a folder where its output file was, which the redaction
+    // refuses; then the provider loses the redaction's answer. Either way the run fails as the
+    // before command did, saying why its output is missing, and isn't retried: the CLI never
+    // started, but the command already failed.
+    for (name, command, faults, why) in [
+        (
+            "folder",
+            "rm ../run/before.log && mkdir ../run/before.log; exit 3",
+            json!([]),
+            "the redaction exited",
+        ),
+        (
+            "lost",
+            "echo failing; exit 3",
+            json!([{"method": "exec", "argv": "perl", "kind": "no_response"}]),
+            "no_response",
+        ),
+    ] {
+        let world = World::new(&format!("before-unread-{name}"));
+        let order = world.path().join("order");
+        world.stand_in(
+            "claude",
+            &claude_then(&format!("echo cli >>'{}'", order.display())),
+        );
+        let provider = world.provider_with(faults, json!({}));
+        let mut spec = world.spec(claude(), Level::None, &provider);
+        spec.before = vec![command.into()];
+        let (result, events) = run(&spec, "Go.");
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, Kind::Failed, "{name}: {error}");
+        let message = error.message.as_str();
+        assert!(
+            message.contains("before command 1 of 1 exited 3"),
+            "{name}: {message}"
+        );
+        assert!(message.contains(why), "{name}: {message}");
+        assert!(!order.exists(), "{name}");
+        assert_eq!(world.sent("create").len(), 1, "{name}");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::Status { text } if text.starts_with("retrying"))),
+            "{name}: {events:?}"
+        );
+        world.assert_no_secret();
+        assert!(world.environments().is_empty(), "{name}");
+    }
+}
+
+#[test]
 fn a_before_command_counts_against_the_timeout_and_honours_the_cancel() {
     for cancelled in [false, true] {
         let world = World::new("before-slow");

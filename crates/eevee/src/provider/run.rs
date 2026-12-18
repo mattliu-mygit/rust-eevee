@@ -29,7 +29,8 @@
 //! The before commands (`RunSpec::before`) run as the CLI does, without the secret's variable,
 //! each in the run's workdir with the CLI's environment ([`BEFORE`]); their stdout and stderr go
 //! to `before.log` in the run's folder, read back only through the redaction, and only when one
-//! fails, whose error quotes its last 4 KiB. The socket bridges are `super::bridge`'s.
+//! fails, whose error quotes its last 4 KiB, or says why it couldn't be read back, still
+//! naming the command, and isn't retried. The socket bridges are `super::bridge`'s.
 //!
 //! eevee's own steps (the login, the CLI's wrapper, the redaction) run from `/` with paths
 //! relative to it, so a provider that runs commands outside the environment's own `/`, as the
@@ -1306,7 +1307,24 @@ impl Job<'_> {
             match self.command(id, &request, Vec::new(), deadline, &mut None, |_, _| {}) {
                 Ok(Command::Exited(0)) => {}
                 Ok(Command::Exited(code)) => {
-                    let read = self.redact(id, std::slice::from_ref(&log)).map_err(Err)?;
+                    let exited = format!("before command {} of {total} exited {code}", index + 1);
+                    // The command's failure comes first, with why its output is missing: a
+                    // final failure, as a retry would run the failed command again.
+                    let read = match self.redact(id, std::slice::from_ref(&log)) {
+                        Ok(read) => read,
+                        Err(failure) => {
+                            let why = match failure {
+                                Failure::Final(error) => error.message,
+                                Failure::Provider { doing, error, .. } => {
+                                    provider_message(self.cli, &doing, &error)
+                                }
+                            };
+                            return Err(Err(Failure::Final(Error::new(
+                                Kind::Failed,
+                                format!("{exited}; its output couldn't be read back: {why}"),
+                            ))));
+                        }
+                    };
                     let output = read.into_iter().next().flatten().unwrap_or_default();
                     let mut start = output.len().saturating_sub(BEFORE_TAIL);
                     while start < output.len() && (output[start] & 0xc0) == 0x80 {
@@ -1316,9 +1334,7 @@ impl Job<'_> {
                     return Err(Err(Failure::Final(Error::new(
                         Kind::Failed,
                         format!(
-                            "before command {} of {total} exited {code}; the end of the before \
-                             commands' output, redacted:\n{}",
-                            index + 1,
+                            "{exited}; the end of the before commands' output, redacted:\n{}",
                             output.trim_end()
                         ),
                     ))));
