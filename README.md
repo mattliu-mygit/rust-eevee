@@ -813,6 +813,14 @@ host. Without that file it adds none, and one that exists but can't be read fail
 `DEVIN_CREDS` the same account's login as this machine's. The allowlist bounds every level, on top
 of what the level and `network` allow; the CoreWeave provider allows HTTPS only.
 
+The allowlist bounds connections, not DNS. On the CoreWeave provider, commands can make DNS
+lookups in every network mode, `off` included, because CoreWeave can't snapshot an environment
+whose DNS is denied (its README, "Other limits"). A lookup can carry data out: a command can encode
+what it reads, such as its login secret's variable or the login file, in the names it looks up,
+and a name server outside sees them. So an agent at `full`, or one a prompt in its inputs steers,
+could leak the environment's secrets. Give a provider only logins you would accept losing and can
+revoke, such as a token made for it alone.
+
 ### What comes back
 
 Codex and Devin read their login from the file the login step wrote, so at every level eevee runs

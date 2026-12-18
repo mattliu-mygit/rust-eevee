@@ -130,7 +130,9 @@ The environment definition holds:
   `invalid`.
 - `network`: which hosts commands may reach: `{"mode": "off"}` for none, `{"mode": "allow",
   "hosts": [...]}` for only those DNS names, or `{"mode": "open"}` for any. `allow` permits HTTPS
-  (TCP port 443) to the named hosts; a provider may block their other ports.
+  (TCP port 443) to the named hosts; a provider may block their other ports. A mode bounds
+  connections; a provider may still answer DNS lookups in any mode, and says so in its own
+  documentation, since a lookup can carry data out.
 - `secrets`: the names of secrets every command in the environment receives as environment
   variables of the same names. See [Secrets](#secrets).
 - `services`: the text of a Docker Compose file describing extra containers, such as MySQL, for a

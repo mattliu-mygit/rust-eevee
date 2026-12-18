@@ -59,8 +59,6 @@ export interface ProviderOptions {
 interface Known {
   workdir: string | undefined;
   secrets: string[] | undefined;
-  /** Whether its DNS is denied, as network `off` does; `undefined` when CoreWeave doesn't say. */
-  dnsDenied: boolean | undefined;
 }
 
 /** A command's stdin as `commandArgv`'s decoder reads it: each chunk framed, then the end frame. */
@@ -244,7 +242,6 @@ export class Methods {
     this.known.set(id, {
       workdir: options.workingDir,
       secrets: options.secrets.map((secret) => secret.name),
-      dnsDenied: options.network.dnsEgress === "deny",
     });
     return { id };
   }
@@ -254,7 +251,7 @@ export class Methods {
     const known = this.known.get(id);
     if (known !== undefined) return known;
     const described = await this.sandboxes().describe(id);
-    return { workdir: described.workdir, secrets: described.secrets, dnsDenied: described.dnsDenied };
+    return { workdir: described.workdir, secrets: described.secrets };
   }
 
   private async exec(requestId: number, params: unknown, notify: Notify): Promise<{ exit_code: number }> {
@@ -421,37 +418,26 @@ export class Methods {
   }
 
   /**
-   * CoreWeave fails to move a snapshot of a sandbox whose DNS is denied, as network `off` does,
-   * after about two minutes (`CWSANDBOX_FSS_TRANSPORT_FAILED`). That failure is tried once more
-   * for a sandbox with DNS, where it may pass, and answered at once for one without.
+   * CoreWeave sometimes fails to move a snapshot to storage (`CWSANDBOX_FSS_TRANSPORT_FAILED`), as
+   * it always does, after about two minutes, for a sandbox whose DNS is denied, which is why network
+   * `off` allows DNS. That failure is tried once more; any other is answered at once.
    */
   private async snapshot(params: unknown): Promise<{ snapshot_id: string }> {
     const p = object(params, "params");
     const id = this.environment(p.id);
     const sandboxes = this.sandboxes();
     let failure: unknown;
-    try {
-      return { snapshot_id: await sandboxes.snapshot(id) };
-    } catch (error) {
-      if (!isSnapshotTransportFailure(error)) throw error;
-      failure = error;
-    }
-    if ((await this.describe(id)).dnsDenied !== true) {
+    for (let attempt = 0; attempt < 2; attempt++) {
       try {
         return { snapshot_id: await sandboxes.snapshot(id) };
       } catch (error) {
         if (!isSnapshotTransportFailure(error)) throw error;
         failure = error;
       }
-      throw new ContractError(
-        "provider",
-        `CoreWeave failed to store the snapshot twice: ${toKind(failure).message}`,
-        SNAPSHOT_RETRY_SECONDS,
-      );
     }
     throw new ContractError(
       "provider",
-      `CoreWeave can't store a snapshot of an environment whose DNS is denied, as network off does: ${toKind(failure).message}`,
+      `CoreWeave failed to store the snapshot twice: ${toKind(failure).message}`,
       SNAPSHOT_RETRY_SECONDS,
     );
   }
@@ -551,7 +537,9 @@ function createOptions(definition: Record<string, unknown>, labels: Record<strin
 
 function network(value: unknown): NetworkOptions {
   const n = object(value, "network");
-  const off: NetworkOptions = { denyEgress: true, denyIngress: true, dnsEgress: "deny" };
+  // CoreWeave can't snapshot a sandbox whose DNS is denied, and whether one will be snapshotted
+  // isn't known at create, so off allows DNS lookups, which can carry data out (see the README).
+  const off: NetworkOptions = { denyEgress: true, denyIngress: true, dnsEgress: "allow" };
   switch (n.mode) {
     case "off":
       return off;

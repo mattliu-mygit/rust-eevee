@@ -74,8 +74,6 @@ export interface Listed {
 export interface Described {
   workdir?: string;
   secrets?: string[];
-  /** Whether the sandbox's DNS is denied, as network `off` does. */
-  dnsDenied?: boolean;
 }
 
 export interface Sandboxes {
@@ -190,7 +188,6 @@ class CoreWeave implements Sandboxes {
     const primary = containers.find((container) => container.primary === true) ?? containers[0];
     const mount = primary?.volumeMounts?.find((mount) => mount.volume === "workspace");
     return {
-      ...(found.effectiveDnsEgress === undefined ? {} : { dnsDenied: found.effectiveDnsEgress === "deny" }),
       ...(mount === undefined ? {} : { workdir: mount.mountPath }),
       ...(primary?.secrets === undefined
         ? {}

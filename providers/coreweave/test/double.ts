@@ -90,7 +90,6 @@ export class DoubleSandboxes implements Sandboxes {
     return {
       workdir: sandbox.options.fileSystemSnapshot.mountPath,
       secrets: sandbox.options.secrets.map((secret) => secret.name),
-      dnsDenied: sandbox.options.network.dnsEgress === "deny",
     };
   }
 

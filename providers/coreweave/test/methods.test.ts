@@ -113,10 +113,10 @@ describe("create", () => {
     ]);
   });
 
-  it("network off denies egress, ingress, and DNS", async () => {
+  it("network off denies egress and ingress but allows DNS, without which CoreWeave can't snapshot", async () => {
     const { double, call } = await started();
     await call("create", createParams(definition({ network: { mode: "off" } })));
-    expect(double.created[0]?.network).toEqual({ denyEgress: true, denyIngress: true, dnsEgress: "deny" });
+    expect(double.created[0]?.network).toEqual({ denyEgress: true, denyIngress: true, dnsEgress: "allow" });
     expect(double.created[0]?.fileSystemSnapshot).toEqual({ mountPath: "/workspace" });
   });
 
@@ -129,7 +129,7 @@ describe("create", () => {
   it("an allowlist naming no host is off, not CoreWeave's default", async () => {
     const { double, call } = await started();
     await call("create", createParams(definition({ network: { mode: "allow", hosts: [] } })));
-    expect(double.created[0]?.network).toEqual({ denyEgress: true, denyIngress: true, dnsEgress: "deny" });
+    expect(double.created[0]?.network).toEqual({ denyEgress: true, denyIngress: true, dnsEgress: "allow" });
   });
 
   it("a reused idempotency key answers the first sandbox, whatever the new definition says", async () => {
@@ -388,22 +388,23 @@ describe("ids, files, snapshots, and list", () => {
       reason: "CWSANDBOX_FSS_TRANSPORT_FAILED",
     });
 
-  it("a snapshot CoreWeave fails to move is tried once more when the sandbox's DNS works", async () => {
+  it.each([["off"], ["open"]])("a snapshot CoreWeave fails to move is tried once more, network %s", async (mode) => {
     const { double, call } = await started();
-    const { id } = (await call("create", createParams(definition({ network: { mode: "open" } })))) as { id: string };
+    const { id } = (await call("create", createParams(definition({ network: { mode } })))) as { id: string };
     double.snapshotFailures.push(transportFailed());
     expect(await call("snapshot", { id })).toEqual({ snapshot_id: expect.any(String) });
     double.snapshotFailures.push(transportFailed(), transportFailed());
     const error = await refusal(call("snapshot", { id }));
     expect(error).toEqual({ kind: "provider", message: expect.stringContaining("CWSANDBOX_FSS_TRANSPORT_FAILED"), retry_after_seconds: 60 });
+    expect(double.snapshotFailures).toHaveLength(0);
   });
 
-  it("a snapshot of a sandbox without DNS fails once, as provider, saying CoreWeave needs DNS for it", async () => {
+  it("a snapshot's other failure is answered at once, not tried again", async () => {
     const { double, call } = await started();
     const { id } = (await call("create", createParams())) as { id: string };
-    double.snapshotFailures.push(transportFailed(), transportFailed());
+    double.snapshotFailures.push(sdkError("over quota", { code: "resource_exhausted", retryDelayMs: 5000 }), transportFailed());
     const error = await refusal(call("snapshot", { id }));
-    expect(error).toEqual({ kind: "provider", message: expect.stringContaining("network off"), retry_after_seconds: 60 });
+    expect(error).toEqual({ kind: "quota", message: "over quota", retry_after_seconds: 5 });
     expect(double.snapshotFailures).toHaveLength(1);
   });
 

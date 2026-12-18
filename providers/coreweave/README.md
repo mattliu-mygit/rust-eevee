@@ -119,7 +119,7 @@ To update the SDK:
 | `from_snapshot` | `fileSystemSnapshot.restoreFromSnapshotId`, after `client.getSnapshot` confirms the snapshot exists |
 | `labels` | `tags`: label `k` = `v` is the tag `k.v` |
 | `idempotency_key` | `displayName`: `ep-` plus the hex SHA-256 of the key (see below) |
-| `network` `off` | `{denyEgress: true, denyIngress: true, dnsEgress: "deny"}` |
+| `network` `off` | `{denyEgress: true, denyIngress: true, dnsEgress: "allow"}`: no traffic out but DNS lookups (see Other limits) |
 | `network` `allow` | `{egress: [{dnsName: host}, ...]}`, which is HTTPS (port 443) only; an empty host list is `off` |
 | `network` `open` | `{egress: [{any: true}]}` |
 | `secrets` | `secrets: [{store: "wandb", name}]`; the variable is named after the secret |
@@ -209,17 +209,23 @@ catch.
 - Environment ids are CoreWeave sandbox UUIDs. An id that isn't a UUID was never returned by this
   provider, so it is `not_found`, or `{}` for `delete`.
 - `max_cpu` and `max_memory` are `null`, because CoreWeave publishes no per-sandbox maximum.
-- CoreWeave can't snapshot a sandbox whose DNS is denied (`dnsEgress: "deny"`), which network `off`
-  sets: after about two minutes the snapshot fails with `CWSANDBOX_FSS_TRANSPORT_FAILED`. Tried
-  live, a sandbox with only `denyEgress`, or with an allowlist, snapshots in a second or two, and
-  one with only `dnsEgress: "deny"` fails, so the snapshot's transport depends on the sandbox's DNS.
-  That is CoreWeave's to fix, so the provider keeps asking: `snapshot` of an environment with
-  network `off` answers `provider` with `retry_after_seconds` 60, saying why, and the conformance
-  suite's `a_snapshot_restores_only_the_workdir`, whose environments have network `off`, fails
-  until CoreWeave fixes it. Allowing DNS for network `off` would let commands send data out
-  through DNS lookups, so the provider doesn't. For an environment with DNS, the same failure is
-  tried once more, then answered the same way. A failed snapshot stays listed in state `failed`,
-  so the provider deletes the source sandbox's failed snapshots after any snapshot failure.
+- CoreWeave can't snapshot a sandbox whose DNS is denied (`dnsEgress: "deny"`): after about two
+  minutes the snapshot fails with `CWSANDBOX_FSS_TRANSPORT_FAILED`. Tried live, a sandbox with
+  only `denyEgress`, or with an allowlist, snapshots in a second or two. Whether a sandbox will be
+  snapshotted isn't known when it is created, so network `off` allows DNS in every sandbox; it
+  still denies every other packet out, TCP and HTTPS included. `allow` and `open` leave DNS at
+  CoreWeave's default, which allows it.
+- So in every network mode, commands can make DNS lookups through CoreWeave's resolver, and a
+  lookup can carry data out: a command can encode anything it can read, such as a file or a
+  secret's variable, in the names it looks up, and a name server outside reads them. Network
+  `off` stops a command from reaching a host, not from sending data out this way. An agent
+  running at level `full`, or any command a prompt can steer, can leak the environment's secrets
+  so; give an environment only secrets you would accept leaking, such as a login made for it
+  alone that you can revoke.
+- `snapshot` tries a snapshot that fails with `CWSANDBOX_FSS_TRANSPORT_FAILED` once more, then
+  answers `provider` with `retry_after_seconds` 60; any other failure is answered at once. A failed
+  snapshot stays listed in state `failed`, so the provider deletes the source sandbox's failed
+  snapshots after any snapshot failure.
 
 ## Errors
 
