@@ -175,7 +175,7 @@ impl Config {
                 "{key} names provider `{name}`, which has no [providers.{name}] table"
             )));
         };
-        let command = self.command(name, provider.get("command"))?;
+        let command = command(name, provider.get("command")).map_err(|p| self.invalid(p))?;
         let options = provider
             .iter()
             .filter(|(key, _)| key.as_str() != "command")
@@ -207,45 +207,64 @@ impl Config {
         }
     }
 
-    /// The `[providers]` table, if there is one.
-    fn providers(&self) -> Result<Option<&Table>, Error> {
-        match self.table.get("providers") {
-            None => Ok(None),
-            Some(Value::Table(providers)) => Ok(Some(providers)),
-            Some(_) => Err(self.invalid("[providers] must be a table".to_string())),
-        }
+    /// The command a job on the provider `name` runs it with (`serve` is added by the caller), as
+    /// [`Config::provider_for`] reads it from `[providers.<name>] command`: a program, or a
+    /// program and its leading arguments, each with a leading `~/`, or a bare `~`, read as
+    /// `$HOME`. `None` when there is no `[providers.<name>]` table; a table whose command isn't
+    /// a program or a non-empty array of strings is invalid, as it is when a job names it.
+    pub fn provider_command(&self, name: &str) -> Result<Option<Vec<String>>, Error> {
+        provider_command(&self.table, name).map_err(|problem| self.invalid(problem))
     }
 
-    /// A provider's `command`: a program, or a program and its arguments, with `~` expanded.
-    fn command(&self, name: &str, command: Option<&Value>) -> Result<Vec<String>, Error> {
-        let bad = || {
-            self.invalid(format!(
-                "providers.{name}.command must be a program or a non-empty array of strings"
-            ))
-        };
-        let words: Vec<&str> = match command {
-            Some(Value::String(program)) => vec![program],
-            Some(Value::Array(words)) if !words.is_empty() => words
-                .iter()
-                .map(|word| word.as_str().ok_or_else(bad))
-                .collect::<Result<_, _>>()?,
-            _ => return Err(bad()),
-        };
-        words
-            .into_iter()
-            .map(|word| {
-                expand_home(word).ok_or_else(|| {
-                    self.invalid(format!(
-                        "providers.{name}.command starts with `~` but HOME is not set"
-                    ))
-                })
-            })
-            .collect()
+    /// The `[providers]` table, if there is one.
+    fn providers(&self) -> Result<Option<&Table>, Error> {
+        providers(&self.table).map_err(|problem| self.invalid(problem))
     }
 
     fn invalid(&self, problem: String) -> Error {
         invalid(format!("{}: {problem}", self.path.display()))
     }
+}
+
+/// The `[providers]` table in `table`, if there is one; the problem when it isn't a table.
+fn providers(table: &Table) -> Result<Option<&Table>, String> {
+    match table.get("providers") {
+        None => Ok(None),
+        Some(Value::Table(providers)) => Ok(Some(providers)),
+        Some(_) => Err("[providers] must be a table".to_string()),
+    }
+}
+
+/// The command of the provider `name` in the config `table`, as [`Config::provider_command`]
+/// reads it; the problem, without the file's path, when it is malformed.
+fn provider_command(table: &Table, name: &str) -> Result<Option<Vec<String>>, String> {
+    match providers(table)?.and_then(|providers| providers.get(name)) {
+        Some(Value::Table(provider)) => command(name, provider.get("command")).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// A provider's `command`: a program, or a program and its arguments, with `~` expanded; the
+/// problem, without the file's path, when it is neither.
+fn command(name: &str, command: Option<&Value>) -> Result<Vec<String>, String> {
+    let bad =
+        || format!("providers.{name}.command must be a program or a non-empty array of strings");
+    let words: Vec<&str> = match command {
+        Some(Value::String(program)) => vec![program],
+        Some(Value::Array(words)) if !words.is_empty() => words
+            .iter()
+            .map(|word| word.as_str().ok_or_else(bad))
+            .collect::<Result<_, _>>()?,
+        _ => return Err(bad()),
+    };
+    words
+        .into_iter()
+        .map(|word| {
+            expand_home(word).ok_or_else(|| {
+                format!("providers.{name}.command starts with `~` but HOME is not set")
+            })
+        })
+        .collect()
 }
 
 /// `word` with a leading `~/`, or a bare `~`, replaced by `$HOME`; `None` when it needs `$HOME`
@@ -353,6 +372,23 @@ impl Document {
     pub fn setting(&self, product: &str, key: &str) -> Option<String> {
         let section = self.document.get(product)?.as_table_like()?;
         string(section.get(key))
+    }
+
+    /// The command a job on the provider `name` would run it with, read from the document,
+    /// unsaved changes included, exactly as [`Config::provider_command`] reads the file:
+    /// `None` without a `[providers.<name>]` table, and an error when its command is malformed.
+    pub fn provider_command(&self, name: &str) -> Result<Option<Vec<String>>, Error> {
+        let table: Table =
+            self.document
+                .to_string()
+                .parse()
+                .map_err(|error: toml::de::Error| {
+                    invalid(format!(
+                        "can't read the config: {}",
+                        error.to_string().trim_end()
+                    ))
+                })?;
+        provider_command(&table, name).map_err(invalid)
     }
 
     /// Sets the top-level `default`, or removes it for `None`. A value holding a control

@@ -393,7 +393,10 @@ no setting, means the job runs on this machine. `Config::load()?.provider_for(pr
 the provider's command and the rest of its table, and `Provider::spawn` starts `<command> serve`
 with them. The product starts a provider and may share it (`Arc<Provider>`) between runs; eevee
 never starts or stops one. `Config::setting(product, key)` reads other strings in a product's
-table, such as the image a job uses.
+table, such as the image a job uses. `Config::provider_command(name)` gives the command a job on
+provider `name` runs it with, read the same way, or `None` when the config has no
+`[providers.<name>]` table, so a product that runs a provider's other commands, such as `check`,
+runs the program its jobs will.
 
 ```rust,no_run
 use std::collections::BTreeMap;
@@ -494,6 +497,8 @@ the comment beside it. Clearing a key keeps the comment lines above it, on the k
 after a table's last key, before what the file holds next; a product's table that clearing
 empties is removed, unless it or the cleared key had a comment. `save` follows a link at `path`
 and refuses one that leads to no file, rather than replace the link.
+`Document::provider_command(name)` reads a provider's command from the document, unsaved changes
+included, exactly as `Config::provider_command` reads the file.
 
 Providers are installed each in a folder of its own, named after the provider, in
 `~/.local/share/eevee` or the folder `$EEVEE_PROVIDERS_HOME` names

@@ -222,6 +222,64 @@ judge_calls = "b"
 }
 
 #[test]
+fn provider_command_is_the_command_a_job_on_the_provider_runs() {
+    let (_folder, _path, config) = load(
+        r#"
+default = "a"
+[providers.a]
+command = ["~/bin/provider", "--verbose", "~"]
+[providers.b]
+command = "~/b"
+team = "t"
+[example-product]
+judge_calls = "b"
+"#,
+    );
+    assert_eq!(
+        config.provider_command("a").unwrap(),
+        Some(vec![
+            format!("{}/bin/provider", home()),
+            "--verbose".into(),
+            home()
+        ])
+    );
+    assert_eq!(
+        config.provider_command("b").unwrap(),
+        Some(vec![format!("{}/b", home())])
+    );
+    for (job, name) in [("draft_calls", "a"), ("judge_calls", "b")] {
+        let spec = config
+            .provider_for("example-product", job)
+            .unwrap()
+            .unwrap();
+        assert_eq!(Some(spec.command), config.provider_command(name).unwrap());
+    }
+    // No table, no command; that isn't an error until a job names the provider.
+    assert_eq!(config.provider_command("c").unwrap(), None);
+    let (_folder, _path, empty) = load("");
+    assert_eq!(empty.provider_command("a").unwrap(), None);
+}
+
+#[test]
+fn a_malformed_provider_command_is_invalid_as_when_a_job_names_it() {
+    let (_folder, path, config) = load(
+        r#"
+[providers.nocommand]
+team = "t"
+[providers.emptycommand]
+command = []
+[providers.badcommand]
+command = 7
+[providers.badarg]
+command = ["x", 7]
+"#,
+    );
+    for name in ["nocommand", "emptycommand", "badcommand", "badarg"] {
+        assert_invalid(config.provider_command(name).unwrap_err(), &path, name);
+    }
+}
+
+#[test]
 fn options_are_the_rest_of_the_provider_table_as_json() {
     let (_folder, _path, config) = load(
         r#"

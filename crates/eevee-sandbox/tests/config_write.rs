@@ -351,6 +351,47 @@ fn a_provider_command_with_arguments_is_an_array_and_keeps_its_comment() {
 }
 
 #[test]
+fn a_documents_provider_command_is_the_one_eevee_would_run() {
+    let folder = Folder::new();
+    let path = folder.file(
+        r#"default = "a"
+[providers.a]
+command = ["~/bin/provider", "--verbose"]
+[providers.bad]
+command = ["x", 7]
+[providers.nocommand]
+team = "t"
+"#,
+    );
+    let mut document = Document::load(&path).unwrap();
+    let config = Config::load_from(&path).unwrap();
+    let home = std::env::var("HOME").unwrap();
+    assert_eq!(
+        document.provider_command("a").unwrap(),
+        Some(vec![format!("{home}/bin/provider"), "--verbose".into()])
+    );
+    assert_eq!(
+        document.provider_command("a").unwrap(),
+        config.provider_command("a").unwrap()
+    );
+    assert_eq!(document.provider_command("missing").unwrap(), None);
+    for name in ["bad", "nocommand"] {
+        let error = document.provider_command(name).unwrap_err();
+        assert!(error.message.contains(name), "unexpected error: {error}");
+        assert!(config.provider_command(name).is_err());
+    }
+    // A change not yet saved counts.
+    document
+        .set_provider_command("b", &words(&["/opt/b/provider"]))
+        .unwrap();
+    assert_eq!(
+        document.provider_command("b").unwrap(),
+        Some(words(&["/opt/b/provider"]))
+    );
+    assert!(Document::default().provider_command("a").unwrap().is_none());
+}
+
+#[test]
 fn an_empty_provider_command_is_refused() {
     let mut document = Document::default();
     let error = document.set_provider_command("coreweave", &[]).unwrap_err();
