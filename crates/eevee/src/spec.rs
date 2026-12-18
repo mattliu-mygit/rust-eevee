@@ -162,21 +162,14 @@ fn check_nul(spec: &RunSpec) -> Result<(), Error> {
             .map(|value| (field, value.as_os_str().as_bytes()))
             .collect()
     }
-    fn map<'a>(field: &'static str, values: &'a BTreeMap<String, String>) -> Texts<'a> {
-        (values.iter())
-            .flat_map(|(key, value)| [(field, key.as_bytes()), (field, value.as_bytes())])
-            .collect()
-    }
+    // Variables and labels, checked apart so that a refusal can name the variable.
+    let mut maps: Vec<(&'static str, &BTreeMap<String, String>)> = Vec::new();
     texts.extend(spec.resume.iter().map(|id| ("resume", id.as_bytes())));
     texts.extend((spec.system_prompt.iter()).map(|prompt| ("system_prompt", prompt.as_bytes())));
     texts.extend(strings("before", &spec.before));
     texts.extend(strings("services", &spec.services));
     texts.extend(paths("profile.folders", &spec.profile.folders));
-    texts.extend(
-        spec.parent_env
-            .iter()
-            .flat_map(|env| map("parent_env", env)),
-    );
+    maps.extend(spec.parent_env.iter().map(|env| ("parent_env", env)));
     match &spec.agent {
         Agent::Claude { model, options } => {
             texts.extend(model.iter().map(|model| ("model", model.as_bytes())));
@@ -228,7 +221,7 @@ fn check_nul(spec: &RunSpec) -> Result<(), Error> {
         }
         Agent::Acp { command, env } => {
             texts.extend(strings("agent.command", command));
-            texts.extend(map("agent.env", env));
+            maps.push(("agent.env", env));
         }
     }
     if let Placement::Provider(placement) = &spec.placement {
@@ -237,7 +230,7 @@ fn check_nul(spec: &RunSpec) -> Result<(), Error> {
             ("placement.cpu", placement.cpu.as_bytes()),
             ("placement.memory", placement.memory.as_bytes()),
         ]);
-        texts.extend(map("placement.labels", &placement.labels));
+        maps.push(("placement.labels", &placement.labels));
         texts.extend(paths("placement.read_only", &placement.read_only));
         texts.extend(paths("placement.outputs", &placement.outputs));
         texts.extend((placement.mounts.iter()).flat_map(|mount| {
@@ -253,7 +246,7 @@ fn check_nul(spec: &RunSpec) -> Result<(), Error> {
         texts.extend(paths("placement.start_in", placement.start_in.as_slice()));
     }
     let additions = &spec.additions;
-    texts.extend(map("additions.env", &additions.env));
+    maps.push(("additions.env", &additions.env));
     texts.extend(
         (additions.files.iter())
             .map(|(path, _, _)| ("additions.files", path.as_os_str().as_bytes())),
@@ -261,7 +254,7 @@ fn check_nul(spec: &RunSpec) -> Result<(), Error> {
     for server in &additions.mcp_servers {
         texts.push(("additions.mcp_servers", server.name.as_bytes()));
         texts.extend(strings("additions.mcp_servers", &server.command));
-        texts.extend(map("additions.mcp_servers", &server.env));
+        maps.push(("additions.mcp_servers", &server.env));
     }
     texts.extend(strings("additions.hosts", &additions.hosts));
     texts.extend((additions.sockets.iter()).flat_map(|socket| {
@@ -273,13 +266,29 @@ fn check_nul(spec: &RunSpec) -> Result<(), Error> {
             ),
         ]
     }));
-    match texts.into_iter().find(|(_, text)| text.contains(&0)) {
-        Some((field, text)) => Err(refused(format!(
-            "{field}: {:?} holds a NUL byte, which no command line, path, or variable can carry",
-            String::from_utf8_lossy(text)
-        ))),
-        None => Ok(()),
+    // The refusal names the field, and a variable by its name, never quoting a value: a
+    // variable's value can be a token, and any value can be megabytes long.
+    let carry = "which no command line, path, or variable can carry";
+    if let Some((field, _)) = texts.into_iter().find(|(_, text)| text.contains(&0)) {
+        return Err(refused(format!(
+            "{field}: a value holds a NUL byte, {carry}"
+        )));
     }
+    for (field, values) in maps {
+        for (key, value) in values {
+            if key.contains('\0') {
+                return Err(refused(format!(
+                    "{field}: a name holds a NUL byte, {carry}"
+                )));
+            }
+            if value.contains('\0') {
+                return Err(refused(format!(
+                    "{field}: the value of {key:?} holds a NUL byte, {carry}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The values a CLI's command line carries after a flag, or as a positional argument, are read as

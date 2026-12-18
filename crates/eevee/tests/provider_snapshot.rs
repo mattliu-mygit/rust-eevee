@@ -932,10 +932,56 @@ fn a_nul_byte_in_a_command_or_path_is_refused_naming_its_field() {
         assert_eq!(error.kind, Kind::Refused, "{field}: {error}");
         assert!(error.message.contains(field), "{field}: {error}");
         assert!(error.message.contains("NUL"), "{field}: {error}");
+        // The value itself is never quoted: it can be a token, or megabytes long.
+        assert!(!error.message.contains("a\\0b"), "{field}: {error}");
         let error = run(&spec, "Go.").0.unwrap_err();
         assert_eq!(error.kind, Kind::Refused, "{field}: {error}");
     }
     assert!(world.sent("create").is_empty());
+}
+
+#[test]
+fn a_nul_byte_in_a_variable_names_the_variable_never_its_value() {
+    // A variable's value can be a token: the refusal names the map and the variable only.
+    let world = World::new("nul-byte-variable");
+    let provider = world.provider();
+    const TOKEN: &str = "ghp_EXAMPLEsecretvalue";
+    let token = TOKEN;
+    let env = || [("GITHUB_TOKEN".to_string(), format!("{TOKEN}\0"))].into();
+    type Change = Box<dyn Fn(&mut eevee::spec::RunSpec)>;
+    let cases: Vec<(&str, Change)> = vec![
+        (
+            "parent_env",
+            Box::new(move |spec| spec.parent_env = Some(env())),
+        ),
+        (
+            "additions.env",
+            Box::new(move |spec| spec.additions.env = env()),
+        ),
+        (
+            "additions.mcp_servers",
+            Box::new(move |spec| {
+                spec.additions.mcp_servers = vec![eevee::spec::McpServer {
+                    name: "github".into(),
+                    command: vec!["/usr/bin/true".into()],
+                    env: env(),
+                }]
+            }),
+        ),
+    ];
+    for (field, change) in cases {
+        let mut spec = world.spec(claude(), Level::None, &provider);
+        change(&mut spec);
+        let error = spec.check().unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{field}: {error}");
+        assert!(error.message.contains(field), "{field}: {error}");
+        assert!(error.message.contains("GITHUB_TOKEN"), "{field}: {error}");
+        assert!(!error.message.contains(token), "{field}: {error}");
+    }
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    spec.system_prompt = Some(format!("{}\0", "x".repeat(1_000_000)));
+    let error = spec.check().unwrap_err();
+    assert!(error.message.len() < 1000, "{} bytes", error.message.len());
 }
 
 #[test]
