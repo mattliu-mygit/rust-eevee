@@ -75,6 +75,19 @@ fn services_start_after_the_before_commands_and_run_until_the_run_ends() {
             "service-alive"
         ]
     );
+    // Each service's command is cancelled before the environment's delete goes out.
+    let methods: Vec<String> = (world.requests().iter())
+        .filter_map(|request| request["method"].as_str().map(str::to_string))
+        .collect();
+    let delete = methods.iter().position(|method| method == "delete");
+    let cancels: Vec<usize> = (methods.iter().enumerate())
+        .filter(|(_, method)| *method == "cancel")
+        .map(|(at, _)| at)
+        .collect();
+    assert!(
+        !cancels.is_empty() && cancels.iter().all(|at| Some(*at) < delete),
+        "{methods:?}"
+    );
     // Stopped with the environment.
     let pid = std::fs::read_to_string(&pid).unwrap();
     assert!(

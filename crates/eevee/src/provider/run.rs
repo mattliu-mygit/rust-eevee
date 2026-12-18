@@ -1470,6 +1470,9 @@ impl Job<'_> {
         sink.end();
         self.keep_outputs(&outputs)?;
         let stderr = std::mem::take(&mut sink.stderr);
+        // The services' commands are cancelled before the environment's delete goes out, as on
+        // every early return, where `services`, declared after `environment`, drops first.
+        drop(services);
         drop(environment);
         Ok((
             Ran {
