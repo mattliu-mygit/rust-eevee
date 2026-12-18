@@ -1724,3 +1724,61 @@ fn a_command_that_never_went_out_is_the_providers_error_not_a_timeout() {
         assert!(started.elapsed() < Duration::from_secs(10), "{name}");
     }
 }
+
+#[test]
+fn a_cancel_or_timeout_during_a_slow_delete_ends_the_run_soon() {
+    for cancelled in [true, false] {
+        let name = if cancelled { "cancel" } else { "timeout" };
+        let world = World::new("slow-delete");
+        world.stand_in("claude", &counting_replay());
+        // The provider holds the delete back 15 seconds, then does it.
+        let provider = world.provider_with(json!([{"method": "delete", "delay": 15}]), json!({}));
+        let mut spec = world.spec(claude(), Level::None, &provider);
+        let cancel_at = match cancelled {
+            true => Some(Duration::from_secs(4)),
+            false => {
+                spec.timeout = Duration::from_secs(4);
+                None
+            }
+        };
+        let (result, took) = run_bounded(spec, "Go.".into(), cancel_at);
+        assert_eq!(cli_runs(&world), 1, "{name}");
+        assert!(result.is_ok(), "{name}: the CLI had finished: {result:?}");
+        // The run waits at most DELETE_WAIT (5 s) past its cancel or timeout for the delete,
+        // which goes on after it.
+        assert!(
+            took < Duration::from_secs(4 + 5 + 3),
+            "{name}: took {took:?}"
+        );
+        let since = Instant::now();
+        while !world.environments().is_empty() {
+            assert!(
+                since.elapsed() < Duration::from_secs(30),
+                "{name}: the delete didn't go on: {:?}",
+                world.environments()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+#[test]
+fn a_delete_answered_with_a_passing_error_is_retried() {
+    for (kind, retry_after) in [("quota", json!(1)), ("no_response", Value::Null)] {
+        let world = World::new("delete-retried");
+        world.stand_in("claude", &counting_replay());
+        let provider = world.provider_with(
+            json!([{"method": "delete", "kind": kind, "retry_after": retry_after}]),
+            json!({}),
+        );
+        let spec = world.spec(claude(), Level::None, &provider);
+        let (result, events) = run(&spec, "Go.");
+        assert!(result.is_ok(), "{kind}: {result:?}");
+        assert_eq!(world.sent("delete").len(), 2, "{kind}");
+        assert!(world.environments().is_empty(), "{kind}");
+        assert!(
+            !format!("{events:?}").contains("couldn't delete"),
+            "{kind}: {events:?}"
+        );
+    }
+}

@@ -783,11 +783,15 @@ The environment is deleted when its run ends, on every path: an answer, an error
 cancel, and a panic (a drop guard deletes it). A provider that can't answer the delete, such as
 one whose process died mid-run, leaves the environment until its lifetime ends, the run's timeout
 plus 5 minutes, when the provider ends it; the run sends `Event::Status` with text `couldn't
-delete environment <id>: <kind>` before its end. A run its cancel or its timeout ended, or whose
-prompt the provider stopped reading, waits at
-most 5 seconds for the delete, which then goes on after it, saying `still deleting environment
-<id> after 5s; the delete goes on after the run`; whether that delete succeeds isn't reported. A
-product sweeps such leftovers when it starts:
+delete environment <id>: <kind>` before its end. A delete the provider answers with `no_response`
+or `quota` is retried as the steps before the CLI are: up to 3 times, after 1, 2, then 4 seconds
+or the provider's `retry_after_seconds`, whichever is longer, but not after a wait over 10
+minutes or once the provider's connection has closed; a retry's `not_found` counts as deleted. A
+run its cancel or its timeout ended, or whose prompt the provider stopped reading, waits at most 5
+seconds for the delete, as does one whose cancel or timeout comes while it waits for the delete
+(5 seconds from then); the delete, with its retries, then goes on after the run, which says
+`still deleting environment <id> after 5s; the delete goes on after the run`; whether that delete
+succeeds isn't reported. A product sweeps such leftovers when it starts:
 `Provider::list` with the labels it gives its runs, then `delete` for each. The CoreWeave
 provider's `list` and `delete` commands do the same by hand.
 

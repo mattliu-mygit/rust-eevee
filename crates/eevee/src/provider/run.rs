@@ -88,7 +88,10 @@
 //! delete, as one whose process died mid-run, leaves the environment to its lifetime, the run's
 //! timeout plus 5 minutes, after which the provider ends it; the run sends an [`Event::Status`]
 //! saying `couldn't delete environment <id>: <kind>`, and products sweep such environments by
-//! their labels with `list` and `delete`. A `create` the provider answered with `no_response` may
+//! their labels with `list` and `delete`. A delete answered with `no_response` or `quota` is
+//! retried as the steps before the CLI are ([`delete`]). A run that its cancel or its timeout
+//! ends, before or during the delete, waits at most [`DELETE_WAIT`] from then for it, and the
+//! delete goes on after the run. A `create` the provider answered with `no_response` may
 //! still have made an environment, whose id eevee never learns; a retry, which sends the same
 //! idempotency key, gets it back and deletes it, but when no retry follows, only its lifetime and
 //! a product's sweep end it.
@@ -142,8 +145,8 @@ const CANCEL_GRACE: Duration = Duration::from_secs(30);
 const UNSENT_CANCEL_GRACE: Duration = Duration::from_secs(1);
 /// How often a running command checks for a cancel.
 const POLL: Duration = Duration::from_millis(50);
-/// How long a run its cancel or its timeout ended waits for its environment's delete, which
-/// then goes on after it.
+/// How long a run its cancel or its timeout ended, before or during the delete, waits for its
+/// environment's delete from then, which then goes on after it.
 const DELETE_WAIT: Duration = Duration::from_secs(5);
 /// How long the login step and the redaction may each run.
 const STEP_TIMEOUT_SECONDS: u64 = 60;
@@ -774,7 +777,8 @@ type Attempted = (Ran, BTreeMap<PathBuf, Option<Vec<u8>>>);
 /// [`Event::Status`], and its labels let a product find it with `list`. A run that its cancel
 /// or its timeout ended, or whose prompt the provider stopped reading (`hurry`), waits at most
 /// [`DELETE_WAIT`] for the delete, which then goes on after the run, as when the provider's
-/// stdin is still taking a message it paused reading.
+/// stdin is still taking a message it paused reading; a cancel or a timeout that comes while
+/// the drop waits for the delete does the same, [`DELETE_WAIT`] from when it came.
 struct Environment<'a> {
     provider: &'a Arc<Provider>,
     id: EnvironmentId,
@@ -793,20 +797,35 @@ impl Drop for Environment<'_> {
         std::thread::spawn({
             let (provider, id) = (Arc::clone(self.provider), self.id.clone());
             move || {
-                let _ = send.send(provider.delete(&id));
+                let _ = send.send(delete(&provider, &id));
             }
         });
-        let stopped = self.hurry.get()
-            || self.cancel.load(Ordering::SeqCst)
-            || self
-                .deadline
-                .is_some_and(|deadline| Instant::now() >= deadline);
-        let deleted = match stopped {
-            true => deleted.recv_timeout(DELETE_WAIT),
-            // The client's deadline for a delete bounds it.
-            false => deleted
-                .recv()
-                .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        let stopped = || {
+            self.hurry.get()
+                || self.cancel.load(Ordering::SeqCst)
+                || self
+                    .deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+        };
+        // Until the run is stopped, the delete's retries and the client's deadline for each
+        // delete bound the wait; once its cancel or its timeout comes, even mid-delete, it waits
+        // at most DELETE_WAIT more.
+        let mut limit: Option<Instant> = None;
+        let deleted = loop {
+            let now = Instant::now();
+            if limit.is_none() && stopped() {
+                limit = Some(now + DELETE_WAIT);
+            }
+            let wait = limit.map_or(POLL, |limit| limit.saturating_duration_since(now).min(POLL));
+            match deleted.recv_timeout(wait) {
+                Err(mpsc::RecvTimeoutError::Timeout)
+                    if limit.is_some_and(|limit| Instant::now() >= limit) =>
+                {
+                    break Err(mpsc::RecvTimeoutError::Timeout);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                answered => break answered,
+            }
         };
         let id = &self.id.0;
         let text = match deleted {
@@ -821,6 +840,30 @@ impl Drop for Environment<'_> {
             }
         };
         lock(self.shared).send(Event::Status { text });
+    }
+}
+
+/// Deletes the environment `id`, retrying a passing error (`no_response`, `quota`) as the steps
+/// before the CLI are: up to [`RETRIES`] times, after [`BACKOFF`], doubling, or the provider's
+/// `retry_after_seconds`, whichever is longer; not when that is over [`MAX_RETRY_WAIT`], nor
+/// once the provider's connection has closed. A retry's `not_found` means an earlier delete the
+/// provider didn't answer went through.
+fn delete(provider: &Provider, id: &EnvironmentId) -> Result<(), SandboxError> {
+    let mut attempt = 0;
+    loop {
+        let error = match provider.delete(id) {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt > 0 && error.kind == ErrorKind::NotFound => return Ok(()),
+            Err(error) => error,
+        };
+        let wait = (BACKOFF * 2u32.pow(attempt))
+            .max(Duration::from_secs(error.retry_after_seconds.unwrap_or(0)));
+        let passing = matches!(error.kind, ErrorKind::NoResponse | ErrorKind::Quota);
+        if !passing || attempt >= RETRIES || wait > MAX_RETRY_WAIT || provider.is_closed() {
+            return Err(error);
+        }
+        std::thread::sleep(wait);
+        attempt += 1;
     }
 }
 
