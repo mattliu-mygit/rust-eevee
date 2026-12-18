@@ -147,7 +147,8 @@ impl Provider {
             "put" => {
                 let params: PutParams = parse(params)?;
                 let environment = self.store.environment(&params.id)?;
-                environment.put(&params.path, &params.tar_base64)?;
+                self.store
+                    .put(&environment, &params.path, &params.tar_base64)?;
                 reply(Empty {})
             }
             "get" => {

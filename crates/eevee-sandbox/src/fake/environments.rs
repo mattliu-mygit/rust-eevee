@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -34,6 +34,9 @@ pub(super) struct Store {
     trash: PathBuf,
     /// Held across a `create`, so two with one idempotency key can't both create.
     creating: Mutex<()>,
+    /// Read across a `put`'s unpacking, written across a move to the trash, so a put still
+    /// unpacking when its environment is deleted can't make its folder again.
+    unpacking: RwLock<()>,
 }
 
 /// What `meta.json` holds. Secret values are never written; each command reads them again from
@@ -61,6 +64,7 @@ impl Store {
             snapshots: state.join("snapshots"),
             trash: state.join("trash"),
             creating: Mutex::new(()),
+            unpacking: RwLock::new(()),
         };
         fs::create_dir_all(&store.envs)?;
         fs::create_dir_all(&store.snapshots)?;
@@ -180,6 +184,23 @@ impl Store {
         Ok(environment)
     }
 
+    /// Unpacks a `put`'s tar into `path` in `environment`, unless it was deleted meanwhile.
+    pub(super) fn put(
+        &self,
+        environment: &Environment,
+        path: &str,
+        tar_base64: &str,
+    ) -> Result<(), Error> {
+        let _unpacking = self.unpacking.read().unwrap_or_else(|e| e.into_inner());
+        if !environment.exists() {
+            return Err(error(
+                ErrorKind::NotFound,
+                format!("no environment {}", environment.id.0),
+            ));
+        }
+        environment.put(path, tar_base64)
+    }
+
     /// Moves environment `id`'s folder to the trash in one rename, so from then on the environment
     /// doesn't exist for any request and a command can't start in it, and returns where the
     /// folder went; `None` when there was none.
@@ -188,6 +209,7 @@ impl Store {
             return Ok(None);
         };
         let trashed = self.trash.join(&id.0);
+        let _moving = self.unpacking.write().unwrap_or_else(|e| e.into_inner());
         match fs::rename(&folder, &trashed) {
             Ok(()) => Ok(Some(trashed)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
