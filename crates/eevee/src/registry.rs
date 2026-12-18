@@ -98,6 +98,39 @@ impl Cli {
         Ok(own.iter().map(|host| host.to_string()).collect())
     }
 
+    /// Where the CLI keeps its sessions in a provider run's home (Codex's `CODEX_HOME`, the
+    /// others' `HOME`), relative to it: what session carry packs and restores
+    /// ([`crate::spec::SessionCarry`]). Claude's project folders, each holding a session's
+    /// `<id>.jsonl` and its sub-agents' files (`claude --resume <id>` finds a session in any
+    /// of them); Codex's rollouts (`sessions/<yyyy>/<mm>/<dd>/rollout-…-<id>.jsonl`, which
+    /// `codex exec resume <id>` finds there); Devin's session store, a SQLite database with
+    /// its write-ahead log (its shared-memory index is rebuilt from them), and the summaries it
+    /// keeps beside it. Each path is a folder or a file; none holds the CLI's login
+    /// ([`Cli::login_file`]). `None` for Cursor, whose session store eevee doesn't carry.
+    pub fn session_paths(self) -> Option<&'static [&'static str]> {
+        match self {
+            Cli::Claude => Some(&[".claude/projects"]),
+            Cli::Codex => Some(&["sessions"]),
+            Cli::Devin => Some(&[
+                ".local/share/devin/cli/sessions.db",
+                ".local/share/devin/cli/sessions.db-wal",
+                ".local/share/devin/cli/summaries",
+            ]),
+            Cli::Cursor => None,
+        }
+    }
+
+    /// Where a provider run's login step writes the CLI's login, relative to the run's home
+    /// (Codex's `CODEX_HOME`, the others' `HOME`): Codex's `auth.json` and Devin's
+    /// `credentials.toml`. `None` for Claude and Cursor, whose login is their variable.
+    pub fn login_file(self) -> Option<&'static str> {
+        match self {
+            Cli::Codex => Some("auth.json"),
+            Cli::Devin => Some(login::DEVIN_LOGIN),
+            Cli::Claude | Cli::Cursor => None,
+        }
+    }
+
     /// The `sh` script that writes the CLI's login into place from its [`Cli::secret`] in a
     /// provider's environment: Codex's `$CODEX_HOME/auth.json` and Devin's
     /// `$HOME/.local/share/devin/credentials.toml`, readable only by their owner. `None` for

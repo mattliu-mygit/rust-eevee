@@ -260,6 +260,11 @@ fn check_nul(spec: &RunSpec) -> Result<(), Error> {
             (placement.from_snapshot.iter())
                 .map(|snapshot| ("placement.from_snapshot", snapshot.as_bytes())),
         );
+        texts.extend((placement.session.iter()).flat_map(|session| {
+            (session.restore.iter())
+                .chain([&session.save])
+                .map(|path| ("placement.session", path.as_os_str().as_bytes()))
+        }));
         texts.extend(paths("placement.start_in", placement.start_in.as_slice()));
     }
     let additions = &spec.additions;
@@ -522,6 +527,7 @@ fn check_placement(spec: &RunSpec) -> Result<(), Error> {
             check_read_only(&spec.workdir, &placement.read_only)?;
             check_mounts(placement)?;
             check_start(spec, placement)?;
+            check_session(spec, placement)?;
             check_sockets(spec, placement)
         }
         _ => Ok(()),
@@ -594,6 +600,42 @@ fn plain_absolute(path: &Path) -> bool {
 /// empty folder to start in; each of the profile's `folders` is a plain absolute path in the
 /// snapshot's folder, with a snapshot, or at or under a mount's `at`: nothing else of this
 /// machine is put in the environment.
+/// Session carry ([`ProviderPlacement::session`]) fits the run: a CLI whose session store eevee
+/// knows on a provider (not Cursor's), a run that keeps its session, and a resume only from an
+/// archive it restores.
+fn check_session(spec: &RunSpec, placement: &ProviderPlacement) -> Result<(), Error> {
+    let Some(session) = &placement.session else {
+        return Ok(());
+    };
+    if let Agent::Cursor { .. } = spec.agent {
+        return Err(refused(
+            "cursor can't carry a session on a provider: run_once runs it only at level none, \
+             which keeps no chat, and eevee doesn't know where its agent keeps chats there"
+                .into(),
+        ));
+    }
+    if !spec.profile.keep_session {
+        return Err(refused(
+            "session carry saves the CLI's session, so the run must keep it: keep_session: true"
+                .into(),
+        ));
+    }
+    if spec.resume.is_some() && session.restore.is_none() {
+        return Err(refused(
+            "resume on a provider needs a session archive to restore (session.restore): a new \
+             environment holds no session"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the run carries its CLI's session across provider runs
+/// ([`ProviderPlacement::session`]), so its home, though fresh, can keep and resume one.
+fn carries_session(spec: &RunSpec) -> bool {
+    matches!(&spec.placement, Placement::Provider(placement) if placement.session.is_some())
+}
+
 fn check_start(spec: &RunSpec, placement: &ProviderPlacement) -> Result<(), Error> {
     let snapshot = Path::new(SNAPSHOT_FOLDER);
     if let Some(start) = &placement.start_in {
@@ -1175,15 +1217,17 @@ fn check_codex(spec: &RunSpec, options: &CodexOptions) -> Result<(), Error> {
             profile.level.name()
         )));
     }
-    // An isolated home, where Codex keeps its sessions, is removed when the run ends.
-    if !settings_user && profile.keep_session {
+    // An isolated home, where Codex keeps its sessions, is removed when the run ends, unless
+    // the run carries its session.
+    let carried = carries_session(spec);
+    if !settings_user && profile.keep_session && !carried {
         return Err(refused(
             "codex can't keep_session with settings: none: its isolated home, where it keeps \
              sessions, is removed when the run ends"
                 .into(),
         ));
     }
-    if !settings_user && resume {
+    if !settings_user && resume && !carried {
         return Err(refused(
             "codex can't resume with settings: none: its isolated home holds no session".into(),
         ));
@@ -1461,15 +1505,17 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
                 .into(),
         ));
     }
-    // An isolated home, where Devin keeps its sessions, is removed when the run ends.
-    if settings_none && profile.keep_session {
+    // An isolated home, where Devin keeps its sessions, is removed when the run ends, unless
+    // the run carries its session.
+    let carried = carries_session(spec);
+    if settings_none && profile.keep_session && !carried {
         return Err(refused(
             "devin can't keep_session with settings: none: its isolated home, where it keeps \
              sessions, is removed when the run ends"
                 .into(),
         ));
     }
-    if settings_none && spec.resume.is_some() {
+    if settings_none && spec.resume.is_some() && !carried {
         return Err(refused(
             "devin can't resume with settings: none: its isolated home holds no session".into(),
         ));
@@ -2068,6 +2114,41 @@ pub struct ProviderPlacement {
     /// code. What it doesn't cover stays the product's: instructions the CLI reads from the
     /// snapshot (`CLAUDE.md`, `AGENTS.md`) and anything a folder of `profile.folders` holds.
     pub start_in: Option<PathBuf>,
+    /// Carries the CLI's session across runs, each in an environment of its own: `None` keeps
+    /// nothing, and `resume` and `keep_session` are refused on a provider. See
+    /// [`SessionCarry`].
+    pub session: Option<SessionCarry>,
+}
+
+/// A CLI's session carried across provider runs as an archive on this machine, so a
+/// conversation can go on one message per environment, with nothing left on the provider in
+/// between. Before the CLI starts, eevee puts the files of `restore`, when given, in the run's
+/// home; after it, and after the after commands, eevee reads the CLI's session files back
+/// through the redaction and writes them to `save` as a new archive (a gzip tar; replaced
+/// whole, never partly), which [`crate::once::Outcome::session_archive`] then names. `save`
+/// may be `restore`.
+///
+/// The session files are the CLI's own, relative to the run's home (Codex's `CODEX_HOME`):
+/// Claude's `.claude/projects`, Codex's `sessions`, and Devin's session store
+/// (`.local/share/devin/cli/sessions.db` and its `-wal`, and `summaries`). Never the login:
+/// none of them holds the login's file, a restore refuses an archive holding anything else
+/// (the login's file, a link, a path with `..`), and a session holding the login's value, or a
+/// value of it the redaction would replace, fails the run ([`Kind::Unreadable`]) with no
+/// archive, as the session can't be redacted without breaking it. A session over 64 MiB fails
+/// the run too, saying so. Cursor's can't carry, and is refused.
+///
+/// With it the run's folder in the environment is the same in every run,
+/// `/tmp/eevee-run-session`, so the session's own record of its home and workdir (Claude's
+/// project folder, Codex's and Devin's working folder) names the same paths in the next run;
+/// give each run of one conversation the same `start_in` too. The run must keep its session
+/// (`keep_session: true`), and a run that resumes one must restore it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionCarry {
+    /// The archive an earlier run saved, put in this run's home before the CLI starts.
+    pub restore: Option<PathBuf>,
+    /// Where this run's archive goes, once the CLI and the after commands have ended and the
+    /// session was read back whole.
+    pub save: PathBuf,
 }
 
 /// The usual [`ProviderPlacement::setup_timeout`]: 10 minutes.
@@ -2099,7 +2180,7 @@ pub struct Mount {
 
 /// Two placements are equal when they name the same started provider (the same `Arc`) and the
 /// same image, labels, resources, read-only inputs, mounts, outputs, snapshot, setup timeout,
-/// and start folder.
+/// start folder, and session carry.
 impl PartialEq for ProviderPlacement {
     fn eq(&self, other: &ProviderPlacement) -> bool {
         Arc::ptr_eq(&self.provider, &other.provider)
@@ -2113,6 +2194,7 @@ impl PartialEq for ProviderPlacement {
             && self.from_snapshot == other.from_snapshot
             && self.setup_timeout == other.setup_timeout
             && self.start_in == other.start_in
+            && self.session == other.session
     }
 }
 
@@ -2133,6 +2215,7 @@ impl fmt::Debug for ProviderPlacement {
             .field("from_snapshot", &self.from_snapshot)
             .field("setup_timeout", &self.setup_timeout)
             .field("start_in", &self.start_in)
+            .field("session", &self.session)
             .finish()
     }
 }

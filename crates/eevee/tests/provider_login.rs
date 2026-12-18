@@ -145,6 +145,7 @@ fn placement(provider: &Arc<Provider>, labels: &[(&str, &str)]) -> Placement {
         from_snapshot: None,
         setup_timeout: eevee::spec::DEFAULT_SETUP_TIMEOUT,
         start_in: None,
+        session: None,
     })
 }
 

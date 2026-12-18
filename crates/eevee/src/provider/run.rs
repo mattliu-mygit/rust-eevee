@@ -57,6 +57,15 @@
 //! `super::bridge`'s; a relay that ended before the CLI's command starts fails the run, never
 //! retried, rather than run the CLI without its bridges.
 //!
+//! A run that carries its session (`ProviderPlacement::session`) puts its files at
+//! `/tmp/eevee-run-session` ([`SESSION_ROOT`]) in every run, so the paths a session records
+//! are the same in the next; the restored archive's files go in the run's home with the
+//! run's other files, after the login step, read and checked here before anything is created
+//! (`super::session`). Once the CLI has exited, after the after commands, the redaction reads
+//! the CLI's session paths (`Cli::session_paths`) whole, with the output files: a session
+//! holding a value it would replace fails the run, as one over 64 MiB does, and only a run with
+//! an outcome writes its archive.
+//!
 //! eevee's own steps (the login, the CLI's wrapper, the redaction) run from `/` with paths
 //! relative to it, so a provider that runs commands outside the environment's own `/`, as the
 //! fake does, still keeps them inside the environment; only the CLI gets absolute paths.
@@ -148,8 +157,9 @@ use eevee_sandbox::types::{
 };
 
 use super::bridge::{self, Bridges, Unstarted};
-use super::redact::{REDACT_LIMIT, redact_command, redacted_files, too_large};
-use super::{full, login};
+use super::full;
+use super::redact::{REDACT_LIMIT, Redacted, TreeEntry, redact_command, redacted, too_large};
+use super::session::{self, SessionFile};
 use crate::env::parent_of;
 use crate::error::{Error, Kind, Stage};
 use crate::events::{EndReason, Event};
@@ -445,7 +455,16 @@ fn run_staged(
 ) -> Result<Outcome, Error> {
     let provider = &placement.provider;
     refuse(spec, placement, cli)?;
-    let layout = Layout::new()?;
+    // The archive to restore, read and checked before anything is created.
+    let restored = match placement
+        .session
+        .as_ref()
+        .and_then(|s| s.restore.as_deref())
+    {
+        Some(archive) => session::restore(cli, archive, PUT_LIMIT)?,
+        None => Vec::new(),
+    };
+    let layout = Layout::new(placement.session.is_some())?;
     // Where the CLI starts: the placement's folder in the snapshot, else the run's own workdir.
     let start = (placement.start_in.clone()).unwrap_or_else(|| layout.workdir());
     let line = match (&spec.agent, claude_line) {
@@ -473,7 +492,7 @@ fn run_staged(
         )?,
         _ => unreachable!("every other agent was refused before"),
     };
-    let tar = layout.pack(spec, placement, cli, &line)?;
+    let tar = layout.pack(spec, placement, cli, &line, &restored)?;
     let mounts = pack_mounts(placement)?;
     let mut request = create_request(spec, placement, cli, &layout)?;
     let folder = run_folder(spec, cli.binary())?;
@@ -498,6 +517,7 @@ fn run_staged(
         setup_timeout: placement.setup_timeout,
         start,
         check_start: placement.start_in.is_some(),
+        carry: placement.session.is_some(),
         stage,
     };
 
@@ -510,7 +530,7 @@ fn run_staged(
     // attempt's count, and the waits don't. The CLI's own timeout starts with its command.
     // `None` when the timeout is too far off to add to the clock: no deadline.
     let mut deadline = Instant::now().checked_add(placement.setup_timeout);
-    let (ran, outputs, bridges_failed) = loop {
+    let (ran, outputs, bridges_failed, carried) = loop {
         // Each attempt reads its stream afresh, and its raw and stderr transcripts start again;
         // the events already sent stay, followed by the retry's status.
         let (stdin, stderr_file) = match next.take() {
@@ -641,6 +661,11 @@ fn run_staged(
         .filter_map(|path| Some((path.clone(), outputs.get(path).cloned().flatten()?)))
         .collect();
     outcome.bridges_failed = bridges_failed;
+    // The session, read back whole, replaces the archive: only once the run has an outcome.
+    if let (Some(carry), Some(files)) = (&placement.session, carried) {
+        session::save(&carry.save, &files, now_seconds())?;
+        outcome.session_archive = Some(carry.save.clone());
+    }
     Ok(outcome)
 }
 
@@ -700,15 +725,23 @@ fn refuse(spec: &RunSpec, placement: &ProviderPlacement, cli: Cli) -> Result<(),
              servers, and plugins exist only on this machine; use settings: none"
         )));
     }
-    if spec.profile.keep_session {
+    let carried = placement.session.is_some();
+    if spec.profile.keep_session && !carried {
         return Err(refused(format!(
-            "{name} can't keep_session on a provider: its environment, and the session in it, \
-             is deleted when the run ends"
+            "{name} can't keep_session on a provider without session carry \
+             (ProviderPlacement::session): its environment, and the session in it, is deleted \
+             when the run ends"
         )));
     }
-    if spec.resume.is_some() {
+    if spec.resume.is_some() && !carried {
         return Err(refused(format!(
-            "{name} can't resume on a provider: a new environment holds no session"
+            "{name} can't resume on a provider without session carry \
+             (ProviderPlacement::session): a new environment holds no session"
+        )));
+    }
+    if carried && cli.session_paths().is_none() {
+        return Err(refused(format!(
+            "{name} can't carry a session on a provider: eevee doesn't know its session store"
         )));
     }
     if spec.additions.env.contains_key(cli.secret()) {
@@ -861,15 +894,28 @@ fn environment(
     env
 }
 
-/// Where a run's files go in its environment, under `/tmp/eevee-run-<random>`.
+/// Where a run's files go in its environment, under `/tmp/eevee-run-<random>`, or for a run
+/// that carries its session `/tmp/eevee-run-session` ([`SESSION_ROOT`]).
 struct Layout {
     root: PathBuf,
 }
 
+/// The run's folder of a run that carries its session, the same in every run: a session
+/// records its home and working folder by their absolute paths (Claude's project folder is
+/// named after the working folder; Codex's rollout and Devin's store record it), and the next
+/// run's CLI, in a new environment, looks for them there. Each environment is fresh, so no
+/// other run's folder is there.
+const SESSION_ROOT: &str = "session";
+
 impl Layout {
-    fn new() -> Result<Layout, Error> {
+    /// A run's layout: at a random folder, or with `carry` at [`SESSION_ROOT`].
+    fn new(carry: bool) -> Result<Layout, Error> {
+        let name = match carry {
+            true => SESSION_ROOT.to_string(),
+            false => random_hex()?,
+        };
         Ok(Layout {
-            root: PathBuf::from(format!("{ROOT_PREFIX}{}", random_hex()?)),
+            root: PathBuf::from(format!("{ROOT_PREFIX}{name}")),
         })
     }
 
@@ -900,24 +946,29 @@ impl Layout {
     /// home, Devin's credentials in its home; `None` for Claude and Cursor, whose login is their
     /// variable.
     fn login_file(&self, cli: Cli) -> Option<PathBuf> {
-        match cli {
-            Cli::Codex => Some(self.home_root().join("auth.json")),
-            Cli::Devin => Some(self.home(cli).join(login::DEVIN_LOGIN)),
-            Cli::Claude | Cli::Cursor => None,
-        }
+        cli.login_file().map(|file| self.home_root().join(file))
+    }
+
+    /// The CLI's session paths there ([`Cli::session_paths`]), in its own home.
+    fn session_paths(&self, cli: Cli) -> Vec<PathBuf> {
+        (cli.session_paths().unwrap_or_default().iter())
+            .map(|path| self.home_root().join(path))
+            .collect()
     }
 
     /// A tar of the run's files, to put at the root: the local workdir's contents as `work/`, the
     /// placement's read-only inputs among them by their modes ([`full::append_workdir`]), the
     /// run's folder and home, and the files the CLI's command line names, each at its path
-    /// relative to the root. Links are kept as links, never followed. Refused once it would pass
-    /// the contract's 64 MiB for one put, before the file that would pass it is read.
+    /// relative to the root, and the `restored` session's files in the run's home. Links are
+    /// kept as links, never followed. Refused once it would pass the contract's 64 MiB for one
+    /// put, before the file that would pass it is read.
     fn pack(
         &self,
         spec: &RunSpec,
         placement: &ProviderPlacement,
         cli: Cli,
         line: &CommandLine,
+        restored: &[SessionFile],
     ) -> Result<Vec<u8>, Error> {
         let too_large = |size: u64| {
             refused(format!(
@@ -942,7 +993,20 @@ impl Layout {
             .map_err(failed)?;
         let mut folders = vec![self.folder(), self.home_root(), self.home(cli)];
         let mut files = Vec::new();
-        for (path, contents) in &line.files {
+        let restored: Vec<(PathBuf, &Vec<u8>)> = (restored.iter())
+            .filter_map(|(path, contents)| {
+                let path = self.home_root().join(path);
+                match contents {
+                    Some(contents) => Some((path, contents)),
+                    None => {
+                        folders.push(path);
+                        None
+                    }
+                }
+            })
+            .collect();
+        let named = (line.files.iter()).map(|(path, contents)| (path, contents));
+        for (path, contents) in named.chain(restored.iter().map(|(path, c)| (path, *c))) {
             let relative = path.strip_prefix(&self.root).map_err(|_| {
                 Error::new(
                     Kind::Failed,
@@ -961,6 +1025,16 @@ impl Layout {
             }
             files.push((relative.to_path_buf(), contents));
         }
+        // Each folder's own folders above it, up to the root, such as a restored session's.
+        let above: Vec<PathBuf> = (folders.iter())
+            .flat_map(|folder| {
+                (folder.ancestors().skip(1)).take_while(|ancestor| {
+                    *ancestor != self.root && ancestor.starts_with(&self.root)
+                })
+            })
+            .map(Path::to_path_buf)
+            .collect();
+        folders.extend(above);
         folders.sort();
         folders.dedup();
         for folder in folders {
@@ -1019,6 +1093,9 @@ struct Job<'a> {
     /// before the CLI starts ([`START_CHECK`]), as it does the run's own workdir after before
     /// commands.
     check_start: bool,
+    /// Whether the run carries its CLI's session ([`ProviderPlacement::session`]), read back
+    /// whole once the CLI has exited.
+    carry: bool,
     /// The part of the run going on, for the stage of an error ([`Error::stage`]): `None` until
     /// the first attempt starts.
     stage: &'a Cell<Option<Stage>>,
@@ -1040,9 +1117,15 @@ enum Failure {
 }
 
 /// An attempt that ran to an end, each output file the redaction read, by its path in the
-/// environment (its redacted contents, or `None` when it was missing), and the `env_path` of
-/// each socket bridge that broke before the CLI ended.
-type Attempted = (Ran, BTreeMap<PathBuf, Option<Vec<u8>>>, Vec<String>);
+/// environment (its redacted contents, or `None` when it was missing), the `env_path` of
+/// each socket bridge that broke before the CLI ended, and, for a run that carries its session
+/// and whose CLI exited, the session's files, read back whole.
+type Attempted = (
+    Ran,
+    BTreeMap<PathBuf, Option<Vec<u8>>>,
+    Vec<String>,
+    Option<Vec<SessionFile>>,
+);
 
 /// The run's services' commands ([`SERVICE`]), cancelled when dropped, just before the
 /// environment's delete, which ends whatever is left. A cancel goes out on a thread of its own,
@@ -1193,7 +1276,7 @@ impl Job<'_> {
                 cli_started: false,
             }
         };
-        let ended = |ended| Ok((self.ran(shared, ended), BTreeMap::new(), Vec::new()));
+        let ended = |ended| Ok((self.ran(shared, ended), BTreeMap::new(), Vec::new(), None));
         // The setup ran out of its time before the CLI started.
         let late = || Err(Failure::Final(self.setup_timed_out()));
         if self.cancelled() {
@@ -1462,7 +1545,13 @@ impl Job<'_> {
         }
         files.extend(self.line.outputs.iter().cloned());
         files.extend(self.outputs.iter().cloned());
+        // The CLI's session, once it exited, after the after commands.
+        let trees = match (self.carry, &ended) {
+            (true, Ended::Exited(_)) => self.layout.session_paths(self.cli),
+            _ => Vec::new(),
+        };
         let mut outputs = BTreeMap::new();
+        let mut carried = None;
         let exited = match &ended {
             Ended::Exited(status) => Some(*status),
             Ended::TimedOut | Ended::Cancelled => None,
@@ -1474,7 +1563,7 @@ impl Job<'_> {
         if stuck {
             environment.hurry.set(true);
         }
-        if !files.is_empty() && !matches!(ended, Ended::Cancelled) {
+        if !(files.is_empty() && trees.is_empty()) && !matches!(ended, Ended::Cancelled) {
             self.stage.set(Some(Stage::Readback));
             let read = match stuck {
                 true => Err(Failure::Final(Error::new(
@@ -1485,14 +1574,24 @@ impl Job<'_> {
                         self.cli.binary()
                     ),
                 ))),
-                false => self.redact(id, &files),
+                false => self.redact(id, &files, &trees),
             };
             match read {
-                Ok(read) => outputs = files.into_iter().zip(read).collect(),
+                Ok((read, read_trees)) => {
+                    outputs = files.into_iter().zip(read).collect();
+                    if !trees.is_empty() {
+                        carried = Some(self.session_files(read_trees)?);
+                    }
+                }
                 // A run that already timed out keeps its timeout.
                 Err(_) if matches!(ended, Ended::TimedOut) => {}
                 Err(_) if self.cancelled() => {
-                    return Ok((self.ran(shared, Ended::Cancelled), outputs, bridges_failed));
+                    return Ok((
+                        self.ran(shared, Ended::Cancelled),
+                        outputs,
+                        bridges_failed,
+                        None,
+                    ));
                 }
                 // The CLI's own failure comes first, with why its output is missing.
                 Err(Failure::Final(mut error)) => {
@@ -1547,7 +1646,31 @@ impl Job<'_> {
             },
             outputs,
             bridges_failed,
+            carried,
         ))
+    }
+
+    /// The session's files the redaction read in `trees`, by their paths relative to the run's
+    /// home, as an archive holds them.
+    fn session_files(&self, trees: Vec<Vec<TreeEntry>>) -> Result<Vec<SessionFile>, Failure> {
+        let home = relative(&self.layout.home_root());
+        let mut files = Vec::new();
+        for entry in trees.into_iter().flatten() {
+            let path = (entry.path.strip_prefix(&home))
+                .and_then(|path| path.strip_prefix('/'))
+                .ok_or_else(|| {
+                    Failure::Final(Error::new(
+                        Kind::Unreadable,
+                        format!(
+                            "{}'s session couldn't be read back: the redaction named a file \
+                             outside its home",
+                            self.cli.binary()
+                        ),
+                    ))
+                })?;
+            files.push((PathBuf::from(path), entry.contents));
+        }
+        Ok(files)
     }
 
     /// Starts the spec's socket bridges in environment `id`, waiting until their relay listens:
@@ -1750,8 +1873,8 @@ impl Job<'_> {
         exited: &str,
         what: &str,
     ) -> Result<Ended, Failure> {
-        let read = match self.redact(id, &[log.to_path_buf()]) {
-            Ok(read) => read,
+        let read = match self.redact(id, &[log.to_path_buf()], &[]) {
+            Ok((read, _)) => read,
             // A cancel while it was read back ends the run as cancelled.
             Err(_) if self.cancelled() => return Ok(Ended::Cancelled),
             Err(failure) => {
@@ -1994,20 +2117,23 @@ impl Job<'_> {
     }
 
     /// Reads `files` in environment `id` through the redaction, which prints them without the
-    /// CLI's login.
+    /// CLI's login, and the session's `trees` whole, which fail the read when they hold it.
     fn redact(
         &self,
         id: &EnvironmentId,
         files: &[PathBuf],
-    ) -> Result<Vec<Option<Vec<u8>>>, Failure> {
+        trees: &[PathBuf],
+    ) -> Result<Redacted, Failure> {
         let names: Vec<String> = files.iter().map(|file| path_text(file)).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let tree_names: Vec<String> = trees.iter().map(|tree| path_text(tree)).collect();
+        let tree_names: Vec<&str> = tree_names.iter().map(String::as_str).collect();
         let login = self
             .layout
             .login_file(self.cli)
             .map(|file| path_text(&file))
             .unwrap_or_default();
-        let argv = redact_command(self.cli.secret(), &login, &names);
+        let argv = redact_command(self.cli.secret(), &login, &tree_names, &names);
         let stdout = Arc::new(Mutex::new(Vec::new()));
         // Its own minute, which the run's timeout doesn't cut short: the CLI's output comes
         // only through it.
@@ -2032,8 +2158,34 @@ impl Job<'_> {
             ))
         };
         let printed = || stdout.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let session = |message: String| {
+            Err(Failure::Final(Error::new(
+                Kind::Unreadable,
+                format!("{}'s session {message}", self.cli.binary()),
+            )))
+        };
         match command {
             Ok(Command::Exited(0)) => {}
+            Ok(Command::Exited(3)) if !trees.is_empty() => {
+                return session(
+                    "holds its login, or a value of it the redaction would replace, so eevee \
+                     keeps no archive of it: a session can't be redacted without breaking it"
+                        .into(),
+                );
+            }
+            Ok(Command::Exited(2))
+                if too_large(&printed()).is_some_and(|(_, path)| {
+                    tree_names
+                        .iter()
+                        .any(|tree| Path::new(&path).starts_with(tree.trim_start_matches('/')))
+                }) =>
+            {
+                let (size, path) = too_large(&printed()).expect("matched above");
+                return session(format!(
+                    "at /{path} holds {size} bytes, over the {REDACT_LIMIT} bytes (64 MiB) its \
+                     archive may hold"
+                ));
+            }
             Ok(Command::Exited(2)) => {
                 return Err(unread(match too_large(&printed()) {
                     Some((size, path)) => format!(
@@ -2065,7 +2217,7 @@ impl Job<'_> {
             }
         }
         let stdout = stdout.lock().unwrap_or_else(|e| e.into_inner());
-        redacted_files(&stdout, files.len()).map_err(unread)
+        redacted(&stdout, files.len(), trees.len()).map_err(unread)
     }
 
     /// Writes each output in the run's folder there to the same place in the run's folder here,

@@ -204,6 +204,11 @@ pub struct Outcome {
     /// that broke before the CLI started fail the run ([`crate::error::Kind::Failed`]) instead:
     /// the CLI never runs without them.
     pub bridges_failed: Vec<String>,
+    /// On a provider with session carry ([`crate::spec::ProviderPlacement::session`]), the
+    /// archive this run wrote its CLI's session to: the placement's `session.save`, written
+    /// once the CLI had exited and its session was read back whole. `None` on this machine
+    /// and without session carry.
+    pub session_archive: Option<PathBuf>,
 }
 
 /// A run's transcript files, written as the run goes.
@@ -574,6 +579,7 @@ pub(crate) fn finish(
         signal: status.signal(),
         outputs: BTreeMap::new(),
         bridges_failed: Vec::new(),
+        session_archive: None,
     })
 }
 

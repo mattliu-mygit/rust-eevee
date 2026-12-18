@@ -458,6 +458,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // any before commands get 10 minutes; `timeout` is the CLI's alone.
             setup_timeout: DEFAULT_SETUP_TIMEOUT,
             start_in: None,
+            session: None,
         }),
         login: Login::Secret,
         additions: Additions {
@@ -557,6 +558,8 @@ refusing a provider that doesn't speak contract version 1, are the product's.
   (see [Runs from a snapshot](#runs-from-a-snapshot)).
 - `setup_timeout`: how long the run's setup may take before its CLI starts, usually
   `DEFAULT_SETUP_TIMEOUT` (10 minutes); see [Timeouts](#timeouts).
+- `session`: `Some(SessionCarry { restore, save })` carries the CLI's session from run to run
+  as an archive on this machine, or `None` (see [Session carry](#session-carry)).
 
 The spec takes `login: Login::Secret` and `settings: none`. The environment lives the
 placement's `setup_timeout` plus the run's `timeout` plus 5 minutes, so one whose run lost track
@@ -568,8 +571,9 @@ of it still ends soon after the run would have. Before anything is created, eeve
   from a file), one that can't give a command stdin;
 - whose files are over the contract's 64 MiB for one `put` as a tar, which in practice means the
   workdir is too large, or whose mounts are, which go in a put of their own;
-- that asks for `settings: user`, `keep_session`, or `resume`: the user's settings exist only on
-  this machine, and the environment and any session in it are deleted when the run ends;
+- that asks for `settings: user`: the user's settings exist only on this machine;
+- that asks for `keep_session` or `resume` without `session`: the environment and any session in
+  it are deleted when the run ends (see [Session carry](#session-carry));
 - with `folders` outside the snapshot's folder (with `from_snapshot`) and every mount's `at`, or
   a `start_in` `RunSpec::check` refuses (see [Runs from a snapshot](#runs-from-a-snapshot));
 - whose `additions.env` sets the CLI's login secret, or whose `additions.hosts` holds anything but
@@ -588,9 +592,11 @@ starts the socket bridges, if any; runs the before commands, if any; starts the 
 any; with a `start_in`, before commands, or services, checks the start folder; fails if the
 socket bridges ended meanwhile; with services, checks the start folder again; runs the CLI in
 `work/`, or in `start_in`; once it exited, runs the after commands, if any; reads its output
-back through the redaction step; cancels the services' commands; and deletes the environment. The CLI's environment there is its home (and
-Codex's `CODEX_HOME`), the spec's
-`additions.env`, and what its command line sets; the image's `PATH` and locale apply, and nothing
+back through the redaction step, with its session when it carries one; cancels the services'
+commands; and deletes the environment. A run that carries its session puts the restored
+session's files in `home/` too, and its folder is `/tmp/eevee-run-session` in every run. The
+CLI's environment there is its home (and Codex's `CODEX_HOME`), the spec's `additions.env`, and
+what its command line sets; the image's `PATH` and locale apply, and nothing
 of this machine's environment is passed on.
 
 ### Runs from a snapshot
@@ -730,6 +736,57 @@ at `Stage::Readback`, naming it, such as `after command 2 of 3 exited 4`, and qu
 4 KiB of their output through the redaction; the commands after it don't run, and the run isn't
 retried, since the CLI has acted. On this machine, `RunSpec::check` refuses them: run them after
 `run_once`.
+
+### Session carry
+
+`ProviderPlacement::session` lets a conversation go on one message per environment, with nothing
+left on the provider between messages: each run saves the CLI's session to an archive on this
+machine, and the next restores it and resumes.
+
+```rust,ignore
+placement.session = Some(SessionCarry {
+    restore: Some(state.clone()), // None for the first message
+    save: state.clone(),
+});
+spec.profile.keep_session = true;
+spec.resume = Some(session_id); // the id the first run's Outcome::session_id gave
+```
+
+Before the CLI starts, eevee reads `restore` here and puts its files in the run's home with the
+run's other files; after the CLI and the after commands, the redaction step reads the CLI's
+session files back whole, and eevee writes them to `save` as a new archive, a gzip tar replaced
+whole (written beside it, then renamed), and names it in `Outcome::session_archive`. A run that
+timed out, was cancelled, or failed before it had an outcome writes nothing, and the previous
+archive stays.
+
+The session files are the CLI's own, relative to the run's home (Codex's `CODEX_HOME`):
+
+| CLI | Session paths | What resume finds there |
+| --- | --- | --- |
+| Claude | `.claude/projects` | `--resume <id>` finds `<id>.jsonl` in any project folder |
+| Codex | `sessions` | `exec resume <id>` finds `<yyyy>/<mm>/<dd>/rollout-…-<id>.jsonl` |
+| Devin | `.local/share/devin/cli/sessions.db`, its `-wal`, and `summaries` | `--resume=<id>` reads its session store, a SQLite database |
+| Cursor | none: refused | `run_once` runs it only at `none`, which keeps no chat |
+
+A session records the absolute paths of its home and working folder (Claude names its project
+folder after the working folder; Codex's rollouts and Devin's store record it), so a run that
+carries its session puts its files at `/tmp/eevee-run-session` rather than a random folder, in
+every run: the next run's home and `work/` are where the last run's were. Give each run of a
+conversation the same `start_in` too.
+
+The login never goes in an archive. None of the session paths holds the login's file (Codex's
+`auth.json`, Devin's `credentials.toml`), and a restore refuses (`Kind::Refused`, before anything
+is created) an archive holding anything but folders and plain files under the CLI's session
+paths: the login's path, a link, or a path with `..`. A session can't be redacted without
+breaking it (a database, a JSON line), so the redaction reads it whole or not at all: a value it
+would replace anywhere in it, in a file or a name, fails the run with `Kind::Unreadable` at
+`Stage::Readback`, saying the session holds the login, and no archive is written. That also
+fails a session that merely mentions a token-like value of the login, such as a host Devin's
+login names. A link or anything but a plain file or folder in the session fails it the same
+way, and so does a session over 64 MiB, saying so; a restored archive over 64 MiB is refused.
+
+`RunSpec::check` refuses session carry for Cursor, without `keep_session: true`, and with
+`resume` but no `restore`.
 
 ### Socket bridges
 

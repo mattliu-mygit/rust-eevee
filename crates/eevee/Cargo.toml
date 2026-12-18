@@ -12,6 +12,8 @@ fake = ["eevee-sandbox/fake"]
 [dependencies]
 base64 = "0.23.1"
 eevee-sandbox = { path = "../eevee-sandbox" }
+# Session archives (`ProviderPlacement::session`): gzip in Rust (miniz_oxide), no C library.
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 jsonschema = { version = "0.65.0", default-features = false }
 libc = "0.2.191"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -40,4 +42,8 @@ required-features = ["fake"]
 
 [[test]]
 name = "provider_after"
+required-features = ["fake"]
+
+[[test]]
+name = "provider_session"
 required-features = ["fake"]

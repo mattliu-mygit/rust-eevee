@@ -104,7 +104,7 @@ Where each mapping came from, and what pins it:
 | `auto` (`run_once`), Devin's `full`, structured answers outside the golden record (Codex's `-o` and `--output-schema`, Devin's answer file), and `resume` | the review tool's PR review jobs and its ask conversations, which continue one message at a time | the same `tests/once_*.rs` |
 | `full` on a provider (`run_once`), with read-only inputs | Devin: the experiment calls' tool-using steps on a provider (dangerous mode, output to files read back redacted, read-only folders by tar modes); Claude's and Codex's everything-allowed flags are the CLIs' own | `tests/provider_full.rs` |
 | `run_once` on a provider: secret logins, hosts, redaction, retries, and cleanup | the experiment calls' secret mode, login preambles, and in-environment redaction | `tests/provider_login.rs`, `tests/provider_run.rs`, and `src/provider/redact.rs`'s unit tests |
-| Runs from a snapshot, before commands, services, after commands, and socket bridges on a provider | new in eevee, for a review tool's agent steps and ask conversations on a provider | `tests/provider_snapshot.rs`, `tests/provider_services.rs`, `tests/provider_after.rs`, `tests/provider_bridge.rs` |
+| Runs from a snapshot, before commands, services, after commands, session carry, and socket bridges on a provider | new in eevee, for a review tool's agent steps and ask conversations on a provider | `tests/provider_snapshot.rs`, `tests/provider_services.rs`, `tests/provider_after.rs`, `tests/provider_session.rs`, `tests/provider_bridge.rs` |
 | ACP sessions (Devin, Cursor, custom agents) | an experiment-planning chat's ACP client | `tests/session_acp.rs` with `tests/fixtures/acp-agent` |
 | Claude sessions | a desktop chat app's Claude adapter (stream-json control protocol) | `tests/session_claude.rs` with `tests/fixtures/claude-session` |
 | Codex sessions | the desktop chat app's `codex app-server` adapter | `tests/session_codex.rs` with `tests/fixtures/codex-app-server` and the recorded protocol in `tests/fixtures/codex-app/` |
@@ -156,7 +156,8 @@ Some rules look odd until you see what they close:
   `HOME` an empty folder inside it, so a command that reads `$HOME` can't reach the login. Claude
   never gets an isolated home: it always runs in the user's home with its settings turned off by
   flags. A home removed when the run ends can't keep a session, so `settings: none` with
-  `keep_session` or `resume` is refused on Codex, Devin, and Cursor.
+  `keep_session` or `resume` is refused on Codex, Devin, and Cursor, but on a provider with
+  session carry (`ProviderPlacement::session`), whose archive keeps it.
 - **One Claude process per turn.** A Claude session starts Claude for each turn (`--session-id`
   until a message is sent, then `--resume`) and stops it once the turn and its background
   sub-agents have ended, so nothing Claude does on its own between turns reaches any turn, and
@@ -213,6 +214,13 @@ change to `src/provider/` (`README.md`'s "Running on a provider" says why for us
   (base64, URL-encoded, or split) and values under 8 characters, and replaces every token-like
   value in the login wherever it appears. It reads at most `REDACT_LIMIT` (64 MiB) of each file;
   a larger one fails the run, naming the file and its size, never reading on.
+- **A carried session never holds the login.** Session carry (`ProviderPlacement::session`)
+  packs only the CLI's session paths (`Cli::session_paths`), never its login file
+  (`Cli::login_file`), and reads them as the redaction's trees: whole, since replacing a value
+  would break a session, so any value the redaction would replace fails the run with no
+  archive. A restore puts only folders and plain files under those paths in the run's home,
+  checked on this machine before anything is created (`src/provider/session.rs`). A CLI whose
+  session store isn't known, as Cursor's, is refused, not packed by guess.
 - **Every environment is deleted on every path.** Each attempt holds its environment in a drop
   guard; a new step runs inside it, so a timeout, a cancel, an error, or a panic still deletes it.
   A delete the provider can't answer is sent as an `Event::Status`, never dropped silently: the
