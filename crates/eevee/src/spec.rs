@@ -673,8 +673,8 @@ pub(crate) fn mount_putting<'a>(
 
 /// Each socket bridge's `env_path` is a plain absolute path of at most 108 bytes, spelled
 /// plainly (no `//`, `/./`, or `/` at its end, so no two spellings name one socket), outside
-/// the run's folder and no other bridge's, and its `local_path` absolute. The relay's socket
-/// would stand where the run reads a file back, or where a mount puts something, so an
+/// the run's folder, at, above, or under no other bridge's, and its `local_path` absolute. The
+/// relay's socket would stand where the run reads a file back, or where a mount puts something, so an
 /// `env_path` at, above, or under an output or Devin's answer file is refused, as is one at or
 /// above a mount's `at`, or at something a folder mount puts.
 fn check_sockets(spec: &RunSpec, placement: &ProviderPlacement) -> Result<(), Error> {
@@ -734,6 +734,16 @@ fn check_sockets(spec: &RunSpec, placement: &ProviderPlacement) -> Result<(), Er
             return Err(refused(format!(
                 "additions.sockets: {} is given twice",
                 socket.env_path
+            )));
+        }
+        if let Some(other) = sockets[..index].iter().find(|other| {
+            let other = Path::new(&other.env_path);
+            other.starts_with(env_path) || env_path.starts_with(other)
+        }) {
+            return Err(refused(format!(
+                "additions.sockets: {} is above or under the bridge at {}, where one socket \
+                 would stand in place of the other's folder",
+                socket.env_path, other.env_path
             )));
         }
         if !socket.local_path.is_absolute() {
@@ -2169,10 +2179,10 @@ pub struct Additions {
 /// keeps none of it: not in an event, a transcript, or an error.
 ///
 /// [`RunSpec::check`] refuses, on a provider, an `env_path` that isn't a plain absolute path
-/// spelled plainly (no `//`, `/./`, or `/` at its end), is over 108 bytes (Linux's limit for a socket's path), is or holds the run's folder
-/// (`/tmp/eevee-run-…`), or appears twice, and a `local_path` that isn't absolute; more than
-/// 32 bridges in one run; and an
-/// `env_path` where the relay's socket would stand in the way: at, above, or under one of
+/// spelled plainly (no `//`, `/./`, or `/` at its end), is over 108 bytes (Linux's limit for a
+/// socket's path), is or holds the run's folder (`/tmp/eevee-run-…`), or appears twice or
+/// above or under another bridge's, and a `local_path` that isn't absolute; more than 32
+/// bridges in one run; and an `env_path` where the relay's socket would stand in the way: at, above, or under one of
 /// [`ProviderPlacement::outputs`] or Devin's answer file ([`DevinOptions::answer_file`]), at
 /// or above a mount's `at`, or at something a folder mount puts.
 ///

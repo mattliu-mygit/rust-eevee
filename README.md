@@ -738,8 +738,9 @@ else the agent may send to a host it can reach.
 
 On this machine a bridge does nothing: the product points the variable its tools read at
 `local_path` there, and at `env_path` on a provider. `RunSpec::check` refuses, on a provider, an
-`env_path` that isn't a plain absolute path spelled plainly (no `//`, `/./`, or `/` at its end), is over 108 bytes (Linux's limit for a socket's
-path), is or holds a run's folder (`/tmp/eevee-run-…`), or appears twice, and a `local_path`
+`env_path` that isn't a plain absolute path spelled plainly (no `//`, `/./`, or `/` at its
+end), is over 108 bytes (Linux's limit for a socket's path), is or holds a run's folder
+(`/tmp/eevee-run-…`), or appears twice or above or under another bridge's, and a `local_path`
 that isn't absolute.
 
 ### Images

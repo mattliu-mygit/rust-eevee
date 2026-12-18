@@ -393,6 +393,17 @@ fn a_bridge_the_spec_cant_keep_is_refused() {
     ];
     let error = spec.check().unwrap_err();
     assert!(error.message.contains("twice"), "{error}");
+    // One under another: the relay couldn't make the folder its socket would be in.
+    for (first, second) in [("/srv/a", "/srv/a/b"), ("/srv/a/b", "/srv/a")] {
+        let mut spec = world.spec(claude(), Level::None, &provider);
+        spec.additions.sockets = vec![
+            bridge(first, "/tmp/a.sock".into()),
+            bridge(second, "/tmp/b.sock".into()),
+        ];
+        let error = spec.check().unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+        assert!(error.message.contains("under"), "{error}");
+    }
 
     // The relay's exit code says which bridge it couldn't listen at, as 10 + its index: at most
     // 32 bridges keep it under 256.
