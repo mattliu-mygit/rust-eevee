@@ -232,6 +232,19 @@ describe("exec", () => {
     expect(second!.argv[2]).not.toContain("</dev/null");
   });
 
+  it("gives the command the image's PATH, unless a secret is named PATH", async () => {
+    const { double, call, id } = await withSandbox();
+    await call("exec", execParams(id));
+    await call("exec", execParams(id, { stdin: true }), 41);
+    for (const run of double.execs) expect(run.argv[2]).toContain("'/proc/1/environ'");
+
+    const secret = await started();
+    secret.double.secretValues.PATH = "/secret/bin";
+    const made = (await secret.call("create", createParams(definition({ secrets: ["PATH"] })))) as { id: string };
+    await secret.call("exec", execParams(made.id));
+    expect(secret.double.execs[0]!.argv[2]).not.toContain("/proc/1/environ");
+  });
+
   it("refuses an env key naming one of the environment's secrets, or one env can't set", async () => {
     const { call, id } = await withSandbox(["DEVIN_TOKEN"]);
     for (const key of ["DEVIN_TOKEN", "A=B", "-i", ""]) {

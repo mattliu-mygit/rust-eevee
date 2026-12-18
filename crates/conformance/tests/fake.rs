@@ -7,7 +7,12 @@ fn the_fake_passes_every_case_it_can_run() {
     let state = std::env::temp_dir().join(format!("conformance-fake-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&state);
     // `env` sets the fake's state folder and the secret's value in the fake's environment only.
+    // The fake runs no image and gives commands its own PATH, this process's, which stands in for
+    // the image's.
+    let path = std::env::var("PATH").unwrap();
     let args = [
+        "--image-path",
+        &path,
         "--secret",
         "CONFORMANCE_SECRET=s3cret",
         "--skip",
@@ -41,7 +46,7 @@ fn the_fake_passes_every_case_it_can_run() {
         skipped,
         ["the_network_allowlist_reaches_only_allowed_hosts"]
     );
-    assert_eq!(report.cases.len(), 18);
+    assert_eq!(report.cases.len(), 19);
 }
 
 /// `--skip` flags for every case but `keep`.

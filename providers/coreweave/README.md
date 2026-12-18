@@ -112,7 +112,7 @@ To update the SDK:
 | --- | --- |
 | `initialize` `options.team` | `createSandboxClient({apiKey, entity: team})` from `@coreweave/cwsandbox/wandb` (Forge auth, which secret injection needs) |
 | `check` | `client.list({pageSize: 1})` |
-| `create` `image` | `containerImage` |
+| `create` `image` | `containerImage`; each command gets the image's `PATH` back (see Commands) |
 | `resources` | `resources: {cpu, memory}` |
 | `lifetime_seconds` | `maxLifetimeSeconds` (at most 2592000) |
 | `workdir` | `workingDir`, and the scratch volume `fileSystemSnapshot: {mountPath: workdir}` |
@@ -150,6 +150,20 @@ keys must be too.
 ```
 sh -c '<outer>' sh '<inner>' /tmp/.eevee-<random>.pid [env K=V ...] argv...
 ```
+
+- CoreWeave runs every command as `/bin/sh -lc "cd <cwd> && exec <argv>"`. That login shell reads
+  `/etc/profile`, which on Debian and Alpine images sets `PATH` to the system default, so a
+  command loses the image's `PATH`, such as `rust:1`'s `/usr/local/cargo/bin` or `golang:1`'s
+  `/usr/local/go/bin`. Tried live, every other variable of the image's `Env` reached the command
+  unchanged. The sandbox's first process, CoreWeave's keep-alive, starts with the image's `Env`
+  and the definition's secrets, so the outer script first sets `PATH` to the `PATH=` entry of
+  `/proc/1/environ`. It leaves `PATH` alone when that file can't be read or has no such entry, and
+  when a secret is named `PATH`, whose value the image's must not replace. A `PATH` in the
+  request's `env` comes later, through `env`, so it wins. SDK 1.2.0 has no option to give a command
+  the image's environment: `environmentVariables` on `create` sets the container's, which the
+  login shell would reset just the same. Reading the image's config from its registry would also
+  work, but needs registry logins for private images and the provider's own network, where the
+  sandbox already holds the answer.
 
 - The outer script runs the inner one under `setsid -w`, giving the command a session and process
   group of its own, with stdin from `/dev/null` unless the request set `stdin: true`.

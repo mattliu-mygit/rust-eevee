@@ -40,6 +40,9 @@ Runs the conformance suite against `<provider command...> serve` and exits 1 whe
   --image IMAGE           the image environments run (default python:3.12-slim); it needs sh,
                           cat, sleep, test, printf, wc, and cksum, python3 for the network
                           case, and sha256sum, shasum, or python3 for --secret without VALUE
+  --image-path PATH       the PATH in the image's config (its Env), which commands must get;
+                          known for the default image, and the PATH case is skipped without it
+                          for another
   --options JSON          the provider's options for initialize (default {})
   --secret NAME[=VALUE]   a secret the provider can resolve; the suite checks commands get it
                           (and VALUE, when given) and that its value never appears in what the
@@ -49,6 +52,10 @@ Runs the conformance suite against `<provider command...> serve` and exits 1 whe
   --skip CASE             skip a case, such as the slow a_lifetime_ends_the_environment; repeatable";
 
 const DEFAULT_IMAGE: &str = "python:3.12-slim";
+/// The PATH in `DEFAULT_IMAGE`'s config, which puts `/usr/local/bin` before the Debian default
+/// that a login shell's `/etc/profile` sets.
+const DEFAULT_IMAGE_PATH: &str =
+    "/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// The lifetime of the environments the cases create, so one the suite fails to delete costs at
 /// most 10 minutes.
 const LIFETIME_SECONDS: u64 = 600;
@@ -84,6 +91,9 @@ pub struct Settings {
     /// The provider's options for `initialize`.
     pub options: Value,
     pub image: String,
+    /// The PATH in the image's config, when the suite knows it: from `--image-path`, or for the
+    /// default image.
+    pub image_path: Option<String>,
     /// A secret's name the provider can resolve, and its value when the suite may know it.
     pub secret: Option<(String, Option<String>)>,
     pub allowed_host: Option<String>,
@@ -103,6 +113,7 @@ impl Settings {
             command: Vec::new(),
             options: json!({}),
             image: DEFAULT_IMAGE.to_string(),
+            image_path: None,
             secret: None,
             allowed_host: None,
             blocked_host: None,
@@ -113,6 +124,7 @@ impl Settings {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--image" => settings.image = value(&mut args, arg)?,
+                "--image-path" => settings.image_path = Some(value(&mut args, arg)?),
                 "--options" => {
                     let text = value(&mut args, arg)?;
                     settings.options = serde_json::from_str(&text)
@@ -161,6 +173,9 @@ impl Settings {
         }
         if settings.command.is_empty() {
             return Err("name the provider's command, such as `conformance fake-provider`".into());
+        }
+        if settings.image_path.is_none() && settings.image == DEFAULT_IMAGE {
+            settings.image_path = Some(DEFAULT_IMAGE_PATH.to_string());
         }
         Ok(settings)
     }
@@ -528,6 +543,7 @@ const CASES: &[Case] = &[
     case!(initialize_speaks_contract_1),
     case!(check_succeeds),
     case!(exec_returns_the_exit_code_and_both_streams),
+    case!(a_command_gets_the_images_path),
     case!(a_command_past_its_timeout_is_command_timeout, slow),
     case!(stdin_round_trips),
     case!(cancel_stops_a_command, slow),
@@ -889,6 +905,41 @@ fn exec_returns_the_exit_code_and_both_streams(context: &Context) -> CaseResult 
         (ran.exit_code, &ran.stdout[..], &ran.stderr[..]) == (3, b"out\n", b"err\n"),
         "sh -c {script:?} with CONFORMANCE_OUT=out gave {}; want exit code 3, stdout \"out\\n\", \
          stderr \"err\\n\"",
+        ran.describe()
+    );
+    provider.delete(&id).must("delete")
+}
+
+/// A command gets the PATH in the image's config, which a platform that starts commands through a
+/// login shell loses to `/etc/profile`, and a PATH in the request's `env` wins over it.
+fn a_command_gets_the_images_path(context: &Context) -> CaseResult {
+    let Some(image_path) = &context.settings().image_path else {
+        return Err(Fail::Skipped(format!(
+            "pass --image-path with the PATH in {}'s config",
+            context.settings().image
+        )));
+    };
+    let provider = context.provider()?;
+    let id = context.create(&provider)?;
+    let script = r#"printf %s "$PATH""#;
+    let ran = exec(&provider, &id, &["sh", "-c", script], &[], COMMAND_TIMEOUT).must("exec")?;
+    ensure!(
+        (ran.exit_code, &ran.stdout[..]) == (0, image_path.as_bytes()),
+        "sh -c {script:?} gave {}; want exit code 0 and the image's PATH {image_path:?}",
+        ran.describe()
+    );
+    let mine = format!("/conformance:{image_path}");
+    let ran = exec(
+        &provider,
+        &id,
+        &["sh", "-c", script],
+        &[("PATH", &mine)],
+        COMMAND_TIMEOUT,
+    )
+    .must("exec")?;
+    ensure!(
+        (ran.exit_code, &ran.stdout[..]) == (0, mine.as_bytes()),
+        "sh -c {script:?} with PATH={mine} gave {}; want exit code 0 and the request's PATH",
         ran.describe()
     );
     provider.delete(&id).must("delete")

@@ -117,27 +117,27 @@ describe.each(paths)("commandArgv %s", (_name, path, runnable) => {
 
   it_("passes the command's exit code through and removes the pid file", async () => {
     const pidfile = fresh("pid");
-    const ran = await run(commandArgv(["sh", "-c", "echo out; echo err >&2; exit 3"], {}, pidfile, false), { path }).done;
+    const ran = await run(commandArgv(["sh", "-c", "echo out; echo err >&2; exit 3"], {}, pidfile, false, null), { path }).done;
     expect([ran.code, ran.stdout, ran.stderr]).toEqual([3, "out\n", "err\n"]);
     expect(existsSync(pidfile)).toBe(false);
   });
 
   it_("a command killed by a signal exits 128 plus its number", async () => {
-    const ran = await run(commandArgv(["sh", "-c", "kill -TERM $$"], {}, fresh("pid"), false), { path }).done;
+    const ran = await run(commandArgv(["sh", "-c", "kill -TERM $$"], {}, fresh("pid"), false, null), { path }).done;
     expect(ran.code).toBe(143);
   });
 
   it_("without stdin the command reads /dev/null; with it, the bytes sent", async () => {
-    const without = await run(commandArgv(["cat"], {}, fresh("pid"), false), { path, input: "hello\n", keepOpen: true }).done;
+    const without = await run(commandArgv(["cat"], {}, fresh("pid"), false, null), { path, input: "hello\n", keepOpen: true }).done;
     expect([without.code, without.stdout]).toEqual([0, ""]);
-    const withStdin = await run(commandArgv(["cat"], {}, fresh("pid"), true), { path, input: framed("hello\n") }).done;
+    const withStdin = await run(commandArgv(["cat"], {}, fresh("pid"), true, null), { path, input: framed("hello\n") }).done;
     expect([withStdin.code, withStdin.stdout]).toEqual([0, "hello\n"]);
   });
 
   it_("stdin carries every byte, and its end frame closes the command's stdin while CoreWeave's stays open", async () => {
     const pidfile = fresh("pid");
     const everyByte = Uint8Array.from({ length: 256 }, (_, i) => i);
-    const ran = await run(commandArgv(["cat"], {}, pidfile, true), {
+    const ran = await run(commandArgv(["cat"], {}, pidfile, true, null), {
       path,
       input: framed("hello\n", everyByte, "%s %d \\n \\ '\"$x`-", "-n"),
       keepOpen: true,
@@ -149,7 +149,7 @@ describe.each(paths)("commandArgv %s", (_name, path, runnable) => {
 
   it_("a command that ends before its stdin does ends the run, leaving nothing behind", async () => {
     const pidfile = fresh("pid");
-    const ran = await run(commandArgv(["sh", "-c", "echo done; exit 4"], {}, pidfile, true), {
+    const ran = await run(commandArgv(["sh", "-c", "echo done; exit 4"], {}, pidfile, true, null), {
       path,
       input: stdinFrame(Buffer.from("unread\n")),
       keepOpen: true,
@@ -162,10 +162,57 @@ describe.each(paths)("commandArgv %s", (_name, path, runnable) => {
   it_("env values keep spaces, quotes, newlines, $, and =", async () => {
     const env = { A: "two words", B: `it's "quoted"`, C: "line1\nline2", D: "$HOME `x` \\", E: "a=b" };
     const ran = await run(
-      commandArgv(["sh", "-c", 'printf "%s|%s|%s|%s|%s" "$A" "$B" "$C" "$D" "$E"'], env, fresh("pid"), false),
+      commandArgv(["sh", "-c", 'printf "%s|%s|%s|%s|%s" "$A" "$B" "$C" "$D" "$E"'], env, fresh("pid"), false, null),
       { path },
     ).done;
     expect(ran.stdout).toBe(Object.values(env).join("|"));
+  });
+
+  /** A NUL-separated environment file, as /proc/1/environ, with `PATH=<bin>:<path>`, and `bin`. */
+  function imageEnviron(): { environ: string; bin: string } {
+    const bin = fresh("bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "image-tool"), "#!/bin/sh\necho image-tool ran\n");
+    chmodSync(join(bin, "image-tool"), 0o755);
+    const environ = fresh("environ");
+    // A value holding a newline and `PATH=` must not pass for the entry.
+    const entries = ["A=x\nPATH=/nowhere", `PATH=${bin}:${path}`, "B=y"];
+    writeFileSync(environ, `${entries.join("\0")}\0`);
+    return { environ, bin };
+  }
+
+  it_("the command gets the PATH in the image's environment, with or without stdin", async () => {
+    const { environ, bin } = imageEnviron();
+    for (const stdin of [false, true]) {
+      const argv = commandArgv(["sh", "-c", 'image-tool; printf "%s" "$PATH"'], {}, fresh("pid"), stdin, environ);
+      const ran = await run(argv, { path, input: stdin ? framed() : "" }).done;
+      expect([ran.code, ran.stdout]).toEqual([0, `image-tool ran\n${bin}:${path}`]);
+    }
+  });
+
+  it_("a PATH in the request's env wins over the image's", async () => {
+    const { environ } = imageEnviron();
+    const argv = commandArgv(["sh", "-c", 'printf "%s" "$PATH"'], { PATH: `/request:${path}` }, fresh("pid"), false, environ);
+    const ran = await run(argv, { path }).done;
+    expect(ran.stdout).toBe(`/request:${path}`);
+  });
+
+  it_("a missing environment file, one without PATH, or none leaves PATH as it was", async () => {
+    const withoutPath = fresh("environ");
+    writeFileSync(withoutPath, "A=x\0PATH\0B=PATH=/nowhere\0");
+    for (const environ of [fresh("missing"), withoutPath, null]) {
+      const argv = commandArgv(["sh", "-c", 'printf "%s" "$PATH"'], {}, fresh("pid"), false, environ);
+      const ran = await run(argv, { path }).done;
+      expect([ran.code, ran.stdout]).toEqual([0, path]);
+    }
+  });
+
+  it_("an environment file's name with a quote stays one word", async () => {
+    const { environ } = imageEnviron();
+    const quoted = fresh("it's environ");
+    writeFileSync(quoted, readFileSync(environ));
+    const ran = await run(commandArgv(["image-tool"], {}, fresh("pid"), false, quoted), { path }).done;
+    expect(ran.stdout).toBe("image-tool ran\n");
   });
 
   it_("a kill sent before the pid is written means the command never runs", async () => {
@@ -173,7 +220,7 @@ describe.each(paths)("commandArgv %s", (_name, path, runnable) => {
     const marker = fresh("ran");
     const kill = await run(killArgv(pidfile), { path }).done;
     expect(kill.code).toBe(0);
-    const ran = await run(commandArgv(["sh", "-c", 'touch "$0"', marker], {}, pidfile, false), { path }).done;
+    const ran = await run(commandArgv(["sh", "-c", 'touch "$0"', marker], {}, pidfile, false, null), { path }).done;
     expect(ran.code).toBe(137);
     expect(existsSync(marker)).toBe(false);
     expect(existsSync(pidfile)).toBe(false);
@@ -186,7 +233,7 @@ describe("killArgv", () => {
     const pidfile = fresh("pid");
     const background = fresh("bg");
     const command = run(
-      commandArgv(["sh", "-c", 'sleep 300 & echo $! >"$0"; sleep 301', background], {}, pidfile, false),
+      commandArgv(["sh", "-c", 'sleep 300 & echo $! >"$0"; sleep 301', background], {}, pidfile, false, null),
       { path: sessionPath },
     );
     await waitFor(() => existsSync(background) && readFileSync(background, "utf8").trim() !== "", "the background child");
@@ -204,7 +251,7 @@ describe("killArgv", () => {
   it("without a session, still ends the command's shell", async () => {
     const pidfile = fresh("pid");
     const commandPid = fresh("cmd");
-    const command = run(commandArgv(["sh", "-c", 'echo $$ >"$0"; exec sleep 300', commandPid], {}, pidfile, false), {
+    const command = run(commandArgv(["sh", "-c", 'echo $$ >"$0"; exec sleep 300', commandPid], {}, pidfile, false, null), {
       path: noSessionPath,
     });
     await waitFor(() => existsSync(pidfile) && existsSync(commandPid), "the pid files");

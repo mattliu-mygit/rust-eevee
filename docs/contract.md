@@ -116,7 +116,11 @@ Creates an environment and answers its `id` once commands can run in it.
 The environment definition holds:
 
 - `image`: a registry reference. Building from a Dockerfile is deferred until a product needs it;
-  until then images are built and pushed to a registry by hand.
+  until then images are built and pushed to a registry by hand. Every command in the environment
+  starts with the environment variables the image's config sets (its `Env`), `PATH` above all,
+  as `docker run` would give it, so a tool the image puts on its own `PATH`, such as
+  `/usr/local/cargo/bin` in `rust:1`, runs by name. A platform that starts commands through a
+  login shell, whose `/etc/profile` resets `PATH`, must restore the image's.
 - `install`: a script to run once after the environment is created, which must be safe to run
   again. The client runs it, as an `exec` of `["sh", "-c", <install>]` in `workdir`, not the
   provider; a provider ignores this field.
@@ -195,8 +199,9 @@ notifications while it runs and answers the request with its exit code when it e
 
 - `argv`: the program and its arguments, run without a shell.
 - `cwd`: the folder to run in, or `null` for the definition's `workdir`.
-- `env`: environment variables added to the command's, on top of the environment's secrets. A key
-  naming one of the environment's secrets is `invalid`, and the error names the key.
+- `env`: environment variables added to the command's, on top of the image's and the
+  environment's secrets; a key here, `PATH` included, wins over the image's. A key naming one of
+  the environment's secrets is `invalid`, and the error names the key.
 - `timeout_seconds`: at least 1. When the command runs longer, the provider stops it and
   everything it started and fails the request with `command_timeout`, within 20 seconds after the
   timeout.
@@ -417,6 +422,9 @@ provider's log, or in a file the environment's commands can read.
 Every provider must pass the conformance suite in `crates/conformance`, run as
 `conformance [flags] <provider command...>`; `conformance --help` lists the flags. Its test runs
 it against the fake provider below; a provider on a cloud runs it by hand with a live account.
+The case `a_command_gets_the_images_path` knows the default image's `PATH`; with another
+`--image`, pass that image's with `--image-path`, read from its config, for example with
+`docker buildx imagetools inspect <image> --format '{{json .Image}}'`.
 
 ## The CoreWeave provider
 
@@ -446,7 +454,7 @@ binary from `eevee_sandbox::fake::serve`.
   test's stand-in that needs an absolute path finds the environment's `root/` in
   `$FAKE_PROVIDER_ROOT`, which every command gets and a request's `env` can't change.
 - It doesn't run `image` or `services`, enforce `network` or `resources`, or confine commands to
-  `root/`. It checks a path's `..` parts, but a symlink in the environment can point out of it.
+  `root/`. Commands get the provider's own `PATH` in place of an image's. It checks a path's `..` parts, but a symlink in the environment can point out of it.
 - Secret `NAME` comes from `FAKE_PROVIDER_SECRET_NAME` in the provider's environment, read again
   for each command and never written to a file. No other `FAKE_PROVIDER_` variable reaches a
   command.

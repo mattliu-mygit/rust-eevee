@@ -1,6 +1,6 @@
 // The shell scripts the provider runs in a sandbox, with `sh`, for what CoreWeave's SDK lacks: a
-// process group to stop, exec's env, stdin that ends without closing CoreWeave's, and tars for put
-// and get. Tests run
+// process group to stop, exec's env, the image's PATH, stdin that ends without closing
+// CoreWeave's, and tars for put and get. Tests run
 // them with the local /bin/sh (test/scripts.test.ts).
 
 /**
@@ -14,15 +14,20 @@
  * CoreWeave fails a command that neither exits nor writes within 5 seconds
  * (`STDIN_CLOSE_GRACE_EXPIRED`). When the command ends, the decoder is killed and the FIFO
  * removed, whether or not the end frame came.
+ *
+ * With `environ`, PATH is first set to the one `imagePath` reads from that file.
  */
-function outer(stdin: boolean): string {
+function outer(stdin: boolean, environ: string | null): string {
+  const path = environ === null ? "" : imagePath(environ);
   if (!stdin) {
     return (
+      path +
       'i=$1; shift; if setsid -w true >/dev/null 2>&1; then exec setsid -w sh -c "$i" "$@" </dev/null; fi; ' +
       'exec sh -c "$i" "$@" </dev/null'
     );
   }
   return [
+    ...(path === "" ? [] : [path]),
     'i=$1; shift; f=$1.in',
     'mkfifo -m 600 "$f" || exit 125',
     // A background job's stdin is /dev/null unless redirected, so the decoder takes it from fd 3.
@@ -33,6 +38,32 @@ function outer(stdin: boolean): string {
     'if setsid -w true >/dev/null 2>&1; then setsid -w sh -c "$i" "$@" <"$f"; else sh -c "$i" "$@" <"$f"; fi',
     's=$?; kill "$d" 2>/dev/null; rm -f "$f"; exit $s',
   ].join("\n");
+}
+
+/**
+ * The environment of the sandbox's first process: the image's `Env`, then what CoreWeave adds,
+ * such as the definition's secrets. CoreWeave starts every command through a login shell
+ * (`/bin/sh -lc "cd <cwd> && exec ..."`), whose `/etc/profile` resets PATH on Debian and Alpine
+ * images, so a command would lose the image's PATH, such as `rust:1`'s `/usr/local/cargo/bin`.
+ * Every other variable of the image reaches the command as it is.
+ */
+export const IMAGE_ENVIRON = "/proc/1/environ";
+
+/**
+ * Shell that sets PATH to the `PATH=` entry of the NUL-separated environment in the file
+ * `environ`, and leaves PATH alone when the file can't be read or has no such entry. NULs and
+ * newlines are swapped first, so a value holding a newline can't pass for an entry.
+ */
+function imagePath(environ: string): string {
+  return (
+    `p=$(tr '\\0\\n' '\\n\\0' <${quote(environ)} 2>/dev/null | sed -n 's/^PATH=//p' | head -n 1); ` +
+    'if [ -n "$p" ]; then PATH=$p; export PATH; fi; '
+  );
+}
+
+/** `value` as one shell word. */
+function quote(value: string): string {
+  return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
 /**
@@ -111,14 +142,22 @@ export const NOTHING_AT_PATH = 4;
 
 /**
  * The argv that runs `argv` with `env` added (through `env K=V ...`), in a session of its own
- * whose id goes to `pidfile`, with stdin from /dev/null unless `stdin`.
+ * whose id goes to `pidfile`, with stdin from /dev/null unless `stdin`. With `environ`, normally
+ * IMAGE_ENVIRON, the command's PATH is the one in that file unless `env` sets PATH; `null` leaves
+ * the PATH CoreWeave gives.
  */
-export function commandArgv(argv: string[], env: Record<string, string>, pidfile: string, stdin: boolean): string[] {
+export function commandArgv(
+  argv: string[],
+  env: Record<string, string>,
+  pidfile: string,
+  stdin: boolean,
+  environ: string | null,
+): string[] {
   const command =
     Object.keys(env).length === 0
       ? argv
       : ["env", ...Object.entries(env).map(([key, value]) => `${key}=${value}`), ...argv];
-  return ["sh", "-c", outer(stdin), "sh", INNER, pidfile, ...command];
+  return ["sh", "-c", outer(stdin, environ), "sh", INNER, pidfile, ...command];
 }
 
 /** The argv that stops the command `commandArgv` ran with `pidfile`, even one still starting. */

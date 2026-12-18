@@ -11,7 +11,7 @@ import {
   toKind,
 } from "./errors.js";
 import type { CreateOptions, NetworkOptions, Sandboxes } from "./sdk.js";
-import { STDIN_END, commandArgv, killArgv, stdinFrame } from "./scripts.js";
+import { IMAGE_ENVIRON, STDIN_END, commandArgv, killArgv, stdinFrame } from "./scripts.js";
 
 export const CAPABILITIES = {
   snapshots: true,
@@ -312,7 +312,11 @@ export class Methods {
     if (running.cancelled) throw cancelled();
 
     const pidfile = `/tmp/.eevee-${randomBytes(8).toString("hex")}.pid`;
-    const argv = commandArgv(p.argv, p.env, pidfile, p.stdin);
+    // The command gets the image's PATH, which CoreWeave's login shell resets (see IMAGE_ENVIRON),
+    // unless the request's env sets PATH, or a secret is named PATH, whose value the image's
+    // mustn't replace.
+    const environ = known.secrets?.includes("PATH") === true ? null : IMAGE_ENVIRON;
+    const argv = commandArgv(p.argv, p.env, pidfile, p.stdin, environ);
 
     const controller = new AbortController();
     let stopped: "cancel" | "timeout" | undefined;
