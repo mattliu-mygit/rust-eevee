@@ -399,3 +399,210 @@ fn a_bridge_the_spec_cant_keep_is_refused() {
     assert!(error.message.contains("socket"), "{error}");
     assert!(world.sent("create").is_empty());
 }
+
+/// The relay's frames as a forging relay sends them: the connection's id, the kind, and the
+/// payload, as the bridge's protocol lays them out.
+fn frame(id: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = id.to_be_bytes().to_vec();
+    frame.push(kind);
+    frame.extend((payload.len() as u32).to_be_bytes());
+    frame.extend(payload);
+    frame
+}
+
+const OPEN: u8 = 1;
+const DATA: u8 = 2;
+const CLOSE: u8 = 3;
+const WINDOW: u8 = 4;
+const READY: u8 = 5;
+
+/// A forging relay at the socket `marker`: a `perl` stand-in that, run as that relay, writes its
+/// pid to `relay-pid`, sends ready and then `frames` as they are, and writes each frame this
+/// machine sends it to `relay-in` as `<id> <kind> <payload's first 8 bytes in hex>`, until its
+/// stdin ends. Any other `perl` runs the real one.
+fn forging_relay(world: &World, marker: &str, frames: &[u8]) {
+    let mut all = frame(0, READY, &[]);
+    all.extend(frames);
+    std::fs::write(world.path().join("frames.bin"), all).unwrap();
+    std::fs::write(
+        world.path().join("forger.pl"),
+        r#"use strict;
+my $dir = shift;
+open(my $pid, '>', "$dir/relay-pid") or die; print $pid "$$\n"; close $pid;
+binmode STDIN; binmode STDOUT;
+open(my $frames, '<', "$dir/frames.bin") or die; binmode $frames;
+my $all = do { local $/; <$frames> }; close $frames;
+my $at = 0;
+while ($at < length $all) { my $n = syswrite(STDOUT, $all, 65536, $at); die unless defined $n; $at += $n; }
+open(my $log, '>>', "$dir/relay-in") or die; select((select($log), $| = 1)[0]);
+my $in = '';
+while (sysread(STDIN, $in, 65536, length $in)) {
+  while (length($in) >= 9) {
+    my ($id, $kind, $len) = unpack('NCN', $in);
+    last if length($in) < 9 + $len;
+    my $payload = substr($in, 9, $len);
+    substr($in, 0, 9 + $len) = '';
+    print $log "$id $kind " . unpack('H*', substr($payload, 0, 8)) . "\n";
+  }
+}
+"#,
+    )
+    .unwrap();
+    world.stand_in(
+        "perl",
+        &format!(
+            "case \"$1 $*\" in \"-e \"*'{marker}'*) exec /usr/bin/perl \"$dir/forger.pl\" \"$dir\";; \
+             esac\nexec /usr/bin/perl \"$@\""
+        ),
+    );
+}
+
+/// A Claude stand-in that reads its prompt, waits up to 10 s until `until` (a shell condition)
+/// holds, then replays a short answer.
+fn claude_waiting(world: &World, until: &str) {
+    world.stand_in(
+        "claude",
+        &format!(
+            "cat >/dev/null\ni=0\nwhile [ $i -lt 200 ]; do {until} && break; sleep 0.05; \
+             i=$((i+1)); done\ncat '{}'",
+            fixture("claude/text-blocks.jsonl").display()
+        ),
+    );
+}
+
+/// The shell condition that the forging relay has ended: eevee cancels it when the bridges end.
+const RELAY_ENDED: &str =
+    "[ -s \"$dir/relay-pid\" ] && ! kill -0 \"$(cat \"$dir/relay-pid\")\" 2>/dev/null";
+
+/// What the run said about its bridges ending.
+fn bridge_statuses(events: &[eevee::events::Event]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            eevee::events::Event::Status { text } if text.contains("socket bridges") => {
+                Some(text.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A forged stream from the relay that breaks the protocol ends every bridge: the run still
+/// succeeds, as its CLI did, and says which bridges broke, in its outcome and a status; this
+/// machine connects to nothing but the bridges' `local_path`s.
+#[test]
+fn a_relay_that_breaks_the_protocol_ends_the_bridges() {
+    let big = vec![b'x'; 64 * 1024];
+    let mut overrun = frame(1, OPEN, &0u32.to_be_bytes());
+    for _ in 0..12 {
+        overrun.extend(frame(1, DATA, &big));
+    }
+    let mut oversized = 1u32.to_be_bytes().to_vec();
+    oversized.push(DATA);
+    oversized.extend((64 * 1024 + 1u32).to_be_bytes());
+    let mut reused = frame(1, OPEN, &0u32.to_be_bytes());
+    reused.extend(frame(1, CLOSE, &[1]));
+    reused.extend(frame(1, OPEN, &0u32.to_be_bytes()));
+    let mut backwards = frame(5, OPEN, &0u32.to_be_bytes());
+    backwards.extend(frame(5, CLOSE, &[1]));
+    backwards.extend(frame(3, OPEN, &0u32.to_be_bytes()));
+    let mut window = frame(1, OPEN, &0u32.to_be_bytes());
+    window.extend(frame(1, WINDOW, &1u32.to_be_bytes()));
+    for (name, frames, why, decoy) in [
+        (
+            "index",
+            frame(1, OPEN, &2u32.to_be_bytes()),
+            "isn't the bridge's protocol",
+            false,
+        ),
+        (
+            "path",
+            frame(1, OPEN, b"decoy.sock"),
+            "isn't the bridge's protocol",
+            true,
+        ),
+        ("queue", overrun, "isn't the bridge's protocol", false),
+        ("window", window, "isn't the bridge's protocol", false),
+        ("oversized", oversized, "over 64 KiB", false),
+        ("reused", reused, "isn't the bridge's protocol", false),
+        ("backwards", backwards, "isn't the bridge's protocol", false),
+        (
+            "zero",
+            frame(0, OPEN, &0u32.to_be_bytes()),
+            "isn't the bridge's protocol",
+            false,
+        ),
+    ] {
+        let world = World::new(&format!("bridge-forged-{name}"));
+        // The bridges' socket here accepts and never reads, so what the relay sends piles up.
+        let local = world.path().join("s.sock");
+        let listener = UnixListener::bind(&local).unwrap();
+        let accepted = Arc::new(Mutex::new(Vec::new()));
+        std::thread::spawn({
+            let accepted = Arc::clone(&accepted);
+            move || {
+                for stream in listener.incoming().flatten() {
+                    accepted.lock().unwrap().push(stream);
+                }
+            }
+        });
+        // A socket a forged open names by its path, which this machine must never reach.
+        let decoy_path = world.path().join("decoy.sock");
+        let decoy_listener = UnixListener::bind(&decoy_path).unwrap();
+        decoy_listener.set_nonblocking(true).unwrap();
+        forging_relay(&world, "tmp/forged.sock", &frames);
+        claude_waiting(&world, RELAY_ENDED);
+        let provider = world.provider();
+        let mut spec = world.spec(claude(), Level::None, &provider);
+        spec.additions.sockets = vec![
+            bridge("/tmp/forged.sock", local),
+            bridge("/tmp/second.sock", world.path().join("second.sock")),
+        ];
+        let (outcome, events) = run(&spec, "Go.");
+        let outcome = outcome.unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(outcome.answer, "First part.\n\nSecond part.", "{name}");
+        assert_eq!(
+            outcome.bridges_failed,
+            ["/tmp/forged.sock", "/tmp/second.sock"],
+            "{name}"
+        );
+        let statuses = bridge_statuses(&events);
+        assert_eq!(statuses.len(), 1, "{name}: {statuses:?}");
+        assert!(statuses[0].contains(why), "{name}: {statuses:?}");
+        if decoy {
+            assert!(
+                decoy_listener.accept().is_err(),
+                "{name}: this machine reached the decoy"
+            );
+        }
+        assert!(world.environments().is_empty(), "{name}");
+    }
+}
+
+/// The relay opens one connection more than 32 at once: this machine answers it with an abort
+/// and carries on, the bridges unbroken.
+#[test]
+fn a_33rd_connection_is_refused_and_the_bridges_go_on() {
+    let world = World::new("bridge-forged-33");
+    let local = world.path().join("s.sock");
+    let seen = echo_server(&local);
+    let frames: Vec<u8> = (1..=33)
+        .flat_map(|id| frame(id, OPEN, &0u32.to_be_bytes()))
+        .collect();
+    forging_relay(&world, "tmp/many.sock", &frames);
+    claude_waiting(&world, "grep -q '^33 3 01$' \"$dir/relay-in\" 2>/dev/null");
+    let provider = world.provider();
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    spec.additions.sockets = vec![bridge("/tmp/many.sock", local)];
+    let (outcome, events) = run(&spec, "Go.");
+    let outcome = outcome.unwrap();
+    assert!(outcome.bridges_failed.is_empty(), "{outcome:?}");
+    assert_eq!(bridge_statuses(&events), Vec::<String>::new());
+    let sent = result(&world, "relay-in");
+    let aborts: Vec<&str> = sent
+        .lines()
+        .filter(|line| line.ends_with(" 3 01"))
+        .collect();
+    assert_eq!(aborts, ["33 3 01"], "{sent}");
+    assert!(seen.lock().unwrap().peak <= 32);
+}

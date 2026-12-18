@@ -197,6 +197,11 @@ pub struct Outcome {
     /// path there: its contents as the redaction printed them, the login replaced. A file the
     /// CLI didn't write is absent. Empty on this machine.
     pub outputs: BTreeMap<PathBuf, Vec<u8>>,
+    /// On a provider, the `env_path` of each socket bridge ([`crate::spec::SocketBridge`]) that
+    /// broke before the CLI ended, in the spec's order: a relay that ended early, or that broke
+    /// the bridges' protocol, ends every bridge at once, so each is listed then. A connection
+    /// refused here isn't a broken bridge. Empty on this machine and when none broke.
+    pub bridges_failed: Vec<String>,
 }
 
 /// A run's transcript files, written as the run goes.
@@ -550,6 +555,7 @@ pub(crate) fn finish(
         exit_code: status.code(),
         signal: status.signal(),
         outputs: BTreeMap::new(),
+        bridges_failed: Vec::new(),
     })
 }
 

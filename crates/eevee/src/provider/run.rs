@@ -261,7 +261,7 @@ pub(crate) fn run_once(
     // `None` when the timeout is too far off to add to the clock: no deadline, as a session's
     // turn then has none.
     let mut deadline = Instant::now().checked_add(spec.timeout);
-    let (ran, outputs) = loop {
+    let (ran, outputs, bridges_failed) = loop {
         // Each attempt reads its stream afresh, and its raw and stderr transcripts start again;
         // the events already sent stay, followed by the retry's status.
         let (stdin, stderr_file) = match next.take() {
@@ -383,6 +383,7 @@ pub(crate) fn run_once(
         .iter()
         .filter_map(|path| Some((path.clone(), outputs.get(path).cloned().flatten()?)))
         .collect();
+    outcome.bridges_failed = bridges_failed;
     Ok(outcome)
 }
 
@@ -768,9 +769,10 @@ enum Failure {
     Final(Error),
 }
 
-/// An attempt that ran to an end, and each output file the redaction read, by its path in the
-/// environment: its redacted contents, or `None` when it was missing.
-type Attempted = (Ran, BTreeMap<PathBuf, Option<Vec<u8>>>);
+/// An attempt that ran to an end, each output file the redaction read, by its path in the
+/// environment (its redacted contents, or `None` when it was missing), and the `env_path` of
+/// each socket bridge that broke before the CLI ended.
+type Attempted = (Ran, BTreeMap<PathBuf, Option<Vec<u8>>>, Vec<String>);
 
 /// An environment, deleted when dropped, on every path, a panic included. A provider that can't
 /// delete it, such as one that died, leaves it until its lifetime ends; the run says so in an
@@ -889,7 +891,7 @@ impl Job<'_> {
                 cli_started: false,
             }
         };
-        let ended = |ended| Ok((self.ran(shared, ended), BTreeMap::new()));
+        let ended = |ended| Ok((self.ran(shared, ended), BTreeMap::new(), Vec::new()));
         if self.cancelled() {
             return ended(Ended::Cancelled);
         }
@@ -1080,9 +1082,14 @@ impl Job<'_> {
                 },
             )
         };
+        // A relay that ended early, or broke the protocol, ended every bridge.
+        let mut bridges_failed = Vec::new();
         if let Some(bridges) = bridges
             && let Some(why) = bridges.stop()
         {
+            bridges_failed = (self.spec.additions.sockets.iter())
+                .map(|socket| socket.env_path.clone())
+                .collect();
             lock(shared).send(Event::Status {
                 text: format!(
                     "the socket bridges ended before {} did: {why}; connections through them \
@@ -1142,7 +1149,7 @@ impl Job<'_> {
                 // A run that already timed out keeps its timeout.
                 Err(_) if matches!(ended, Ended::TimedOut) => {}
                 Err(_) if self.cancelled() => {
-                    return Ok((self.ran(shared, Ended::Cancelled), outputs));
+                    return Ok((self.ran(shared, Ended::Cancelled), outputs, bridges_failed));
                 }
                 // The CLI's own failure comes first, with why its output is missing.
                 Err(Failure::Final(mut error)) => {
@@ -1191,6 +1198,7 @@ impl Job<'_> {
                 stderr,
             },
             outputs,
+            bridges_failed,
         ))
     }
 

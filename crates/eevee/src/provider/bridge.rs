@@ -17,7 +17,9 @@
 //! | 4 window | both | a count (32 bits) | the sender wrote that many more of the connection's bytes to its socket |
 //! | 5 ready | relay | empty | every socket listens; sent first, with id 0 |
 //!
-//! A connection's id is the relay's, counting from 1, never reused. Each end sends at most 256
+//! A connection's id is the relay's, counting from 1, never reused: an open whose id isn't above
+//! every earlier open's breaks the protocol, so a connection's threads, which end after it is
+//! forgotten, can't touch a later one. Each end sends at most 256
 //! KiB of a connection's data that the other hasn't acknowledged with a window frame, and reads
 //! from its socket only while it may send, so neither holds more than 256 KiB per connection and
 //! one connection whose reader is slow holds up no other. A connection is forgotten once close
@@ -45,7 +47,7 @@ use std::io::{ErrorKind as IoErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
@@ -234,6 +236,8 @@ struct Shared {
     relay: Arc<Running>,
     locals: Vec<PathBuf>,
     connections: Mutex<HashMap<u32, Arc<Connection>>>,
+    /// The id of the relay's last open: each open's must be above it.
+    last_open: AtomicU32,
     stopped: AtomicBool,
     /// Why the bridges ended before they were stopped: never anything the relay sent.
     ended: Mutex<Option<&'static str>>,
@@ -333,6 +337,7 @@ pub(crate) fn start(
         relay: Arc::clone(&relay),
         locals: sockets.iter().map(|s| s.local_path.clone()).collect(),
         connections: Mutex::new(HashMap::new()),
+        last_open: AtomicU32::new(0),
         stopped: AtomicBool::new(false),
         ended: Mutex::new(None),
     });
@@ -474,10 +479,12 @@ impl Shared {
             OPEN => {
                 let index = u32::from_be_bytes(payload.try_into().map_err(|_| ())?) as usize;
                 let local = self.locals.get(index).ok_or(())?.clone();
-                let mut connections = lock(&self.connections);
-                if connections.contains_key(&id) {
+                // Ids count up and are never reused, so no id names two connections.
+                if id <= self.last_open.load(Ordering::SeqCst) {
                     return Err(());
                 }
+                self.last_open.store(id, Ordering::SeqCst);
+                let mut connections = lock(&self.connections);
                 if connections.len() >= MAX_CONNECTIONS {
                     drop(connections);
                     self.send(id, CLOSE, ABORT);
@@ -644,7 +651,18 @@ impl Shared {
             state.sent_close && state.written
         };
         if done {
-            lock(&self.connections).remove(&connection.id);
+            self.forget(connection);
+        }
+    }
+
+    /// Takes `connection` out of the open connections: only itself, never another under its id.
+    fn forget(&self, connection: &Connection) {
+        let mut connections = lock(&self.connections);
+        if connections
+            .get(&connection.id)
+            .is_some_and(|open| std::ptr::eq(Arc::as_ptr(open), connection))
+        {
+            connections.remove(&connection.id);
         }
     }
 
@@ -654,7 +672,7 @@ impl Shared {
             return;
         }
         connection.shut();
-        lock(&self.connections).remove(&connection.id);
+        self.forget(connection);
         if tell {
             self.send(connection.id, CLOSE, ABORT);
         }

@@ -604,7 +604,10 @@ relay listens before the before commands and the CLI run; one that can't listen 
 The relay runs without the login's variable, and nothing of its own carries the login. Its output
 isn't redacted, as every other output is, since it is a live byte stream to sockets rather than
 output eevee keeps, and none of it reaches an event, a transcript, or an error: a frame that
-breaks the protocol ends every bridge with an `Event::Status` saying only that. What an agent
+breaks the protocol, such as an open of a connection id not above every earlier one's, ends
+every bridge with an `Event::Status` saying only that. A run whose bridges ended before its CLI
+did, for that or because the relay ended, lists every bridge's `env_path` in
+`Outcome::bridges_failed`, so a product that needs its bridge can fail the run. What an agent
 sends through a bridge arrives at `local_path` as it sent it, the login included if it sends
 it, as Claude and Cursor keep their login's variable: treat it as untrusted input, as anything
 else the agent may send to a host it can reach.
