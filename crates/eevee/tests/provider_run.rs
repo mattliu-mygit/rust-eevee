@@ -109,7 +109,7 @@ fn a_claude_run_on_the_fake_returns_the_same_outcome_as_locally() {
         );
 
         // The environment: the image, the CLI's hosts and the spec's, the CLI's secret, the
-        // caller's labels with the job, the run's timeout plus 5 minutes.
+        // caller's labels with the job, its setup timeout and the run's timeout plus 5 minutes.
         let created = world.sent("create");
         assert_eq!(created.len(), 1, "{level:?}");
         let request = &created[0];
@@ -120,7 +120,7 @@ fn a_claude_run_on_the_fake_returns_the_same_outcome_as_locally() {
             json!({"mode": "allow", "hosts": ["api.anthropic.com", "pypi.org"]})
         );
         assert_eq!(definition["secrets"], json!(["CLAUDE_CODE_OAUTH_TOKEN"]));
-        assert_eq!(definition["lifetime_seconds"], 30 + 300);
+        assert_eq!(definition["lifetime_seconds"], 600 + 30 + 300);
         assert_eq!(
             definition["resources"],
             json!({"cpu": "2", "memory": "4Gi"})
@@ -544,7 +544,7 @@ fn every_path_deletes_the_environment() {
     assert!(world.environments().is_empty());
 
     // A provider process that dies mid-run: nothing can delete its environment any more, which
-    // ends with its lifetime, the run's timeout plus 5 minutes; the run fails as the provider's.
+    // ends with its lifetime, its setup timeout and the run's timeout plus 5 minutes; the run fails as the provider's.
     let world = World::new("deleted-provider-dies");
     world.stand_in("claude", "cat >/dev/null\nsleep 2");
     let provider = world.provider_with(
@@ -588,7 +588,7 @@ fn every_path_deletes_the_environment() {
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(meta["definition"]["lifetime_seconds"], 30 + 300);
+    assert_eq!(meta["definition"]["lifetime_seconds"], 600 + 30 + 300);
 }
 
 #[test]
@@ -713,13 +713,13 @@ fn provider_runs_refuse_what_they_cant_keep() {
     assert!(message.contains("64 MiB"), "{message}");
     assert!(world.sent("create").is_empty());
 
-    // An environment that would outlive the provider's longest lifetime: 30 + 300 > 100.
+    // An environment that would outlive the provider's longest lifetime: 600 + 30 + 300 > 100.
     let world = World::new("refused-lifetime");
     let provider = world.provider_with(json!([]), json!({"max_lifetime_seconds": 100}));
     let spec = world.spec(claude(), Level::None, &provider);
     let message = refusal(&spec);
     assert!(
-        message.contains("330") && message.contains("100"),
+        message.contains("930") && message.contains("100"),
         "{message}"
     );
     assert!(world.sent("create").is_empty());
@@ -905,9 +905,10 @@ fn codex_and_devin_run_without_their_logins_variable() {
 }
 
 #[test]
-fn a_retry_gets_only_what_is_left_of_the_timeout() {
+fn a_retry_gets_only_what_is_left_of_the_setup_timeout() {
     // The first create takes 2 seconds before the provider answers it `no_response`; the
-    // retry's CLI gets what is left of the run's 5 seconds, not 5 more.
+    // retry's setup gets what is left of the placement's 10 seconds, and its CLI the run's
+    // whole 5 seconds.
     let world = World::new("retry-timeout");
     world.stand_in("claude", &counting_replay());
     let provider = world.provider_with(
@@ -916,6 +917,7 @@ fn a_retry_gets_only_what_is_left_of_the_timeout() {
     );
     let mut spec = world.spec(claude(), Level::None, &provider);
     spec.timeout = Duration::from_secs(5);
+    placement(&mut spec).setup_timeout = Duration::from_secs(10);
     let outcome = run(&spec, "Go.").0.unwrap();
     assert_eq!(outcome.answer, "First part.\n\nSecond part.");
     assert_eq!(world.sent("create").len(), 2);
@@ -925,10 +927,9 @@ fn a_retry_gets_only_what_is_left_of_the_timeout() {
         .filter(|exec| exec["argv"].as_array().unwrap().contains(&json!("claude")))
         .map(|exec| exec["timeout_seconds"].as_u64().unwrap())
         .collect();
-    assert_eq!(timeouts.len(), 1, "{timeouts:?}");
-    assert!(timeouts[0] <= 3, "{timeouts:?}");
+    assert_eq!(timeouts, [5]);
 
-    // A create that takes the whole timeout leaves none to retry with: the run times out
+    // A create that takes the whole setup timeout leaves none to retry with: the run times out
     // without starting another environment.
     let world = World::new("retry-no-time");
     world.stand_in("claude", &counting_replay());
@@ -937,10 +938,12 @@ fn a_retry_gets_only_what_is_left_of_the_timeout() {
         json!({}),
     );
     let mut spec = world.spec(claude(), Level::None, &provider);
-    spec.timeout = Duration::from_secs(2);
+    placement(&mut spec).setup_timeout = Duration::from_secs(2);
     let started = Instant::now();
     let error = run(&spec, "Go.").0.unwrap_err();
     assert_eq!(error.kind, Kind::Timeout, "{error}");
+    assert!(error.message.contains("setup"), "{error}");
+    assert!(error.message.contains("timed out after 2s"), "{error}");
     assert!(error.transcript.is_some());
     assert_eq!(world.sent("create").len(), 1);
     assert_eq!(cli_runs(&world), 0);
@@ -1457,7 +1460,7 @@ fn a_provider_that_stops_reading_a_large_prompt_ends_by_the_timeout_and_the_canc
 }
 
 #[test]
-fn a_slow_create_or_put_holds_off_neither_the_timeout_nor_the_cancel() {
+fn a_slow_create_or_put_holds_off_neither_the_setup_timeout_nor_the_cancel() {
     for (method, cancelled) in [
         ("create", true),
         ("create", false),
@@ -1477,7 +1480,7 @@ fn a_slow_create_or_put_holds_off_neither_the_timeout_nor_the_cancel() {
                 Duration::from_secs(1),
             ),
             false => {
-                spec.timeout = Duration::from_secs(2);
+                placement(&mut spec).setup_timeout = Duration::from_secs(2);
                 (Kind::Timeout, None, Duration::from_secs(2))
             }
         };
@@ -1558,9 +1561,9 @@ fn output_after_an_unanswered_cancel_never_reaches_the_run() {
 }
 
 #[test]
-fn a_slow_or_lost_login_step_ends_by_the_runs_timeout() {
+fn a_slow_or_lost_login_step_ends_by_the_setup_timeout() {
     // Codex's login step is an exec before the CLI. The provider holds it back (`delay`) or
-    // never answers it (`drop`); the run's timeout is 2 seconds.
+    // never answers it (`drop`); the run's setup timeout is 2 seconds.
     for (name, fault) in [
         ("slow", json!({"method": "exec", "argv": "sh", "delay": 8})),
         (
@@ -1572,7 +1575,7 @@ fn a_slow_or_lost_login_step_ends_by_the_runs_timeout() {
         world.stand_in("codex", &counting_replay());
         let provider = world.provider_with(json!([fault]), json!({}));
         let mut spec = world.spec(codex(), Level::None, &provider);
-        spec.timeout = Duration::from_secs(2);
+        placement(&mut spec).setup_timeout = Duration::from_secs(2);
         let (result, took) = run_bounded(spec, "Go.".into(), None);
         let error = result.unwrap_err();
         assert_eq!(error.kind, Kind::Timeout, "{name}: {error}");

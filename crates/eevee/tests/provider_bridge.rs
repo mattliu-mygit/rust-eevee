@@ -606,3 +606,26 @@ fn a_33rd_connection_is_refused_and_the_bridges_go_on() {
     assert_eq!(aborts, ["33 3 01"], "{sent}");
     assert!(seen.lock().unwrap().peak <= 32);
 }
+
+/// The relay is started during the setup, but carries the CLI's connections for the CLI's whole
+/// timeout: a CLI that connects after the setup's time is up still gets through.
+#[test]
+fn a_bridge_outlives_the_setup_timeout() {
+    let world = World::new("bridge-after-setup");
+    let local = world.path().join("s.sock");
+    let seen = echo_server(&local);
+    claude_with_clients(
+        &world,
+        "sleep 4\nperl \"$client\" tmp/late.sock 1000 3 \"$dir/result\" &",
+    );
+    let provider = world.provider();
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    spec.timeout = Duration::from_secs(30);
+    placement(&mut spec).setup_timeout = Duration::from_secs(3);
+    spec.additions.sockets = vec![bridge("/tmp/late.sock", local)];
+    let (outcome, _) = run(&spec, "Go.");
+    let outcome = outcome.unwrap();
+    assert!(outcome.bridges_failed.is_empty(), "{outcome:?}");
+    assert_eq!(result(&world, "result"), "got 1000 bytes, same");
+    assert_eq!(seen.lock().unwrap().received, 1000);
+}

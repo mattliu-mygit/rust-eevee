@@ -230,7 +230,77 @@ fn a_failing_before_command_is_named_when_its_output_cant_be_read_back() {
 }
 
 #[test]
-fn a_before_command_counts_against_the_timeout_and_honours_the_cancel() {
+fn a_slow_setup_takes_its_own_budget_not_the_clis() {
+    // The provider holds the create back 2 s and a before command takes 1 s; then the CLI takes
+    // 1.5 s of its 2 s timeout, which setup didn't eat into.
+    let world = World::new("setup-budget");
+    world.stand_in("claude", &claude_then("sleep 1.5"));
+    let provider = world.provider_with(json!([{"method": "create", "delay": 2}]), json!({}));
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    spec.timeout = Duration::from_secs(2);
+    placement(&mut spec).setup_timeout = Duration::from_secs(10);
+    spec.before = vec!["sleep 1".into()];
+    let (result, _) = run(&spec, "Go.");
+    let outcome = result.unwrap();
+    assert_eq!(outcome.answer, "First part.\n\nSecond part.");
+    // The CLI's command had the whole timeout, and the environment lives both budgets plus 5
+    // minutes.
+    let timeouts: Vec<u64> = world
+        .sent("exec")
+        .iter()
+        .filter(|exec| exec["argv"].as_array().unwrap().contains(&json!("claude")))
+        .map(|exec| exec["timeout_seconds"].as_u64().unwrap())
+        .collect();
+    assert_eq!(timeouts, [2]);
+    let created = world.sent("create");
+    assert_eq!(created[0]["definition"]["lifetime_seconds"], 10 + 2 + 300);
+    assert!(world.environments().is_empty());
+}
+
+#[test]
+fn a_setup_past_its_budget_is_a_timeout_naming_it() {
+    let world = World::new("setup-timeout");
+    let ran = world.path().join("ran");
+    world.stand_in(
+        "claude",
+        &claude_then(&format!("echo cli >>'{}'", ran.display())),
+    );
+    let provider = world.provider();
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    spec.timeout = Duration::from_secs(600);
+    placement(&mut spec).setup_timeout = Duration::from_secs(2);
+    spec.before = vec!["sleep 60".into()];
+    let started = Instant::now();
+    let (result, events) = run(&spec, "Go.");
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, Kind::Timeout, "{error}");
+    assert!(error.message.contains("setup"), "{error}");
+    assert!(error.message.contains("2s"), "{error}");
+    assert!(error.transcript.is_some());
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert!(!ran.exists());
+    assert!(
+        matches!(events.last(), Some(Event::TurnEnded { .. })),
+        "{events:?}"
+    );
+    assert!(world.environments().is_empty());
+
+    // An environment that would outlive the provider's longest lifetime counts both budgets.
+    let provider = world.provider_with(json!([]), json!({"max_lifetime_seconds": 1000}));
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    spec.timeout = Duration::from_secs(400);
+    placement(&mut spec).setup_timeout = Duration::from_secs(400);
+    let error = run(&spec, "Go.").0.unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("setup_timeout"), "{error}");
+    placement(&mut spec).setup_timeout = Duration::ZERO;
+    let error = spec.check().unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("setup_timeout"), "{error}");
+}
+
+#[test]
+fn a_before_command_counts_against_the_setup_timeout_and_honours_the_cancel() {
     for cancelled in [false, true] {
         let world = World::new("before-slow");
         world.stand_in("claude", &claude_then(""));
@@ -240,7 +310,7 @@ fn a_before_command_counts_against_the_timeout_and_honours_the_cancel() {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let expected = match cancelled {
             false => {
-                spec.timeout = Duration::from_secs(3);
+                placement(&mut spec).setup_timeout = Duration::from_secs(3);
                 Kind::Timeout
             }
             true => {

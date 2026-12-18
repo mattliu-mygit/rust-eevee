@@ -393,8 +393,8 @@ use std::time::Duration;
 
 use eevee::once::run_once;
 use eevee::spec::{
-    Additions, Agent, CodexOptions, Level, Login, Placement, Profile, ProviderPlacement, RunSpec,
-    Settings,
+    Additions, Agent, CodexOptions, DEFAULT_SETUP_TIMEOUT, Level, Login, Placement, Profile,
+    ProviderPlacement, RunSpec, Settings,
 };
 use eevee_sandbox::client::Provider;
 use eevee_sandbox::config::Config;
@@ -438,6 +438,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             mounts: Vec::new(),
             outputs: Vec::new(),
             from_snapshot: None,
+            // Creating the environment (its image pull included), the login, the puts, and
+            // any before commands get 10 minutes; `timeout` is the CLI's alone.
+            setup_timeout: DEFAULT_SETUP_TIMEOUT,
         }),
         login: Login::Secret,
         additions: Additions {
@@ -516,13 +519,15 @@ refusing a provider that doesn't speak contract version 1, are the product's.
   same rules, and comes back the same way, as the run's answer.
 - `from_snapshot`: a snapshot to create the environment from (see
   [Runs from a snapshot](#runs-from-a-snapshot)), or `None`.
+- `setup_timeout`: how long the run's setup may take before its CLI starts, usually
+  `DEFAULT_SETUP_TIMEOUT` (10 minutes); see [Timeouts](#timeouts).
 
-The spec takes `login: Login::Secret` and `settings: none`. The environment lives the run's
-`timeout` plus 5 minutes, so one whose run lost track of it still ends soon after the run would
-have. Before anything is created, eevee refuses a run:
+The spec takes `login: Login::Secret` and `settings: none`. The environment lives the
+placement's `setup_timeout` plus the run's `timeout` plus 5 minutes, so one whose run lost track
+of it still ends soon after the run would have. Before anything is created, eevee refuses a run:
 
-- whose timeout plus 5 minutes is over the provider's longest lifetime
-  (`max_lifetime_seconds`);
+- whose `setup_timeout` plus `timeout` plus 5 minutes is over the provider's longest lifetime
+  (`max_lifetime_seconds`), or whose `setup_timeout` is zero;
 - on a provider without a network allowlist, or, for every CLI but Devin (which reads its prompt
   from a file), one that can't give a command stdin;
 - whose files are over the contract's 64 MiB for one `put` as a tar, which in practice means the
@@ -577,7 +582,7 @@ exited 3`, and quoting the last 4 KiB of their output, read back through the red
 every output; neither the commands after it nor the CLI run. When that output can't be read
 back, as when the redaction refuses the file or the provider loses its answer, the error still
 names the command and says why instead, and the run isn't retried. They count against the run's
-timeout and honour its cancel, and a provider's `no_response` or `quota` on one is retried in a
+`setup_timeout` and honour its cancel, and a provider's `no_response` or `quota` on one is retried in a
 new environment, as on the other steps before the CLI starts (see [Retries](#retries)).
 
 On this machine, `RunSpec::check` refuses before commands: run them before `run_once` instead.
@@ -761,15 +766,23 @@ the step it failed at. Any other kind fails the run with `Kind::Sandbox(kind)`, 
 timeout. A login step or a redaction that fails on its own, rather than through a provider error,
 fails the run at once.
 
-The run's `timeout` covers all its attempts but not the waits between them: each attempt's CLI
-gets what is left of it once creating, signing in, putting, the before commands, and earlier
-attempts have taken theirs, and a run with nothing left ends as a timeout instead of retrying. With a 5-minute
-timeout, a create that took 2 minutes before failing leaves its retry 3; the run's CLI is done by
-5 minutes plus the waits, and only the redaction and the delete follow. Creating the environment
-and each put stop at the run's timeout and at its cancel too, rather than at the provider's
-10-minute deadlines for them. The login step stops at its own minute or the run's timeout,
-whichever comes first, the second ending the run as a timeout; the redaction, which brings the
-CLI's output back, has its own minute whatever is left of the run's. At either bound, or a cancel,
+### Timeouts
+
+A run on a provider has two budgets. The placement's `setup_timeout` (`DEFAULT_SETUP_TIMEOUT`, 10
+minutes) covers everything before the CLI's command, in every attempt but not the waits between
+them: creating the environment (pulling its image included), the login step, the puts, starting
+the socket bridges, and the before commands. The run's `timeout` covers only the CLI's command,
+from when it starts, so a slow image pull or a slow before command never eats into the agent's
+time. A run therefore ends by `setup_timeout` plus `timeout`, plus the waits between attempts,
+and then only the redaction and the delete follow. A setup that runs out of its budget ends the
+run as `Kind::Timeout`, saying the setup timed out and after how long, before the CLI started; a
+retry with no setup time left does the same instead of retrying. With a 10-minute
+`setup_timeout`, a create that took 2 minutes before failing leaves its retry 8.
+
+Creating the environment and each put stop at the setup's bound and at the run's cancel, rather
+than at the provider's 10-minute deadlines for them. The login step stops at its own minute or the
+setup's bound, whichever comes first, the second ending the run as a timeout; the redaction,
+which brings the CLI's output back, has its own minute whatever is left of the CLI's timeout. At either bound, or a cancel,
 eevee stops waiting at once, without the minute's grace a provider gets to stop the CLI's own
 command. The CLI's prompt goes to its
 stdin as the command runs, so a provider that stops reading its stdin holds off neither. A message
@@ -786,8 +799,8 @@ the CLI timed out, and as `Kind::Unreadable` otherwise.
 
 The environment is deleted when its run ends, on every path: an answer, an error, a timeout, a
 cancel, and a panic (a drop guard deletes it). A provider that can't answer the delete, such as
-one whose process died mid-run, leaves the environment until its lifetime ends, the run's timeout
-plus 5 minutes, when the provider ends it; the run sends `Event::Status` with text `couldn't
+one whose process died mid-run, leaves the environment until its lifetime ends, the placement's
+`setup_timeout` plus the run's timeout plus 5 minutes, when the provider ends it; the run sends `Event::Status` with text `couldn't
 delete environment <id>: <kind>` before its end. A delete the provider answers with `no_response`
 or `quota` is retried as the steps before the CLI are: up to 3 times, after 1, 2, then 4 seconds
 or the provider's `retry_after_seconds`, whichever is longer, but not after a wait over 10

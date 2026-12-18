@@ -29,6 +29,14 @@ use crate::support::{Folder, stand_in};
 
 pub const IMAGE: &str = "registry.example.com/agents:1";
 
+/// The spec's provider placement, to change a field of it.
+pub fn placement(spec: &mut RunSpec) -> &mut ProviderPlacement {
+    match &mut spec.placement {
+        Placement::Provider(placement) => placement,
+        _ => panic!("the spec isn't on a provider"),
+    }
+}
+
 /// Claude's login, as the provider holds it.
 pub const CLAUDE_SECRET: &str = "claude-oauth-secret-value-1234";
 /// Codex's tokens in its login, and the access token it refreshes to during the run.
@@ -186,6 +194,7 @@ impl World {
                 mounts: Vec::new(),
                 outputs: Vec::new(),
                 from_snapshot: None,
+                setup_timeout: eevee::spec::DEFAULT_SETUP_TIMEOUT,
             }),
             login: Login::Secret,
             additions: Additions::default(),

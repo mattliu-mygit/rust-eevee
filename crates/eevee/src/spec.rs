@@ -32,8 +32,9 @@ pub struct RunSpec {
     /// How long the run, or each session turn, may take; a run's includes its CLI's version
     /// check (`<cli> --version`, when not cached), while a session's start, not a turn, has the
     /// check's own limit ([`crate::version::TIMEOUT`]). One too far off to add to the clock,
-    /// such as `Duration::MAX`, is no deadline; on a provider the environment must still be
-    /// allowed to live this long plus 5 minutes.
+    /// such as `Duration::MAX`, is no deadline. On a provider it covers only the CLI's command,
+    /// and the setup before it has [`ProviderPlacement::setup_timeout`]; the environment must
+    /// be allowed to live both plus 5 minutes.
     pub timeout: Duration,
     /// Where a run's transcript goes: each run gets a folder of its own inside it. Empty means
     /// the workdir's parent, which [`RunSpec::check`] then needs to be outside the workdir: the
@@ -56,8 +57,8 @@ pub struct RunSpec {
     /// starting a database the agent's tests need: each as `sh -c <command>` in the run's
     /// workdir there, with the run's environment (its home, `additions.env`, and what the CLI's
     /// command line sets) minus the login's variable. They run after the run's files are put
-    /// and its socket bridges listen, and count against the run's timeout and honour its
-    /// cancel. Their output goes to a file there, never streamed back; one that exits non-zero
+    /// and its socket bridges listen, and count against the run's setup timeout
+    /// ([`ProviderPlacement::setup_timeout`]) and honour its cancel. Their output goes to a file there, never streamed back; one that exits non-zero
     /// fails the run with [`Kind::Failed`], quoting the last 4 KiB of their output as the
     /// redaction prints it. A provider's `no_response` or `quota` on one is retried in a new
     /// environment, as for the other steps before the CLI starts; whatever a command left
@@ -299,6 +300,13 @@ fn check_placement(spec: &RunSpec) -> Result<(), Error> {
                      digits, `.`, and `-`, with a dot; no scheme, port, path, or wildcard), as \
                      the provider's allowlist takes it"
                 )));
+            }
+            if placement.setup_timeout.is_zero() {
+                return Err(refused(
+                    "placement.setup_timeout is zero, which leaves no time to create the \
+                     environment"
+                        .into(),
+                ));
             }
             if placement.from_snapshot.as_deref() == Some("") {
                 return Err(refused("placement.from_snapshot is empty".into()));
@@ -1632,6 +1640,8 @@ pub struct CursorOptions {
 }
 
 /// Where the run happens. More placements may come, so a `match` on it needs a `_` arm.
+// One placement per run: its size costs nothing, and boxing it would make every product box it.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Placement {
@@ -1647,7 +1657,8 @@ pub enum Placement {
 ///
 /// eevee deletes the environment when its run ends, on every path. A provider that can't answer
 /// that delete, such as one whose process died mid-run, leaves the environment until its
-/// lifetime ends (the run's timeout plus 5 minutes), when the provider ends it; a product sweeps
+/// lifetime ends (its `setup_timeout` plus the run's timeout plus 5 minutes), when the provider
+/// ends it; a product sweeps
 /// such environments by their labels (`list`, then `delete`), so give each run labels a sweep
 /// can find, such as the product's name.
 #[derive(Clone)]
@@ -1691,7 +1702,19 @@ pub struct ProviderPlacement {
     /// starts in; a prompt names the snapshot's files by their paths there. A provider without
     /// snapshots refuses it before anything is created.
     pub from_snapshot: Option<String>,
+    /// How long the run's setup may take before its CLI starts: creating the environment,
+    /// writing the login, putting the run's files and mounts, starting the socket bridges, and
+    /// running the before commands, across every attempt, not counting the waits between them.
+    /// The run's [`RunSpec::timeout`] then covers only the CLI's command, so a slow image pull
+    /// never eats into the agent's time, and a run ends by `setup_timeout` plus `timeout` (and
+    /// the waits between attempts, the redaction, and the delete). A setup that runs past it
+    /// ends the run as [`crate::error::Kind::Timeout`], saying so. The environment lives both
+    /// plus 5 minutes. [`DEFAULT_SETUP_TIMEOUT`] is 10 minutes.
+    pub setup_timeout: Duration,
 }
+
+/// The usual [`ProviderPlacement::setup_timeout`]: 10 minutes.
+pub const DEFAULT_SETUP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Where a run from a snapshot ([`ProviderPlacement::from_snapshot`]) finds the snapshot's
 /// files: the environment's workdir, which the provider restores the snapshot into. A setup
@@ -1718,7 +1741,7 @@ pub struct Mount {
 }
 
 /// Two placements are equal when they name the same started provider (the same `Arc`) and the
-/// same image, labels, resources, read-only inputs, mounts, and outputs.
+/// same image, labels, resources, read-only inputs, mounts, outputs, snapshot, and setup timeout.
 impl PartialEq for ProviderPlacement {
     fn eq(&self, other: &ProviderPlacement) -> bool {
         Arc::ptr_eq(&self.provider, &other.provider)
@@ -1730,6 +1753,7 @@ impl PartialEq for ProviderPlacement {
             && self.mounts == other.mounts
             && self.outputs == other.outputs
             && self.from_snapshot == other.from_snapshot
+            && self.setup_timeout == other.setup_timeout
     }
 }
 
@@ -1748,6 +1772,7 @@ impl fmt::Debug for ProviderPlacement {
             .field("mounts", &self.mounts)
             .field("outputs", &self.outputs)
             .field("from_snapshot", &self.from_snapshot)
+            .field("setup_timeout", &self.setup_timeout)
             .finish()
     }
 }

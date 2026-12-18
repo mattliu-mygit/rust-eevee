@@ -4,14 +4,15 @@
 //! ```text
 //! each attempt: create an environment from the placement's image, reaching only the CLI's
 //!               hosts and the spec's, with the CLI's login secret and the caller's labels (and
-//!               `job`), living the run's timeout plus 5 minutes; write the login from the
-//!               secret; put the run's files at /tmp/eevee-run-<random>, then the
-//!               placement's mounts at their absolute paths; start the socket bridges'
-//!               relay and wait until it listens; run the before commands, in order; run
-//!               the CLI (Codex's and Devin's with the secret's variable unset), then stop
-//!               the bridges; read its output files there
-//!               through the redaction, which prints them without the login; delete the
-//!               environment, on every path, a panic included
+//!               `job`), living its setup timeout and the run's timeout plus 5 minutes;
+//!               write the login from the secret; put the run's files at
+//!               /tmp/eevee-run-<random>, then the placement's mounts at their absolute
+//!               paths; start the socket bridges' relay and wait until it listens; run the
+//!               before commands, in order (all of that within the setup timeout); run the
+//!               CLI (Codex's and Devin's with the secret's variable unset), within the run's
+//!               timeout, then stop the bridges; read its output files there through the
+//!               redaction, which prints them without the login; delete the environment, on
+//!               every path, a panic included
 //! ```
 //!
 //! The run's files sit in the environment as `work/` (the local workdir's contents, which the
@@ -70,14 +71,16 @@
 //! would run it twice. The environment is still deleted, and nothing is read back but through
 //! the redaction. Other kinds fail the run; `command_timeout` is a timeout.
 //!
-//! The run's timeout covers all its attempts but not the waits between them: each attempt's CLI
-//! gets what is left of it once create, login, put, the bridges' relay, the before commands, and
-//! earlier attempts have run, and a run with
-//! none left ends as a timeout rather than retry, its message naming the provider's error. So
-//! the CLI's last command ends by the run's timeout plus its waits; the redaction and the delete
-//! after it take their own time, the redaction at most its minute. Create, the login step (at
-//! most its minute), each put, the wait for the bridges' relay to listen (at most its minute),
-//! and each before command stop at the run's timeout and its cancel, not the client's
+//! The placement's setup timeout (`ProviderPlacement::setup_timeout`) covers the steps before
+//! the CLI's command in all its attempts, but not the waits between them: create, login, put,
+//! the bridges' relay, and the before commands. A setup that runs past it ends the run as a
+//! timeout saying so, and one with none left for a retry ends as a timeout rather than retry,
+//! its message naming the provider's error. The run's own timeout covers only the CLI's command,
+//! from its start, so the CLI's command ends by the setup timeout plus the run's timeout plus
+//! the waits; the redaction and the delete after it take their own time, the redaction at most
+//! its minute. Create, the login step (at most its minute), each put, the wait for the bridges'
+//! relay to listen (at most its minute), and each before command stop at the setup's bound and
+//! the run's cancel, not the client's
 //! 10-minute deadlines: a create given up on goes on in a thread of its own, which deletes the
 //! environment once its id comes ([`Job::create`]). The CLI's stdin is written on a thread of
 //! its own, so a provider that stops reading it holds off neither the timeout nor the cancel
@@ -86,8 +89,8 @@
 //! closed.
 //!
 //! An environment is deleted when its run ends, on every path. A provider that can't answer the
-//! delete, as one whose process died mid-run, leaves the environment to its lifetime, the run's
-//! timeout plus 5 minutes, after which the provider ends it; the run sends an [`Event::Status`]
+//! delete, as one whose process died mid-run, leaves the environment to its lifetime, the setup
+//! timeout plus the run's timeout plus 5 minutes, after which the provider ends it; the run sends an [`Event::Status`]
 //! saying `couldn't delete environment <id>: <kind>`, and products sweep such environments by
 //! their labels with `list` and `delete`. A delete answered with `no_response` or `quota` is
 //! retried as the steps before the CLI are ([`delete`]). A run that its cancel or its timeout
@@ -97,7 +100,8 @@
 //! idempotency key, gets it back and deletes it, but when no retry follows, only its lifetime and
 //! a product's sweep end it.
 //!
-//! A run whose timeout plus 5 minutes is over the provider's longest lifetime is refused, as is
+//! A run whose setup timeout plus its timeout plus 5 minutes is over the provider's longest
+//! lifetime is refused, as is
 //! one whose files are over the contract's 64 MiB for one `put`.
 
 use std::collections::BTreeMap;
@@ -133,8 +137,8 @@ use crate::spec::{Agent, Level, Placement, ProviderPlacement, RunSpec, SNAPSHOT_
 
 /// Where each run's files go in its environment, followed by a random name.
 pub(crate) const ROOT_PREFIX: &str = "/tmp/eevee-run-";
-/// How much longer than its run's timeout an environment may live, so one whose run's process
-/// died ends soon after the run would have.
+/// How much longer than its run's setup timeout and timeout an environment may live, so one
+/// whose run's process died ends soon after the run would have.
 const LIFETIME_GRACE_SECONDS: u64 = 5 * 60;
 /// How long past a command's timeout the provider may take to stop it before eevee cancels it
 /// itself: the contract's 20 seconds, with room to spare.
@@ -198,7 +202,7 @@ pub(crate) fn run_once(
     validator: Option<&jsonschema::Validator>,
 ) -> Result<Outcome, Error> {
     let provider = &placement.provider;
-    refuse(spec, provider, cli)?;
+    refuse(spec, placement, cli)?;
     let layout = Layout::new()?;
     let line = match (&spec.agent, claude_line) {
         (_, Some(line)) => line,
@@ -251,17 +255,18 @@ pub(crate) fn run_once(
             .collect(),
         folder: &folder,
         cancel,
+        setup_timeout: placement.setup_timeout,
     };
 
     let mut attempt = 0;
     let (first_stdin, first_stream) = stream(spec, cli, prompt, &folder, &line);
     let (shared, stderr_file) = Shared::create(first_stream, &transcript, events.cloned())?;
     let mut next = Some((first_stdin, stderr_file));
-    // When the run's time is up: its timeout from now, moved on by each wait between attempts,
-    // so create, login, put, and every earlier attempt count, and the waits don't.
-    // `None` when the timeout is too far off to add to the clock: no deadline, as a session's
-    // turn then has none.
-    let mut deadline = Instant::now().checked_add(spec.timeout);
+    // When the run's setup time is up: its setup timeout from now, moved on by each wait between
+    // attempts, so create, login, put, the bridges, the before commands, and every earlier
+    // attempt's count, and the waits don't. The CLI's own timeout starts with its command.
+    // `None` when the timeout is too far off to add to the clock: no deadline.
+    let mut deadline = Instant::now().checked_add(placement.setup_timeout);
     let (ran, outputs, bridges_failed) = loop {
         // Each attempt reads its stream afresh, and its raw and stderr transcripts start again;
         // the events already sent stay, followed by the retry's status.
@@ -317,11 +322,13 @@ pub(crate) fn run_once(
                         .with_transcript(&transcript)
                         .with_status(exited.as_ref()));
                 }
-                // No time is left for another attempt: a timeout, saying what it couldn't retry.
+                // No setup time is left for another attempt: a timeout, saying what it couldn't
+                // retry.
                 if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     let reason = format!(
-                        "timed out after {}s, with no time left to retry: {message}",
-                        spec.timeout.as_secs_f64()
+                        "setup timed out after {}s (its setup_timeout), with no time left to \
+                         retry: {message}",
+                        placement.setup_timeout.as_secs_f64()
                     );
                     lock(&shared).ended(EndReason::Interrupted, Some(reason.clone()));
                     return Err(Error::new(
@@ -358,8 +365,13 @@ pub(crate) fn run_once(
                 continue;
             }
         };
-        // Its own kind, such as `Unreadable` for output the redaction couldn't read back.
-        lock(&shared).ended(EndReason::Failed, Some(error.message.clone()));
+        // Its own kind, such as `Unreadable` for output the redaction couldn't read back, or a
+        // setup that ran out of its time.
+        let end = match error.kind {
+            Kind::Timeout => EndReason::Interrupted,
+            _ => EndReason::Failed,
+        };
+        lock(&shared).ended(end, Some(error.message.clone()));
         return Err(error.with_transcript(&transcript));
     };
     let answer_file = line.answer_file.clone();
@@ -435,7 +447,8 @@ fn pack_mounts(placement: &ProviderPlacement) -> Result<Option<Vec<u8>>, Error> 
 }
 
 /// Refuses what a provider run can't keep, before anything is created.
-fn refuse(spec: &RunSpec, provider: &Provider, cli: Cli) -> Result<(), Error> {
+fn refuse(spec: &RunSpec, placement: &ProviderPlacement, cli: Cli) -> Result<(), Error> {
+    let provider = &placement.provider;
     let name = cli.binary();
     if spec.profile.settings == Settings::User {
         return Err(refused(format!(
@@ -472,13 +485,14 @@ fn refuse(spec: &RunSpec, provider: &Provider, cli: Cli) -> Result<(), Error> {
             "the provider has no network allowlist, so it can't keep {name} to its hosts"
         )));
     }
-    let lifetime = lifetime_seconds(spec);
+    let lifetime = lifetime_seconds(spec, placement.setup_timeout);
     if lifetime > capabilities.max_lifetime_seconds {
         return Err(refused(format!(
-            "{name}'s environment would live {lifetime} seconds (the run's timeout of {} \
-             seconds plus {LIFETIME_GRACE_SECONDS}), over the provider's longest lifetime of {} \
-             seconds",
-            lifetime - LIFETIME_GRACE_SECONDS,
+            "{name}'s environment would live {lifetime} seconds (its setup_timeout of {} \
+             seconds and the run's timeout of {} seconds, plus {LIFETIME_GRACE_SECONDS}), over \
+             the provider's longest lifetime of {} seconds",
+            whole_seconds(placement.setup_timeout),
+            whole_seconds(spec.timeout),
             capabilities.max_lifetime_seconds
         )));
     }
@@ -504,9 +518,17 @@ fn refuse(spec: &RunSpec, provider: &Provider, cli: Cli) -> Result<(), Error> {
     Ok(())
 }
 
-/// How long the run's environment may live: its timeout, in whole seconds, plus 5 minutes.
-fn lifetime_seconds(spec: &RunSpec) -> u64 {
-    (spec.timeout.as_secs_f64().ceil() as u64).saturating_add(LIFETIME_GRACE_SECONDS)
+/// How long the run's environment may live: its setup timeout and its timeout, each in whole
+/// seconds, plus 5 minutes.
+fn lifetime_seconds(spec: &RunSpec, setup_timeout: Duration) -> u64 {
+    whole_seconds(setup_timeout)
+        .saturating_add(whole_seconds(spec.timeout))
+        .saturating_add(LIFETIME_GRACE_SECONDS)
+}
+
+/// `duration` in whole seconds, rounded up.
+fn whole_seconds(duration: Duration) -> u64 {
+    duration.as_secs_f64().ceil() as u64
 }
 
 /// Whether the CLI's stdout and stderr go to files there, read back only through the redaction:
@@ -559,7 +581,7 @@ fn create_request(
     labels
         .entry("job".into())
         .or_insert_with(|| job_name(cli).into());
-    let lifetime = lifetime_seconds(spec);
+    let lifetime = lifetime_seconds(spec, placement.setup_timeout);
     // A snapshot is restored into the environment's workdir, so its files keep the paths they
     // had in the setup environment; the CLI still starts in the run's own.
     let workdir = match placement.from_snapshot {
@@ -753,6 +775,8 @@ struct Job<'a> {
     /// The run's folder on this machine.
     folder: &'a Path,
     cancel: &'a AtomicBool,
+    /// The placement's setup timeout, which the steps before the CLI's command share.
+    setup_timeout: Duration,
 }
 
 /// Why an attempt has no outcome.
@@ -787,8 +811,8 @@ struct Environment<'a> {
     id: EnvironmentId,
     shared: &'a Arc<Mutex<Shared>>,
     cancel: &'a AtomicBool,
-    /// When the run's time is up.
-    deadline: Option<Instant>,
+    /// When the run's time is up: its setup's, then, once the CLI's command starts, the CLI's.
+    deadline: std::cell::Cell<Option<Instant>>,
     /// Set when the provider stopped reading the run's messages: the delete waits as after a
     /// cancel.
     hurry: std::cell::Cell<bool>,
@@ -808,6 +832,7 @@ impl Drop for Environment<'_> {
                 || self.cancel.load(Ordering::SeqCst)
                 || self
                     .deadline
+                    .get()
                     .is_some_and(|deadline| Instant::now() >= deadline)
         };
         // Until the run is stopped, the delete's retries and the client's deadline for each
@@ -872,7 +897,8 @@ fn delete(provider: &Provider, id: &EnvironmentId) -> Result<(), SandboxError> {
 
 impl Job<'_> {
     /// One attempt: create, login, put, run, redact; the environment is deleted when it returns.
-    /// The CLI gets until `deadline`, when the run's time is up. `created` says whether an
+    /// The steps before the CLI's command get until `deadline`, when the run's setup time is up,
+    /// and the CLI's command the run's timeout from its start. `created` says whether an
     /// environment was made.
     fn attempt(
         &self,
@@ -893,13 +919,15 @@ impl Job<'_> {
             }
         };
         let ended = |ended| Ok((self.ran(shared, ended), BTreeMap::new(), Vec::new()));
+        // The setup ran out of its time before the CLI started.
+        let late = || Err(Failure::Final(self.setup_timed_out()));
         if self.cancelled() {
             return ended(Ended::Cancelled);
         }
         let id = match self.create(request, deadline, shared) {
             Ok(Some(id)) => id,
             Ok(None) if self.cancelled() => return ended(Ended::Cancelled),
-            Ok(None) => return ended(Ended::TimedOut),
+            Ok(None) => return late(),
             Err(error) => return Err(provider_failure("create the run's environment")(error)),
         };
         *created = true;
@@ -908,7 +936,7 @@ impl Job<'_> {
             id,
             shared,
             cancel: self.cancel,
-            deadline,
+            deadline: std::cell::Cell::new(deadline),
             hurry: std::cell::Cell::new(false),
         };
         let id = &environment.id;
@@ -920,7 +948,7 @@ impl Job<'_> {
                 _ => ("HOME", self.layout.home(self.cli)),
             };
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return ended(Ended::TimedOut);
+                return late();
             }
             let login = self.step(
                 id,
@@ -935,7 +963,7 @@ impl Job<'_> {
                 Ok(Command::TimedOut)
                     if deadline.is_some_and(|deadline| Instant::now() >= deadline) =>
                 {
-                    return ended(Ended::TimedOut);
+                    return late();
                 }
                 Ok(Command::Exited(code)) => {
                     return Err(Failure::Final(
@@ -984,7 +1012,7 @@ impl Job<'_> {
                 Ok(()) => {}
                 Err(_) if self.cancelled() => return ended(Ended::Cancelled),
                 Err(_) if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
-                    return ended(Ended::TimedOut);
+                    return late();
                 }
                 Err(error) => return Err(provider_failure(doing)(error)),
             }
@@ -996,14 +1024,19 @@ impl Job<'_> {
         // when the CLI ends, or when this returns, before the environment is deleted.
         let bridges = match self.bridges(id, deadline) {
             Ok(bridges) => bridges,
+            Err(Ok(Ended::TimedOut)) => return late(),
             Err(Ok(how)) => return ended(how),
             Err(Err(failure)) => return Err(failure),
         };
         if let Err(stop) = self.before(id, deadline) {
             return match stop {
+                Ok(Ended::TimedOut) => late(),
                 Ok(how) => ended(how),
                 Err(failure) => Err(failure),
             };
+        }
+        if self.cancelled() {
+            return ended(Ended::Cancelled);
         }
 
         // The CLI, its output written to files there ([`through_files`]), else streamed back.
@@ -1036,21 +1069,16 @@ impl Job<'_> {
             false => path_text(&self.layout.workdir()),
             true => "/".to_string(),
         };
-        // What is left of the run's timeout once create, login, put, and earlier attempts ran.
-        let left = match deadline {
-            Some(deadline) => deadline.saturating_duration_since(Instant::now()),
-            None => Duration::MAX,
-        };
-        if left.is_zero() {
-            return ended(Ended::TimedOut);
-        }
+        // The CLI's command has the run's whole timeout, from now: the setup had its own.
+        environment
+            .deadline
+            .set(Instant::now().checked_add(self.spec.timeout));
         let run = ExecRequest {
             argv,
             cwd: Some(cwd),
             env: self.env.clone(),
             // No longer than the environment lives, which bounds a run with no deadline.
-            timeout_seconds: (left.as_secs_f64().ceil() as u64)
-                .clamp(1, lifetime_seconds(self.spec)),
+            timeout_seconds: whole_seconds(self.spec.timeout).clamp(1, self.lifetime()),
             stdin: reads_stdin(self.cli),
         };
         let sink = Arc::new(Mutex::new(Sink {
@@ -1225,7 +1253,9 @@ impl Job<'_> {
             id,
             self.cli.secret(),
             sockets,
-            (left.as_secs_f64().ceil() as u64).clamp(1, lifetime_seconds(self.spec)),
+            // It carries the CLI's connections too: what is left of the setup, then the CLI's
+            // whole timeout.
+            whole_seconds(left.saturating_add(self.spec.timeout)).clamp(1, self.lifetime()),
             deadline,
             Instant::now() + Duration::from_secs(STEP_TIMEOUT_SECONDS),
             &|| self.cancelled(),
@@ -1299,8 +1329,7 @@ impl Job<'_> {
                 argv,
                 cwd: Some("/".into()),
                 env: self.env.clone(),
-                timeout_seconds: (left.as_secs_f64().ceil() as u64)
-                    .clamp(1, lifetime_seconds(self.spec)),
+                timeout_seconds: whole_seconds(left).clamp(1, self.lifetime()),
                 stdin: false,
             };
             // Their output is in the file; whatever comes back on the command is dropped unread.
@@ -1475,6 +1504,26 @@ impl Job<'_> {
         self.cancel.load(Ordering::SeqCst)
     }
 
+    /// How long the run's environment may live.
+    fn lifetime(&self) -> u64 {
+        lifetime_seconds(self.spec, self.setup_timeout)
+    }
+
+    /// The run's error when its setup ran past its setup timeout, before the CLI started.
+    fn setup_timed_out(&self) -> Error {
+        Error::new(
+            Kind::Timeout,
+            format!(
+                "{}'s setup on the provider timed out after {}s (its setup_timeout), before it \
+                 started: creating its environment, writing its login, putting its files, \
+                 starting its socket bridges, and running its before commands (transcript in {})",
+                self.cli.binary(),
+                self.setup_timeout.as_secs_f64(),
+                self.folder.display()
+            ),
+        )
+    }
+
     fn login_failed(&self, why: &str) -> Error {
         Error::new(
             Kind::Failed,
@@ -1541,7 +1590,7 @@ impl Job<'_> {
                         id,
                         shared,
                         cancel: self.cancel,
-                        deadline,
+                        deadline: std::cell::Cell::new(deadline),
                         hurry: std::cell::Cell::new(false),
                     });
                 }
