@@ -12,6 +12,10 @@ its last block's text:
 - "slow": holds its turn until session/cancel; with "stop slowly", ends it 1 s after the cancel;
   with "deaf", never ends it.
 - "crash": writes "crashed on purpose" to stderr and exits 3 mid-turn.
+- "leak": answers with Devin's login file, read where a run on the fake provider put it
+  (`$FAKE_PROVIDER_ROOT$HOME/.local/share/devin/credentials.toml`), in a text chunk, and the
+  value of the variable `DEVIN_CREDS` (or "unset"), then ends the turn.
+- "flood": sends a text chunk of 16 MiB and one byte, in one line, then ends the turn.
 - "children": starts a child that sleeps, writes its own and the child's ids to pids.json, and
   holds its turn, reading nothing more; the agent ignores SIGTERM and its stdin closing, so only
   SIGKILL stops it.
@@ -151,6 +155,24 @@ for line in sys.stdin:
             sys.stderr.flush()
             sys.exit(3)
         if "slow" in text:
+            continue
+        if "leak" in text:
+            login = os.environ.get("FAKE_PROVIDER_ROOT", "") + os.environ.get("HOME", "") + \
+                "/.local/share/devin/credentials.toml"
+            with open(login) as source:
+                text = source.read()
+            chunk("login: " + text)
+            for line in text.splitlines():
+                if line.startswith("devin_api_key"):
+                    chunk(" the key is " + line.split('"')[1] + ".")
+            chunk("variable: " + os.environ.get("DEVIN_CREDS", "unset"))
+            send({"id": prompt_id, "result": {"stopReason": "end_turn"}})
+            prompt_id = None
+            continue
+        if "flood" in text:
+            chunk("a" * (16 * 1024 * 1024 + 1))
+            send({"id": prompt_id, "result": {"stopReason": "end_turn"}})
+            prompt_id = None
             continue
         if "children" in text:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)

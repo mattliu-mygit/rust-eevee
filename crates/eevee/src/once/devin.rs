@@ -99,6 +99,19 @@ pub(crate) fn none_home_file(home: &Path) -> Result<(PathBuf, String), Error> {
     Ok((home.join(NONE_CONFIG), json_text(&none_config())?))
 }
 
+/// The config file of a level with tools with `settings: none` ([`tools_config`] with the run's
+/// rules) in the run's `home`, as `--config` names it: its path and text. Only on a provider.
+pub(crate) fn tools_home_file(
+    home: &Path,
+    spec: &RunSpec,
+    options: &DevinOptions,
+) -> Result<(PathBuf, String), Error> {
+    let config = with_rules(tools_config(), spec, options, &|why| {
+        failed(format!("can't write Devin's config: {why}"))
+    })?;
+    Ok((home.join(NONE_CONFIG), json_text(&config)?))
+}
+
 /// The config of a level with tools with `settings: none`, which runs only on a provider: none
 /// of the user's rules, `setup_complete` keeping Devin's first-run banner off stdout, the
 /// account's personal plugins and MCP servers off (`cloud`), and no import of the tools whose
@@ -156,12 +169,7 @@ pub(crate) fn command_line(
     let profile = &spec.profile;
     let (config, text) = match (profile.settings, profile.level) {
         (Settings::None, Level::None) => none_home_file(home)?,
-        (Settings::None, _) => (
-            home.join(NONE_CONFIG),
-            json_text(&with_rules(tools_config(), spec, options, &|why| {
-                failed(format!("can't write Devin's config: {why}"))
-            })?)?,
-        ),
+        (Settings::None, _) => tools_home_file(home, spec, options)?,
         (Settings::User, _) => {
             let config = user_config(&user_home.join(USER_CONFIG), spec, options)?;
             let mut text = serde_json::to_string_pretty(&config)

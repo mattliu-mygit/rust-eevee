@@ -53,6 +53,12 @@
 //! started: `SIGTERM` to its process group, `SIGKILL` after a 2 s grace to that group and every
 //! group below it, such as a command the agent detached with `setsid`.
 //!
+//! With a provider placement, a Devin session's agent runs in an environment of its own
+//! there, set up as a run's is, its messages going in on its stdin and its stdout and
+//! stderr coming back a line at a time through the redactor there (`session/remote.rs`);
+//! stopping the session deletes the environment. Claude's, Codex's, and Cursor's sessions run
+//! only on this machine for now.
+//!
 //! With `settings: user` the agent runs in the user's home with the user's own config. Devin's
 //! [`crate::spec::DevinOptions::allow`] and `deny` rules, when given, go in a copy of the user's
 //! config (`--config`), as in `run_once`, and its `sessions_dir` moves its session store. A
@@ -63,6 +69,7 @@ mod acp;
 mod claude;
 mod codex;
 mod process;
+mod remote;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -78,12 +85,13 @@ use crate::env::{acp_env_from, parent_of, run_env_from};
 use crate::error::{Error, Kind};
 use crate::events::{AgentInfo, EndReason, Event};
 use crate::home::{RunHome, user_home_in};
-use crate::once::Transcript;
 use crate::once::devin;
+use crate::once::{CommandLine, Transcript};
 use crate::process::{GRACE, POLL, run_folder, tail};
 use crate::registry::{Cli, which};
 use crate::spec::{Agent, Level, Placement, RunSpec, Settings};
 use process::{AgentProcess, LocalProcess};
+use remote::ProviderProcess;
 
 /// How long the agent may take to answer each of eevee's requests: `initialize`,
 /// `authenticate`, `session/new` or `session/load`, setting the mode or a config option, and
@@ -149,8 +157,9 @@ impl Link {
 
 impl Session {
     /// Starts `spec`'s agent and opens a new session, or resumes `spec.resume` when it names
-    /// one. Claude starts only for each turn (`session/claude.rs`). Sessions run only on this
-    /// machine: a provider placement is refused.
+    /// one. Claude starts only for each turn (`session/claude.rs`). A Devin session with a
+    /// provider placement runs in an environment there (`session/remote.rs`); the others are
+    /// refused there.
     pub fn start(spec: &RunSpec) -> Result<Session, Error> {
         Session::open(spec)
     }
@@ -232,7 +241,7 @@ impl Session {
             return Err(refused("the session has stopped".into()));
         }
         if let Some(why) = &state.closed {
-            return Err(failed(why.clone()));
+            return Err(conn.closed_error(why.clone()));
         }
         if state.turn.is_some() {
             return Err(refused(
@@ -271,12 +280,15 @@ impl Session {
 
     fn open(spec: &RunSpec) -> Result<Session, Error> {
         spec.check()?;
-        if let Placement::Provider(_) = spec.placement {
-            return Err(refused(
-                "sessions run only on this machine: a provider placement is for run_once".into(),
-            ));
-        }
         let preset = refuse(spec)?;
+        if let (Placement::Provider(_), Some(cli)) = (&spec.placement, preset)
+            && cli != Cli::Devin
+        {
+            return Err(refused(format!(
+                "{}: its sessions run only on this machine yet; on a provider, Devin's do",
+                cli.binary()
+            )));
+        }
         if preset == Some(Cli::Claude) {
             return claude::open(spec, spec.resume.as_deref());
         }
@@ -306,7 +318,7 @@ impl Session {
         conn: &Arc<Conn>,
     ) -> Result<(), Error> {
         let resume = spec.resume.as_deref();
-        let workdir = spec.workdir.display().to_string();
+        let workdir = conn.cwd.display().to_string();
         let name = conn.name.clone();
         let hello = json!({
             "protocolVersion": acp::PROTOCOL_VERSION,
@@ -592,6 +604,8 @@ struct Conn {
     stderr_done: Mutex<mpsc::Receiver<()>>,
     /// The agent's name in messages.
     name: String,
+    /// The folder the agent started in, where it is: on a provider, in its environment.
+    cwd: PathBuf,
     /// The protocol the agent speaks.
     wire: Wire,
     timeout: Duration,
@@ -768,137 +782,36 @@ impl State {
 }
 
 impl Conn {
-    /// Starts the agent `spec` names (`preset`, else its ACP command) and the threads that talk
-    /// to it; Claude opening the session `claude`. Its transcript goes in a new folder, or is
-    /// appended to `resumed`, the transcript of the process it replaces.
+    /// Starts the agent `spec` names (`preset`, else its ACP command), on this machine or on the
+    /// spec's provider, and the threads that talk to it; Claude opening the session `claude`.
+    /// Its transcript goes in a new folder, or is appended to `resumed`, the transcript of the
+    /// process it replaces.
     fn spawn(
         spec: &RunSpec,
         preset: Option<Cli>,
         claude: Option<&claude::Opening>,
         resumed: Option<&Transcript>,
     ) -> Result<(Arc<Conn>, Transcript), Error> {
-        // Claude always runs in the user's home, its settings turned off by flags. The user's
-        // home is the one the parent environment names.
-        let parent = parent_of(spec);
-        let user_home = user_home_in(&parent);
-        let home = match (preset, spec.profile.settings) {
-            (Some(Cli::Claude), _) => RunHome::user_at(&user_home),
-            (Some(cli), Settings::None) => RunHome::isolated_from(&parent, cli, &spec.workdir)?,
-            _ => RunHome::user_at(&user_home),
-        };
-        let mut env = match (&spec.agent, preset) {
-            (Agent::Acp { env, .. }, _) => acp_env_from(&home, env, &spec.additions, &parent),
-            (_, Some(cli)) => run_env_from(&home, cli, &spec.additions, &parent),
-            _ => unreachable!("refused before"),
-        };
-        let path = env.get("PATH").cloned().unwrap_or_default();
-        let (binary, name) = match (&spec.agent, preset) {
-            (Agent::Acp { command, .. }, _) => {
-                let program = &command[0];
-                let binary = if program.contains('/') {
-                    PathBuf::from(program)
-                } else {
-                    which(program, path.as_ref()).ok_or_else(|| {
-                        Error::new(Kind::CliMissing, format!("`{program}` isn't on PATH"))
-                    })?
-                };
-                let name = Path::new(program)
-                    .file_name()
-                    .map_or_else(|| program.clone(), |n| n.to_string_lossy().into_owned());
-                (binary, name)
+        let (started, transcript, files) = match &spec.placement {
+            Placement::Provider(placement) => {
+                let cli = preset.expect("a provider session runs a preset");
+                remote_start(spec, placement, cli, resumed)?
             }
-            (_, Some(cli)) => (cli.check(path.as_ref())?, cli.binary().to_string()),
-            _ => unreachable!("refused before"),
+            Placement::Local => local_start(spec, preset, claude, resumed)?,
         };
-        // A custom ACP command's version isn't checked: eevee doesn't know its versions.
-        // Starting a session isn't a turn, which `timeout` bounds: its version check has its own.
-        let checked = match preset {
-            Some(cli) => Some(crate::version::check_run(
-                cli,
-                &binary,
-                &env,
-                crate::version::TIMEOUT,
-                &AtomicBool::new(false),
-            )?),
-            None => None,
-        };
-        let folder = match resumed.and_then(|t| t.raw.parent()) {
-            Some(folder) => folder.to_path_buf(),
-            None => run_folder(spec, if preset.is_some() { &name } else { "acp" })?,
-        };
-        let mut args: Vec<String> = Vec::new();
-        let mut cleanup = None;
-        match &spec.agent {
-            Agent::Devin { model, options } => {
-                if let Some(model) = model {
-                    args.push(format!("--model={model}"));
-                }
-                // The run's rules go in a copy of the user's config, which Devin may rewrite.
-                if !options.allow.is_empty() || !options.deny.is_empty() {
-                    let user_home = PathBuf::from(env.get("HOME").cloned().unwrap_or_default());
-                    let config =
-                        devin::user_config(&user_home.join(devin::USER_CONFIG), spec, options)?;
-                    let mut text = serde_json::to_string_pretty(&config)
-                        .map_err(|e| failed(format!("can't write Devin's config: {e}")))?;
-                    text.push('\n');
-                    let file = folder.join(devin::CONFIG_FILE);
-                    std::fs::write(&file, text)
-                        .map_err(|e| failed(format!("can't write {}: {e}", file.display())))?;
-                    args.extend(["--config".into(), file.display().to_string()]);
-                }
-                args.push("acp".into());
-                args.extend(options.extra_args_unchecked.iter().cloned());
-                if let Some(dir) = &options.sessions_dir {
-                    env.insert(devin::SESSIONS_DIR.into(), dir.display().to_string());
-                }
-                if !spec.profile.keep_session {
-                    cleanup = Some(Cleanup {
-                        binary: binary.clone(),
-                        env: env.clone(),
-                        folder: folder.clone(),
-                    });
-                }
-            }
-            Agent::Cursor { model, options } => {
-                if let Some(model) = model {
-                    args.push(format!("--model={model}"));
-                }
-                args.push("acp".into());
-                args.extend(options.extra_args_unchecked.iter().cloned());
-            }
-            Agent::Acp { command, .. } => args.extend(command[1..].iter().cloned()),
-            Agent::Claude { model, options } => {
-                let opening = claude.expect("Claude opens a session");
-                let line = claude::command_line(spec, model.as_deref(), options, opening)?;
-                args = line.args;
-                env.extend(line.env);
-            }
-            Agent::Codex { model, options } => {
-                args = codex::command_line(spec, model.as_deref(), options);
-            }
-        }
-        let transcript = transcript_in(&folder);
-        let create = |path: &Path| {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .append(resumed.is_some())
-                .truncate(resumed.is_none())
-                .open(path)
-                .map_err(|e| failed(format!("can't write {}: {e}", path.display())))
-        };
-        let raw = create(&transcript.raw)?;
-        let events = create(&transcript.events)?;
-        let mut stderr_file = create(&transcript.stderr)?;
-        let mut process: Box<dyn AgentProcess> = Box::new(
-            LocalProcess::spawn(&binary, &args, &env, &spec.workdir).map_err(|e| {
-                failed(format!(
-                    "can't start {name} in {}: {e}",
-                    spec.workdir.display()
-                ))
-                .with_transcript(&transcript)
-            })?,
-        );
+        let Started {
+            mut process,
+            name,
+            cwd,
+            cleanup,
+            home,
+            checked,
+        } = started;
+        let TranscriptFiles {
+            raw,
+            events,
+            stderr: mut stderr_file,
+        } = files;
         let mut stdout = process.take_stdout();
         let mut errors = process.take_stderr();
         let stderr = Arc::new(Mutex::new(Vec::new()));
@@ -948,6 +861,7 @@ impl Conn {
             stderr,
             stderr_done: Mutex::new(stderr_done),
             name,
+            cwd,
             wire: match preset {
                 Some(Cli::Claude) => Wire::Claude,
                 Some(Cli::Codex) => Wire::Codex,
@@ -955,7 +869,7 @@ impl Conn {
             },
             timeout: spec.timeout,
             cleanup: Mutex::new(cleanup),
-            home: Mutex::new(Some(home)),
+            home: Mutex::new(home),
             stopping: Mutex::new(()),
             me: me.clone(),
             host: OnceLock::new(),
@@ -976,9 +890,241 @@ impl Conn {
         std::thread::spawn(move || watch(watched));
         Ok((conn, transcript))
     }
+}
 
+/// An agent just started, with what its session needs of it.
+struct Started {
+    process: Box<dyn AgentProcess>,
+    /// The agent's name in messages.
+    name: String,
+    /// The folder it started in, where it is.
+    cwd: PathBuf,
+    cleanup: Option<Cleanup>,
+    /// Its home on this machine.
+    home: Option<RunHome>,
+    /// Its version, as eevee read it before starting it.
+    checked: Option<crate::version::Checked>,
+}
+
+/// A session's transcript files, open to write.
+struct TranscriptFiles {
+    raw: File,
+    events: File,
+    stderr: File,
+}
+
+/// The transcript in `folder`, its files created, or appended to when `resumed`.
+fn transcript_files(folder: &Path, resumed: bool) -> Result<(Transcript, TranscriptFiles), Error> {
+    let transcript = transcript_in(folder);
+    let create = |path: &Path| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(resumed)
+            .truncate(!resumed)
+            .open(path)
+            .map_err(|e| failed(format!("can't write {}: {e}", path.display())))
+    };
+    let files = TranscriptFiles {
+        raw: create(&transcript.raw)?,
+        events: create(&transcript.events)?,
+        stderr: create(&transcript.stderr)?,
+    };
+    Ok((transcript, files))
+}
+
+/// Starts Devin on the spec's provider: `[--model=M] --config <file> acp`, its config the one a
+/// run on a provider gets at a level with tools, in the environment's home
+/// ([`devin::tools_home_file`]).
+fn remote_start(
+    spec: &RunSpec,
+    placement: &crate::spec::ProviderPlacement,
+    cli: Cli,
+    resumed: Option<&Transcript>,
+) -> Result<(Started, Transcript, TranscriptFiles), Error> {
+    let name = cli.binary().to_string();
+    let folder = match resumed.and_then(|t| t.raw.parent()) {
+        Some(folder) => folder.to_path_buf(),
+        None => run_folder(spec, &name)?,
+    };
+    let (transcript, files) = transcript_files(&folder, resumed.is_some())?;
+    let line = |home: &Path| {
+        let mut line = CommandLine {
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            answer_file: None,
+            files: Vec::new(),
+            outputs: Vec::new(),
+        };
+        let Agent::Devin { model, options } = &spec.agent else {
+            unreachable!("refused before");
+        };
+        if let Some(model) = model {
+            line.args.push(format!("--model={model}"));
+        }
+        let (config, text) = devin::tools_home_file(home, spec, options)?;
+        line.files.push((config.clone(), text.into_bytes()));
+        line.args.extend([
+            "--config".into(),
+            config.display().to_string(),
+            "acp".into(),
+        ]);
+        line.args
+            .extend(options.extra_args_unchecked.iter().cloned());
+        if let Some(dir) = &options.sessions_dir {
+            line.env
+                .insert(devin::SESSIONS_DIR.into(), dir.display().to_string());
+        }
+        Ok(line)
+    };
+    let (process, cwd) = ProviderProcess::start(spec, placement, cli, line, &folder)
+        .map_err(|error| error.with_transcript(&transcript))?;
+    let started = Started {
+        process: Box::new(process),
+        name,
+        cwd,
+        cleanup: None,
+        home: None,
+        checked: None,
+    };
+    Ok((started, transcript, files))
+}
+
+/// Starts the agent on this machine, in its workdir, in a process group of its own.
+fn local_start(
+    spec: &RunSpec,
+    preset: Option<Cli>,
+    claude: Option<&claude::Opening>,
+    resumed: Option<&Transcript>,
+) -> Result<(Started, Transcript, TranscriptFiles), Error> {
+    // Claude always runs in the user's home, its settings turned off by flags. The user's
+    // home is the one the parent environment names.
+    let parent = parent_of(spec);
+    let user_home = user_home_in(&parent);
+    let home = match (preset, spec.profile.settings) {
+        (Some(Cli::Claude), _) => RunHome::user_at(&user_home),
+        (Some(cli), Settings::None) => RunHome::isolated_from(&parent, cli, &spec.workdir)?,
+        _ => RunHome::user_at(&user_home),
+    };
+    let mut env = match (&spec.agent, preset) {
+        (Agent::Acp { env, .. }, _) => acp_env_from(&home, env, &spec.additions, &parent),
+        (_, Some(cli)) => run_env_from(&home, cli, &spec.additions, &parent),
+        _ => unreachable!("refused before"),
+    };
+    let path = env.get("PATH").cloned().unwrap_or_default();
+    let (binary, name) = match (&spec.agent, preset) {
+        (Agent::Acp { command, .. }, _) => {
+            let program = &command[0];
+            let binary = if program.contains('/') {
+                PathBuf::from(program)
+            } else {
+                which(program, path.as_ref()).ok_or_else(|| {
+                    Error::new(Kind::CliMissing, format!("`{program}` isn't on PATH"))
+                })?
+            };
+            let name = Path::new(program)
+                .file_name()
+                .map_or_else(|| program.clone(), |n| n.to_string_lossy().into_owned());
+            (binary, name)
+        }
+        (_, Some(cli)) => (cli.check(path.as_ref())?, cli.binary().to_string()),
+        _ => unreachable!("refused before"),
+    };
+    // A custom ACP command's version isn't checked: eevee doesn't know its versions.
+    // Starting a session isn't a turn, which `timeout` bounds: its version check has its own.
+    let checked = match preset {
+        Some(cli) => Some(crate::version::check_run(
+            cli,
+            &binary,
+            &env,
+            crate::version::TIMEOUT,
+            &AtomicBool::new(false),
+        )?),
+        None => None,
+    };
+    let folder = match resumed.and_then(|t| t.raw.parent()) {
+        Some(folder) => folder.to_path_buf(),
+        None => run_folder(spec, if preset.is_some() { &name } else { "acp" })?,
+    };
+    let mut args: Vec<String> = Vec::new();
+    let mut cleanup = None;
+    match &spec.agent {
+        Agent::Devin { model, options } => {
+            if let Some(model) = model {
+                args.push(format!("--model={model}"));
+            }
+            // The run's rules go in a copy of the user's config, which Devin may rewrite.
+            if !options.allow.is_empty() || !options.deny.is_empty() {
+                let user_home = PathBuf::from(env.get("HOME").cloned().unwrap_or_default());
+                let config =
+                    devin::user_config(&user_home.join(devin::USER_CONFIG), spec, options)?;
+                let mut text = serde_json::to_string_pretty(&config)
+                    .map_err(|e| failed(format!("can't write Devin's config: {e}")))?;
+                text.push('\n');
+                let file = folder.join(devin::CONFIG_FILE);
+                std::fs::write(&file, text)
+                    .map_err(|e| failed(format!("can't write {}: {e}", file.display())))?;
+                args.extend(["--config".into(), file.display().to_string()]);
+            }
+            args.push("acp".into());
+            args.extend(options.extra_args_unchecked.iter().cloned());
+            if let Some(dir) = &options.sessions_dir {
+                env.insert(devin::SESSIONS_DIR.into(), dir.display().to_string());
+            }
+            if !spec.profile.keep_session {
+                cleanup = Some(Cleanup {
+                    binary: binary.clone(),
+                    env: env.clone(),
+                    folder: folder.clone(),
+                });
+            }
+        }
+        Agent::Cursor { model, options } => {
+            if let Some(model) = model {
+                args.push(format!("--model={model}"));
+            }
+            args.push("acp".into());
+            args.extend(options.extra_args_unchecked.iter().cloned());
+        }
+        Agent::Acp { command, .. } => args.extend(command[1..].iter().cloned()),
+        Agent::Claude { model, options } => {
+            let opening = claude.expect("Claude opens a session");
+            let line = claude::command_line(spec, model.as_deref(), options, opening)?;
+            args = line.args;
+            env.extend(line.env);
+        }
+        Agent::Codex { model, options } => {
+            args = codex::command_line(spec, model.as_deref(), options);
+        }
+    }
+    let (transcript, files) = transcript_files(&folder, resumed.is_some())?;
+    let process = LocalProcess::spawn(&binary, &args, &env, &spec.workdir).map_err(|e| {
+        failed(format!(
+            "can't start {name} in {}: {e}",
+            spec.workdir.display()
+        ))
+        .with_transcript(&transcript)
+    })?;
+    let started = Started {
+        process: Box::new(process),
+        name,
+        cwd: spec.workdir.clone(),
+        cleanup,
+        home: Some(home),
+        checked,
+    };
+    Ok((started, transcript, files))
+}
+
+impl Conn {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Why the agent takes no more requests, `why`: the provider's own error when the provider
+    /// ended the agent's command.
+    fn closed_error(&self, why: String) -> Error {
+        self.process.lost().unwrap_or_else(|| failed(why))
     }
 
     /// Writes `message` to the agent and the raw transcript.
@@ -1023,7 +1169,7 @@ impl Conn {
                 ));
             }
             if let Some(why) = &state.closed {
-                return Err(failed(why.clone()));
+                return Err(self.closed_error(why.clone()));
             }
             let id = state.next_id;
             state.next_id += 1;
@@ -1058,9 +1204,9 @@ impl Conn {
                     ));
                 }
                 let why = state.closed.clone();
-                Err(failed(why.unwrap_or_else(|| {
-                    format!("{} stopped before answering {what}", self.name)
-                })))
+                Err(self.closed_error(
+                    why.unwrap_or_else(|| format!("{} stopped before answering {what}", self.name)),
+                ))
             }
         }
     }
@@ -1392,6 +1538,20 @@ impl Conn {
     /// Closes the session on the agent's exit, failing a running turn, saying what its stderr
     /// last said.
     fn closed_by_exit(&self, state: &mut State) {
+        // A provider that ended the agent's command says so, as its own error.
+        if let Some(lost) = self.process.lost() {
+            state.closed.get_or_insert(lost.message.clone());
+            state.calls.clear();
+            let error = format!("{} during the turn", lost.message);
+            self.end_turn(
+                state,
+                EndReason::Failed,
+                Some(error.clone()),
+                None,
+                Err(Error::new(lost.kind, error)),
+            );
+            return;
+        }
         let stderr = tail(&self.stderr.lock().unwrap_or_else(|e| e.into_inner()));
         let why = format!("{} exited: {stderr}", self.name);
         state.closed.get_or_insert(why.clone());
@@ -1413,6 +1573,9 @@ impl Conn {
         let mut state = self.lock();
         if state.stopped {
             return false;
+        }
+        for text in self.process.notes() {
+            state.emit(Event::Status { text });
         }
         if !state.swept && self.process.exited() {
             state.swept = true;
@@ -1490,6 +1653,13 @@ impl Conn {
             );
         }
         self.process.stop();
+        // What its environment's delete noted, for the record: no turn runs now.
+        let notes = self.process.notes();
+        let mut state = self.lock();
+        for text in notes {
+            state.write(&Event::Status { text });
+        }
+        drop(state);
         let session_id = self.lock().session_id.clone();
         if let Some(cleanup) = self
             .cleanup

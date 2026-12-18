@@ -11,6 +11,6 @@
 pub(crate) mod bridge;
 mod full;
 pub(crate) mod login;
-mod redact;
+pub(crate) mod redact;
 pub(crate) mod run;
 mod session;

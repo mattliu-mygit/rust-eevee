@@ -13,6 +13,46 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 /// The most the redaction reads of one file: 64 MiB.
 pub(crate) const REDACT_LIMIT: usize = 64 * 1024 * 1024;
 
+/// The values the redaction replaces, as Perl that turns the logins' texts in `@texts` into
+/// `@secrets`, longest first; [`REDACT_SCRIPT`] and [`REDACT_STREAM`] share it, so both replace
+/// the same values.
+macro_rules! secrets_perl {
+    () => {
+        r#"my %found;
+for my $text (@texts) {
+  (my $whole = $text) =~ s/^\s+|\s+$//g;
+  $found{$whole} = 1 if length($whole) >= 8;
+  for my $line (split /\n/, $text) {
+    my ($key, $value) = split /=/, $line, 2;
+    next unless defined $value && lc($key) =~ /key|token|secret|password/;
+    $value =~ s/^\s+|\s+$//g;
+    $value =~ s/^["']+|["']+$//g;
+    $found{$value} = 1 if length($value) >= 8;
+  }
+  while ($text =~ /"((?:[^"\\]|\\.)*)"(\s*:)?|'([^'\n]*)'/g) {
+    next if defined $2;
+    my $value = defined $1 ? $1 : $3;
+    $value =~ s{\\/}{/}g if defined $1;
+    $found{$value} = 1 if length($value) >= 8 && $value =~ m{\A[A-Za-z0-9._~+/=-]+\z};
+  }
+}
+my @secrets;
+for my $secret (keys %found) {
+  push @secrets, $secret;
+  (my $json = $secret) =~ s/(["\\])/\\$1/g;
+  $json =~ s/\n/\\n/g; $json =~ s/\r/\\r/g; $json =~ s/\t/\\t/g;
+  $json =~ s/([\x00-\x1f])/sprintf("\\u%04x", ord($1))/ge;
+  push @secrets, $json;
+  for my $form ($secret, $json) {
+    (my $slashed = $form) =~ s{/}{\\/}g;
+    push @secrets, $slashed if $slashed ne $form;
+  }
+}
+@secrets = sort { length($b) <=> length($a) } @secrets;
+"#
+    };
+}
+
 /// Reads files in an environment and prints them without the login the environment was given.
 /// Run from `/` as `perl -e REDACT_SCRIPT -- <limit> <secret> <login file> <n> <trees> <files>`:
 /// `<limit>` is the most it reads of one file, and of one tree ([`REDACT_LIMIT`]), `<secret>`
@@ -47,7 +87,8 @@ pub(crate) const REDACT_LIMIT: usize = 64 * 1024 * 1024;
 /// tree it was reading, and
 /// any value it would replace, in a path or a file of a tree, makes it exit 3 having printed
 /// nothing: a tree comes back whole without the login, or not at all.
-pub(crate) const REDACT_SCRIPT: &str = r#"use strict;
+pub(crate) const REDACT_SCRIPT: &str = concat!(
+    r#"use strict;
 use Fcntl qw(O_RDONLY O_NOFOLLOW O_NONBLOCK);
 use Errno qw(ENOENT);
 my ($limit, $name, $login, $count, @files) = @ARGV;
@@ -82,38 +123,9 @@ if (length $login) {
   my $text = slurp($login);
   push @texts, $text if defined $text && length $text;
 }
-my %found;
-for my $text (@texts) {
-  (my $whole = $text) =~ s/^\s+|\s+$//g;
-  $found{$whole} = 1 if length($whole) >= 8;
-  for my $line (split /\n/, $text) {
-    my ($key, $value) = split /=/, $line, 2;
-    next unless defined $value && lc($key) =~ /key|token|secret|password/;
-    $value =~ s/^\s+|\s+$//g;
-    $value =~ s/^["']+|["']+$//g;
-    $found{$value} = 1 if length($value) >= 8;
-  }
-  while ($text =~ /"((?:[^"\\]|\\.)*)"(\s*:)?|'([^'\n]*)'/g) {
-    next if defined $2;
-    my $value = defined $1 ? $1 : $3;
-    $value =~ s{\\/}{/}g if defined $1;
-    $found{$value} = 1 if length($value) >= 8 && $value =~ m{\A[A-Za-z0-9._~+/=-]+\z};
-  }
-}
-my @secrets;
-for my $secret (keys %found) {
-  push @secrets, $secret;
-  (my $json = $secret) =~ s/(["\\])/\\$1/g;
-  $json =~ s/\n/\\n/g; $json =~ s/\r/\\r/g; $json =~ s/\t/\\t/g;
-  $json =~ s/([\x00-\x1f])/sprintf("\\u%04x", ord($1))/ge;
-  push @secrets, $json;
-  for my $form ($secret, $json) {
-    (my $slashed = $form) =~ s{/}{\\/}g;
-    push @secrets, $slashed if $slashed ne $form;
-  }
-}
-@secrets = sort { length($b) <=> length($a) } @secrets;
-sub base64 {
+"#,
+    secrets_perl!(),
+    r#"sub base64 {
   my $encoded = pack("u", $_[0]);
   $encoded =~ s/^.//mg;
   $encoded =~ tr/\n//d;
@@ -168,7 +180,8 @@ for my $tree (@trees) {
 }
 binmode STDOUT;
 print $out;
-"#;
+"#
+);
 
 /// The command line that runs [`REDACT_SCRIPT`] from `/` on `trees` and `files`, for the login
 /// in the secret `secret`, also written at `login_file`; every path is absolute in the
@@ -189,6 +202,176 @@ pub(crate) fn redact_command(
     command.push(trees.len().to_string());
     command
         .extend((trees.iter().chain(files)).map(|path| path.trim_start_matches('/').to_string()));
+    command
+}
+
+/// The longest line [`REDACT_STREAM`] passes on: 16 MiB, without its newline.
+pub(crate) const STREAM_LINE_CAP: usize = 16 * 1024 * 1024;
+
+/// What [`REDACT_STREAM`] prints, as a line of its own, when a line passes
+/// [`STREAM_LINE_CAP`], before it exits having printed nothing of that line.
+pub(crate) const STREAM_OVER_CAP: &str = "eevee-redact-stream: over-cap";
+/// What [`REDACT_STREAM`] prints, as a line of its own, when it can't go on, such as when the
+/// login file became a link, before it exits.
+pub(crate) const STREAM_FAILED: &str = "eevee-redact-stream: failed";
+
+/// Passes a stream through, a line at a time, with the login the environment was given
+/// replaced, for an agent whose output streams back while it runs (a session's). Run as
+/// `perl -e REDACT_STREAM -- <cap> <secret> <login file>`, from `/`, the arguments as
+/// [`REDACT_SCRIPT`]'s, `<cap>` being [`STREAM_LINE_CAP`]: it replaces the same values,
+/// longest first, with `[redacted]` (`secrets_perl!`), from the secret's variable and the login
+/// file, which it reads again before each line, so a login the CLI refreshes is replaced too;
+/// values it learned stay replaced. It reads the file as [`REDACT_SCRIPT`] does, once per look,
+/// without following a link; a missing file adds nothing.
+///
+/// Each line goes out, redacted, as soon as its newline comes, and a last line without one at
+/// the end. A value inside a JSON string becomes `[redacted]` there, which keeps the string
+/// valid; when replacing the values as text would leave a line that was JSON no longer JSON (a
+/// value that was a number, or one that started inside an escape), the line is decoded and
+/// each string, key, and number holding a value is replaced in it instead, the number by the
+/// string `[redacted]`, and the line encoded again, with `JSON::PP` (core Perl; without it,
+/// the text replacement stands). A line longer than `<cap>` is never printed: it prints
+/// [`STREAM_OVER_CAP`] and exits 1. A login file that isn't a plain file, one over `<cap>`, or
+/// a read that fails prints [`STREAM_FAILED`] and exits 1. It prints nothing else of its own.
+///
+/// What it misses, beyond [`REDACT_SCRIPT`]'s limits: a value split across two lines.
+pub(crate) const REDACT_STREAM: &str = concat!(
+    r#"use strict;
+use Fcntl qw(O_RDONLY O_NOFOLLOW O_NONBLOCK);
+use Errno qw(ENOENT EINTR);
+my ($cap, $name, $login) = @ARGV;
+binmode STDIN;
+binmode STDOUT;
+sub fail {
+  syswrite(STDOUT, "eevee-redact-stream: $_[0]\n");
+  exit 1;
+}
+my (%known, @all, $last);
+sub learn {
+  my @texts = grep { defined && length } @_;
+"#,
+    secrets_perl!(),
+    r#"  $known{$_} = 1 for @secrets;
+  @all = sort { length($b) <=> length($a) } keys %known;
+}
+sub reread {
+  return unless length $login;
+  my $in;
+  if (!sysopen($in, $login, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) {
+    fail('failed') unless $! == ENOENT;
+    return;
+  }
+  fail('failed') unless -f $in;
+  binmode $in;
+  my $content = "";
+  while (1) {
+    my $read = read($in, $content, $cap + 1 - length($content), length($content));
+    fail('failed') unless defined $read;
+    last if $read == 0 || length($content) > $cap;
+  }
+  close $in;
+  fail('failed') if length($content) > $cap;
+  return if defined $last && $content eq $last;
+  $last = $content;
+  learn($content);
+}
+sub scrub {
+  my ($text) = @_;
+  for my $secret (@all) { $text =~ s/\Q$secret\E/[redacted]/g; }
+  return $text;
+}
+my $json = eval { require JSON::PP; JSON::PP->new->utf8->allow_nonref };
+sub tree {
+  my ($value) = @_;
+  if (ref $value eq 'HASH') {
+    my %out;
+    $out{scrub($_)} = tree($value->{$_}) for keys %$value;
+    return \%out;
+  }
+  return [map { tree($_) } @$value] if ref $value eq 'ARRAY';
+  return $value if !defined $value || ref $value;
+  my $text = scrub("$value");
+  return $text eq "$value" ? $value : $text;
+}
+sub parses {
+  my ($text) = @_;
+  return eval { $json->decode($text); 1 };
+}
+sub put {
+  my ($line) = @_;
+  reread();
+  my $out = scrub($line);
+  if ($json && $out ne $line) {
+    my ($body, $end) = $line =~ /\A(.*?)(\r?\n?)\z/s;
+    my ($outbody) = $out =~ /\A(.*?)\r?\n?\z/s;
+    my $value;
+    if (!parses($outbody) && eval { $value = $json->decode($body); 1 }) {
+      $out = $json->encode(tree($value)) . $end;
+    }
+  }
+  $line = $out;
+  my $at = 0;
+  while ($at < length $line) {
+    my $wrote = syswrite(STDOUT, $line, length($line) - $at, $at);
+    if (!defined $wrote) { next if $! == EINTR; exit 1; }
+    $at += $wrote;
+  }
+}
+learn($ENV{$name});
+reread();
+my $buffer = "";
+my $from = 0;
+while (1) {
+  my $read = sysread(STDIN, $buffer, 65536, length $buffer);
+  if (!defined $read) { next if $! == EINTR; fail('failed'); }
+  last if $read == 0;
+  while ((my $at = index($buffer, "\n", $from)) >= 0) {
+    fail('over-cap') if $at > $cap;
+    put(substr($buffer, 0, $at + 1, ""));
+    $from = 0;
+  }
+  $from = length $buffer;
+  fail('over-cap') if $from > $cap;
+}
+put($buffer) if length $buffer;
+exit 0;
+"#
+);
+
+/// Runs a session's agent, `$7` on, in the folder `$5`, its stdout and stderr each through
+/// [`REDACT_STREAM`] (`$6`) to the command's own, from `/`, where it starts: `$1` names the
+/// login's variable, which the agent runs without when `$2` is `1` (a CLI whose login is a
+/// file), `$3` is the login file relative to `/` (empty for none), and `$4` the line cap. The
+/// agent reads the command's stdin; the redactors have the variable, the agent's subshell
+/// doesn't.
+pub(crate) const STREAM: &str = "n=$1 u=$2 l=$3 c=$4 d=$5 s=$6; shift 6; \
+     { ( if [ \"$u\" = 1 ]; then unset \"$n\" || exit 125; fi; cd \"$d\" && exec \"$@\" ) \
+     2>&1 1>&3 3>&- | perl -e \"$s\" -- \"$c\" \"$n\" \"$l\" >&2 3>&-; } 3>&1 | \
+     perl -e \"$s\" -- \"$c\" \"$n\" \"$l\"";
+
+/// The command that runs `agent` in the folder `start` with its output through
+/// [`REDACT_STREAM`] ([`STREAM`]), for the login in the secret `secret`, also written at
+/// `login_file`, the agent without the secret's variable when `unset`; paths absolute in the
+/// environment, given relative to `/`.
+pub(crate) fn stream_command(
+    secret: &str,
+    unset: bool,
+    login_file: &str,
+    start: &str,
+    agent: &[String],
+) -> Vec<String> {
+    let mut command: Vec<String> = ["sh", "-c", STREAM, "sh", secret]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    command.extend([
+        if unset { "1" } else { "0" }.to_string(),
+        login_file.trim_start_matches('/').to_string(),
+        STREAM_LINE_CAP.to_string(),
+        start.trim_start_matches('/').to_string(),
+        REDACT_STREAM.to_string(),
+    ]);
+    command.extend(agent.iter().cloned());
     command
 }
 
@@ -493,5 +676,131 @@ mod tests {
         );
         let (_, trees) = redacted(stdout.as_bytes(), 0, 1).unwrap();
         assert_eq!(trees[0][0].path, path);
+    }
+
+    /// Starts the stream redactor in `root` with the secret `CRED` set to `secret`, the login
+    /// file `login`, and the line cap `cap`.
+    fn stream(root: &Path, secret: &str, login: &str, cap: usize) -> std::process::Child {
+        use std::process::Stdio;
+        Command::new("perl")
+            .args(["-e", REDACT_STREAM, "--", &cap.to_string(), "CRED", login])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("CRED", secret)
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_stream_replaces_the_login_a_line_at_a_time_and_keeps_json_valid() {
+        use std::io::{BufRead, BufReader, Write};
+        let root = folder("stream");
+        std::fs::write(root.join("login.toml"), "api_key = \"file-key-12345678\"\n").unwrap();
+        let mut child = stream(&root, "variable-secret-1234", "login.toml", 1024);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        // Each line goes out as soon as it ends, before stdin closes.
+        let message =
+            serde_json::json!({"text": "the key is file-key-12345678 and variable-secret-1234"});
+        writeln!(stdin, "{message}").unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        let read: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(read["text"], "the key is [redacted] and [redacted]");
+        // A login the CLI refreshes is read again; what was learned stays replaced.
+        std::fs::write(
+            root.join("login.toml"),
+            "api_key = \"refreshed-key-9999\"\n",
+        )
+        .unwrap();
+        writeln!(stdin, "refreshed-key-9999 file-key-12345678").unwrap();
+        line.clear();
+        stdout.read_line(&mut line).unwrap();
+        assert_eq!(line, "[redacted] [redacted]\n");
+        // A last line without its newline goes out at the end.
+        write!(stdin, "tail file-key-12345678").unwrap();
+        drop(stdin);
+        let mut rest = String::new();
+        std::io::Read::read_to_string(&mut stdout, &mut rest).unwrap();
+        assert_eq!(rest, "tail [redacted]");
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn a_stream_line_past_the_cap_prints_only_the_marker() {
+        use std::io::{Read, Write};
+        let root = folder("stream-cap");
+        let mut child = stream(&root, "variable-secret-1234", "", 16);
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"short line\n0123456789abcdefXYZ").unwrap();
+        drop(stdin);
+        let mut out = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        assert_eq!(out, format!("short line\n{STREAM_OVER_CAP}\n"));
+        assert_eq!(child.wait().unwrap().code(), Some(1));
+    }
+
+    #[test]
+    fn a_login_file_that_became_a_link_fails_the_stream() {
+        use std::io::{Read, Write};
+        let root = folder("stream-link");
+        std::fs::write(root.join("elsewhere"), "api_key = \"file-key-12345678\"\n").unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join("login.toml")).unwrap();
+        let mut child = stream(&root, "variable-secret-1234", "login.toml", 1024);
+        let mut stdin = child.stdin.take().unwrap();
+        let _ = stdin.write_all(b"file-key-12345678\n");
+        drop(stdin);
+        let mut out = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        assert_eq!(out, format!("{STREAM_FAILED}\n"));
+        assert_eq!(child.wait().unwrap().code(), Some(1));
+    }
+
+    #[test]
+    fn a_redacted_line_that_was_json_still_parses() {
+        use std::io::{Read, Write};
+        let root = folder("stream-json");
+        // A value the login holds that a JSON line may hold as a number, and one whose text
+        // starts inside an escape: decoded, that string doesn't hold it.
+        std::fs::write(
+            root.join("login.toml"),
+            "api_key = \"file-key-12345678\"\nversion = \"20261218\"\n",
+        )
+        .unwrap();
+        let mut child = stream(&root, "nABCDEFGH9", "login.toml", 1024);
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(b"{\"id\":3,\"result\":{\"build\":20261218,\"text\":\"a\\nABCDEFGH9 file-key-12345678\"}}\n")
+            .unwrap();
+        drop(stdin);
+        let mut out = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        let read: serde_json::Value = serde_json::from_str(&out).expect("the line is still JSON");
+        assert_eq!(
+            read,
+            serde_json::json!({"id": 3, "result": {"build": "[redacted]",
+                                                   "text": "a\nABCDEFGH9 [redacted]"}})
+        );
+        assert!(out.ends_with('\n'));
+        assert!(child.wait().unwrap().success());
     }
 }

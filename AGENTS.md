@@ -182,7 +182,14 @@ change to `src/provider/` (`README.md`'s "Running on a provider" says why for us
   following a link, and reads it once. A new output file goes in the command line's `outputs`,
   or a product's in `ProviderPlacement::outputs`, both of which the redaction reads; never add
   a `get`.
-- **A CLI that can run a command never streams its output back.** At the levels with tools, and
+- **A CLI that can run a command never streams its output back unredacted.** A session's agent
+  on a provider (`src/session/remote.rs`) streams back only through the line redactor
+  (`REDACT_STREAM`), stdout and stderr each, in the environment; a line it refuses or a
+  redactor that fails ends the session, saying why and never what. Never read the agent's
+  command's output any other way. That keeps out a login the agent prints by accident; an agent
+  with tools that sets out to can write past the redactor (`/proc/<pid>/fd/1` of a process
+  holding the command's output, as it runs as the agent's user), as it can disguise the login,
+  and `README.md`'s limits say so. For `run_once`: at the levels with tools, and
   for Codex at every level (`through_files`), the CLI's stdout and stderr go to files there, read
   back through the redaction; what the provider sends back on the CLI's command is dropped
   unread, and only its size is noted. Don't read it, log it, or parse it. Only Claude, Cursor,

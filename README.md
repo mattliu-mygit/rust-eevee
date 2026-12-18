@@ -368,7 +368,8 @@ homes, still go in this process's temporary folder.
 `run_once` can run in an environment a provider creates for the run (`Placement::Provider`)
 instead of on this machine: the same command line, in a container or cloud sandbox made from an
 image, with a home of its own, signed in from a provider secret, and deleted when the run ends.
-Sessions run only on this machine for now; a session with a provider placement is refused.
+Devin's sessions run there too ([Sessions on a provider](#sessions-on-a-provider)); Claude's,
+Codex's, and Cursor's run only on this machine for now.
 
 ### Choosing and starting a provider
 
@@ -968,6 +969,42 @@ print anything as the output; that reveals no more than the agent could already 
 A Codex login the CLI refreshed escapes it when the agent removes or replaces `auth.json` before
 the redaction reads it: only the secret's own value, which no longer holds the refreshed tokens,
 is replaced then.
+
+### Sessions on a provider
+
+`Session::start` with a provider placement runs a Devin session in an environment of its own, with the same API as on this machine: the environment is set up as a run's is (create,
+login, files and mounts, socket bridges, before commands, services, start checks, retried the
+same way), then the agent (`devin [--model=M] --config <home>/.config/devin/config.json acp`, whose config is
+a run's at a level with tools) starts in the folder a run's CLI starts in, as one command whose stdin stays open for the session's messages and
+answers. `Session::stop`, or dropping the session, closes that stdin, cancels the command, and
+deletes the environment, waiting for the delete; a delete the provider can't answer is noted in
+the session's `events.jsonl` as an `Event::Status`. The environment lives the provider's longest
+lifetime, as a session has no end eevee knows; sweep leftovers by their labels.
+
+The agent can run commands, so its output can't come back as it prints it. Its stdout and its
+stderr each pass, in the environment, through a line redactor (`REDACT_STREAM`) before they leave
+it: each line goes out as soon as it ends, with the same values replaced as the redaction above,
+read from the secret and from the login file again before each line, so a login the CLI refreshes
+is replaced too. A line that was one JSON message still is: a value in a string becomes
+`[redacted]` there, and when replacing as text would break the JSON (a value that was a number,
+say), the redactor decodes the line and replaces each string, key, or number holding a value,
+with Perl's core `JSON::PP`. A line over 16 MiB is never sent: the session ends, its error naming
+only the cap, as it does when the redactor can't read the login file (a link, say). Devin runs
+without the secret's variable, as in a run; the redactors keep it.
+
+The redactor's limits are the redaction's, plus two. A value split across two lines passes
+through. And it keeps out a login the agent prints by accident, not one an agent at level `full`
+sets out to send: besides disguising it, such an agent can write past the redactor into a pipe
+that leads to the command's output, such as `/proc/<pid>/fd/1` of a process holding it, as the
+redactor runs as the agent's user.
+
+A provider that ends the agent's command itself, such as one that refuses it with `quota` or one
+whose process dies, fails the session with its own error (`Kind::Sandbox`), not as the agent's
+exit; it isn't retried, as the agent may have started.
+
+Refused there for now: Claude, Codex, and Cursor (whose session needs `settings: user`), session
+carry (`ProviderPlacement::session`), `outputs`,
+and after commands; and, as for a run, `settings: user`, `keep_session`, and `resume`.
 
 ### Retries
 

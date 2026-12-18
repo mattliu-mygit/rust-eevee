@@ -34,6 +34,16 @@ pub(crate) trait AgentProcess: Send + Sync {
     /// stdin closes, which can end it, then it is ended as [`AgentProcess::end`] does and
     /// released.
     fn stop(&self);
+    /// The provider's error, when the provider rather than the agent ended the agent's command;
+    /// none for an agent on this machine.
+    fn lost(&self) -> Option<crate::error::Error> {
+        None
+    }
+    /// What its environment noted since the last call, each the text of an
+    /// [`crate::events::Event::Status`]; none for an agent on this machine.
+    fn notes(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// An agent on this machine: a child process in a process group of its own, which it leads,

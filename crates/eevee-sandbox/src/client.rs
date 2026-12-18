@@ -650,17 +650,20 @@ impl Running {
 
     /// Waits for the command to end, dropping output not yet read, and returns its exit code.
     pub fn wait(self) -> Result<i32, Error> {
+        self.ended()
+    }
+
+    /// [`Running::wait`] for a handle other threads share, as one reading the output while
+    /// another writes the stdin; it can be asked again.
+    pub fn ended(&self) -> Result<i32, Error> {
         while self.next().is_some() {}
-        let receiving = self
-            .receiving
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner());
-        let answer = receiving
-            .answer
+        let answer = (self.receiving.lock().unwrap().answer.clone())
             .expect("next returns None once the answer has come");
         match answer {
             Err(e) if e.kind == ErrorKind::NoResponse => Err(e),
-            _ if self.cancelled.into_inner() => Err(error(ErrorKind::Provider, "cancelled")),
+            _ if self.cancelled.load(Ordering::Relaxed) => {
+                Err(error(ErrorKind::Provider, "cancelled"))
+            }
             answer => Ok(decode::<ExecResult>("exec", answer?)?.exit_code),
         }
     }

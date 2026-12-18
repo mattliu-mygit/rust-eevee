@@ -2031,7 +2031,7 @@ pub enum Placement {
     /// A process on this machine.
     Local,
     /// An environment a provider creates for the run, which is deleted when the run ends. Runs
-    /// with [`Login::Secret`], and `run_once` only: sessions run only on this machine.
+    /// with [`Login::Secret`]; for a session, only Devin's.
     Provider(ProviderPlacement),
 }
 

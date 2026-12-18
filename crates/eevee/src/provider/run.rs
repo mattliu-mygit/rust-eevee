@@ -160,7 +160,9 @@ use eevee_sandbox::types::{
 
 use super::bridge::{self, Bridges, Unstarted};
 use super::full;
-use super::redact::{REDACT_LIMIT, Redacted, TreeEntry, redact_command, redacted, too_large};
+use super::redact::{
+    REDACT_LIMIT, Redacted, TreeEntry, redact_command, redacted, stream_command, too_large,
+};
 use super::session::{self, SessionFile};
 use crate::env::parent_of;
 use crate::error::{Error, Kind, Stage};
@@ -496,7 +498,8 @@ fn run_staged(
     };
     let tar = layout.pack(spec, placement, cli, &line, &restored)?;
     let mounts = pack_mounts(placement)?;
-    let mut request = create_request(spec, placement, cli, &layout)?;
+    let lifetime = lifetime_seconds(spec, placement.setup_timeout);
+    let mut request = create_request(spec, placement, cli, &layout, lifetime)?;
     let folder = run_folder(spec, cli.binary())?;
     let transcript = transcript(cli, &folder);
 
@@ -529,6 +532,7 @@ fn run_staged(
             let shared = Arc::clone(&shared);
             Arc::new(move |text| lock(&shared).send(Event::Status { text }))
         },
+        lifetime,
     };
     let mut attempt = 0;
     // When the run's setup time is up: its setup timeout from now, moved on by each wait between
@@ -576,22 +580,16 @@ fn run_staged(
                 exited,
                 cli_started,
             } => {
-                let wait = BACKOFF * 2u32.pow(attempt);
-                let wait = wait.max(Duration::from_secs(error.retry_after_seconds.unwrap_or(0)));
-                let passing = matches!(error.kind, ErrorKind::NoResponse | ErrorKind::Quota);
                 let message = provider_message(cli, &doing, &error);
                 // Once the CLI's command started, the CLI may have acted (pushed, paid for its
                 // model), and a `no_response` may leave it running: never again elsewhere.
-                // A provider whose connection closed, as when its process exited, fails every
-                // later call before sending it.
-                let closed = provider.is_closed();
-                if !passing || cli_started || closed || attempt >= RETRIES || wait > MAX_RETRY_WAIT
-                {
+                let retry = retry_wait(provider, &error, attempt).filter(|_| !cli_started);
+                let Some(wait) = retry else {
                     lock(&shared).ended(EndReason::Failed, Some(message.clone()));
                     return Err(Error::new(Kind::Sandbox(error.kind), message)
                         .with_transcript(&transcript)
                         .with_status(exited.as_ref()));
-                }
+                };
                 // No setup time is left for another attempt: a timeout, saying what it couldn't
                 // retry.
                 if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -612,15 +610,7 @@ fn run_staged(
                     .with_transcript(&transcript));
                 }
                 lock(&shared).send(Event::Status {
-                    text: format!(
-                        "retrying: {}: {} couldn't {doing} on the provider, before it started; \
-                         attempt {} of {} in {}s",
-                        error.kind,
-                        cli.binary(),
-                        attempt + 2,
-                        RETRIES + 1,
-                        wait.as_secs_f64()
-                    ),
+                    text: retrying(cli, &doing, &error, attempt, wait),
                 });
                 if !sleep(wait, cancel) {
                     return Err(cancelled(cli, &shared, &folder, &transcript));
@@ -684,6 +674,174 @@ fn run_staged(
     outcome.bridges_failed = bridges_failed;
     outcome.session_archive = archive;
     Ok(outcome)
+}
+
+/// A session's agent on a provider ([`start_agent`]): its environment, deleted when this is
+/// dropped, and the agent's command in it.
+pub(crate) struct StartedAgent {
+    /// The agent's command, its stdin open, its stdout and stderr each through
+    /// [`super::redact::REDACT_STREAM`].
+    pub(crate) running: Running,
+    pub(crate) environment: OpenEnvironment<'static>,
+    /// The folder the agent started in, in the environment.
+    pub(crate) start: PathBuf,
+}
+
+/// Never set: a session's environment has no run's cancel, and its stop deletes it.
+static NO_CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// Starts a session's agent on `placement`: an environment set up as a run's is ([`Job::open`],
+/// retried as a run's steps before its CLI are), then `cli` with the arguments `line` gives for
+/// the run's home, in the folder a run's CLI starts in, its stdin held open, and its stdout
+/// and stderr each through [`super::redact::REDACT_STREAM`] ([`stream_command`]), so the
+/// agent's output comes back as it goes, with the login replaced. A CLI whose login is a file runs
+/// without the secret's variable, as a run's does. Notes go to `notes`, and the transcript
+/// folder named in errors is `folder`.
+///
+/// The environment lives the provider's longest lifetime, since a session has no end eevee
+/// knows; the agent's command, as long. Refused besides what a run refuses: a provider without
+/// stdin, session carry, outputs, and after commands, which a session doesn't have yet.
+pub(crate) fn start_agent(
+    spec: &RunSpec,
+    placement: &ProviderPlacement,
+    cli: Cli,
+    line: impl FnOnce(&Path) -> Result<CommandLine, Error>,
+    folder: &Path,
+    notes: Notes,
+) -> Result<StartedAgent, Error> {
+    refuse(spec, placement, cli)?;
+    let name = cli.binary();
+    let provider = &placement.provider;
+    let capabilities = provider.capabilities();
+    if !capabilities.stdin {
+        return Err(refused(format!(
+            "the provider can't give a command stdin, where {name}'s session reads its messages"
+        )));
+    }
+    if placement.session.is_some() {
+        return Err(refused(format!(
+            "{name}: a session on a provider doesn't carry its session \
+             (ProviderPlacement::session) yet"
+        )));
+    }
+    if !placement.outputs.is_empty() {
+        return Err(refused(format!(
+            "{name}: a session on a provider reads back no outputs (ProviderPlacement::outputs)"
+        )));
+    }
+    if !spec.after.is_empty() {
+        return Err(refused(format!(
+            "{name}: a session on a provider has no after commands yet; they run once a run's \
+             CLI has exited"
+        )));
+    }
+    let layout = Layout::new(false)?;
+    let start = (placement.start_in.clone()).unwrap_or_else(|| layout.workdir());
+    let line = line(&layout.home(cli))?;
+    let tar = layout.pack(spec, placement, cli, &line, &[])?;
+    let mounts = pack_mounts(placement)?;
+    let lifetime = capabilities.max_lifetime_seconds;
+    let mut request = create_request(spec, placement, cli, &layout, lifetime)?;
+    let stage = Cell::new(None);
+    let job = Job {
+        spec,
+        provider,
+        cli,
+        layout: &layout,
+        env: environment(spec, cli, &layout, &line),
+        line: &line,
+        tar,
+        mounts,
+        outputs: Vec::new(),
+        folder,
+        cancel: &NO_CANCEL,
+        setup_timeout: placement.setup_timeout,
+        start: start.clone(),
+        check_start: placement.start_in.is_some(),
+        carry: false,
+        stage: &stage,
+        notes: Arc::clone(&notes),
+        lifetime,
+    };
+    let login_file = (layout.login_file(cli).as_deref()).map_or_else(String::new, path_text);
+    let mut agent = vec![name.to_string()];
+    agent.extend(line.args.iter().cloned());
+    let command = ExecRequest {
+        argv: stream_command(
+            cli.secret(),
+            cli.login_script().is_some(),
+            &login_file,
+            &path_text(&start),
+            &agent,
+        ),
+        cwd: Some("/".into()),
+        env: job.env.clone(),
+        timeout_seconds: lifetime,
+        stdin: true,
+    };
+    let mut attempt = 0;
+    // As a run's: the setup timeout from now, moved on by each wait between attempts.
+    let mut deadline = Instant::now().checked_add(placement.setup_timeout);
+    let late = |deadline: Option<Instant>| deadline.is_some_and(|d| Instant::now() >= d);
+    loop {
+        let mut created = false;
+        let failure = match job.open(&request, deadline, &mut created) {
+            Ok(environment) => {
+                let wait = deadline.map_or(Duration::MAX, |deadline| {
+                    deadline.saturating_duration_since(Instant::now())
+                });
+                let started =
+                    provider.start_within(&environment.environment.id, &command, wait, &|| false);
+                match started {
+                    Ok(running) => {
+                        // From here on the session's stop deletes it, waiting as a run that
+                        // ended in time does.
+                        environment.environment.deadline.set(None);
+                        return Ok(StartedAgent {
+                            running,
+                            environment,
+                            start,
+                        });
+                    }
+                    Err(_) if late(deadline) => return Err(job.setup_timed_out()),
+                    Err(error) => Failure::Provider {
+                        doing: "start the session's agent".into(),
+                        error,
+                        exited: None,
+                        cli_started: false,
+                    },
+                }
+            }
+            // Never cancelled: the setup ran out of its time.
+            Err(Ok(_)) => return Err(job.setup_timed_out()),
+            Err(Err(failure)) => failure,
+        };
+        let (doing, error) = match failure {
+            Failure::Final(error) => return Err(error),
+            Failure::Provider { doing, error, .. } => (doing, error),
+        };
+        let message = provider_message(cli, &doing, &error);
+        let Some(wait) = retry_wait(provider, &error, attempt) else {
+            return Err(Error::new(Kind::Sandbox(error.kind), message));
+        };
+        if late(deadline) {
+            return Err(Error::new(
+                Kind::Timeout,
+                format!(
+                    "{name}'s setup timed out after {}s (its setup_timeout), with no time left \
+                     to retry: {message}",
+                    placement.setup_timeout.as_secs_f64()
+                ),
+            ));
+        }
+        notes(retrying(cli, &doing, &error, attempt, wait));
+        std::thread::sleep(wait);
+        deadline = deadline.and_then(|deadline| deadline.checked_add(wait));
+        attempt += 1;
+        if created {
+            request.idempotency_key = idempotency_key();
+        }
+    }
 }
 
 /// The tar of the placement's mounts, to put at `/`, or `None` without any; refused over the
@@ -849,12 +1007,13 @@ fn job_name(cli: Cli) -> &'static str {
 
 /// The create request: the placement's image and resources, the CLI's hosts (Devin's from the
 /// user's own login, which names its servers) and the spec's, the CLI's secret, and the caller's
-/// labels with `job` when they have none.
+/// labels with `job` when they have none; living `lifetime` seconds.
 fn create_request(
     spec: &RunSpec,
     placement: &ProviderPlacement,
     cli: Cli,
     layout: &Layout,
+    lifetime: u64,
 ) -> Result<CreateRequest, Error> {
     let mut hosts = cli.hosts(&user_home_in(&parent_of(spec)))?;
     for host in &spec.additions.hosts {
@@ -866,7 +1025,6 @@ fn create_request(
     labels
         .entry("job".into())
         .or_insert_with(|| job_name(cli).into());
-    let lifetime = lifetime_seconds(spec, placement.setup_timeout);
     // A snapshot is restored into the environment's workdir, so its files keep the paths they
     // had in the setup environment; the CLI starts in the run's own, or in `start_in`.
     let workdir = match placement.from_snapshot {
@@ -1090,8 +1248,8 @@ impl Layout {
     }
 }
 
-/// What every attempt of one run shares.
-struct Job<'a> {
+/// What every attempt of one run shares; its environment holds its cancel, `'c`, once open.
+struct Job<'a, 'c> {
     spec: &'a RunSpec,
     /// Shared with a create given up on, which deletes its environment once its id comes.
     provider: &'a Arc<Provider>,
@@ -1107,7 +1265,7 @@ struct Job<'a> {
     outputs: Vec<PathBuf>,
     /// The run's folder on this machine.
     folder: &'a Path,
-    cancel: &'a AtomicBool,
+    cancel: &'c AtomicBool,
     /// The placement's setup timeout, which the steps before the CLI's command share.
     setup_timeout: Duration,
     /// Where the CLI starts and the before commands and services run: the placement's
@@ -1125,6 +1283,8 @@ struct Job<'a> {
     stage: &'a Cell<Option<Stage>>,
     /// Where the run's notes go.
     notes: Notes,
+    /// How long its environment lives, in seconds.
+    lifetime: u64,
 }
 
 /// Why an attempt has no outcome.
@@ -1173,12 +1333,13 @@ impl Drop for Services {
     }
 }
 
-/// Where an environment's notes go, each the text of an [`Event::Status`]: the run's events.
-type Notes = Arc<dyn Fn(String) + Send + Sync>;
+/// Where an environment's notes go, each the text of an [`Event::Status`]: the run's events,
+/// or a session's.
+pub(crate) type Notes = Arc<dyn Fn(String) + Send + Sync>;
 
 /// An environment set up for its CLI ([`Job::open`]): dropping it cancels the services'
 /// commands, stops the socket bridges, then deletes the environment.
-struct OpenEnvironment<'a> {
+pub(crate) struct OpenEnvironment<'a> {
     services: Services,
     bridges: Option<Bridges>,
     environment: Environment<'a>,
@@ -1290,7 +1451,34 @@ fn delete(
     }
 }
 
-impl Job<'_> {
+/// How long to wait before attempt `attempt + 1` (counting from 0) after the provider's
+/// `error` on a step before the CLI's command started: 1, 2, then 4 seconds, or the provider's
+/// `retry_after_seconds` when longer. `None` when it isn't retried: an error that isn't passing
+/// (`no_response`, `quota`), after [`RETRIES`] retries, a wait over [`MAX_RETRY_WAIT`], or a
+/// provider whose connection closed, as when its process exited, which fails every later call
+/// before sending it.
+fn retry_wait(provider: &Provider, error: &SandboxError, attempt: u32) -> Option<Duration> {
+    let wait = (BACKOFF * 2u32.pow(attempt))
+        .max(Duration::from_secs(error.retry_after_seconds.unwrap_or(0)));
+    let passing = matches!(error.kind, ErrorKind::NoResponse | ErrorKind::Quota);
+    let closed = provider.is_closed();
+    (passing && !closed && attempt < RETRIES && wait <= MAX_RETRY_WAIT).then_some(wait)
+}
+
+/// The [`Event::Status`] text before a retry ([`retry_wait`]).
+fn retrying(cli: Cli, doing: &str, error: &SandboxError, attempt: u32, wait: Duration) -> String {
+    format!(
+        "retrying: {}: {} couldn't {doing} on the provider, before it started; attempt {} of \
+         {} in {}s",
+        error.kind,
+        cli.binary(),
+        attempt + 2,
+        RETRIES + 1,
+        wait.as_secs_f64()
+    )
+}
+
+impl<'c> Job<'_, 'c> {
     /// One attempt: create, login, put, run, redact; the environment is deleted when it returns.
     /// The steps before the CLI's command get until `deadline`, when the run's setup time is up,
     /// and the CLI's command the run's timeout from its start. `created` says whether an
@@ -1574,7 +1762,7 @@ impl Job<'_> {
         request: &CreateRequest,
         deadline: Option<Instant>,
         created: &mut bool,
-    ) -> Result<OpenEnvironment<'_>, Result<Ended, Failure>> {
+    ) -> Result<OpenEnvironment<'c>, Result<Ended, Failure>> {
         let provider_failure = |doing: &str| {
             let doing = doing.to_string();
             move |error| Failure::Provider {
@@ -2367,7 +2555,7 @@ impl Job<'_> {
 
     /// How long the run's environment may live.
     fn lifetime(&self) -> u64 {
-        lifetime_seconds(self.spec, self.setup_timeout)
+        self.lifetime
     }
 
     /// The run's error when its setup ran past its setup timeout, before the CLI started.
