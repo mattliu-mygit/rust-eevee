@@ -368,8 +368,9 @@ homes, still go in this process's temporary folder.
 `run_once` can run in an environment a provider creates for the run (`Placement::Provider`)
 instead of on this machine: the same command line, in a container or cloud sandbox made from an
 image, with a home of its own, signed in from a provider secret, and deleted when the run ends.
-Devin's sessions run there too ([Sessions on a provider](#sessions-on-a-provider)); Claude's,
-Codex's, and Cursor's run only on this machine for now.
+Devin's, Claude's, and Codex's sessions run there too
+([Sessions on a provider](#sessions-on-a-provider)); Cursor's and custom ACP agents' run only on
+this machine for now.
 
 ### Choosing and starting a provider
 
@@ -980,11 +981,26 @@ is replaced then.
 
 ### Sessions on a provider
 
-`Session::start` with a provider placement runs a Devin session in an environment of its own, with the same API as on this machine: the environment is set up as a run's is (create,
-login, files and mounts, socket bridges, before commands, services, start checks, retried the
-same way), then the agent (`devin [--model=M] --config <home>/.config/devin/config.json acp`, whose config is
-a run's at a level with tools) starts in the folder a run's CLI starts in, as one command whose stdin stays open for the session's messages and
-answers. `Session::stop`, or dropping the session, closes that stdin, cancels the command, and
+`Session::start` with a provider placement runs a Devin, Claude, or Codex session in an
+environment of its own, with the same API as on this machine: the environment is set up as a
+run's is (create, login, files and mounts, socket bridges, before commands, services, start
+checks, retried the same way), then the agent starts in the folder a run's CLI starts in, as one
+command whose stdin stays open for the session's messages and answers:
+
+- Devin: `devin [--model=M] --config <home>/.config/devin/config.json acp`, whose config is a
+  run's at a level with tools, for the session's life.
+- Codex: `codex app-server` with the settings it gets on this machine, for the session's life,
+  in its own home (`CODEX_HOME`, holding the login file), its thread's `cwd` the folder it
+  started in there.
+- Claude: a `claude` per turn, as on this machine (`--session-id`, then `--resume`), each in the
+  session's one environment; once a turn has ended, every process of the agent's user there is
+  stopped (below), so nothing Claude left running reaches the next turn. When that stop fails,
+  or the provider doesn't answer it within a minute, the session starts no more turns, saying
+  why. Claude's session needs
+  `keep_session: true`, as each turn resumes the last; without session carry the session lives
+  until the environment is deleted, and `Session::resume` is refused.
+
+`Session::stop`, or dropping the session, closes the agent's stdin, cancels its command, and
 deletes the environment, waiting for the delete; a delete the provider can't answer is noted in
 the session's `events.jsonl` as an `Event::Status`. The environment lives the provider's longest
 lifetime, as a session has no end eevee knows; sweep leftovers by their labels.
@@ -998,7 +1014,8 @@ is replaced too. A line that was one JSON message still is: a value in a string 
 say), the redactor decodes the line and replaces each string, key, or number holding a value,
 with Perl's core `JSON::PP`. A line over 16 MiB is never sent: the session ends, its error naming
 only the cap, as it does when the redactor can't read the login file (a link, say). Devin runs
-without the secret's variable, as in a run; the redactors keep it.
+without the secret's variable, as in a run, and so does Codex; Claude reads it, as in a run; the
+redactors keep it.
 
 The agent runs as a user of its own, uid and gid 10001 with no other groups, and can't gain
 privileges (`no_new_privs`, so `sudo` and other setuid programs don't work for it). Everything
@@ -1035,9 +1052,9 @@ A provider that ends the agent's command itself, such as one that refuses it wit
 whose process dies, fails the session with its own error (`Kind::Sandbox`), not as the agent's
 exit; it isn't retried, as the agent may have started.
 
-Refused there for now: Claude, Codex, and Cursor (whose session needs `settings: user`), session
-carry (`ProviderPlacement::session`), `outputs`,
-and after commands; and, as for a run, `settings: user`, `keep_session`, and `resume`.
+Refused there for now: Cursor (whose session needs `settings: user`), custom ACP agents, session
+carry (`ProviderPlacement::session`), `outputs`, and after commands; and, as for a run,
+`settings: user`, `resume`, and `keep_session` but Claude's.
 
 ### Retries
 

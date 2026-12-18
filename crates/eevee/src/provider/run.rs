@@ -677,176 +677,259 @@ fn run_staged(
     Ok(outcome)
 }
 
-/// A session's agent on a provider ([`start_agent`]): its environment, deleted when this is
-/// dropped, and the agent's command in it.
-pub(crate) struct StartedAgent {
-    /// The agent's command, its stdin open, its stdout and stderr each through
-    /// [`super::redact::REDACT_STREAM`].
-    pub(crate) running: Running,
-    pub(crate) environment: OpenEnvironment<'static>,
-    /// The folder the agent started in, in the environment.
-    pub(crate) start: PathBuf,
+/// A session's environment on a provider ([`SessionEnvironment::open`]): set up as a run's is,
+/// with the agent's own user readied, where the session's agent commands start
+/// ([`SessionEnvironment::start`]): one for an ACP agent or Codex, one per turn for Claude.
+/// Dropping it deletes the environment.
+pub(crate) struct SessionEnvironment {
+    provider: Arc<Provider>,
+    cli: Cli,
+    /// The agent's variables besides those its command line adds: its home (and Codex's own)
+    /// and the spec's additions.
+    env: BTreeMap<String, String>,
+    layout: Layout,
+    /// The folder the agent starts in, there.
+    start: PathBuf,
+    /// How long the environment, and each agent command, may live, in seconds.
+    lifetime: u64,
+    environment: OpenEnvironment<'static>,
 }
 
 /// Never set: a session's environment has no run's cancel, and its stop deletes it.
 static NO_CANCEL: AtomicBool = AtomicBool::new(false);
 
-/// Starts a session's agent on `placement`: an environment set up as a run's is ([`Job::open`],
-/// retried as a run's steps before its CLI are), the agent's own user readied there
-/// ([`Job::agent_user`], refused when eevee's steps aren't root or the switch doesn't keep it
-/// out of their processes), then `cli` with the arguments `line` gives for the run's home, as
-/// that user, in the folder a run's CLI starts in, its stdin held open, and its stdout and
-/// stderr each through [`super::redact::REDACT_STREAM`] ([`stream_command`]), which stays
-/// root, so the agent's output comes back as it goes, with the login replaced. A CLI whose login is a file runs
-/// without the secret's variable, as a run's does. Notes go to `notes`, and the transcript
-/// folder named in errors is `folder`.
-///
-/// The environment lives the provider's longest lifetime, since a session has no end eevee
-/// knows; the agent's command, as long. Refused besides what a run refuses: a provider without
-/// stdin, session carry, outputs, and after commands, which a session doesn't have yet.
-pub(crate) fn start_agent(
-    spec: &RunSpec,
-    placement: &ProviderPlacement,
-    cli: Cli,
-    line: impl FnOnce(&Path) -> Result<CommandLine, Error>,
-    folder: &Path,
-    notes: Notes,
-) -> Result<StartedAgent, Error> {
-    refuse(spec, placement, cli)?;
-    let name = cli.binary();
-    let provider = &placement.provider;
-    let capabilities = provider.capabilities();
-    if !capabilities.stdin {
-        return Err(refused(format!(
-            "the provider can't give a command stdin, where {name}'s session reads its messages"
-        )));
-    }
-    if placement.session.is_some() {
-        return Err(refused(format!(
-            "{name}: a session on a provider doesn't carry its session \
-             (ProviderPlacement::session) yet"
-        )));
-    }
-    if !placement.outputs.is_empty() {
-        return Err(refused(format!(
-            "{name}: a session on a provider reads back no outputs (ProviderPlacement::outputs)"
-        )));
-    }
-    if !spec.after.is_empty() {
-        return Err(refused(format!(
-            "{name}: a session on a provider has no after commands yet; they run once a run's \
-             CLI has exited"
-        )));
-    }
-    let layout = Layout::new(false)?;
-    let start = (placement.start_in.clone()).unwrap_or_else(|| layout.workdir());
-    let line = line(&layout.home(cli))?;
-    let tar = layout.pack(spec, placement, cli, &line, &[])?;
-    let mounts = pack_mounts(placement)?;
-    let lifetime = capabilities.max_lifetime_seconds;
-    let mut request = create_request(spec, placement, cli, &layout, lifetime)?;
-    let stage = Cell::new(None);
-    let job = Job {
-        spec,
-        provider,
-        cli,
-        layout: &layout,
-        env: environment(spec, cli, &layout, &line),
-        line: &line,
-        tar,
-        mounts,
-        outputs: Vec::new(),
-        folder,
-        cancel: &NO_CANCEL,
-        setup_timeout: placement.setup_timeout,
-        start: start.clone(),
-        check_start: placement.start_in.is_some(),
-        carry: false,
-        stage: &stage,
-        notes: Arc::clone(&notes),
-        lifetime,
-    };
-    let login_file = (layout.login_file(cli).as_deref()).map_or_else(String::new, path_text);
-    let mut agent = vec![name.to_string()];
-    agent.extend(line.args.iter().cloned());
-    let command = ExecRequest {
-        argv: stream_command(
-            cli.secret(),
-            cli.login_script().is_some(),
-            &login_file,
-            &path_text(&start),
-            &agent,
-        ),
-        cwd: Some("/".into()),
-        env: job.env.clone(),
-        timeout_seconds: lifetime,
-        stdin: true,
-    };
-    let mut attempt = 0;
-    // As a run's: the setup timeout from now, moved on by each wait between attempts.
-    let mut deadline = Instant::now().checked_add(placement.setup_timeout);
-    let late = |deadline: Option<Instant>| deadline.is_some_and(|d| Instant::now() >= d);
-    loop {
-        let mut created = false;
-        let opened = (job.open(&request, deadline, &mut created)).and_then(|environment| {
-            job.agent_user(&environment.environment.id, placement, deadline)?;
-            Ok(environment)
-        });
-        let failure = match opened {
-            Ok(environment) => {
-                let wait = deadline.map_or(Duration::MAX, |deadline| {
-                    deadline.saturating_duration_since(Instant::now())
-                });
-                let started =
-                    provider.start_within(&environment.environment.id, &command, wait, &|| false);
-                match started {
-                    Ok(running) => {
-                        // From here on the session's stop deletes it, waiting as a run that
-                        // ended in time does.
-                        environment.environment.deadline.set(None);
-                        return Ok(StartedAgent {
-                            running,
-                            environment,
-                            start,
-                        });
-                    }
-                    Err(_) if late(deadline) => return Err(job.setup_timed_out()),
-                    Err(error) => Failure::Provider {
-                        doing: "start the session's agent".into(),
-                        error,
-                        exited: None,
-                        cli_started: false,
-                    },
-                }
-            }
-            // Never cancelled: the setup ran out of its time.
-            Err(Ok(_)) => return Err(job.setup_timed_out()),
-            Err(Err(failure)) => failure,
-        };
-        let (doing, error) = match failure {
-            Failure::Final(error) => return Err(error),
-            Failure::Provider { doing, error, .. } => (doing, error),
-        };
-        let message = provider_message(cli, &doing, &error);
-        let Some(wait) = retry_wait(provider, &error, attempt) else {
-            return Err(Error::new(Kind::Sandbox(error.kind), message));
-        };
-        if late(deadline) {
-            return Err(Error::new(
-                Kind::Timeout,
-                format!(
-                    "{name}'s setup timed out after {}s (its setup_timeout), with no time left \
-                     to retry: {message}",
-                    placement.setup_timeout.as_secs_f64()
-                ),
-            ));
+impl SessionEnvironment {
+    /// Opens a session's environment on `placement` for `cli`: set up as a run's is
+    /// ([`Job::open`], retried as a run's steps before its CLI are), with the files of the
+    /// command line `line` gives for the run's home, then the agent's own user readied there
+    /// ([`Job::agent_user`], refused when eevee's steps aren't root or the switch doesn't keep
+    /// it out of their processes). Returns it with that command line. Notes go to `notes`,
+    /// and the transcript folder named in errors is `folder`.
+    ///
+    /// The environment lives the provider's longest lifetime, since a session has no end eevee
+    /// knows. Refused besides what a run refuses: a provider without stdin, session carry,
+    /// outputs, and after commands, which a session doesn't have yet; `keep_session` is
+    /// Claude's alone, whose turns resume the session the turn before saved there, which ends
+    /// with the environment.
+    pub(crate) fn open(
+        spec: &RunSpec,
+        placement: &ProviderPlacement,
+        cli: Cli,
+        line: impl FnOnce(&Path) -> Result<CommandLine, Error>,
+        folder: &Path,
+        notes: Notes,
+    ) -> Result<(SessionEnvironment, CommandLine), Error> {
+        if cli == Cli::Claude && spec.profile.keep_session && placement.session.is_none() {
+            let mut kept = spec.clone();
+            kept.profile.keep_session = false;
+            refuse(&kept, placement, cli)?;
+        } else {
+            refuse(spec, placement, cli)?;
         }
-        notes(retrying(cli, &doing, &error, attempt, wait));
-        std::thread::sleep(wait);
-        deadline = deadline.and_then(|deadline| deadline.checked_add(wait));
-        attempt += 1;
-        if created {
-            request.idempotency_key = idempotency_key();
+        let name = cli.binary();
+        let provider = &placement.provider;
+        let capabilities = provider.capabilities();
+        if !capabilities.stdin {
+            return Err(refused(format!(
+                "the provider can't give a command stdin, where {name}'s session reads its \
+                 messages"
+            )));
+        }
+        if placement.session.is_some() {
+            return Err(refused(format!(
+                "{name}: a session on a provider doesn't carry its session \
+                 (ProviderPlacement::session) yet"
+            )));
+        }
+        if !placement.outputs.is_empty() {
+            return Err(refused(format!(
+                "{name}: a session on a provider reads back no outputs \
+                 (ProviderPlacement::outputs)"
+            )));
+        }
+        if !spec.after.is_empty() {
+            return Err(refused(format!(
+                "{name}: a session on a provider has no after commands yet; they run once a \
+                 run's CLI has exited"
+            )));
+        }
+        let layout = Layout::new(false)?;
+        let start = (placement.start_in.clone()).unwrap_or_else(|| layout.workdir());
+        let line = line(&layout.home(cli))?;
+        let tar = layout.pack(spec, placement, cli, &line, &[])?;
+        let mounts = pack_mounts(placement)?;
+        let lifetime = capabilities.max_lifetime_seconds;
+        let mut request = create_request(spec, placement, cli, &layout, lifetime)?;
+        let stage = Cell::new(None);
+        let env = environment(spec, cli, &layout, &CommandLine::default());
+        let job = Job {
+            spec,
+            provider,
+            cli,
+            layout: &layout,
+            env: environment(spec, cli, &layout, &line),
+            line: &line,
+            tar,
+            mounts,
+            outputs: Vec::new(),
+            folder,
+            cancel: &NO_CANCEL,
+            setup_timeout: placement.setup_timeout,
+            start: start.clone(),
+            check_start: placement.start_in.is_some(),
+            carry: false,
+            stage: &stage,
+            notes: Arc::clone(&notes),
+            lifetime,
+        };
+        let mut attempt = 0;
+        // As a run's: the setup timeout from now, moved on by each wait between attempts.
+        let mut deadline = Instant::now().checked_add(placement.setup_timeout);
+        let late = |deadline: Option<Instant>| deadline.is_some_and(|d| Instant::now() >= d);
+        let environment = loop {
+            let mut created = false;
+            let opened = (job.open(&request, deadline, &mut created)).and_then(|environment| {
+                job.agent_user(&environment.environment.id, placement, deadline)?;
+                Ok(environment)
+            });
+            let failure = match opened {
+                Ok(environment) => break environment,
+                // Never cancelled: the setup ran out of its time.
+                Err(Ok(_)) => return Err(job.setup_timed_out()),
+                Err(Err(Failure::Final(error))) => return Err(error),
+                Err(Err(Failure::Provider { doing, error, .. })) => (doing, error),
+            };
+            let (doing, error) = failure;
+            let message = provider_message(cli, &doing, &error);
+            let Some(wait) = retry_wait(provider, &error, attempt) else {
+                return Err(Error::new(Kind::Sandbox(error.kind), message));
+            };
+            if late(deadline) {
+                return Err(Error::new(
+                    Kind::Timeout,
+                    format!(
+                        "{name}'s setup timed out after {}s (its setup_timeout), with no time \
+                         left to retry: {message}",
+                        placement.setup_timeout.as_secs_f64()
+                    ),
+                ));
+            }
+            notes(retrying(cli, &doing, &error, attempt, wait));
+            std::thread::sleep(wait);
+            deadline = deadline.and_then(|deadline| deadline.checked_add(wait));
+            attempt += 1;
+            if created {
+                request.idempotency_key = idempotency_key();
+            }
+        };
+        drop(job);
+        // From here on dropping it deletes the environment, waiting as a run that ended in time
+        // does.
+        environment.environment.deadline.set(None);
+        let opened = SessionEnvironment {
+            provider: Arc::clone(provider),
+            cli,
+            env,
+            layout,
+            start,
+            lifetime,
+            environment,
+        };
+        Ok((opened, line))
+    }
+
+    /// The folder the agent starts in, there.
+    pub(crate) fn start_folder(&self) -> &Path {
+        &self.start
+    }
+
+    /// Starts the CLI with `line`'s arguments and variables as the agent's user, in the folder
+    /// it starts in, its stdin held open, and its stdout and stderr each through
+    /// [`super::redact::REDACT_STREAM`] ([`stream_command`]), which stays root, so its output
+    /// comes back as it goes, with the login replaced. A CLI whose login is a file runs without
+    /// the secret's variable, as a run's does. The command lives as long as the environment. A
+    /// provider's error starting it isn't retried, as the agent may have started.
+    pub(crate) fn start(&self, line: &CommandLine) -> Result<Running, Error> {
+        let cli = self.cli;
+        let login_file =
+            (self.layout.login_file(cli).as_deref()).map_or_else(String::new, path_text);
+        let mut agent = vec![cli.binary().to_string()];
+        agent.extend(line.args.iter().cloned());
+        let mut env = self.env.clone();
+        env.extend(line.env.clone());
+        let command = ExecRequest {
+            argv: stream_command(
+                cli.secret(),
+                cli.login_script().is_some(),
+                &login_file,
+                &path_text(&self.start),
+                &agent,
+            ),
+            cwd: Some("/".into()),
+            env,
+            timeout_seconds: self.lifetime,
+            stdin: true,
+        };
+        let wait = Duration::from_secs(STEP_TIMEOUT_SECONDS);
+        (self.provider)
+            .start_within(&self.environment.environment.id, &command, wait, &|| false)
+            .map_err(|error| {
+                Error::new(
+                    Kind::Sandbox(error.kind),
+                    provider_message(cli, "start the session's agent", &error),
+                )
+            })
+    }
+
+    /// Stops every process of the agent's user there ([`user::STOP_AGENT`]), such as what a
+    /// Claude turn's process left running, so nothing it does on its own after its turn
+    /// reaches the next. Only the step's exit code is read.
+    pub(crate) fn stop_agent_processes(&self) -> Result<(), Error> {
+        let name = self.cli.binary();
+        let step = ExecRequest {
+            argv: ["perl", "-e", user::STOP_AGENT, "--"]
+                .into_iter()
+                .map(String::from)
+                .chain([user::AGENT_ID.to_string()])
+                .collect(),
+            cwd: Some("/".into()),
+            env: BTreeMap::new(),
+            timeout_seconds: STEP_TIMEOUT_SECONDS,
+            stdin: false,
+        };
+        let id = &self.environment.environment.id;
+        // Bounded as eevee's own steps are: a provider that never answers fails it.
+        let until = Instant::now() + Duration::from_secs(STEP_TIMEOUT_SECONDS);
+        let ran = run_command(
+            &self.provider,
+            id,
+            &step,
+            Vec::new(),
+            &|| false,
+            Some(until),
+            &mut None,
+            |_, _| {},
+        );
+        let failed = |why: String| {
+            Err(Error::new(
+                Kind::Failed,
+                format!("couldn't stop what {name} left running there: {why}"),
+            ))
+        };
+        match ran {
+            Ok(Command::Exited(0)) => Ok(()),
+            Ok(Command::Exited(code)) => failed(format!("the step exited {code}")),
+            Ok(Command::TimedOut | Command::Cancelled) => failed(format!(
+                "the step didn't end within {STEP_TIMEOUT_SECONDS} seconds"
+            )),
+            Err((step, error)) => Err(Error::new(
+                Kind::Sandbox(error.kind),
+                provider_message(
+                    self.cli,
+                    &format!("{step} the step that stops what the agent left running"),
+                    &error,
+                ),
+            )),
         }
     }
 }

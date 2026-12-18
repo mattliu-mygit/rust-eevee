@@ -1,4 +1,4 @@
-//! Sessions on a provider: a Devin session (`Session::start` with a provider placement) runs its agent in an environment of its own, its messages going in on the
+//! Sessions on a provider: a Devin, Claude, or Codex session (`Session::start` with a provider placement) runs its agent in an environment of its own, its messages going in on the
 //! agent's stdin and its output coming back a line at a time through the redactor there,
 //! never with the login. The agent is the stand-in ACP agent (`tests/fixtures/acp-agent`),
 //! installed as `devin`; the provider is `eevee-fake-provider` behind
@@ -112,7 +112,8 @@ fn events(turn: &Turn) -> Vec<Event> {
     }
 }
 
-/// A turn of `session` on `prompt`, answering an approval with `allow`, and its events.
+/// A turn of `session` on `prompt`, answering an approval with its first option and questions
+/// with `alpha` and `invented`, and its events.
 fn run_turn(session: &Session, prompt: &str) -> Vec<Event> {
     let turn = session.turn(prompt).unwrap();
     let mut all = Vec::new();
@@ -121,9 +122,19 @@ fn run_turn(session: &Session, prompt: &str) -> Vec<Event> {
             .events()
             .recv_timeout(WAIT)
             .expect("the turn's next event");
-        if let Event::ApprovalRequested { request_id, .. } = &event {
-            turn.respond(request_id, Answer::Option("allow".into()))
+        if let Event::ApprovalRequested {
+            request_id,
+            options,
+            ..
+        } = &event
+        {
+            let first = options.first().map_or("allow", |o| o.option_id.as_str());
+            turn.respond(request_id, Answer::Option(first.into()))
                 .unwrap();
+        }
+        if let Event::QuestionAsked { request_id, .. } = &event {
+            let answers = vec!["alpha".into(), "invented".into()];
+            turn.respond(request_id, Answer::Text(answers)).unwrap();
         }
         let ended = matches!(event, Event::TurnEnded { .. });
         all.push(event);
@@ -353,21 +364,203 @@ fn a_provider_that_dies_mid_turn_fails_the_turn_as_the_providers() {
 }
 
 #[test]
-fn only_devins_sessions_run_on_a_provider() {
+fn cursors_and_custom_acp_sessions_stay_on_this_machine() {
     let world = world("session-live-refused");
     let provider = world.provider();
     let cursor = Agent::Cursor {
         model: None,
         options: CursorOptions::default(),
     };
-    for agent in [claude(), codex(), cursor] {
+    let custom = Agent::Acp {
+        command: vec!["devin".into(), "acp".into()],
+        env: BTreeMap::new(),
+    };
+    for agent in [cursor, custom] {
         let mut spec = provider_spec(&world, &provider);
         spec.agent = agent;
+        spec.profile.level = Level::Ask;
+        spec.profile.settings = Settings::User;
         spec.profile.keep_session = true;
         let error = Session::start(&spec).map(|_| ()).unwrap_err();
         assert_eq!(error.kind, Kind::Refused, "{error}");
+        assert!(error.message.contains("only on this machine"), "{error}");
     }
     assert!(world.sent("create").is_empty());
+}
+
+/// [`world`] with `claude` as the Claude session stand-in (`tests/fixtures/claude-session`) and
+/// `codex` as the app-server's (`tests/fixtures/codex-app-server`), both logging to the world's
+/// folder.
+fn cli_world(name: &str) -> World {
+    let world = world(name);
+    for (cli, stand_in) in [("claude", "claude-session"), ("codex", "codex-app-server")] {
+        world.stand_in(
+            cli,
+            &format!(
+                "cd \"$dir\" || exit 1\nexec '{}' '{}' \"$@\"",
+                python().display(),
+                fixture(stand_in).display()
+            ),
+        );
+    }
+    world
+}
+
+/// The argv of each agent command the provider was sent: those with stdin.
+fn agent_argvs(world: &World) -> Vec<Vec<String>> {
+    (world.sent("exec").iter())
+        .filter(|exec| exec["stdin"] == true)
+        .map(|exec| {
+            (exec["argv"].as_array().unwrap().iter())
+                .map(|arg| arg.as_str().unwrap().to_string())
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_claude_session_on_a_provider_runs_two_turns_in_one_environment() {
+    let world = cli_world("session-live-claude");
+    let provider = world.provider();
+    let mut spec = provider_spec(&world, &provider);
+    spec.agent = claude();
+    spec.profile.keep_session = true;
+    let session = Session::start(&spec).unwrap();
+    let id = session.id().to_string();
+    // No Claude runs until a turn, but its environment is ready.
+    assert_eq!(world.environments().len(), 1);
+    assert!(agent_argvs(&world).is_empty());
+    let turns = [
+        run_turn(&session, "Hello?"),
+        run_turn(&session, "And again?"),
+    ];
+    for events in &turns {
+        assert!(
+            events.iter().any(|e| matches!(e, Event::Message { .. })),
+            "{events:?}"
+        );
+        assert!(
+            matches!(
+                events.last(),
+                Some(Event::TurnEnded {
+                    reason: EndReason::Completed,
+                    ..
+                })
+            ),
+            "{events:?}"
+        );
+    }
+    // Between the turns, what the first turn's Claude left running there was stopped.
+    let sweeps = || {
+        (world.sent("exec").iter())
+            .filter(|exec| exec["argv"][0] == "perl" && exec["argv"][4] == "10001")
+            .count()
+    };
+    assert_eq!(sweeps(), 2);
+    session.stop().unwrap();
+
+    // One environment; a Claude per turn, opening the session then resuming it, as its own
+    // user, through the redactors.
+    assert_eq!(world.sent("create").len(), 1);
+    let argvs = agent_argvs(&world);
+    assert_eq!(argvs.len(), 2, "{argvs:?}");
+    assert!(
+        argvs[0].contains(&format!("--session-id={id}")),
+        "{argvs:?}"
+    );
+    assert!(argvs[1].contains(&format!("--resume={id}")), "{argvs:?}");
+    assert!(
+        argvs
+            .iter()
+            .all(|argv| argv.contains(&"bypassPermissions".to_string()))
+    );
+    let started = logged(&world, "started");
+    assert_eq!(started.len(), 2);
+    for start in &started {
+        assert_eq!(start["env"]["STANDIN_UID"], "10001", "{start}");
+        assert!(
+            (start["env"]["HOME"].as_str().unwrap()).starts_with("/tmp/eevee-run-"),
+            "{start}"
+        );
+        // Claude reads its login from its variable.
+        assert!(start["env"].get("CLAUDE_CODE_OAUTH_TOKEN").is_some());
+    }
+    world.assert_no_secret();
+    assert!(world.environments().is_empty());
+}
+
+#[test]
+fn a_claude_session_on_a_provider_needs_keep_session_and_no_carry_to_keep_it() {
+    let world = cli_world("session-live-claude-kept");
+    let provider = world.provider();
+    let mut spec = provider_spec(&world, &provider);
+    spec.agent = claude();
+    // Each turn resumes the last, so a Claude session keeps its session, as on this machine.
+    let error = Session::start(&spec).map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("keep_session"), "{error}");
+    // Resuming one needs session carry, as a new environment holds none.
+    spec.profile.keep_session = true;
+    let error = Session::resume(&spec, "some-session")
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("session carry"), "{error}");
+    assert!(world.sent("create").is_empty());
+}
+
+#[test]
+fn a_codex_session_on_a_provider_matches_the_recorded_protocol() {
+    let world = cli_world("session-live-codex");
+    let provider = world.provider();
+    let mut spec = provider_spec(&world, &provider);
+    spec.agent = codex();
+    let prompts = ["replay session", "Look around."];
+    let remote = Session::start(&spec).unwrap();
+    let there: Vec<Vec<Event>> = prompts.iter().map(|p| run_turn(&remote, p)).collect();
+    remote.stop().unwrap();
+    let read: Vec<Value> = logged(&world, "read");
+
+    // The same app-server on this machine, at `full` with the user's say-so.
+    let mut local = spec.clone();
+    local.placement = Placement::Local;
+    local.login = Login::Stored;
+    local.profile.settings = Settings::User;
+    local.allow_full_locally = true;
+    local.additions.env.insert(
+        "PATH".into(),
+        format!("{}:/usr/bin:/bin", world.bin().display()),
+    );
+    let session = Session::start(&local).unwrap();
+    let here: Vec<Vec<Event>> = prompts.iter().map(|p| run_turn(&session, p)).collect();
+    session.stop().unwrap();
+    assert_eq!(there, here);
+
+    // Its thread started in the run's workdir there, without a sandbox, as `full` has it.
+    let started = (read.iter())
+        .find(|entry| entry["message"]["method"] == "thread/start")
+        .expect("thread/start");
+    let params = &started["message"]["params"];
+    let cwd = params["cwd"].as_str().unwrap();
+    assert!(
+        cwd.starts_with("/tmp/eevee-run-") && cwd.ends_with("/work"),
+        "{cwd}"
+    );
+    assert_eq!(params["sandbox"], "danger-full-access");
+    // One app-server, as its own user, without the login's variable, its home Codex's own.
+    let argvs = agent_argvs(&world);
+    assert_eq!(argvs.len(), 1, "{argvs:?}");
+    assert!(argvs[0].contains(&"app-server".to_string()), "{argvs:?}");
+    let start = &logged(&world, "started")[0];
+    assert_eq!(start["env"]["STANDIN_UID"], "10001", "{start}");
+    assert!(start["env"].get("CODEX_AUTH_JSON").is_none(), "{start}");
+    let home = start["env"]["CODEX_HOME"].as_str().unwrap();
+    assert!(
+        home.starts_with("/tmp/eevee-run-") && home.ends_with("/home"),
+        "{start}"
+    );
+    world.assert_no_secret();
+    assert!(world.environments().is_empty());
 }
 
 #[test]
@@ -455,4 +648,49 @@ fn a_session_where_the_user_switch_is_impossible_is_refused() {
         assert!(log_lines(&world, "chown.log").is_empty());
         assert!(world.environments().is_empty());
     }
+}
+
+#[test]
+fn a_delete_the_provider_refuses_is_noted_in_the_sessions_events() {
+    for (name, agent) in [("devin", devin()), ("claude", claude())] {
+        let world = cli_world(&format!("session-live-undeleted-{name}"));
+        let provider =
+            world.provider_with(json!([{"method": "delete", "kind": "invalid"}]), json!({}));
+        let mut spec = provider_spec(&world, &provider);
+        spec.agent = agent;
+        spec.profile.keep_session = name == "claude";
+        let session = Session::start(&spec).unwrap();
+        run_turn(&session, "Hello?");
+        let events = session.transcript().events.clone();
+        session.stop().unwrap();
+        let written = std::fs::read_to_string(events).unwrap();
+        assert!(
+            written.contains("couldn't delete environment"),
+            "{name}: {written}"
+        );
+    }
+}
+
+#[test]
+fn a_claude_turn_never_starts_beside_what_the_last_left_running() {
+    let world = cli_world("session-live-claude-unswept");
+    // The step that stops what the first turn's Claude left running fails.
+    let provider = world.provider_with(
+        json!([{"method": "exec", "argv": "perl", "kind": "provider"}]),
+        json!({}),
+    );
+    let mut spec = provider_spec(&world, &provider);
+    spec.agent = claude();
+    spec.profile.keep_session = true;
+    let session = Session::start(&spec).unwrap();
+    run_turn(&session, "Hello?");
+    let error = session.turn("Again?").map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+    assert!(
+        error.message.contains("can't start the next turn there"),
+        "{error}"
+    );
+    assert_eq!(agent_argvs(&world).len(), 1);
+    session.stop().unwrap();
+    assert!(world.environments().is_empty());
 }

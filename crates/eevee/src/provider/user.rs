@@ -86,6 +86,33 @@ if [ $# -gt 0 ]; then chown -R -h "$id:$id" -- "$@" >/dev/null 2>&1 || exit 24; 
 exit 0
 "#;
 
+/// Stops every process of the user `$ARGV[0]`, run as root: kills each process `/proc` lists
+/// whose real, effective, or saved uid (`Uid:` in its `status`, which a process can't hide as it
+/// can its `/proc` folder's owner, by turning off dumping) is that user's, but zombies, until
+/// none is left, for at most 2 seconds, then exits 0, or 1 when some are still left. Without
+/// `/proc` (this machine's fake provider) it finds none.
+pub(crate) const STOP_AGENT: &str = r#"use strict;
+my ($id) = @ARGV;
+opendir(my $proc, '/proc') or exit 0;
+for (1 .. 100) {
+  rewinddir $proc;
+  my @left;
+  for my $pid (grep { /^\d+$/ && $_ != $$ } readdir $proc) {
+    open(my $file, '<', "/proc/$pid/status") or next;
+    my ($uids, $state) = ('', '');
+    while (my $line = <$file>) {
+      $uids = $1 if $line =~ /^Uid:\s+(\d+)\s+(\d+)\s+(\d+)/ && ($1 == $id || $2 == $id || $3 == $id);
+      $state = $1 if $line =~ /^State:\s+(\S)/;
+    }
+    push @left, $pid if length $uids && $state ne 'Z';
+  }
+  exit 0 unless @left;
+  kill 'KILL', @left;
+  select undef, undef, undef, 0.02;
+}
+exit 1;
+"#;
+
 /// The command that runs [`AGENT_SETUP`] for the login in the secret `secret`, giving the agent's
 /// user `paths`, each relative to `/`.
 pub(crate) fn setup_command(secret: &str, paths: &[String]) -> Vec<String> {
@@ -181,6 +208,36 @@ exec { $stream[0] } @stream;"#;
     }
 
     const SECRET: &str = "devin-secret-token-31415926";
+
+    #[test]
+    fn stop_agent_stops_every_process_of_the_agents_user() {
+        if !docker() {
+            eprintln!("skipped: needs docker and {IMAGE} (docker pull {IMAGE})");
+            return;
+        }
+        // As the agent's user: a plain sleep, one whose name holds a newline, and one that
+        // turned dumping off, which makes root own its `/proc` folder.
+        let leave = r#"cp /bin/sleep "/tmp/a
+b" && setpriv --reuid=10001 --regid=10001 --clear-groups -- sh -c '
+sleep 300 &
+"/tmp/a
+b" 300 &
+perl -MPOSIX -e "syscall({x86_64=>157,aarch64=>167}->{(POSIX::uname())[4]},4,0,0,0,0)==0 or die; exec q(sleep), 300" &
+sleep 1' && perl -e "$STOP" -- 10001; echo "stop exited $?"
+left=0
+for f in /proc/[0-9]*/status; do
+  awk '/^Uid:/ {exit !($2 == 10001)}' "$f" 2>/dev/null && left=$((left+1))
+done
+echo "left $left""#;
+        let out = Command::new("docker")
+            .args(["run", "--rm", "--network", "none"])
+            .args(["-e", &format!("STOP={STOP_AGENT}")])
+            .args([IMAGE, "sh", "-c", leave])
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&out.stdout);
+        assert!(out.contains("stop exited 0\nleft 0\n"), "{out}");
+    }
 
     #[test]
     fn a_relative_path_folder_cant_find_the_switch_in_the_workdir() {

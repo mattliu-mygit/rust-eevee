@@ -1,6 +1,7 @@
-//! A session's agent on a provider ([`ProviderProcess`]): one long-running command in an
-//! environment of the session's own (`provider::run::start_agent`), its stdin held open for the
-//! session's messages, its stdout and stderr each coming back through the redactor there
+//! A session's agent on a provider ([`ProviderProcess`]): a long-running command in the
+//! session's environment ([`Remote`], `provider::run::SessionEnvironment`), one for the
+//! session's life or, for Claude, one per turn, its stdin held open for the session's
+//! messages, its stdout and stderr each coming back through the redactor there
 //! (`provider::redact::REDACT_STREAM`), a line at a time, with the login replaced. The agent
 //! runs as a user of its own and the redactors as root (`provider::user`), so it can't write
 //! past them.
@@ -12,7 +13,7 @@
 //! line held. Nothing of the provider's output is read but these lines.
 
 use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
@@ -26,15 +27,105 @@ use crate::error::{Error, Kind};
 use crate::once::CommandLine;
 use crate::process::{GRACE, POLL, tail};
 use crate::provider::redact::{STREAM_FAILED, STREAM_LINE_CAP, STREAM_OVER_CAP};
-use crate::provider::run::{Notes, OpenEnvironment, start_agent};
+use crate::provider::run::{Notes, SessionEnvironment};
 use crate::registry::Cli;
 use crate::spec::{ProviderPlacement, RunSpec};
+
+/// A session's environment on a provider ([`SessionEnvironment`]) and the notes it left for the
+/// session: shared by the session's agent commands, deleted once the last holder lets it go.
+pub(crate) struct Remote {
+    /// In a mutex only so it is `Sync`: an environment's delete-on-drop state is in cells.
+    environment: Mutex<SessionEnvironment>,
+    /// Where the agent starts, there.
+    start: PathBuf,
+    notes: Arc<Mutex<Vec<String>>>,
+    /// Why no next agent command may start there: what one left running couldn't be stopped.
+    broken: Mutex<Option<String>>,
+}
+
+impl Remote {
+    /// Opens a session's environment for `cli` on `placement` ([`SessionEnvironment::open`]),
+    /// with the files of the command line `line` gives for its home; returns it with that line.
+    /// Errors name `folder`, the session's transcript folder.
+    pub(crate) fn open(
+        spec: &RunSpec,
+        placement: &ProviderPlacement,
+        cli: Cli,
+        line: impl FnOnce(&Path) -> Result<CommandLine, Error>,
+        folder: &Path,
+    ) -> Result<(Arc<Remote>, CommandLine), Error> {
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        let note: Notes = {
+            let notes = Arc::clone(&notes);
+            Arc::new(move |text| {
+                notes.lock().unwrap_or_else(|e| e.into_inner()).push(text);
+            })
+        };
+        let (environment, line) =
+            SessionEnvironment::open(spec, placement, cli, line, folder, note)?;
+        let remote = Remote {
+            start: environment.start_folder().to_path_buf(),
+            environment: Mutex::new(environment),
+            notes,
+            broken: Mutex::new(None),
+        };
+        Ok((Arc::new(remote), line))
+    }
+
+    /// The folder the agent starts in, there.
+    pub(crate) fn start_folder(&self) -> &Path {
+        &self.start
+    }
+
+    fn environment(&self) -> std::sync::MutexGuard<'_, SessionEnvironment> {
+        self.environment.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn note(&self, text: String) {
+        self.notes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(text);
+    }
+
+    /// Why no next agent command may start there, once what one left running couldn't be
+    /// stopped.
+    pub(crate) fn broken(&self) -> Option<String> {
+        self.broken
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Where its notes go, which outlives it: its delete notes when it can't delete.
+    pub(crate) fn notes(&self) -> Notebook {
+        Notebook(Arc::clone(&self.notes))
+    }
+}
+
+/// A session environment's notes, each the text of an [`crate::events::Event::Status`], read
+/// after the environment is gone too.
+#[derive(Clone)]
+pub(crate) struct Notebook(Arc<Mutex<Vec<String>>>);
+
+impl Notebook {
+    /// The notes not yet taken.
+    pub(crate) fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
 
 /// A session's agent running in an environment on a provider.
 pub(crate) struct ProviderProcess {
     running: Arc<Running>,
-    /// The environment, deleted by [`AgentProcess::stop`]; `None` once it has been.
-    environment: Mutex<Option<OpenEnvironment<'static>>>,
+    name: String,
+    /// The environment, let go by [`AgentProcess::stop`]; `None` once it has been.
+    remote: Mutex<Option<Arc<Remote>>>,
+    /// Whether [`AgentProcess::stop`] stops what the agent left running, as the environment
+    /// goes on for a next agent command (Claude's next turn).
+    sweep: bool,
+    /// Set once it has swept.
+    swept: AtomicBool,
     /// Lines for the writer, which writes them to the agent's stdin; `None` once closed.
     outgoing: Mutex<Option<mpsc::Sender<String>>>,
     /// Set once the writer should give up a message the provider isn't reading.
@@ -49,31 +140,21 @@ pub(crate) struct ProviderProcess {
     /// The agent's output's lines, until taken; in a mutex only so the process is `Sync`.
     stdout: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
     stderr: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
-    /// The environment's notes not yet taken ([`AgentProcess::notes`]).
-    notes: Arc<Mutex<Vec<String>>>,
+    /// Its environment's notes, which a delete after its stop still reaches.
+    notes: Notebook,
 }
 
 impl ProviderProcess {
-    /// Starts `cli` with the arguments `line` gives for the environment's home on `placement`
-    /// (`start_agent`, which names `folder`, the session's transcript folder, in its errors),
-    /// and the threads that write its stdin and read its output; also the folder it started in,
-    /// in the environment.
+    /// Starts `cli` in `remote` with `line`'s arguments and variables
+    /// ([`SessionEnvironment::start`]), and the threads that write its stdin and read its
+    /// output. With `sweep`, stopping it also stops what it left running there.
     pub(crate) fn start(
-        spec: &RunSpec,
-        placement: &ProviderPlacement,
+        remote: &Arc<Remote>,
         cli: Cli,
-        line: impl FnOnce(&Path) -> Result<CommandLine, Error>,
-        folder: &Path,
-    ) -> Result<(ProviderProcess, std::path::PathBuf), Error> {
-        let notes = Arc::new(Mutex::new(Vec::new()));
-        let note: Notes = {
-            let notes = Arc::clone(&notes);
-            Arc::new(move |text| {
-                notes.lock().unwrap_or_else(|e| e.into_inner()).push(text);
-            })
-        };
-        let started = start_agent(spec, placement, cli, line, folder, note)?;
-        let running = Arc::new(started.running);
+        line: &CommandLine,
+        sweep: bool,
+    ) -> Result<ProviderProcess, Error> {
+        let running = Arc::new(remote.environment().start(line)?);
 
         let stop_writing = Arc::new(AtomicBool::new(false));
         let (outgoing, lines) = mpsc::channel::<String>();
@@ -96,6 +177,7 @@ impl ProviderProcess {
         let lost = Arc::new(Mutex::new(None));
         let (stdout_tx, stdout) = mpsc::channel();
         let (stderr_tx, stderr) = mpsc::channel();
+        let name = cli.binary().to_string();
         std::thread::spawn({
             let running = Arc::clone(&running);
             let (ended, cancelled, lost) = (
@@ -103,15 +185,18 @@ impl ProviderProcess {
                 Arc::clone(&cancelled),
                 Arc::clone(&lost),
             );
-            let name = cli.binary().to_string();
+            let name = name.clone();
             move || {
                 read_output(&running, &name, &cancelled, &lost, stdout_tx, stderr_tx);
                 ended.store(true, Ordering::SeqCst);
             }
         });
-        let process = ProviderProcess {
+        Ok(ProviderProcess {
             running,
-            environment: Mutex::new(Some(started.environment)),
+            name,
+            remote: Mutex::new(Some(Arc::clone(remote))),
+            sweep,
+            swept: AtomicBool::new(false),
             outgoing: Mutex::new(Some(outgoing)),
             stop_writing,
             ended,
@@ -120,15 +205,26 @@ impl ProviderProcess {
             stopped: AtomicBool::new(false),
             stdout: Mutex::new(Some(stdout)),
             stderr: Mutex::new(Some(stderr)),
-            notes,
-        };
-        Ok((process, started.start))
+            notes: remote.notes(),
+        })
     }
 
     /// Cancels the agent's command, as eevee's own doing.
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         let _ = self.running.cancel();
+    }
+
+    /// With `sweep`, once: stops every process of the agent's user in `remote`, as the
+    /// environment goes on without this agent; a failure is noted.
+    fn sweep(&self, remote: &Remote) {
+        if !self.sweep || self.swept.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Err(error) = remote.environment().stop_agent_processes() {
+            remote.note(format!("{}: {}", self.name, error.message));
+            *remote.broken.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.message);
+        }
     }
 
     /// Waits up to [`GRACE`] for the agent's command to end.
@@ -342,6 +438,14 @@ impl AgentProcess for ProviderProcess {
         if !self.stopped.load(Ordering::SeqCst) {
             self.cancel();
             self.wait_ended();
+            let remote = self
+                .remote
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(remote) = remote {
+                self.sweep(&remote);
+            }
         }
     }
 
@@ -355,12 +459,10 @@ impl AgentProcess for ProviderProcess {
         self.stop_writing.store(true, Ordering::SeqCst);
         self.cancel();
         self.wait_ended();
-        let environment = self
-            .environment
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        drop(environment);
+        let remote = self.remote.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(remote) = remote {
+            self.sweep(&remote);
+        }
     }
 
     fn lost(&self) -> Option<Error> {
@@ -368,7 +470,7 @@ impl AgentProcess for ProviderProcess {
     }
 
     fn notes(&self) -> Vec<String> {
-        std::mem::take(&mut *self.notes.lock().unwrap_or_else(|e| e.into_inner()))
+        self.notes.take()
     }
 }
 

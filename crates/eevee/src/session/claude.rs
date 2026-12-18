@@ -64,6 +64,13 @@
 //! turn's message starts the next turn's process once the interrupted turn has ended. Each
 //! turn's process reads the spec afresh, its model and effort included. Since each turn
 //! resumes the session the one before saved, a Claude session needs `keep_session: true`.
+//!
+//! On a provider, [`open`] sets up the session's environment (`super::remote::Remote`), where
+//! each turn's Claude starts, as the agent's own user, its output through the redactor; ending
+//! a turn's Claude there also stops every process of the agent's user, as the process groups
+//! here are killed, and stopping the session deletes the environment. Without session carry the
+//! session lives as long as the environment: `keep_session` keeps it for the turns, not past the
+//! stop.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
@@ -73,6 +80,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc};
 
 use serde_json::{Map, Value, json};
 
+use super::remote::Remote;
 use super::{
     Answer, Conn, Done, Link, Pending as Waiting, Reader as AnyReader, Session, State, failed,
     refused, text_block, transcript_in,
@@ -87,7 +95,7 @@ use crate::once::claude::effort_value;
 use crate::once::{CommandLine, Transcript};
 use crate::process::run_folder;
 use crate::registry::Cli;
-use crate::spec::{CLAUDE_WEB_TOOLS, ClaudeOptions, Level, RunSpec, Settings};
+use crate::spec::{CLAUDE_WEB_TOOLS, ClaudeOptions, Level, Placement, RunSpec, Settings};
 use crate::streams::Stream;
 use crate::streams::claude::{AGENT, ClaudeStream, raw, tool_title};
 
@@ -111,21 +119,24 @@ pub(super) enum Opening {
 /// Opens a Claude session on `spec`, new or resuming `resume`. No Claude runs until a turn:
 /// each turn starts its own ([`Host::turn`]).
 pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Error> {
-    // Claude must be there, as a turn would find out.
-    let parent = parent_of(spec);
-    let home = RunHome::user_at(&user_home_in(&parent));
-    let env = run_env_from(&home, Cli::Claude, &spec.additions, &parent);
-    let binary = Cli::Claude.check(env.get("PATH").map(String::as_str).unwrap_or("").as_ref())?;
-    // Refused now rather than at the first turn; each turn's Claude is checked again, from the
-    // cache unless Claude was updated. A start gives the check its own limit, not a turn's
-    // timeout, as `Conn::spawn` does.
-    crate::version::check_run(
-        Cli::Claude,
-        &binary,
-        &env,
-        crate::version::TIMEOUT,
-        &AtomicBool::new(false),
-    )?;
+    if spec.placement == Placement::Local {
+        // Claude must be there, as a turn would find out.
+        let parent = parent_of(spec);
+        let home = RunHome::user_at(&user_home_in(&parent));
+        let env = run_env_from(&home, Cli::Claude, &spec.additions, &parent);
+        let binary =
+            Cli::Claude.check(env.get("PATH").map(String::as_str).unwrap_or("").as_ref())?;
+        // Refused now rather than at the first turn; each turn's Claude is checked again, from
+        // the cache unless Claude was updated. A start gives the check its own limit, not a
+        // turn's timeout, as `Conn::spawn` does.
+        crate::version::check_run(
+            Cli::Claude,
+            &binary,
+            &env,
+            crate::version::TIMEOUT,
+            &AtomicBool::new(false),
+        )?;
+    }
     let id = match resume {
         Some(id) => id.to_string(),
         None => new_session_id()?,
@@ -135,7 +146,23 @@ pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Erro
     for path in [&transcript.raw, &transcript.events, &transcript.stderr] {
         File::create(path).map_err(|e| failed(format!("can't write {}: {e}", path.display())))?;
     }
+    // On a provider, the session's environment, where each turn's Claude starts.
+    let remote = match &spec.placement {
+        Placement::Provider(placement) => Some(
+            Remote::open(
+                spec,
+                placement,
+                Cli::Claude,
+                |_| Ok(CommandLine::default()),
+                &folder,
+            )
+            .map_err(|error| error.with_transcript(&transcript))?
+            .0,
+        ),
+        Placement::Local => None,
+    };
     let host = Arc::new_cyclic(|me| Host {
+        remote: Mutex::new(remote),
         me: me.clone(),
         spec: spec.clone(),
         transcript: transcript.clone(),
@@ -158,6 +185,8 @@ pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Erro
 /// the turn's `TurnEnded` and its wait: between turns no Claude runs.
 pub(crate) struct Host {
     me: Weak<Host>,
+    /// On a provider, the session's environment, until the session stops.
+    remote: Mutex<Option<Arc<Remote>>>,
     spec: RunSpec,
     transcript: Transcript,
     session_id: String,
@@ -276,8 +305,20 @@ impl Host {
             host.stopped = true;
             host.conn.clone()
         };
-        if let Some(conn) = conn {
+        if let Some(conn) = &conn {
             conn.shutdown();
+        }
+        // The last holder deletes the environment; what its delete notes goes in the record.
+        let remote = self.remote.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(remote) = remote {
+            let notes = remote.notes();
+            drop(remote);
+            if let Some(conn) = conn {
+                let mut state = conn.lock();
+                for text in notes.take() {
+                    state.write(&Event::Status { text });
+                }
+            }
         }
     }
 
@@ -315,10 +356,25 @@ impl Host {
         } else {
             Opening::New(id.clone())
         };
+        let remote = self
+            .remote
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if self.spec.placement != Placement::Local && remote.is_none() {
+            return Err(refused("the session has stopped".into()));
+        }
+        // Fail closed: a turn never starts beside what the last one left running.
+        if let Some(why) = remote.as_ref().and_then(|remote| remote.broken()) {
+            return Err(failed(format!(
+                "claude can't start the next turn there: {why}; stop the session"
+            )));
+        }
         let (conn, _) = Conn::spawn(
             &self.spec,
             Some(Cli::Claude),
             Some(&opening),
+            remote.as_ref(),
             Some(&self.transcript),
         )?;
         let _ = conn.host.set(self.me.clone());

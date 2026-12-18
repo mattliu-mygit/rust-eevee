@@ -13,7 +13,6 @@ use std::time::Duration;
 
 use eevee::error::Kind;
 use eevee::registry::Cli;
-use eevee::session::Session;
 use eevee::spec::{
     Additions, Agent, ClaudeOptions, Level, Login, Placement, Profile, ProviderPlacement, RunSpec,
     Settings,
@@ -281,27 +280,6 @@ fn mismatched_login_and_placement_are_refused() {
     acp.profile.web = true;
     let message = refusal(&acp);
     assert!(message.contains("ACP agent"), "{message}");
-}
-
-#[test]
-fn sessions_stay_local() {
-    let folder = Folder::new("provider-sessions");
-    let workdir = folder.path().join("work");
-    std::fs::create_dir_all(&workdir).unwrap();
-    let provider = stand_in_provider(&folder);
-
-    let session = spec(
-        &workdir,
-        Level::Ask,
-        placement(&provider, &[]),
-        Login::Secret,
-    );
-    let error = Session::start(&session).err().unwrap();
-    assert_eq!(error.kind, Kind::Refused, "{error}");
-    assert!(
-        error.message.contains("sessions run only on this machine"),
-        "{error}"
-    );
 }
 
 /// The variables a script reads: every `$NAME` and `${NAME...}`.

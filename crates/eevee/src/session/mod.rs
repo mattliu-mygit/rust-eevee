@@ -53,11 +53,12 @@
 //! started: `SIGTERM` to its process group, `SIGKILL` after a 2 s grace to that group and every
 //! group below it, such as a command the agent detached with `setsid`.
 //!
-//! With a provider placement, a Devin session's agent runs in an environment of its own
-//! there, set up as a run's is, its messages going in on its stdin and its stdout and
-//! stderr coming back a line at a time through the redactor there (`session/remote.rs`);
-//! stopping the session deletes the environment. Claude's, Codex's, and Cursor's sessions run
-//! only on this machine for now.
+//! With a provider placement, a Devin, Claude, or Codex session's agent runs in an environment
+//! of its own there, set up as a run's is, as a user of its own, its messages going in on its
+//! stdin and its stdout and stderr coming back a line at a time through the redactor there
+//! (`session/remote.rs`); stopping the session deletes the environment. Claude's turns each
+//! start a `claude` in that one environment. Cursor's and custom ACP agents' sessions run only
+//! on this machine for now.
 //!
 //! With `settings: user` the agent runs in the user's home with the user's own config. Devin's
 //! [`crate::spec::DevinOptions::allow`] and `deny` rules, when given, go in a copy of the user's
@@ -91,7 +92,7 @@ use crate::process::{GRACE, POLL, run_folder, tail};
 use crate::registry::{Cli, which};
 use crate::spec::{Agent, Level, Placement, RunSpec, Settings};
 use process::{AgentProcess, LocalProcess};
-use remote::ProviderProcess;
+use remote::{ProviderProcess, Remote};
 
 /// How long the agent may take to answer each of eevee's requests: `initialize`,
 /// `authenticate`, `session/new` or `session/load`, setting the mode or a config option, and
@@ -157,9 +158,9 @@ impl Link {
 
 impl Session {
     /// Starts `spec`'s agent and opens a new session, or resumes `spec.resume` when it names
-    /// one. Claude starts only for each turn (`session/claude.rs`). A Devin session with a
-    /// provider placement runs in an environment there (`session/remote.rs`); the others are
-    /// refused there.
+    /// one. Claude starts only for each turn (`session/claude.rs`). A Devin, Claude, or Codex
+    /// session with a provider placement runs in an environment there (`session/remote.rs`);
+    /// Cursor's and custom ACP agents' are refused there.
     pub fn start(spec: &RunSpec) -> Result<Session, Error> {
         Session::open(spec)
     }
@@ -281,12 +282,13 @@ impl Session {
     fn open(spec: &RunSpec) -> Result<Session, Error> {
         spec.check()?;
         let preset = refuse(spec)?;
-        if let (Placement::Provider(_), Some(cli)) = (&spec.placement, preset)
-            && cli != Cli::Devin
+        if let Placement::Provider(_) = &spec.placement
+            && !matches!(preset, Some(Cli::Devin | Cli::Claude | Cli::Codex))
         {
             return Err(refused(format!(
-                "{}: its sessions run only on this machine yet; on a provider, Devin's do",
-                cli.binary()
+                "{}: its sessions run only on this machine yet; on a provider, Devin's, \
+                 Claude's, and Codex's do",
+                preset.map_or("a custom ACP agent", Cli::binary)
             )));
         }
         if preset == Some(Cli::Claude) {
@@ -295,7 +297,7 @@ impl Session {
         if preset == Some(Cli::Codex) {
             return codex::open(spec, spec.resume.as_deref());
         }
-        let (conn, transcript) = Conn::spawn(spec, preset, None, None)?;
+        let (conn, transcript) = Conn::spawn(spec, preset, None, None, None)?;
         // From here on, dropping the session stops the agent.
         let mut session = Session {
             link: Link::Agent(Arc::clone(&conn)),
@@ -783,19 +785,21 @@ impl State {
 
 impl Conn {
     /// Starts the agent `spec` names (`preset`, else its ACP command), on this machine or on the
-    /// spec's provider, and the threads that talk to it; Claude opening the session `claude`.
+    /// spec's provider, and the threads that talk to it; Claude opening the session `claude`, on
+    /// a provider in the session's environment `remote`.
     /// Its transcript goes in a new folder, or is appended to `resumed`, the transcript of the
     /// process it replaces.
     fn spawn(
         spec: &RunSpec,
         preset: Option<Cli>,
         claude: Option<&claude::Opening>,
+        remote: Option<&Arc<Remote>>,
         resumed: Option<&Transcript>,
     ) -> Result<(Arc<Conn>, Transcript), Error> {
         let (started, transcript, files) = match &spec.placement {
             Placement::Provider(placement) => {
                 let cli = preset.expect("a provider session runs a preset");
-                remote_start(spec, placement, cli, resumed)?
+                remote_start(spec, placement, cli, claude.zip(remote), resumed)?
             }
             Placement::Local => local_start(spec, preset, claude, resumed)?,
         };
@@ -933,13 +937,16 @@ fn transcript_files(folder: &Path, resumed: bool) -> Result<(Transcript, Transcr
     Ok((transcript, files))
 }
 
-/// Starts Devin on the spec's provider: `[--model=M] --config <file> acp`, its config the one a
-/// run on a provider gets at a level with tools, in the environment's home
-/// ([`devin::tools_home_file`]).
+/// Starts `cli` on the spec's provider: Devin's `[--model=M] --config <file> acp`, its config
+/// the one a run on a provider gets at a level with tools, in the environment's home
+/// ([`devin::tools_home_file`]), or Codex's `app-server` ([`codex::command_line`]), each in an
+/// environment of its own ([`Remote::open`]); or a Claude turn's process opening `claude`'s
+/// session in the session's environment, which outlives it.
 fn remote_start(
     spec: &RunSpec,
     placement: &crate::spec::ProviderPlacement,
     cli: Cli,
+    claude: Option<(&claude::Opening, &Arc<Remote>)>,
     resumed: Option<&Transcript>,
 ) -> Result<(Started, Transcript, TranscriptFiles), Error> {
     let name = cli.binary().to_string();
@@ -948,46 +955,67 @@ fn remote_start(
         None => run_folder(spec, &name)?,
     };
     let (transcript, files) = transcript_files(&folder, resumed.is_some())?;
-    let line = |home: &Path| {
-        let mut line = CommandLine {
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            answer_file: None,
-            files: Vec::new(),
-            outputs: Vec::new(),
-        };
-        let Agent::Devin { model, options } = &spec.agent else {
-            unreachable!("refused before");
-        };
-        if let Some(model) = model {
-            line.args.push(format!("--model={model}"));
+    let with_transcript = |error: Error| error.with_transcript(&transcript);
+    let (remote, line) = match claude {
+        Some((opening, remote)) => {
+            let Agent::Claude { model, options } = &spec.agent else {
+                unreachable!("a Claude spec");
+            };
+            let line = claude::command_line(spec, model.as_deref(), options, opening)
+                .map_err(with_transcript)?;
+            (Arc::clone(remote), line)
         }
-        let (config, text) = devin::tools_home_file(home, spec, options)?;
-        line.files.push((config.clone(), text.into_bytes()));
-        line.args.extend([
-            "--config".into(),
-            config.display().to_string(),
-            "acp".into(),
-        ]);
-        line.args
-            .extend(options.extra_args_unchecked.iter().cloned());
-        if let Some(dir) = &options.sessions_dir {
-            line.env
-                .insert(devin::SESSIONS_DIR.into(), dir.display().to_string());
-        }
-        Ok(line)
+        None => Remote::open(
+            spec,
+            placement,
+            cli,
+            |home| remote_line(spec, home),
+            &folder,
+        )
+        .map_err(with_transcript)?,
     };
-    let (process, cwd) = ProviderProcess::start(spec, placement, cli, line, &folder)
-        .map_err(|error| error.with_transcript(&transcript))?;
+    let process =
+        ProviderProcess::start(&remote, cli, &line, claude.is_some()).map_err(with_transcript)?;
     let started = Started {
         process: Box::new(process),
         name,
-        cwd,
+        cwd: remote.start_folder().to_path_buf(),
         cleanup: None,
         home: None,
         checked: None,
     };
     Ok((started, transcript, files))
+}
+
+/// The command line of a session's own agent on a provider, for its `home` there: Devin's or
+/// Codex's.
+fn remote_line(spec: &RunSpec, home: &Path) -> Result<CommandLine, Error> {
+    let mut line = CommandLine::default();
+    match &spec.agent {
+        Agent::Devin { model, options } => {
+            if let Some(model) = model {
+                line.args.push(format!("--model={model}"));
+            }
+            let (config, text) = devin::tools_home_file(home, spec, options)?;
+            line.files.push((config.clone(), text.into_bytes()));
+            line.args.extend([
+                "--config".into(),
+                config.display().to_string(),
+                "acp".into(),
+            ]);
+            line.args
+                .extend(options.extra_args_unchecked.iter().cloned());
+            if let Some(dir) = &options.sessions_dir {
+                line.env
+                    .insert(devin::SESSIONS_DIR.into(), dir.display().to_string());
+            }
+        }
+        Agent::Codex { model, options } => {
+            line.args = codex::command_line(spec, model.as_deref(), options);
+        }
+        _ => unreachable!("refused before"),
+    }
+    Ok(line)
 }
 
 /// Starts the agent on this machine, in its workdir, in a process group of its own.

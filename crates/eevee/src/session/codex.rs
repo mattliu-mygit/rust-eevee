@@ -19,6 +19,9 @@
 //!                                                       → {id, result} or {id, error}
 //! ```
 //!
+//! On a provider the app-server runs in the session's environment, as the agent's own user, its
+//! output through the redactor, its thread's `cwd` the folder it started in there.
+//!
 //! The session's app-server runs from [`open`] until the session stops, every turn on it; the
 //! source runs one app-server for all of its sessions, which a session of eevee's, owning its
 //! process, can't share. Its command line is `codex app-server`, with `-c model=<JSON string>`
@@ -268,7 +271,7 @@ fn call(conn: &Conn, method: &str, params: Value) -> Result<Value, Error> {
 
 /// Starts Codex's app-server for `spec` and opens its thread: a new one, or `resume`.
 pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Error> {
-    let (conn, transcript) = Conn::spawn(spec, Some(Cli::Codex), None, None)?;
+    let (conn, transcript) = Conn::spawn(spec, Some(Cli::Codex), None, None, None)?;
     // From here on, dropping the session stops Codex.
     let mut session = Session {
         link: Link::Agent(Arc::clone(&conn)),
@@ -319,7 +322,8 @@ fn open_thread(
         )));
     }
     let (approval, sandbox) = policy(spec.profile.level);
-    let cwd = spec.workdir.display().to_string();
+    // The folder Codex started in: on a provider, there.
+    let cwd = conn.cwd.display().to_string();
     let mut params = json!({"cwd": cwd, "approvalPolicy": approval, "sandbox": sandbox});
     let opened = match resume {
         Some(id) => {
