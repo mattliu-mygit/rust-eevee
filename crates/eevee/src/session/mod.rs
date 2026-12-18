@@ -253,7 +253,10 @@ impl Session {
         })
     }
 
-    /// Stops the agent and everything it started, ending a running turn interrupted.
+    /// Stops the agent and everything it started, ending a running turn interrupted. A request
+    /// still waiting for the agent, such as a steer's, fails at once as `Cancelled`, as does
+    /// one made after the stop, which is never sent; a steered turn still starting ends
+    /// interrupted.
     pub fn stop(self) -> Result<(), Error> {
         self.halt();
         Ok(())
@@ -402,7 +405,8 @@ impl Turn {
     /// sent together. Refused once the turn has ended or timed out, when nothing would send it,
     /// and while a steered Claude turn's process starts. On Codex, `text` goes into the running
     /// turn instead (`turn/steer`), which goes on: this waits for Codex to take it, and is
-    /// refused while the turn is being interrupted; `Failed` when Codex doesn't take it.
+    /// refused while the turn is being interrupted; `Failed` when Codex doesn't take it, and
+    /// `Cancelled` at once when the session stops before Codex answers.
     pub fn steer(&self, text: &str) -> Result<(), Error> {
         self.steer_turn(text)
             .map_err(|error| error.with_transcript(&self.transcript))
@@ -1043,6 +1047,14 @@ impl Conn {
         let (sender, receiver) = mpsc::channel();
         let (key, message) = {
             let mut state = self.lock();
+            // A stop clears the requests waiting then; one made after it would never be sent,
+            // nor answered.
+            if state.stopped {
+                return Err(Error::new(
+                    Kind::Cancelled,
+                    format!("the session stopped before {what} was sent"),
+                ));
+            }
             if let Some(why) = &state.closed {
                 return Err(failed(why.clone()));
             }
@@ -1071,7 +1083,14 @@ impl Conn {
                 ))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let why = self.lock().closed.clone();
+                let state = self.lock();
+                if state.stopped {
+                    return Err(Error::new(
+                        Kind::Cancelled,
+                        format!("the session stopped before {} answered {what}", self.name),
+                    ));
+                }
+                let why = state.closed.clone();
                 Err(failed(why.unwrap_or_else(|| {
                     format!("{} stopped before answering {what}", self.name)
                 })))
@@ -1728,6 +1747,79 @@ fn protocol(message: String) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_made_after_the_session_stopped_fails_at_once() {
+        // A steer, or a steered Claude turn's start, checks its turn and then makes its
+        // request; a stop can come in between. That request is never sent, so it fails at
+        // once, as a cancel, rather than wait SETUP_TIMEOUT for an answer.
+        use crate::spec::{Additions, Login, Profile};
+        let root = std::env::temp_dir().join(format!(
+            "eevee-session-stopped-request-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let workdir = root.join("work");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let python = std::env::split_paths(&path)
+            .map(|folder| folder.join("python3"))
+            .find(|candidate| candidate.is_file())
+            .expect("python3 on PATH");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp-agent");
+        let spec = RunSpec {
+            agent: Agent::Acp {
+                command: vec![python.display().to_string(), fixture.display().to_string()],
+                env: BTreeMap::new(),
+            },
+            profile: Profile {
+                level: Level::Auto,
+                settings: Settings::User,
+                folders: Vec::new(),
+                network: true,
+                web: true,
+                effort: None,
+                keep_session: true,
+            },
+            workdir,
+            placement: Placement::Local,
+            login: Login::Stored,
+            additions: Additions {
+                env: BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
+                ..Additions::default()
+            },
+            system_prompt: None,
+            answer_schema: None,
+            resume: None,
+            timeout: Duration::from_secs(60),
+            transcript_dir: root.join("transcripts"),
+            allow_full_locally: false,
+            parent_env: None,
+            before: Vec::new(),
+        };
+        let session = Session::start(&spec).unwrap();
+        let conn = session.link.conn().unwrap();
+        conn.shutdown();
+        let (send, answered) = mpsc::channel();
+        std::thread::spawn({
+            let conn = Arc::clone(&conn);
+            move || {
+                let _ = send.send(conn.call("eevee/after_stop", json!({})));
+            }
+        });
+        let error = answered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the request fails at once")
+            .unwrap_err();
+        assert_eq!(error.kind, Kind::Cancelled, "{error}");
+        let raw = std::fs::read_to_string(&session.transcript().raw).unwrap();
+        assert!(
+            !raw.contains("eevee/after_stop"),
+            "it was never sent: {raw}"
+        );
+        drop(session);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn setup_waits_up_to_180_seconds_for_each_answer() {
