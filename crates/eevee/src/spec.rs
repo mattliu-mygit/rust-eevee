@@ -54,19 +54,22 @@ pub struct RunSpec {
     /// still go in this process's temporary folder.
     pub parent_env: Option<BTreeMap<String, String>>,
     /// Shell commands run in a provider's environment, in order, before the CLI, such as one
-    /// starting a database the agent's tests need: each as `sh -c <command>` in the run's
+    /// installing what the agent's tests need: each as `sh -c <command>` in the run's
     /// workdir there, with the run's environment (its home, `additions.env`, and what the CLI's
     /// command line sets) minus the login's variable. They run after the run's files are put
     /// and its socket bridges listen, and count against the run's setup timeout
-    /// ([`ProviderPlacement::setup_timeout`]) and honour its cancel. What they leave can't
+    /// ([`ProviderPlacement::setup_timeout`]) and honour its cancel. Nothing a command starts
+    /// outlives it: when it ends, eevee stops every process still in its session, such as one
+    /// it left in the background, and only then runs the next command or the check below; so
+    /// a service the agent needs, such as a database, can't be started from one (a process that
+    /// leaves the session, as a daemon does with `setsid`, isn't stopped). What they leave can't
     /// loosen the run: after them, eevee checks the folder the CLI starts in, as it does a
     /// start folder in the snapshot ([`ProviderPlacement::start_in`]), and refuses the run
     /// ([`Kind::Refused`]) at the project config the CLI would load there, a link, an answer
     /// file already there, or, for a CLI that needs one, a workdir no longer empty. Their output goes to a file there, never streamed back; one that exits non-zero
     /// fails the run with [`Kind::Failed`], quoting the last 4 KiB of their output as the
     /// redaction prints it. A provider's `no_response` or `quota` on one is retried in a new
-    /// environment, as for the other steps before the CLI starts; whatever a command left
-    /// running there, such as a database, keeps running while the CLI does. On this machine
+    /// environment, as for the other steps before the CLI starts. On this machine
     /// they are refused: run them before `run_once` instead.
     pub before: Vec<String>,
 }
@@ -85,8 +88,10 @@ impl RunSpec {
     /// UTF-8, and a permission rule that is empty or padded with whitespace, are refused, by
     /// name, rather than guessed at; so are a session id, model name, folder, or rule a CLI
     /// would read as a flag, and a `transcript_dir` that is relative or goes through `..` (or, when it is empty, a
-    /// workdir that is, or is `/`).
+    /// workdir that is, or is `/`). A NUL byte in any command, path, name, or variable, which
+    /// none can carry, is refused, naming its field.
     pub fn check(&self) -> Result<(), Error> {
+        check_nul(self)?;
         check_utf8(self)?;
         check_transcript_dir(self)?;
         check_cli_values(self)?;
@@ -109,6 +114,147 @@ impl RunSpec {
             Agent::Acp { .. } => check_acp(&self.profile),
         }?;
         check_isolated_env(self)
+    }
+}
+
+/// No command, path, name, or variable eevee passes on holds a NUL byte, which no command
+/// line, path, or environment can carry: one that does is refused, naming its field, before
+/// anything starts, rather than failing as if the provider or the CLI couldn't run. (File
+/// contents in `additions.files` may hold any byte.)
+fn check_nul(spec: &RunSpec) -> Result<(), Error> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut texts: Vec<(&str, &[u8])> = vec![
+        ("workdir", spec.workdir.as_os_str().as_bytes()),
+        ("transcript_dir", spec.transcript_dir.as_os_str().as_bytes()),
+    ];
+    type Texts<'a> = Vec<(&'static str, &'a [u8])>;
+    fn strings<'a>(field: &'static str, values: &'a [String]) -> Texts<'a> {
+        values
+            .iter()
+            .map(|value| (field, value.as_bytes()))
+            .collect()
+    }
+    fn paths<'a>(field: &'static str, values: &'a [PathBuf]) -> Texts<'a> {
+        (values.iter())
+            .map(|value| (field, value.as_os_str().as_bytes()))
+            .collect()
+    }
+    fn map<'a>(field: &'static str, values: &'a BTreeMap<String, String>) -> Texts<'a> {
+        (values.iter())
+            .flat_map(|(key, value)| [(field, key.as_bytes()), (field, value.as_bytes())])
+            .collect()
+    }
+    texts.extend(spec.resume.iter().map(|id| ("resume", id.as_bytes())));
+    texts.extend((spec.system_prompt.iter()).map(|prompt| ("system_prompt", prompt.as_bytes())));
+    texts.extend(strings("before", &spec.before));
+    texts.extend(paths("profile.folders", &spec.profile.folders));
+    texts.extend(
+        spec.parent_env
+            .iter()
+            .flat_map(|env| map("parent_env", env)),
+    );
+    match &spec.agent {
+        Agent::Claude { model, options } => {
+            texts.extend(model.iter().map(|model| ("model", model.as_bytes())));
+            texts.extend(strings(
+                "options.tools",
+                options.tools.as_deref().unwrap_or_default(),
+            ));
+            texts.extend(strings("options.allowed_tools", &options.allowed_tools));
+            texts.extend(strings(
+                "options.disallowed_tools",
+                &options.disallowed_tools,
+            ));
+            texts.extend(strings(
+                "options.extra_args_unchecked",
+                &options.extra_args_unchecked,
+            ));
+        }
+        Agent::Codex { model, options } => {
+            texts.extend(model.iter().map(|model| ("model", model.as_bytes())));
+            texts.extend(strings(
+                "options.disabled_mcp_servers",
+                &options.disabled_mcp_servers,
+            ));
+            texts.extend(strings(
+                "options.extra_args_unchecked",
+                &options.extra_args_unchecked,
+            ));
+        }
+        Agent::Devin { model, options } => {
+            texts.extend(model.iter().map(|model| ("model", model.as_bytes())));
+            texts.extend(strings("options.allow", &options.allow));
+            texts.extend(strings("options.deny", &options.deny));
+            texts.extend(paths("options.answer_file", options.answer_file.as_slice()));
+            texts.extend(paths(
+                "options.sessions_dir",
+                options.sessions_dir.as_slice(),
+            ));
+            texts.extend(strings(
+                "options.extra_args_unchecked",
+                &options.extra_args_unchecked,
+            ));
+        }
+        Agent::Cursor { model, options } => {
+            texts.extend(model.iter().map(|model| ("model", model.as_bytes())));
+            texts.extend(strings(
+                "options.extra_args_unchecked",
+                &options.extra_args_unchecked,
+            ));
+        }
+        Agent::Acp { command, env } => {
+            texts.extend(strings("agent.command", command));
+            texts.extend(map("agent.env", env));
+        }
+    }
+    if let Placement::Provider(placement) = &spec.placement {
+        texts.extend([
+            ("placement.image", placement.image.as_bytes()),
+            ("placement.cpu", placement.cpu.as_bytes()),
+            ("placement.memory", placement.memory.as_bytes()),
+        ]);
+        texts.extend(map("placement.labels", &placement.labels));
+        texts.extend(paths("placement.read_only", &placement.read_only));
+        texts.extend(paths("placement.outputs", &placement.outputs));
+        texts.extend((placement.mounts.iter()).flat_map(|mount| {
+            [
+                ("placement.mounts", mount.local.as_os_str().as_bytes()),
+                ("placement.mounts", mount.at.as_os_str().as_bytes()),
+            ]
+        }));
+        texts.extend(
+            (placement.from_snapshot.iter())
+                .map(|snapshot| ("placement.from_snapshot", snapshot.as_bytes())),
+        );
+        texts.extend(paths("placement.start_in", placement.start_in.as_slice()));
+    }
+    let additions = &spec.additions;
+    texts.extend(map("additions.env", &additions.env));
+    texts.extend(
+        (additions.files.iter())
+            .map(|(path, _, _)| ("additions.files", path.as_os_str().as_bytes())),
+    );
+    for server in &additions.mcp_servers {
+        texts.push(("additions.mcp_servers", server.name.as_bytes()));
+        texts.extend(strings("additions.mcp_servers", &server.command));
+        texts.extend(map("additions.mcp_servers", &server.env));
+    }
+    texts.extend(strings("additions.hosts", &additions.hosts));
+    texts.extend((additions.sockets.iter()).flat_map(|socket| {
+        [
+            ("additions.sockets", socket.env_path.as_bytes()),
+            (
+                "additions.sockets",
+                socket.local_path.as_os_str().as_bytes(),
+            ),
+        ]
+    }));
+    match texts.into_iter().find(|(_, text)| text.contains(&0)) {
+        Some((field, text)) => Err(refused(format!(
+            "{field}: {:?} holds a NUL byte, which no command line, path, or variable can carry",
+            String::from_utf8_lossy(text)
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -318,7 +464,7 @@ fn check_placement(spec: &RunSpec) -> Result<(), Error> {
             check_read_only(&spec.workdir, &placement.read_only)?;
             check_mounts(placement)?;
             check_start(spec, placement)?;
-            check_sockets(&spec.additions.sockets)
+            check_sockets(spec, placement)
         }
         _ => Ok(()),
     }
@@ -486,8 +632,27 @@ pub(crate) fn mount_putting<'a>(
 
 /// Each socket bridge's `env_path` is a plain absolute path of at most 108 bytes, spelled
 /// plainly (no `//`, `/./`, or `/` at its end, so no two spellings name one socket), outside
-/// the run's folder and no other bridge's, and its `local_path` absolute.
-fn check_sockets(sockets: &[SocketBridge]) -> Result<(), Error> {
+/// the run's folder and no other bridge's, and its `local_path` absolute. The relay's socket
+/// would stand where the run reads a file back, or where a mount puts something, so an
+/// `env_path` at, above, or under an output or Devin's answer file is refused, as is one at or
+/// above a mount's `at`, or at something a folder mount puts.
+fn check_sockets(spec: &RunSpec, placement: &ProviderPlacement) -> Result<(), Error> {
+    let sockets = &spec.additions.sockets;
+    // Devin's answer file there: absolute, or relative to where it starts, which is the run's
+    // own workdir, where no socket can be, unless it starts in the snapshot.
+    let answer = match &spec.agent {
+        Agent::Devin { options, .. } => (options.answer_file.as_ref()).and_then(|file| {
+            match (file.is_absolute(), &placement.start_in) {
+                (true, _) => Some(file.clone()),
+                (false, Some(start)) => Some(start.join(file)),
+                (false, None) => None,
+            }
+        }),
+        _ => None,
+    };
+    let reads_back = (placement.outputs.iter().map(|output| ("output", output)))
+        .chain(answer.iter().map(|answer| ("Devin's answer file", answer)));
+    let reads_back: Vec<_> = reads_back.collect();
     for (index, socket) in sockets.iter().enumerate() {
         let env_path = Path::new(&socket.env_path);
         let plainly =
@@ -527,6 +692,27 @@ fn check_sockets(sockets: &[SocketBridge]) -> Result<(), Error> {
             return Err(refused(format!(
                 "additions.sockets: the local path {} must be absolute",
                 socket.local_path.display()
+            )));
+        }
+        if let Some((what, path)) = (reads_back.iter())
+            .find(|(_, path)| path.starts_with(env_path) || env_path.starts_with(path))
+        {
+            return Err(refused(format!(
+                "additions.sockets: {} is at, above, or under the {what} {}, which the run \
+                 reads back after its CLI, where the relay's socket would stand",
+                socket.env_path,
+                path.display()
+            )));
+        }
+        let mount = (placement.mounts.iter())
+            .find(|mount| mount.at.starts_with(env_path))
+            .or_else(|| mount_putting(placement, env_path));
+        if let Some(mount) = mount {
+            return Err(refused(format!(
+                "additions.sockets: {} is at or above the mount at {}, or at something it \
+                 puts, where the relay can't listen",
+                socket.env_path,
+                mount.at.display()
             )));
         }
     }
@@ -1933,7 +2119,13 @@ pub struct Additions {
 ///
 /// [`RunSpec::check`] refuses, on a provider, an `env_path` that isn't a plain absolute path
 /// spelled plainly (no `//`, `/./`, or `/` at its end), is over 108 bytes (Linux's limit for a socket's path), is or holds the run's folder
-/// (`/tmp/eevee-run-…`), or appears twice, and a `local_path` that isn't absolute.
+/// (`/tmp/eevee-run-…`), or appears twice, and a `local_path` that isn't absolute; and an
+/// `env_path` where the relay's socket would stand in the way: at, above, or under one of
+/// [`ProviderPlacement::outputs`] or Devin's answer file ([`DevinOptions::answer_file`]), at
+/// or above a mount's `at`, or at something a folder mount puts.
+///
+/// A relay that can't listen fails the run before the CLI starts ([`Kind::Failed`]), naming
+/// the `env_path` and the relay's exit code; exit 127 is an image without `perl`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SocketBridge {
     pub env_path: String,

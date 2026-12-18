@@ -39,7 +39,9 @@
 //! checked too.
 //!
 //! The before commands (`RunSpec::before`) run as the CLI does, without the secret's variable,
-//! each in the run's workdir with the CLI's environment ([`BEFORE`]); their stdout and stderr go
+//! each in the run's workdir with the CLI's environment ([`BEFORE`]), in a session of its own
+//! whose processes are all stopped when it ends ([`BEFORE_SCRIPT`]), so nothing it started
+//! changes the workdir after the start check; their stdout and stderr go
 //! to `before.log` in the run's folder, read back only through the redaction, and only when one
 //! fails, whose error quotes its last 4 KiB, or says why it couldn't be read back, still
 //! naming the command, and isn't retried; a cancel while it is read back ends the run as
@@ -146,7 +148,7 @@ use crate::once::{
 };
 use crate::process::{run_folder, tail};
 use crate::registry::Cli;
-use crate::spec::{Agent, Level, Placement, ProviderPlacement, RunSpec, SNAPSHOT_FOLDER, Settings};
+use crate::spec::{Agent, Level, ProviderPlacement, RunSpec, SNAPSHOT_FOLDER, Settings};
 
 /// Where each run's files go in its environment, followed by a random name.
 pub(crate) const ROOT_PREFIX: &str = "/tmp/eevee-run-";
@@ -190,8 +192,67 @@ pub(crate) const UNSET: &str = "unset \"$1\" && shift && exec \"$@\"";
 const PUT_LIMIT: usize = 64 * 1024 * 1024;
 
 /// Runs a before command (`$4`) in the folder `$3` with the login's variable `$1` unset, its
-/// stdout and stderr added to the file `$2`, all relative to `/`, where it starts.
-const BEFORE: &str = "unset \"$1\" && exec >>\"$2\" 2>&1 && cd \"$3\" && exec sh -c \"$4\"";
+/// stdout and stderr added to the file `$2`, all relative to `/`, where it starts, through
+/// [`BEFORE_SCRIPT`] (`$5`), which stops every process it left once it ends.
+const BEFORE: &str =
+    "unset \"$1\" && exec >>\"$2\" 2>&1 && cd \"$3\" && exec perl -e \"$5\" -- \"$4\"";
+/// Runs the command `$ARGV[0]` as `sh -c` in a session of its own, waits for it, then stops
+/// every process still in that session, such as one it left in the background, and exits as
+/// the command did (`128 + n` at signal `n`), so nothing a before command started can change
+/// the environment after the start check ([`START_CHECK`]). The session's processes are found
+/// in `/proc` (Linux); without it (the fake provider on macOS) only the session's first
+/// process group is. They are killed until none is left, for at most 2 seconds. A watcher in
+/// the session, told by a pipe from this process when this process ends, does the same when
+/// the provider kills this process first, at a timeout or a cancel, since the session is out
+/// of the process group a provider kills. A process that leaves the session (`setsid`, such
+/// as a daemon detaching) isn't stopped.
+const BEFORE_SCRIPT: &str = r#"use strict;
+use POSIX qw(setsid setpgid _exit);
+my ($command) = @ARGV;
+sub stop {
+  my ($session) = @_;
+  for (1 .. 100) {
+    my @left;
+    if (opendir(my $proc, '/proc')) {
+      for my $pid (grep { /^\d+$/ && $_ != $$ } readdir $proc) {
+        open(my $stat, '<', "/proc/$pid/stat") or next;
+        my $line = <$stat>;
+        next unless defined $line && $line =~ /^.*\) (\S+) \S+ \S+ (\d+)/;
+        push @left, $pid if $2 == $session && $1 ne 'Z';
+      }
+      kill 'KILL', @left if @left;
+    } else {
+      @left = (1) if kill 'KILL', -$session;
+    }
+    return unless @left;
+    select undef, undef, undef, 0.02;
+  }
+}
+pipe(my $ended, my $alive) or exit 125;
+my $child = fork;
+exit 125 unless defined $child;
+if (!$child) {
+  setsid();
+  my $session = $$;
+  my $watcher = fork;
+  if (defined $watcher && !$watcher) {
+    close $alive;
+    setpgid(0, 0);
+    my $byte;
+    sysread($ended, $byte, 1);
+    stop($session);
+    _exit(0);
+  }
+  close $ended; close $alive;
+  exec 'sh', '-c', $command;
+  _exit(127);
+}
+close $ended;
+waitpid($child, 0);
+my $status = $?;
+stop($child);
+exit(($status & 127) ? 128 + ($status & 127) : $status >> 8);
+"#;
 /// How much of the before commands' output a failing one's error quotes.
 const BEFORE_TAIL: usize = 4 * 1024;
 /// The file the before commands' output goes to, in the run's folder.
@@ -591,10 +652,7 @@ fn refuse(spec: &RunSpec, placement: &ProviderPlacement, cli: Cli) -> Result<(),
             "the provider can't give a command stdin, which a socket bridge's relay reads".into(),
         ));
     }
-    if let Placement::Provider(placement) = &spec.placement
-        && placement.from_snapshot.is_some()
-        && !capabilities.snapshots
-    {
+    if placement.from_snapshot.is_some() && !capabilities.snapshots {
         return Err(refused(
             "the provider has no snapshots, so it can't create the run's environment from one"
                 .into(),
@@ -1401,14 +1459,20 @@ impl Job<'_> {
                 if code >= 10 && ((code - 10) as usize) < sockets.len() =>
             {
                 failed(format!(
-                    "the relay couldn't listen at {}",
+                    "the relay exited {code}: it couldn't listen at {}",
                     sockets[(code - 10) as usize].env_path
                 ))
             }
+            Err(Unstarted::Ended(Some(127))) => failed(
+                "the relay exited 127 before it listened: perl not found, which the relay runs \
+                 in; the image needs perl for socket bridges"
+                    .into(),
+            ),
             Err(Unstarted::Ended(code)) => failed(match code {
                 Some(code) => format!("the relay exited {code} before it listened"),
                 None => "the relay ended before it listened".into(),
             }),
+            Err(Unstarted::Broke(why)) => failed(format!("{why}, before it listened")),
             Err(Unstarted::Provider(step, error)) => Err(Err(Failure::Provider {
                 doing: format!("{step} the socket bridges' relay"),
                 error,
@@ -1445,6 +1509,7 @@ impl Job<'_> {
                 relative(&log),
                 relative(&self.start),
                 command.clone(),
+                BEFORE_SCRIPT.to_string(),
             ]);
             let request = ExecRequest {
                 argv,

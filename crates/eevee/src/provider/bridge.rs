@@ -221,6 +221,9 @@ pub(crate) enum Unstarted {
     Provider(&'static str, SandboxError),
     /// The relay ended before it listened, with its exit code when the provider said it.
     Ended(Option<i32>),
+    /// The bridges ended, for this reason, before the relay listened, such as a frame before
+    /// its ready one.
+    Broke(&'static str),
     /// It didn't listen within its bound, which was the run's deadline.
     TimedOut,
     /// It didn't listen within its own bound, before the run's deadline.
@@ -359,6 +362,9 @@ pub(crate) fn start(
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 // The relay ended before it listened: its exit code says where it couldn't.
                 let _ = reader.join();
+                if let Some(why) = *lock(&shared.ended) {
+                    return Err(Unstarted::Broke(why));
+                }
                 drop(shared);
                 return Err(match Arc::try_unwrap(relay) {
                     Ok(relay) => match relay.wait() {
@@ -540,7 +546,10 @@ impl Shared {
             }
             pending.drain(..at.min(pending.len()));
         }
-        self.end("its relay ended");
+        // Before ready, `start` reads the relay's exit code, which a cancel would replace.
+        if ready.is_none() {
+            self.end("its relay ended");
+        }
     }
 
     /// One frame from the relay, once it listens; `Err` when it breaks the protocol.

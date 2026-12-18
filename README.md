@@ -610,11 +610,15 @@ permissions, and what the `folders` hold.
 ### Before commands
 
 `RunSpec::before` holds shell commands a run on a provider runs before its CLI, such as one
-starting the database a repository's tests need. Each runs as `sh -c <command>` in the run's
+installing what a repository's tests need. Each runs as `sh -c <command>` in the run's
 `work/`, in order, after the run's files are put and its socket bridges listen, with the CLI's
 environment (its home, `additions.env`, and what its command line sets) minus the login's
-variable. Whatever a command leaves running, such as that database, keeps running while the CLI
-does. Their stdout and stderr go to a file in the run's folder, never streamed back. One that
+variable. Nothing a command starts outlives it: it runs in a session of its own, and when it
+ends eevee kills every process still in that session, such as one it left in the background,
+before the next command or the check below runs, so nothing it started can change the workdir
+after that check. A service the agent needs, such as a database, therefore can't be started
+from a before command; a process that leaves the session itself, as a daemon does with
+`setsid`, isn't stopped, and the check can't vouch for what it does later. Their stdout and stderr go to a file in the run's folder, never streamed back. One that
 exits non-zero fails the run with `Kind::Failed`, naming it, such as `before command 2 of 3
 exited 3`, and quoting the last 4 KiB of their output, read back through the redaction like
 every output; neither the commands after it nor the CLI run. When that output can't be read
@@ -642,8 +646,11 @@ local_path }` makes `env_path` there a socket whose every connection becomes a n
 script using only core modules, as one long-running command whose stdin and stdout carry every
 connection, in frames of at most 64 KiB (the protocol is in `src/provider/bridge.rs`'s docs). The
 relay listens before the before commands and the CLI run; one that can't listen at an
-`env_path` fails the run, naming it, and so does one that ends before the CLI starts, which then
-doesn't run.
+`env_path` fails the run, naming it and the relay's exit code (127, `perl` not found, when the
+image has no `perl`), and so does one that ends before the CLI starts, which then doesn't run.
+`RunSpec::check` refuses an `env_path` where the relay's socket would stand in the way: at,
+above, or under one of the placement's `outputs` or Devin's answer file, or at or above a
+mount's `at`, or at something a folder mount puts.
 
 - Each connection may have at most 256 KiB in flight each way that the other end hasn't written
   out yet, so one whose reader is slow holds up no other, and memory stays bounded. At most 32

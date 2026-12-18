@@ -142,8 +142,11 @@ Some rules look odd until you see what they close:
   (`ProviderPlacement::start_in`), which this machine can't see, has the same checks made in the
   environment just before its CLI starts (`START_CHECK` in `src/provider/run.rs`), read by the
   step's exit code only; so does a run's own workdir after before commands, which could leave
-  config there (a clone's `.codex/`), its emptiness included. Keep its file list in step with
-  the local checks: only the files each CLI loads at the run's level.
+  config there (a clone's `.codex/`), its emptiness included. A check is only as good as the
+  moment it runs, so each before command runs in a session of its own whose every process is
+  killed when it ends (`BEFORE_SCRIPT`): nothing it left in the background can write config
+  after the check. Keep its file list in step with the local checks: only the files each CLI
+  loads at the run's level.
 - **Isolated homes.** Codex's login lives in a home of Codex's own (`CODEX_HOME`) with the run's
   `HOME` an empty folder inside it, so a command that reads `$HOME` can't reach the login. Claude
   never gets an isolated home: it always runs in the user's home with its settings turned off by

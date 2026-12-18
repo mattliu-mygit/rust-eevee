@@ -806,3 +806,153 @@ fn a_connection_under_the_cap_is_never_refused() {
     assert!(outcome.bridges_failed.is_empty(), "{outcome:?}");
     assert_eq!(result(&world, "result"), "missed 0 of 300");
 }
+
+#[test]
+fn a_relay_that_cant_listen_or_start_fails_naming_the_path_and_its_exit() {
+    // A file mount at /srv/taken: the relay can't make the folder its socket goes in, and exits
+    // 10 before it listens.
+    let world = World::new("bridge-cant-listen");
+    let ran = world.path().join("ran");
+    world.stand_in("claude", &format!("echo ran >>'{}'", ran.display()));
+    let taken = world.path().join("taken");
+    std::fs::write(&taken, "a file").unwrap();
+    let provider = world.provider();
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    placement(&mut spec).mounts = vec![eevee::spec::Mount {
+        local: taken,
+        at: "/srv/taken".into(),
+        read_only: false,
+    }];
+    spec.additions.sockets = vec![bridge("/srv/taken/s.sock", world.socket("s.sock"))];
+    spec.check().unwrap();
+    let error = run(&spec, "Go.").0.unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+    assert!(error.message.contains("/srv/taken/s.sock"), "{error}");
+    assert!(error.message.contains("exited 10"), "{error}");
+    assert!(!ran.exists(), "the CLI ran");
+    assert!(world.environments().is_empty());
+
+    // An image without perl: the relay's command exits 127.
+    let world = World::new("bridge-no-perl");
+    world.stand_in("claude", &format!("echo ran >>'{}'", ran.display()));
+    world.stand_in(
+        "perl",
+        "case \"$1 $*\" in \"-e \"*'tmp/no-perl.sock'*) exit 127;; esac\nexec /usr/bin/perl \"$@\"",
+    );
+    let provider = world.provider();
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    spec.additions.sockets = vec![bridge("/tmp/no-perl.sock", world.socket("s.sock"))];
+    let error = run(&spec, "Go.").0.unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+    assert!(error.message.contains("exited 127"), "{error}");
+    assert!(error.message.contains("perl not found"), "{error}");
+    assert!(world.environments().is_empty());
+}
+
+#[test]
+fn a_bridge_on_an_output_an_answer_file_or_a_mount_is_refused() {
+    // The relay's socket would stand where the run reads a file back, or where a mount put
+    // something: refused before anything is created.
+    let world = World::new("bridge-collisions");
+    let file = world.path().join("mounted");
+    std::fs::write(&file, "x").unwrap();
+    let folder = world.path().join("mounted-folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("inside"), "x").unwrap();
+    let provider = world.provider();
+    let mount = |local: &Path, at: &str| eevee::spec::Mount {
+        local: local.to_path_buf(),
+        at: at.into(),
+        read_only: false,
+    };
+    for (name, env_path, outputs, mounts, why) in [
+        (
+            "output",
+            "/srv/out.txt",
+            vec!["/srv/out.txt"],
+            vec![],
+            "output",
+        ),
+        (
+            "under-output",
+            "/srv/out/s.sock",
+            vec!["/srv/out"],
+            vec![],
+            "output",
+        ),
+        (
+            "above-output",
+            "/srv/out",
+            vec!["/srv/out/a.txt"],
+            vec![],
+            "output",
+        ),
+        (
+            "mount",
+            "/srv/m",
+            vec![],
+            vec![mount(&file, "/srv/m")],
+            "mount",
+        ),
+        (
+            "above-mount",
+            "/srv",
+            vec![],
+            vec![mount(&file, "/srv/m")],
+            "mount",
+        ),
+        (
+            "in-mount",
+            "/srv/f/inside",
+            vec![],
+            vec![mount(&folder, "/srv/f")],
+            "mount",
+        ),
+    ] {
+        let mut spec = world.spec(claude(), Level::None, &provider);
+        placement(&mut spec).outputs = outputs.into_iter().map(PathBuf::from).collect();
+        placement(&mut spec).mounts = mounts;
+        spec.additions.sockets = vec![bridge(env_path, world.socket("s.sock"))];
+        let error = spec.check().unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{name}: {error}");
+        assert!(error.message.contains(env_path), "{name}: {error}");
+        assert!(error.message.contains(why), "{name}: {error}");
+    }
+    // A new file in a folder mount is fine: the relay makes its socket there.
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    placement(&mut spec).mounts = vec![mount(&folder, "/srv/f")];
+    spec.additions.sockets = vec![bridge("/srv/f/s.sock", world.socket("s.sock"))];
+    spec.check().unwrap();
+
+    // Devin's answer file, absolute, or relative to the snapshot's start folder.
+    for (answer, start_in, env_path) in [
+        ("/srv/answer.json", None, "/srv/answer.json"),
+        (
+            "answer.json",
+            Some("/workspace/repo"),
+            "/workspace/repo/answer.json",
+        ),
+        ("/srv/a/answer.json", None, "/srv/a"),
+    ] {
+        let mut agent = devin();
+        if let eevee::spec::Agent::Devin { options, .. } = &mut agent {
+            options.answer_file = Some(answer.into());
+        }
+        let mut spec = world.spec(agent, Level::Auto, &provider);
+        spec.profile.network = true;
+        spec.profile.web = true;
+        if let Some(start) = start_in {
+            placement(&mut spec).from_snapshot = Some("snap".into());
+            placement(&mut spec).start_in = Some(start.into());
+        }
+        spec.additions.sockets = vec![bridge(env_path, world.socket("s.sock"))];
+        let error = spec.check().unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{env_path}: {error}");
+        assert!(
+            error.message.contains("additions.sockets"),
+            "{env_path}: {error}"
+        );
+        assert!(error.message.contains("answer file"), "{env_path}: {error}");
+    }
+    assert!(world.sent("create").is_empty());
+}

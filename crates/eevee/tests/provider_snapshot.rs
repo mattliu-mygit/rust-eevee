@@ -846,3 +846,142 @@ fn a_before_command_the_provider_times_out_early_isnt_called_the_setups_timeout(
     assert!(!error.message.contains("setup_timeout"), "{error}");
     assert!(world.environments().is_empty());
 }
+
+#[test]
+fn a_nul_byte_in_a_command_or_path_is_refused_naming_its_field() {
+    // No command line, path, or variable can hold a NUL byte: refused before anything is
+    // created, rather than failing at the provider as if it were down.
+    let world = World::new("nul-byte");
+    let provider = world.provider();
+    type Change = Box<dyn Fn(&mut eevee::spec::RunSpec)>;
+    let cases: Vec<(&str, Change)> = vec![
+        (
+            "before",
+            Box::new(|spec| spec.before = vec!["echo a\0b".into()]),
+        ),
+        (
+            "placement.start_in",
+            Box::new(|spec| {
+                placement(spec).from_snapshot = Some("snap".into());
+                placement(spec).start_in = Some("/workspace/a\0b".into());
+            }),
+        ),
+        (
+            "placement.from_snapshot",
+            Box::new(|spec| placement(spec).from_snapshot = Some("sn\0ap".into())),
+        ),
+        (
+            "placement.outputs",
+            Box::new(|spec| placement(spec).outputs = vec!["/srv/a\0b".into()]),
+        ),
+        (
+            "placement.read_only",
+            Box::new(|spec| placement(spec).read_only = vec!["a\0b".into()]),
+        ),
+        (
+            "placement.mounts",
+            Box::new(|spec| {
+                placement(spec).mounts = vec![eevee::spec::Mount {
+                    local: "/tmp/a\0b".into(),
+                    at: "/srv/m".into(),
+                    read_only: true,
+                }]
+            }),
+        ),
+        (
+            "placement.image",
+            Box::new(|spec| placement(spec).image = "registry.example.com/a\0b:1".into()),
+        ),
+        ("workdir", Box::new(|spec| spec.workdir.push("a\0b"))),
+        (
+            "transcript_dir",
+            Box::new(|spec| spec.transcript_dir.push("a\0b")),
+        ),
+        (
+            "system_prompt",
+            Box::new(|spec| spec.system_prompt = Some("a\0b".into())),
+        ),
+        (
+            "additions.env",
+            Box::new(|spec| {
+                spec.additions.env.insert("NAME".into(), "a\0b".into());
+            }),
+        ),
+        (
+            "additions.sockets",
+            Box::new(|spec| {
+                spec.additions.sockets = vec![eevee::spec::SocketBridge {
+                    env_path: "/tmp/s.sock".into(),
+                    local_path: "/tmp/a\0b".into(),
+                }]
+            }),
+        ),
+        (
+            "options.extra_args_unchecked",
+            Box::new(|spec| {
+                if let eevee::spec::Agent::Claude { options, .. } = &mut spec.agent {
+                    options.extra_args_unchecked = vec!["--x=a\0b".into()];
+                }
+            }),
+        ),
+    ];
+    for (field, change) in cases {
+        let mut spec = world.spec(claude(), Level::None, &provider);
+        change(&mut spec);
+        let error = spec.check().unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{field}: {error}");
+        assert!(error.message.contains(field), "{field}: {error}");
+        assert!(error.message.contains("NUL"), "{field}: {error}");
+        let error = run(&spec, "Go.").0.unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{field}: {error}");
+    }
+    assert!(world.sent("create").is_empty());
+}
+
+#[test]
+fn a_before_commands_processes_are_stopped_before_the_start_check() {
+    // A before command leaves a process in the background that writes Codex's project config
+    // after the start check would have passed, and one that would run on for good: both are
+    // stopped when the command ends, so Codex starts in a workdir the check saw.
+    let world = World::new("before-background");
+    let seen = world.path().join("seen");
+    let pid = world.path().join("pid");
+    world.stand_in(
+        "codex",
+        &format!(
+            "cat >/dev/null\nsleep 2\nif [ -f .codex/config.toml ]; then echo loaded >>'{0}'; \
+             else echo clean >>'{0}'; fi",
+            seen.display()
+        ),
+    );
+    let provider = world.provider();
+    let mut spec = world.spec(codex(), Level::None, &provider);
+    spec.before = vec![
+        "(sleep 1; mkdir -p .codex && echo x >.codex/config.toml) </dev/null >/dev/null 2>&1 &"
+            .into(),
+        format!(
+            "sleep 60 </dev/null >/dev/null 2>&1 & echo $! >'{}'",
+            pid.display()
+        ),
+    ];
+    spec.check().unwrap();
+    let _ = run(&spec, "Go.");
+    let seen = std::fs::read_to_string(&seen).unwrap_or_else(|e| format!("codex never ran: {e}"));
+    assert_eq!(
+        seen.trim(),
+        "clean",
+        "codex started with config written after the check"
+    );
+    let pid = std::fs::read_to_string(&pid).unwrap();
+    let alive = std::process::Command::new("kill")
+        .args(["-0", pid.trim()])
+        .status()
+        .unwrap()
+        .success();
+    assert!(
+        !alive,
+        "a before command's process {} still runs",
+        pid.trim()
+    );
+    assert!(world.environments().is_empty());
+}
