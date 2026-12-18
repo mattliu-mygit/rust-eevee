@@ -8,7 +8,15 @@ import type { Sandbox, SandboxClient } from "@coreweave/cwsandbox";
 import { createSandboxClient } from "@coreweave/cwsandbox/wandb";
 
 import { ContractError, MAX_TAR_BYTES, toKind } from "./errors.js";
-import { NOTHING_AT_PATH, extractArgv, packArgv } from "./scripts.js";
+import { NOTHING_AT_PATH, extractArgv, packArgv, removeTarArgv } from "./scripts.js";
+
+/**
+ * The size of each part `put` and `get` move with one unary `files.write` or `files.read`, under
+ * CoreWeave's 32 MiB cap for those calls. Above the cap, and in `readStream` and `writeStream`
+ * always, SDK 1.2.0 moves files over a streamed command started with `stdin: false`, which hits the
+ * server bug that loses output.
+ */
+export const PART_BYTES = 16 * 1024 * 1024;
 
 /** An egress rule: one HTTPS host, or anywhere. */
 export type EgressRule = { dnsName: string } | { any: true };
@@ -38,10 +46,14 @@ export interface CreateOptions {
 
 export interface ExecOptions {
   cwd?: string;
-  /** Bytes for the command's stdin; it closes when the iteration ends. */
+  /**
+   * Bytes to write to the command's stdin, which CoreWeave never sees closed: once it is, CoreWeave
+   * fails a command that neither exits nor writes within 5 seconds. The command learns where its
+   * input ends from the bytes themselves (see `stdinFrame` in `scripts.ts`).
+   */
   stdin?: AsyncIterable<Uint8Array>;
-  /** Each chunk of output, as the SDK's UTF-8 text, in order per stream. */
-  onOutput: (stream: "stdout" | "stderr", text: string) => void;
+  /** Each chunk of output, as the bytes the command wrote, in order. */
+  onOutput: (stream: "stdout" | "stderr", data: Uint8Array) => void;
   /**
    * Aborting before the start is requested means the command never starts; after, it cancels the
    * SDK's stream, which sends the remote command no signal.
@@ -62,6 +74,8 @@ export interface Listed {
 export interface Described {
   workdir?: string;
   secrets?: string[];
+  /** Whether the sandbox's DNS is denied, as network `off` does. */
+  dnsDenied?: boolean;
 }
 
 export interface Sandboxes {
@@ -94,7 +108,40 @@ const TERMINAL = new Set(["completed", "failed", "terminated"]);
  */
 export function createSandboxes(key: string, team: string | undefined): Sandboxes {
   const client = createSandboxClient({ apiKey: key, ...(team === undefined ? {} : { entity: team }), env: {} });
+  return sandboxesOver(client);
+}
+
+/** A `Sandboxes` over the SDK client `client`. */
+export function sandboxesOver(client: SandboxClient): Sandboxes {
   return new CoreWeave(client);
+}
+
+/** A frame the SDK's transport hands its command process: output, an exit, or an error. */
+interface Frame {
+  type: string;
+  data?: unknown;
+}
+
+/**
+ * Takes the command's output frames before the SDK's command process decodes them as UTF-8 text,
+ * which turns every byte that isn't UTF-8 into U+FFFD, and hands their bytes to `onOutput`. Other
+ * frames go on to the process. The SDK (1.2.0 and 1.3.0) has no public way to read the bytes as
+ * they come, but its transport looks up `dispatch` on the process for every frame, starting after
+ * a network round trip, so replacing it as `commands.start` returns sees every frame. Returns false,
+ * leaving the process as it was, when it has no `dispatch`.
+ */
+function takeOutput(command: object, onOutput: ExecOptions["onOutput"]): boolean {
+  const target = command as { dispatch?: unknown };
+  const dispatch = target.dispatch;
+  if (typeof dispatch !== "function") return false;
+  target.dispatch = (frame: Frame) => {
+    if ((frame.type === "stdout" || frame.type === "stderr") && frame.data instanceof Uint8Array) {
+      onOutput(frame.type, frame.data.slice());
+      return Promise.resolve();
+    }
+    return dispatch.call(command, frame);
+  };
+  return true;
 }
 
 class CoreWeave implements Sandboxes {
@@ -143,6 +190,7 @@ class CoreWeave implements Sandboxes {
     const primary = containers.find((container) => container.primary === true) ?? containers[0];
     const mount = primary?.volumeMounts?.find((mount) => mount.volume === "workspace");
     return {
+      ...(found.effectiveDnsEgress === undefined ? {} : { dnsDenied: found.effectiveDnsEgress === "deny" }),
       ...(mount === undefined ? {} : { workdir: mount.mountPath }),
       ...(primary?.secrets === undefined
         ? {}
@@ -154,13 +202,18 @@ class CoreWeave implements Sandboxes {
     const sandbox = await this.sandbox(id);
     if (options.signal.aborted) throw new ContractError("provider", "cancelled");
     options.onStart?.();
-    // Always open stdin, closing it when the caller has none: SDK 1.2.0 asks the server for no
-    // stdin otherwise, which hits a server bug that loses later output. The caller's command
-    // reads /dev/null when it has no stdin.
+    // Always open stdin and never close it. SDK 1.2.0 asks the server for no stdin otherwise,
+    // which hits a server bug that loses later output; and once stdin is closed, CoreWeave fails a
+    // command that neither exits nor writes within 5 seconds (STDIN_CLOSE_GRACE_EXPIRED).
     const command = await sandbox.commands.start(argv, {
       ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
       stdin: true,
     });
+    // The SDK rejects this when the stream fails, even if nothing waits yet; handle it at once so
+    // the rejection is never unhandled, which would end the process.
+    const done = command.wait();
+    done.catch(() => {});
+    const raw = takeOutput(command, options.onOutput);
     const cancel = () => void command.cancel().catch(() => {});
     if (options.signal.aborted) cancel();
     options.signal.addEventListener("abort", cancel, { once: true });
@@ -170,17 +223,18 @@ class CoreWeave implements Sandboxes {
           if (options.stdin !== undefined) {
             for await (const chunk of options.stdin) await command.stdin.write(chunk);
           }
-          await command.stdin.close();
         } catch {
           // The command ended or was cancelled; its stdin no longer matters.
         }
       })();
-      const drain = async (stream: AsyncIterable<string>, name: "stdout" | "stderr") => {
-        for await (const text of stream) options.onOutput(name, text);
-      };
-      await Promise.all([drain(command.stdout, "stdout"), drain(command.stderr, "stderr")]);
-      const result = await command.wait();
-      return result.exitCode;
+      if (!raw) {
+        const encoder = new TextEncoder();
+        const drain = async (stream: AsyncIterable<string>, name: "stdout" | "stderr") => {
+          for await (const text of stream) options.onOutput(name, encoder.encode(text));
+        };
+        await Promise.all([drain(command.stdout, "stdout"), drain(command.stderr, "stderr")]);
+      }
+      return (await done).exitCode;
     } finally {
       options.signal.removeEventListener("abort", cancel);
     }
@@ -188,23 +242,30 @@ class CoreWeave implements Sandboxes {
 
   /** Runs a helper script, collecting its output. */
   private async run(id: string, argv: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
-    let stdout = "";
-    let stderr = "";
+    const stdout: Uint8Array[] = [];
+    const stderr: Uint8Array[] = [];
     const exitCode = await this.exec(id, argv, {
-      onOutput: (stream, text) => {
-        if (stream === "stdout") stdout += text;
-        else stderr += text;
-      },
+      onOutput: (stream, data) => (stream === "stdout" ? stdout : stderr).push(data),
       signal: new AbortController().signal,
     });
-    return { exitCode, stdout, stderr };
+    return { exitCode, stdout: Buffer.concat(stdout).toString(), stderr: Buffer.concat(stderr).toString() };
   }
 
   async writeFiles(id: string, path: string, tar: Uint8Array): Promise<void> {
     const sandbox = await this.sandbox(id);
     const temporary = `/tmp/.eevee-${randomBytes(8).toString("hex")}.tar`;
-    await sandbox.files.writeStream(temporary, tar);
-    const ran = await this.run(id, extractArgv(path, temporary));
+    const parts: string[] = [];
+    try {
+      for (let at = 0; at === 0 || at < tar.length; at += PART_BYTES) {
+        const part = `${temporary}.${parts.length}`;
+        parts.push(part);
+        await sandbox.files.write(part, tar.subarray(at, at + PART_BYTES));
+      }
+    } catch (error) {
+      await this.run(id, removeTarArgv(temporary)).catch(() => {});
+      throw error;
+    }
+    const ran = await this.run(id, extractArgv(path, parts));
     if (ran.exitCode !== 0) {
       throw new ContractError("provider", `can't unpack the tar into ${path}: ${ran.stderr.trim()}`);
     }
@@ -214,10 +275,10 @@ class CoreWeave implements Sandboxes {
     const sandbox = await this.sandbox(id);
     const temporary = `/tmp/.eevee-${randomBytes(8).toString("hex")}.tar`;
     try {
-      const ran = await this.run(id, packArgv(path, temporary));
+      const ran = await this.run(id, packArgv(path, temporary, PART_BYTES, MAX_TAR_BYTES));
       if (ran.exitCode === NOTHING_AT_PATH) throw new ContractError("not_found", `nothing at ${path}`);
       const size = Number(ran.stdout.trim());
-      if (ran.exitCode !== 0 || !Number.isInteger(size)) {
+      if (ran.exitCode !== 0 || ran.stdout.trim() === "" || !Number.isInteger(size)) {
         throw new ContractError("provider", `can't pack ${path}: ${ran.stderr.trim()}`);
       }
       if (size > MAX_TAR_BYTES) {
@@ -226,17 +287,34 @@ class CoreWeave implements Sandboxes {
           `the tar of ${path} is ${size} bytes, over the limit of 64 MiB (${MAX_TAR_BYTES} bytes)`,
         );
       }
-      const chunks: Uint8Array[] = [];
-      for await (const chunk of sandbox.files.readStream(temporary)) chunks.push(chunk);
-      return Buffer.concat(chunks);
+      const parts: Uint8Array[] = [];
+      for (let k = 0; k * PART_BYTES < size; k++) parts.push(await sandbox.files.read(`${temporary}.${k}`));
+      const tar = Buffer.concat(parts);
+      if (tar.length !== size) {
+        throw new ContractError("provider", `the tar of ${path} came back ${tar.length} bytes long; it is ${size}`);
+      }
+      return tar;
     } finally {
-      await this.run(id, ["rm", "-f", temporary]).catch(() => {});
+      await this.run(id, removeTarArgv(temporary)).catch(() => {});
     }
   }
 
   async snapshot(id: string): Promise<string> {
     const sandbox = await this.sandbox(id);
-    return (await sandbox.snapshot()).snapshotId;
+    try {
+      return (await sandbox.snapshot()).snapshotId;
+    } catch (error) {
+      // A failed snapshot stays listed, in state `failed`, until deleted.
+      try {
+        const left = await this.client.listSnapshots({ sourceSandboxId: id });
+        for (const snapshot of left) {
+          if (snapshot.state === "failed") await this.client.deleteSnapshot(snapshot.snapshotId, { missingOk: true });
+        }
+      } catch {
+        // Only tidying; the snapshot's own failure is what the caller needs.
+      }
+      throw error;
+    }
   }
 
   async hasSnapshot(snapshotId: string): Promise<boolean> {

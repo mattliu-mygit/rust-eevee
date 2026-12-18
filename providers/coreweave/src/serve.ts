@@ -24,6 +24,21 @@ export function routeConsoleTo(log: Writable): () => void {
 }
 
 /**
+ * Keeps the process running through a failure nothing caught: a promise rejected with no handler,
+ * or an exception thrown from a callback. Node would end the process, failing every call in
+ * flight; instead each is logged to `log` as a `provider` error, by its message only. `process`
+ * is the Node process, or a stand-in in tests.
+ */
+export function keepRunning(process: NodeJS.EventEmitter, log: Writable): void {
+  const report = (error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    log.write(`coreweave-provider: a stray failure, ignored (provider): ${message}\n`);
+  };
+  process.on("unhandledRejection", report);
+  process.on("uncaughtException", report);
+}
+
+/**
  * Serves the contract on `input` and `output` until `input` ends, then stops every running command
  * and resolves. `log` gets one line per failed call: the method, the error's kind, and its message.
  */

@@ -45,6 +45,11 @@ interface Fields {
   fieldViolations?: unknown;
 }
 
+/** CoreWeave's reason for a snapshot it failed to move to storage. */
+const SNAPSHOT_TRANSPORT_FAILED = "CWSANDBOX_FSS_TRANSPORT_FAILED";
+/** When to try a snapshot CoreWeave failed to move again; CoreWeave gives no hint. */
+export const SNAPSHOT_RETRY_SECONDS = 60;
+
 const NO_RESPONSE_CODES = new Set(["timeout_error", "unavailable", "terminal_state_unavailable"]);
 const NO_RESPONSE_TRANSPORT = new Set(["UNAVAILABLE", "DEADLINE_EXCEEDED", "CANCELLED", "ABORTED", 503, 504]);
 const NETWORK_CODES = new Set(["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "ENOTFOUND", "EAI_AGAIN"]);
@@ -79,6 +84,9 @@ export function toKind(error: unknown): Mapped {
     transport === "RESOURCE_EXHAUSTED"
   ) {
     return withRetry({ kind: "quota", message }, retry);
+  }
+  if (reason === SNAPSHOT_TRANSPORT_FAILED) {
+    return { kind: "provider", message, retry_after_seconds: SNAPSHOT_RETRY_SECONDS };
   }
   if (code === "authentication_error" || transport === "UNAUTHENTICATED" || transport === "PERMISSION_DENIED") {
     return { kind: "auth", message };
@@ -131,4 +139,9 @@ export function isNameInUse(error: unknown): boolean {
     error !== null &&
     (error as Fields).reason === "CWSANDBOX_SANDBOX_DISPLAY_NAME_IN_USE"
   );
+}
+
+/** Whether `error` is CoreWeave failing to move a snapshot to storage. */
+export function isSnapshotTransportFailure(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as Fields).reason === SNAPSHOT_TRANSPORT_FAILED;
 }

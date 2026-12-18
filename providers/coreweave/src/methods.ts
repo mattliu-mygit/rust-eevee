@@ -2,9 +2,16 @@
 
 import { createHash, randomBytes } from "node:crypto";
 
-import { ContractError, MAX_TAR_BYTES, isNameInUse, toKind } from "./errors.js";
+import {
+  ContractError,
+  MAX_TAR_BYTES,
+  SNAPSHOT_RETRY_SECONDS,
+  isNameInUse,
+  isSnapshotTransportFailure,
+  toKind,
+} from "./errors.js";
 import type { CreateOptions, NetworkOptions, Sandboxes } from "./sdk.js";
-import { commandArgv, killArgv } from "./scripts.js";
+import { STDIN_END, commandArgv, killArgv, stdinFrame } from "./scripts.js";
 
 export const CAPABILITIES = {
   snapshots: true,
@@ -52,6 +59,14 @@ export interface ProviderOptions {
 interface Known {
   workdir: string | undefined;
   secrets: string[] | undefined;
+  /** Whether its DNS is denied, as network `off` does; `undefined` when CoreWeave doesn't say. */
+  dnsDenied: boolean | undefined;
+}
+
+/** A command's stdin as `commandArgv`'s decoder reads it: each chunk framed, then the end frame. */
+async function* framed(chunks: AsyncIterable<Uint8Array>): AsyncIterable<Uint8Array> {
+  for await (const chunk of chunks) yield stdinFrame(chunk);
+  yield STDIN_END;
 }
 
 /** An exec request until it answers. */
@@ -226,7 +241,11 @@ export class Methods {
       }
       throw error;
     }
-    this.known.set(id, { workdir: options.workingDir, secrets: options.secrets.map((secret) => secret.name) });
+    this.known.set(id, {
+      workdir: options.workingDir,
+      secrets: options.secrets.map((secret) => secret.name),
+      dnsDenied: options.network.dnsEgress === "deny",
+    });
     return { id };
   }
 
@@ -235,7 +254,7 @@ export class Methods {
     const known = this.known.get(id);
     if (known !== undefined) return known;
     const described = await this.sandboxes().describe(id);
-    return { workdir: described.workdir, secrets: described.secrets };
+    return { workdir: described.workdir, secrets: described.secrets, dnsDenied: described.dnsDenied };
   }
 
   private async exec(requestId: number, params: unknown, notify: Notify): Promise<{ exit_code: number }> {
@@ -340,12 +359,12 @@ export class Methods {
       const cwd = p.cwd ?? known.workdir;
       const exitCode = await sandboxes.exec(p.id, argv, {
         ...(cwd === undefined ? {} : { cwd }),
-        ...(running.stdin === undefined ? {} : { stdin: running.stdin }),
-        onOutput: (stream, text) =>
+        ...(running.stdin === undefined ? {} : { stdin: framed(running.stdin) }),
+        onOutput: (stream, data) =>
           notify("exec/output", {
             request_id: requestId,
             stream,
-            data_base64: Buffer.from(text, "utf8").toString("base64"),
+            data_base64: Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("base64"),
           }),
         signal: controller.signal,
         onStart: () => (startRequested = true),
@@ -401,10 +420,40 @@ export class Methods {
     return { tar_base64: Buffer.from(tar).toString("base64") };
   }
 
+  /**
+   * CoreWeave fails to move a snapshot of a sandbox whose DNS is denied, as network `off` does,
+   * after about two minutes (`CWSANDBOX_FSS_TRANSPORT_FAILED`). That failure is tried once more
+   * for a sandbox with DNS, where it may pass, and answered at once for one without.
+   */
   private async snapshot(params: unknown): Promise<{ snapshot_id: string }> {
     const p = object(params, "params");
     const id = this.environment(p.id);
-    return { snapshot_id: await this.sandboxes().snapshot(id) };
+    const sandboxes = this.sandboxes();
+    let failure: unknown;
+    try {
+      return { snapshot_id: await sandboxes.snapshot(id) };
+    } catch (error) {
+      if (!isSnapshotTransportFailure(error)) throw error;
+      failure = error;
+    }
+    if ((await this.describe(id)).dnsDenied !== true) {
+      try {
+        return { snapshot_id: await sandboxes.snapshot(id) };
+      } catch (error) {
+        if (!isSnapshotTransportFailure(error)) throw error;
+        failure = error;
+      }
+      throw new ContractError(
+        "provider",
+        `CoreWeave failed to store the snapshot twice: ${toKind(failure).message}`,
+        SNAPSHOT_RETRY_SECONDS,
+      );
+    }
+    throw new ContractError(
+      "provider",
+      `CoreWeave can't store a snapshot of an environment whose DNS is denied, as network off does: ${toKind(failure).message}`,
+      SNAPSHOT_RETRY_SECONDS,
+    );
   }
 
   private async deleteSnapshot(params: unknown): Promise<{}> {

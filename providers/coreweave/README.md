@@ -61,7 +61,8 @@ npm run build       # dist/coreweave-provider.mjs, which bin/coreweave-provider 
 what `src/methods.ts` needs from CoreWeave. `src/methods.ts` maps each contract method onto that
 interface, `src/errors.ts` maps SDK errors onto the contract's error kinds, `src/serve.ts` runs the
 JSON-RPC loop, `src/key.ts` finds and stores the Forge API key, `src/cli.ts` runs each command, and
-`src/main.ts` runs `cli.ts` over the process. No test touches the Keychain: they pass `key.ts` and
+`src/main.ts` runs `cli.ts` over the process. `test/sdk.test.ts` runs `sdk.ts` over a stand-in
+for the SDK's client whose command process is shaped like the SDK's. No test touches the Keychain: they pass `key.ts` and
 `cli.ts` a stand-in for running `security`.
 
 `security add-generic-password -w` reads the key from stdin twice, the second time to confirm it,
@@ -77,9 +78,15 @@ sends `stdin: false`, which the 1.3.0 changelog says "loses later output and can
 reads". 1.3.0 also keeps multi-byte characters intact when they are split across output frames.
 
 Until then, the provider works around the stdin bug by starting every command with `stdin: true`
-and closing stdin at once when the contract's `stdin` is false. The command itself reads
-`/dev/null`, so it sees end of input under both versions. The code uses only API that 1.3.0 keeps:
-`src/sdk.ts` typechecks against both versions.
+and never closing it, which is also what 1.3.0 does. Closing it is no use either: once a command's
+stdin is closed, CoreWeave fails a command that neither exits nor writes within 5 seconds
+(`STDIN_CLOSE_GRACE_EXPIRED`), so any quiet command, such as a fetch waiting on a blocked host,
+fails. A command without the contract's `stdin` reads `/dev/null`; one with it reads a decoder that
+ends its input at an end frame (see Commands). `readStream` and `writeStream`, and `read` and
+`write` above their unary cap, move files over a command started with `stdin: false` under 1.2.0,
+which lost output in 2 of 15 small reads when tried, so `put` and `get` move tars in 16 MiB
+parts with unary `files.write` and `files.read`. The code uses only API that 1.3.0 keeps, and one
+internal hook that 1.3.0 has too (see Commands): `src/sdk.ts` typechecks against both versions.
 
 To update the SDK:
 
@@ -117,11 +124,11 @@ To update the SDK:
 | `network` `open` | `{egress: [{any: true}]}` |
 | `secrets` | `secrets: [{store: "wandb", name}]`; the variable is named after the secret |
 | `services` | `unsupported`, and `initialize` reports `services: false` |
-| `exec` | `sandbox.commands.start(argv, {cwd, stdin: true})`, streaming `stdout` and `stderr`, then `wait()` |
+| `exec` | `sandbox.commands.start(argv, {cwd, stdin: true})`, its output frames' bytes, then `wait()`; stdin is never closed |
 | `cancel`, timeout | kill the command's process group (see below), then `process.cancel()` |
-| `put` | `files.writeStream` of the tar to a file under `/tmp`, then `tar -x -p -o` into `path` |
-| `get` | `tar -c` of `path` to a file under `/tmp` (size checked against 64 MiB), then `files.readStream` |
-| `snapshot` | `sandbox.snapshot()` → `snapshotId` |
+| `put` | `files.write` of the tar in 16 MiB parts under `/tmp`, then `cat` of the parts into `tar -x -p -o` in `path` |
+| `get` | `tar -c` of `path` under `/tmp` (size checked against 64 MiB), split into 16 MiB parts with `dd`, then `files.read` of each |
+| `snapshot` | `sandbox.snapshot()` → `snapshotId`; a failed one's record is deleted (see Other limits) |
 | `delete_snapshot` | `client.deleteSnapshot(id, {missingOk: true})` |
 | `delete` | `client.delete(id, {missingOk: true})` |
 | `list` | `client.listAll({tags})`; labels come back by splitting each tag at its first `.` |
@@ -146,6 +153,14 @@ sh -c '<outer>' sh '<inner>' /tmp/.eevee-<random>.pid [env K=V ...] argv...
 
 - The outer script runs the inner one under `setsid -w`, giving the command a session and process
   group of its own, with stdin from `/dev/null` unless the request set `stdin: true`.
+- With `stdin: true`, the outer script starts a decoder, a shell loop, writing into a FIFO
+  (`<pidfile>.in`) that is the command's stdin. The provider sends each `exec/stdin` chunk as one
+  line, `d` and the chunk with every byte but letters, digits, and ` ,./:=@_+` as a `\ooo` octal
+  escape, which the loop prints with `printf`; a close sends the line `e`, which ends the loop and
+  so the command's input. When the command ends, the outer script kills the decoder and removes
+  the FIFO. Shell `read` takes a byte per system call and escapes make a chunk up to four times
+  longer, so stdin moves at about a megabyte per second: enough for prompts and protocol messages,
+  not for bulk data, which belongs in `put`.
 - The inner script writes its process id, which is also the group's id, to the pid file.
   - If a kill's marker file (`<pidfile>.stop`) is already there, it exits 137 without running the
     command.
@@ -170,13 +185,20 @@ sh -c '<outer>' sh '<inner>' /tmp/.eevee-<random>.pid [env K=V ...] argv...
   allowed because they are never secrets.
 - A marker left by a kill that raced the command's normal end stays in `/tmp` as an empty file.
 
-`src/scripts.ts` holds these scripts and the tar scripts for `put` and `get`.
-`test/scripts.test.ts` runs them with the local `/bin/sh`. On macOS, which lacks `setsid -w`,
+`src/scripts.ts` holds these scripts, the stdin decoder, and the tar scripts for `put` and `get`.
+`test/scripts.test.ts` runs them with the local `/bin/sh`, and with `dash`, Debian's `sh`, when
+`/bin/dash` exists. On macOS, which lacks `setsid -w`,
 the session cases use `test/fixtures/session/setsid`, a perl stand-in that forks, starts a new
 session in the child, and waits. The fallback cases put a failing `setsid` first on `PATH`.
 
-The SDK delivers output as UTF-8 text, and the provider sends that text, re-encoded as base64, in
-`exec/output`. Output that isn't UTF-8 may change on the way. Move binary data with `put` and `get`.
+The SDK's command process decodes each output frame as UTF-8 text, turning every byte that isn't
+UTF-8 into U+FFFD, and its public API offers no bytes until the command ends. So the provider takes
+the frames first: the SDK's transport looks up `dispatch` on the process for every frame, and the
+provider replaces it as `commands.start` returns, before the first frame can arrive over the
+network, passing output frames' bytes to `exec/output` and every other frame on. SDK 1.2.0 and
+1.3.0 both work this way. Should a later SDK not have `dispatch`, the provider falls back to the
+text, and the conformance suite's `stdin_round_trips` fails, which the SDK update steps above
+catch.
 
 ### Other limits
 
@@ -187,6 +209,17 @@ The SDK delivers output as UTF-8 text, and the provider sends that text, re-enco
 - Environment ids are CoreWeave sandbox UUIDs. An id that isn't a UUID was never returned by this
   provider, so it is `not_found`, or `{}` for `delete`.
 - `max_cpu` and `max_memory` are `null`, because CoreWeave publishes no per-sandbox maximum.
+- CoreWeave can't snapshot a sandbox whose DNS is denied (`dnsEgress: "deny"`), which network `off`
+  sets: after about two minutes the snapshot fails with `CWSANDBOX_FSS_TRANSPORT_FAILED`. Tried
+  live, a sandbox with only `denyEgress`, or with an allowlist, snapshots in a second or two, and
+  one with only `dnsEgress: "deny"` fails, so the snapshot's transport depends on the sandbox's DNS.
+  That is CoreWeave's to fix, so the provider keeps asking: `snapshot` of an environment with
+  network `off` answers `provider` with `retry_after_seconds` 60, saying why, and the conformance
+  suite's `a_snapshot_restores_only_the_workdir`, whose environments have network `off`, fails
+  until CoreWeave fixes it. Allowing DNS for network `off` would let commands send data out
+  through DNS lookups, so the provider doesn't. For an environment with DNS, the same failure is
+  tried once more, then answered the same way. A failed snapshot stays listed in state `failed`,
+  so the provider deletes the source sandbox's failed snapshots after any snapshot failure.
 
 ## Errors
 
@@ -199,7 +232,13 @@ The SDK delivers output as UTF-8 text, and the provider sends that text, re-enco
 | `no_response` | `timeout_error`, `unavailable`, `terminal_state_unavailable`, lost exec streams, and network errors |
 | `invalid` | `validation_error`, or field violations, which the message names |
 | `unsupported` | `not_implemented` |
-| `provider` | anything else |
+| `provider` | `CWSANDBOX_FSS_TRANSPORT_FAILED`, with `retry_after_seconds` 60 (see Other limits), and anything else |
+
+No failure ends the provider. A promise rejected with nothing to handle it, or an exception thrown
+from a callback, would end a Node process and fail every call in flight; the provider logs it to
+stderr instead, as `a stray failure, ignored (provider)` and its message, and keeps serving. The
+SDK rejects a command's `wait()` when its stream fails, as exec into a sandbox whose lifetime has
+ended does, so the provider handles that promise as soon as the command starts.
 
 An error's message is only the error's own message; nothing it carries beside that (`cause`,
 `metadata`) reaches stdout or the log. The provider never sees a secret's value, because CoreWeave

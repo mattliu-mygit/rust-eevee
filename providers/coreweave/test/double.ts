@@ -29,6 +29,10 @@ export class DoubleSandboxes implements Sandboxes {
   readonly secretValues: Record<string, string> = { DEVIN_TOKEN: "tok-123" };
   /** How `exec` runs a command; by default it exits 0 with no output. */
   onExec: ExecHandler = async () => 0;
+  /** Errors the next snapshots fail with, in order. */
+  readonly snapshotFailures: Error[] = [];
+  /** When set, `delete` fails with it. */
+  deleteError: Error | undefined;
   /** Runs before `create` makes a sandbox; may throw. */
   beforeCreate: (options: CreateOptions) => void = () => {};
   private next = 0;
@@ -86,6 +90,7 @@ export class DoubleSandboxes implements Sandboxes {
     return {
       workdir: sandbox.options.fileSystemSnapshot.mountPath,
       secrets: sandbox.options.secrets.map((secret) => secret.name),
+      dnsDenied: sandbox.options.network.dnsEgress === "deny",
     };
   }
 
@@ -116,6 +121,8 @@ export class DoubleSandboxes implements Sandboxes {
 
   async snapshot(id: string): Promise<string> {
     const sandbox = this.live(id);
+    const failure = this.snapshotFailures.shift();
+    if (failure !== undefined) throw failure;
     const snapshotId = `snap-${this.snapshots.size + 1}`;
     this.snapshots.set(snapshotId, new Map(sandbox.files));
     return snapshotId;
@@ -130,6 +137,7 @@ export class DoubleSandboxes implements Sandboxes {
   }
 
   async delete(id: string): Promise<void> {
+    if (this.deleteError !== undefined) throw this.deleteError;
     this.deleted.push(id);
     const sandbox = this.sandboxes.get(id);
     if (sandbox !== undefined) sandbox.alive = false;

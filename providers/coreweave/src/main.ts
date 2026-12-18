@@ -3,10 +3,12 @@
 import { cli } from "./cli.js";
 import { runCommand } from "./key.js";
 import { createSandboxes } from "./sdk.js";
-import { routeConsoleTo } from "./serve.js";
+import { keepRunning, routeConsoleTo } from "./serve.js";
 
 // Before anything else runs: stdout carries only JSON-RPC lines or a command's answer.
 routeConsoleTo(process.stderr);
+// No failure, however it escapes, ends the provider while calls are in flight.
+keepRunning(process, process.stderr);
 
 cli(
   process.argv.slice(2),

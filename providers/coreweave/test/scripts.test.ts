@@ -6,13 +6,23 @@
 // so the scripts take their fallback path.
 
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, chmodSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import { afterAll, describe, expect, it } from "vitest";
 
-import { commandArgv, extractArgv, killArgv, packArgv } from "../src/scripts.js";
+import { STDIN_END, commandArgv, extractArgv, killArgv, packArgv, stdinFrame } from "../src/scripts.js";
 
 const fixtures = resolve(import.meta.dirname, "fixtures");
 const nativeSetsid = spawnSync("setsid", ["-w", "true"]).status === 0;
@@ -20,36 +30,61 @@ const hasPerl = spawnSync("perl", ["-e", "1"]).status === 0;
 const sessionPath = nativeSetsid ? process.env.PATH! : `${join(fixtures, "session")}:${process.env.PATH}`;
 const noSessionPath = `${join(fixtures, "no-session")}:${process.env.PATH}`;
 const canSession = nativeSetsid || hasPerl;
+const hasDash = existsSync("/bin/dash");
 
 const scratch = mkdtempSync(join(tmpdir(), "coreweave-scripts-"));
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 let n = 0;
 const fresh = (name: string) => join(scratch, `${++n}-${name}`);
+// Debian's /bin/sh, which CoreWeave's images run, is dash; this folder makes `sh` dash.
+const dashFolder = join(scratch, "dash");
+if (hasDash) {
+  mkdirSync(dashFolder);
+  symlinkSync("/bin/dash", join(dashFolder, "sh"));
+}
+const dashPath = `${dashFolder}:${noSessionPath}`;
 
 interface Ran {
   code: number | null;
   signal: NodeJS.Signals | null;
   stdout: string;
+  stdoutBytes: Buffer;
   stderr: string;
 }
 
-/** Runs `argv` as the provider would have CoreWeave run it, feeding `input` to its stdin. */
-function run(argv: string[], options: { path: string; input?: string; cwd?: string }): { done: Promise<Ran>; pid: number } {
+/**
+ * Runs `argv` as the provider would have CoreWeave run it, feeding `input` to its stdin. With
+ * `keepOpen`, stdin stays open after `input`, as CoreWeave's does: the provider never closes it.
+ */
+function run(
+  argv: string[],
+  options: { path: string; input?: string | Uint8Array; cwd?: string; keepOpen?: boolean },
+): { done: Promise<Ran>; pid: number } {
   const child = spawn(argv[0]!, argv.slice(1), {
     env: { ...process.env, PATH: options.path },
     cwd: options.cwd ?? scratch,
     stdio: ["pipe", "pipe", "pipe"],
   });
-  let stdout = "";
+  const stdout: Buffer[] = [];
   let stderr = "";
-  child.stdout.on("data", (chunk: Buffer) => (stdout += chunk));
+  child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
   child.stderr.on("data", (chunk: Buffer) => (stderr += chunk));
   child.stdin.on("error", () => {});
-  child.stdin.end(options.input ?? "");
+  if (options.keepOpen === true) child.stdin.write(options.input ?? "");
+  else child.stdin.end(options.input ?? "");
   const done = new Promise<Ran>((resolve) =>
-    child.on("close", (code, signal) => resolve({ code, signal, stdout, stderr })),
+    child.on("close", (code, signal) => {
+      child.stdin.destroy();
+      const bytes = Buffer.concat(stdout);
+      resolve({ code, signal, stdout: bytes.toString(), stdoutBytes: bytes, stderr });
+    }),
   );
   return { done, pid: child.pid! };
+}
+
+/** What the provider writes to a command's stdin for `chunks` and a close. */
+function framed(...chunks: (string | Uint8Array)[]): Buffer {
+  return Buffer.concat([...chunks.map((chunk) => stdinFrame(Buffer.from(chunk))), STDIN_END]);
 }
 
 async function waitFor(check: () => boolean, what: string): Promise<void> {
@@ -74,6 +109,7 @@ const alive = (pid: number) => {
 const paths: [string, string, boolean][] = [
   ["in a session of its own (setsid -w)", sessionPath, canSession],
   ["without setsid (the fallback)", noSessionPath, true],
+  ["with dash as sh, without setsid", dashPath, hasDash],
 ];
 
 describe.each(paths)("commandArgv %s", (_name, path, runnable) => {
@@ -92,10 +128,35 @@ describe.each(paths)("commandArgv %s", (_name, path, runnable) => {
   });
 
   it_("without stdin the command reads /dev/null; with it, the bytes sent", async () => {
-    const without = await run(commandArgv(["cat"], {}, fresh("pid"), false), { path, input: "hello\n" }).done;
+    const without = await run(commandArgv(["cat"], {}, fresh("pid"), false), { path, input: "hello\n", keepOpen: true }).done;
     expect([without.code, without.stdout]).toEqual([0, ""]);
-    const withStdin = await run(commandArgv(["cat"], {}, fresh("pid"), true), { path, input: "hello\n" }).done;
+    const withStdin = await run(commandArgv(["cat"], {}, fresh("pid"), true), { path, input: framed("hello\n") }).done;
     expect([withStdin.code, withStdin.stdout]).toEqual([0, "hello\n"]);
+  });
+
+  it_("stdin carries every byte, and its end frame closes the command's stdin while CoreWeave's stays open", async () => {
+    const pidfile = fresh("pid");
+    const everyByte = Uint8Array.from({ length: 256 }, (_, i) => i);
+    const ran = await run(commandArgv(["cat"], {}, pidfile, true), {
+      path,
+      input: framed("hello\n", everyByte, "%s %d \\n \\ '\"$x`-", "-n"),
+      keepOpen: true,
+    }).done;
+    expect(ran.code).toBe(0);
+    expect(ran.stdoutBytes).toEqual(Buffer.concat([Buffer.from("hello\n"), everyByte, Buffer.from("%s %d \\n \\ '\"$x`-"), Buffer.from("-n")]));
+    expect(existsSync(`${pidfile}.in`)).toBe(false);
+  });
+
+  it_("a command that ends before its stdin does ends the run, leaving nothing behind", async () => {
+    const pidfile = fresh("pid");
+    const ran = await run(commandArgv(["sh", "-c", "echo done; exit 4"], {}, pidfile, true), {
+      path,
+      input: stdinFrame(Buffer.from("unread\n")),
+      keepOpen: true,
+    }).done;
+    expect([ran.code, ran.stdout]).toEqual([4, "done\n"]);
+    expect(existsSync(pidfile)).toBe(false);
+    expect(existsSync(`${pidfile}.in`)).toBe(false);
   });
 
   it_("env values keep spaces, quotes, newlines, $, and =", async () => {
@@ -179,42 +240,71 @@ describe("packArgv and extractArgv", () => {
       .filter((name) => name !== "" && name !== "." && !name.endsWith("/"))
       .sort();
 
+  /** The parts `packArgv` left for `tar`, joined, after checking each is at most `part` bytes. */
+  function joined(tar: string, size: number, part: number): Buffer {
+    const parts: Buffer[] = [];
+    for (let k = 0; k * part < size; k++) {
+      const bytes = readFileSync(`${tar}.${k}`);
+      expect(bytes.length).toBe(Math.min(part, size - k * part));
+      parts.push(bytes);
+    }
+    expect(existsSync(`${tar}.${parts.length}`)).toBe(false);
+    return Buffer.concat(parts);
+  }
+
   it("nothing at the path exits 4", async () => {
-    const ran = await run(packArgv(fresh("missing"), fresh("tar")), { path: noSessionPath }).done;
+    const ran = await run(packArgv(fresh("missing"), fresh("tar"), 4096, 1 << 20), { path: noSessionPath }).done;
     expect(ran.code).toBe(4);
   });
 
-  it("packs a folder's contents relative to it, and prints the tar's size", async () => {
+  it("packs a folder's contents relative to it in parts, and prints the tar's size", async () => {
     const tar = fresh("tar");
-    const ran = await run(packArgv(tree(), tar), { path: noSessionPath }).done;
+    const ran = await run(packArgv(tree(), tar, 4096, 1 << 20), { path: noSessionPath }).done;
     expect(ran.code).toBe(0);
-    expect(Number(ran.stdout.trim())).toBe(statSync(tar).size);
-    expect(entries(tar)).toEqual(["data.txt", "run.sh", "sub/private.txt"]);
+    const size = Number(ran.stdout.trim());
+    expect(size).toBeGreaterThan(4096);
+    expect(existsSync(tar)).toBe(false);
+    const whole = fresh("whole.tar");
+    writeFileSync(whole, joined(tar, size, 4096));
+    expect(entries(whole)).toEqual(["data.txt", "run.sh", "sub/private.txt"]);
   });
 
   it("packs a single file as one entry named by the file's name", async () => {
     const tar = fresh("tar");
-    const ran = await run(packArgv(join(tree(), "data.txt"), tar), { path: noSessionPath }).done;
+    const ran = await run(packArgv(join(tree(), "data.txt"), tar, 1 << 20, 1 << 20), { path: noSessionPath }).done;
     expect(ran.code).toBe(0);
-    expect(entries(tar)).toEqual(["data.txt"]);
+    const whole = fresh("whole.tar");
+    writeFileSync(whole, joined(tar, Number(ran.stdout.trim()), 1 << 20));
+    expect(entries(whole)).toEqual(["data.txt"]);
   });
 
-  it("extracts into a folder it creates, keeping file modes, and removes the tar", async () => {
+  it("a tar over the limit prints its size and leaves no parts", async () => {
     const tar = fresh("tar");
-    await run(packArgv(tree(), tar), { path: noSessionPath }).done;
+    const ran = await run(packArgv(tree(), tar, 4096, 100), { path: noSessionPath }).done;
+    expect(ran.code).toBe(0);
+    expect(Number(ran.stdout.trim())).toBeGreaterThan(100);
+    expect(existsSync(tar)).toBe(false);
+    expect(existsSync(`${tar}.0`)).toBe(false);
+  });
+
+  it("extracts parts into a folder it creates, keeping file modes, and removes the parts", async () => {
+    const tar = fresh("tar");
+    const packed = await run(packArgv(tree(), tar, 4096, 1 << 20), { path: noSessionPath }).done;
+    const count = Math.ceil(Number(packed.stdout.trim()) / 4096);
+    const parts = Array.from({ length: count }, (_, k) => `${tar}.${k}`);
     const into = join(fresh("out"), "nested", "in");
-    const ran = await run(extractArgv(into, tar), { path: noSessionPath }).done;
+    const ran = await run(extractArgv(into, parts), { path: noSessionPath }).done;
     expect([ran.code, ran.stderr]).toEqual([0, ""]);
     const mode = (name: string) => statSync(join(into, name)).mode & 0o777;
     expect([mode("run.sh"), mode("data.txt"), mode("sub/private.txt")]).toEqual([0o755, 0o644, 0o600]);
     expect(readFileSync(join(into, "sub", "private.txt"), "utf8")).toBe("private\n");
-    expect(existsSync(tar)).toBe(false);
+    expect(parts.some((part) => existsSync(part))).toBe(false);
   });
 
   it("a tar that won't unpack fails and is still removed", async () => {
     const tar = fresh("tar");
     writeFileSync(tar, "not a tar");
-    const ran = await run(extractArgv(fresh("out"), tar), { path: noSessionPath }).done;
+    const ran = await run(extractArgv(fresh("out"), [tar]), { path: noSessionPath }).done;
     expect(ran.code).not.toBe(0);
     expect(existsSync(tar)).toBe(false);
   });

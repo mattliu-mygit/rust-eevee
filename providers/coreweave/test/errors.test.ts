@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { ContractError, isNameInUse, toKind } from "../src/errors.js";
+import { ContractError, isNameInUse, isSnapshotTransportFailure, toKind } from "../src/errors.js";
 import { sdkError } from "./double.js";
 
 describe("toKind", () => {
@@ -30,6 +30,20 @@ describe("toKind", () => {
   it("a partial second of retry hint rounds up", () => {
     const error = sdkError("busy", { code: "resource_exhausted", retryDelayMs: 1200 });
     expect(toKind(error).retry_after_seconds).toBe(2);
+  });
+
+  it("a snapshot CoreWeave failed to move is provider, with a retry hint", () => {
+    const error = sdkError("File-system snapshot 's-1' failed: CWSANDBOX_FSS_TRANSPORT_FAILED.", {
+      code: "transport_error",
+      reason: "CWSANDBOX_FSS_TRANSPORT_FAILED",
+    });
+    expect(isSnapshotTransportFailure(error)).toBe(true);
+    expect(isSnapshotTransportFailure(sdkError("x", { reason: "CWSANDBOX_FSS_NOT_FOUND" }))).toBe(false);
+    expect(toKind(error)).toEqual({
+      kind: "provider",
+      message: "File-system snapshot 's-1' failed: CWSANDBOX_FSS_TRANSPORT_FAILED.",
+      retry_after_seconds: 60,
+    });
   });
 
   it("an authentication error is auth", () => {

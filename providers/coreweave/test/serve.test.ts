@@ -1,9 +1,10 @@
+import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 
 import { afterEach, describe, expect, it } from "vitest";
 
 import { Methods } from "../src/methods.js";
-import { routeConsoleTo, serve } from "../src/serve.js";
+import { keepRunning, routeConsoleTo, serve } from "../src/serve.js";
 import { DoubleSandboxes, sdkError } from "./double.js";
 
 /** A provider session over in-memory stdio, served by `serve` over the double. */
@@ -69,8 +70,8 @@ describe("serve", () => {
     s.double.onExec = async (_sandbox, _argv, options) => {
       console.log("SDK chatter on console.log");
       console.info("more chatter");
-      options.onOutput("stdout", "out\n");
-      options.onOutput("stderr", "err\n");
+      options.onOutput("stdout", Buffer.from("out\n"));
+      options.onOutput("stderr", Buffer.from("err\n"));
       return 3;
     };
     s.send(request(1, "initialize", { contract_versions: [1], options: {} }));
@@ -155,5 +156,27 @@ describe("serve", () => {
     console.debug("d");
     console.error("e");
     expect(logged.join("")).toBe("a\nb\nc\nd\ne\n");
+  });
+});
+
+describe("keepRunning", () => {
+  it("logs a stray rejection or exception as a provider error, never its fields, and keeps the process", () => {
+    const process = new EventEmitter();
+    const log = new PassThrough();
+    const lines: string[] = [];
+    log.on("data", (chunk: Buffer) => lines.push(chunk.toString()));
+    keepRunning(process, log);
+    const leak = sdkError("Streaming command failed: the sandbox is not running", {
+      code: "transport_error",
+      reason: "CWSANDBOX_SANDBOX_NOT_RUNNING",
+      metadata: { echoed: "do-not-log" },
+    });
+    expect(process.emit("unhandledRejection", leak, Promise.resolve())).toBe(true);
+    expect(process.emit("uncaughtException", new Error("boom"))).toBe(true);
+    expect(lines).toEqual([
+      "coreweave-provider: a stray failure, ignored (provider): Streaming command failed: the sandbox is not running\n",
+      "coreweave-provider: a stray failure, ignored (provider): boom\n",
+    ]);
+    expect(lines.join("")).not.toContain("do-not-log");
   });
 });

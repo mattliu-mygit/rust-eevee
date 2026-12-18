@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { type Mapped, toKind } from "../src/errors.js";
 import { Methods } from "../src/methods.js";
+import { STDIN_END, stdinFrame } from "../src/scripts.js";
 import type { ExecOptions } from "../src/sdk.js";
 import { DoubleSandboxes, isKill, sdkError, userCommand } from "./double.js";
 
@@ -202,14 +203,14 @@ describe("exec", () => {
   it("streams output as base64 and answers the exit code", async () => {
     const { double, call, id, notifications } = await withSandbox();
     double.onExec = async (_sandbox, _argv, options) => {
-      options.onOutput("stdout", "out\n");
-      options.onOutput("stderr", "err\n");
+      options.onOutput("stdout", Buffer.from("out\n"));
+      options.onOutput("stderr", Uint8Array.of(0xff, 0x80, 10));
       return 3;
     };
     expect(await call("exec", execParams(id), 40)).toEqual({ exit_code: 3 });
     expect(notifications).toEqual([
       { method: "exec/output", params: { request_id: 40, stream: "stdout", data_base64: "b3V0Cg==" } },
-      { method: "exec/output", params: { request_id: 40, stream: "stderr", data_base64: "ZXJyCg==" } },
+      { method: "exec/output", params: { request_id: 40, stream: "stderr", data_base64: "/4AK" } },
     ]);
   });
 
@@ -239,18 +240,20 @@ describe("exec", () => {
     }
   });
 
-  it("feeds stdin notifications, including ones sent before the command starts", async () => {
+  it("feeds stdin notifications as frames, then the end frame, including ones sent before the command starts", async () => {
     const { double, methods, call, id } = await withSandbox();
-    let got = "";
+    const got: Uint8Array[] = [];
     double.onExec = async (_sandbox, _argv, options) => {
-      for await (const chunk of options.stdin!) got += Buffer.from(chunk).toString();
+      for await (const chunk of options.stdin!) got.push(chunk);
       return 0;
     };
     const running = call("exec", execParams(id, { argv: ["cat"], stdin: true }), 60);
     methods.notification("exec/stdin", { request_id: 60, data_base64: "aGVsbG8K", close: false });
-    methods.notification("exec/stdin", { request_id: 60, data_base64: "", close: true });
+    methods.notification("exec/stdin", { request_id: 60, data_base64: "/w==", close: true });
     expect(await running).toEqual({ exit_code: 0 });
-    expect(got).toBe("hello\n");
+    expect(Buffer.concat(got)).toEqual(
+      Buffer.concat([stdinFrame(Buffer.from("hello\n")), stdinFrame(Uint8Array.of(0xff)), STDIN_END]),
+    );
   });
 
   /** A command that runs until its signal aborts. */
@@ -366,6 +369,42 @@ describe("ids, files, snapshots, and list", () => {
     double.sandboxes.get(id)!.files.set("/big", new Uint8Array(64 * 1024 * 1024 + 1));
     expect((await refusal(call("get", { id, path: "/big" }))).message).toContain("64 MiB");
     expect((await refusal(call("put", { id, path: "relative", tar_base64: "" }))).kind).toBe("invalid");
+  });
+
+  it("delete of a sandbox whose lifetime has ended succeeds", async () => {
+    const { double, call } = await started();
+    const { id } = (await call("create", createParams())) as { id: string };
+    double.deleteError = sdkError("the sandbox is not running", {
+      code: "transport_error",
+      transportCode: "FAILED_PRECONDITION",
+      reason: "CWSANDBOX_SANDBOX_NOT_RUNNING",
+    });
+    expect(await call("delete", { id })).toEqual({});
+  });
+
+  const transportFailed = () =>
+    sdkError("File-system snapshot 's-9' failed: CWSANDBOX_FSS_TRANSPORT_FAILED.", {
+      code: "transport_error",
+      reason: "CWSANDBOX_FSS_TRANSPORT_FAILED",
+    });
+
+  it("a snapshot CoreWeave fails to move is tried once more when the sandbox's DNS works", async () => {
+    const { double, call } = await started();
+    const { id } = (await call("create", createParams(definition({ network: { mode: "open" } })))) as { id: string };
+    double.snapshotFailures.push(transportFailed());
+    expect(await call("snapshot", { id })).toEqual({ snapshot_id: expect.any(String) });
+    double.snapshotFailures.push(transportFailed(), transportFailed());
+    const error = await refusal(call("snapshot", { id }));
+    expect(error).toEqual({ kind: "provider", message: expect.stringContaining("CWSANDBOX_FSS_TRANSPORT_FAILED"), retry_after_seconds: 60 });
+  });
+
+  it("a snapshot of a sandbox without DNS fails once, as provider, saying CoreWeave needs DNS for it", async () => {
+    const { double, call } = await started();
+    const { id } = (await call("create", createParams())) as { id: string };
+    double.snapshotFailures.push(transportFailed(), transportFailed());
+    const error = await refusal(call("snapshot", { id }));
+    expect(error).toEqual({ kind: "provider", message: expect.stringContaining("network off"), retry_after_seconds: 60 });
+    expect(double.snapshotFailures).toHaveLength(1);
   });
 
   it("a snapshot restores into a new sandbox's workdir", async () => {
