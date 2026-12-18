@@ -14,7 +14,9 @@ times (default 1). Its `kind` and `retry_after` make the contract error it answe
 - with `after_forwarding`, the fake runs the request, and the proxy answers its answer with the
   error instead, as a provider whose environment died mid-command would;
 - with `die`, the proxy passes the request on, waits `after` seconds (default 0.5), then kills
-  the fake and exits, as a provider process that dies mid-run;
+  the fake and exits, as a provider process that dies mid-run; with `forward: false` too, it
+  kills the fake and exits as the request comes, without passing it on, so the client's request
+  is the one in flight when the provider dies, whatever the machine's load;
 - with `inject` (a list of `[stream, text]`), the fake runs the request, and the proxy also sends
   each text as the command's output on that stream, with `$NAME` replaced by the value of the
   secret `NAME`, as a provider whose commands run through a daemon an agent wrote into would;
@@ -119,8 +121,9 @@ def act(message, line, fault):
     if fault.get("drop"):
         pass
     elif fault.get("die"):
-        to_fake(line)
-        time.sleep(fault.get("after", 0.5))
+        if fault.get("forward", True):
+            to_fake(line)
+            time.sleep(fault.get("after", 0.5))
         fake.kill()
         os._exit(1)
     elif "inject" in fault:

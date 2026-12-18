@@ -1643,11 +1643,12 @@ fn a_prompt_still_going_out_at_read_back_ends_the_run_without_the_redaction() {
 #[test]
 fn a_provider_that_died_isnt_retried() {
     // The provider process dies just after Codex's login step, during the put: every later
-    // call fails before anything is sent, so a retry can't succeed.
+    // call fails before anything is sent, so a retry can't succeed. It dies as the put comes,
+    // not a time after the login went out, which a slow machine's login could outlast.
     let world = World::new("died-login");
     world.stand_in("codex", &counting_replay());
     let provider = world.provider_with(
-        json!([{"method": "exec", "argv": "sh", "die": true}]),
+        json!([{"method": "put", "die": true, "forward": false}]),
         json!({}),
     );
     let spec = world.spec(codex(), Level::None, &provider);
