@@ -25,6 +25,20 @@ impl Folder {
         Folder(path)
     }
 
+    /// A temporary folder with a short path, in `/tmp` whatever `TMPDIR` says, for sockets: a
+    /// socket's path is at most about 104 bytes.
+    pub fn short() -> Folder {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = PathBuf::from(format!(
+            "/tmp/eevee-t{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Folder(path)
+    }
+
     pub fn path(&self) -> &Path {
         &self.0
     }

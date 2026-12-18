@@ -163,7 +163,7 @@ fn bridge(env_path: &str, local_path: PathBuf) -> SocketBridge {
 #[test]
 fn a_socket_bridge_carries_two_concurrent_connections_both_ways() {
     let world = World::new("bridge-two");
-    let local = world.path().join("s.sock");
+    let local = world.socket("s.sock");
     let seen = echo_server(&local);
     claude_with_clients(
         &world,
@@ -191,14 +191,14 @@ fn a_slow_connection_holds_up_no_other() {
     // and waits, while the second bridge's carries 300 KB both ways. (The first client, which
     // holds none of the CLI's pipes and isn't its job, ends with the environment.)
     let world = World::new("bridge-slow");
-    let stuck = world.path().join("stuck.sock");
+    let stuck = world.socket("stuck.sock");
     let listener = UnixListener::bind(&stuck).unwrap();
     std::thread::spawn(move || {
         let held: Vec<_> = listener.incoming().take(1).collect();
         std::thread::sleep(Duration::from_secs(120));
         drop(held);
     });
-    let local = world.path().join("s.sock");
+    let local = world.socket("s.sock");
     let seen = echo_server(&local);
     claude_with_clients(
         &world,
@@ -226,7 +226,7 @@ fn a_slow_connection_holds_up_no_other() {
 fn a_bridge_survives_large_frames() {
     // 1 MiB each way, sent in writes of up to 64 KiB, on one connection.
     let world = World::new("bridge-large");
-    let local = world.path().join("s.sock");
+    let local = world.socket("s.sock");
     let seen = echo_server(&local);
     claude_with_clients(
         &world,
@@ -245,7 +245,7 @@ fn a_bridge_survives_large_frames() {
 #[test]
 fn the_relay_never_receives_the_login_variable() {
     let world = World::new("bridge-login");
-    let local = world.path().join("s.sock");
+    let local = world.socket("s.sock");
     let _seen = echo_server(&local);
     recording_perl(&world, "tmp/login-relay.sock");
     claude_with_clients(
@@ -271,7 +271,7 @@ fn a_connection_this_machine_refuses_closes_cleanly() {
     // The first bridge's socket here has no server: its client's connection closes without
     // data, and the second bridge, in the same run, carries its connection.
     let world = World::new("bridge-refused");
-    let local = world.path().join("s.sock");
+    let local = world.socket("s.sock");
     let seen = echo_server(&local);
     claude_with_clients(
         &world,
@@ -281,7 +281,7 @@ fn a_connection_this_machine_refuses_closes_cleanly() {
     let provider = world.provider();
     let mut spec = world.spec(claude(), Level::None, &provider);
     spec.additions.sockets = vec![
-        bridge("/tmp/refused.sock", world.path().join("nobody.sock")),
+        bridge("/tmp/refused.sock", world.socket("nobody.sock")),
         bridge("/tmp/echo.sock", local),
     ];
     let started = Instant::now();
@@ -297,7 +297,7 @@ fn a_connection_this_machine_refuses_closes_cleanly() {
 #[test]
 fn a_cancel_mid_transfer_ends_both_sides() {
     let world = World::new("bridge-cancel");
-    let local = world.path().join("s.sock");
+    let local = world.socket("s.sock");
     let seen = echo_server(&local);
     recording_perl(&world, "tmp/cancel-relay.sock");
     claude_with_clients(
@@ -352,7 +352,7 @@ fn on_this_machine_a_bridge_changes_nothing() {
             "PATH".to_string(),
             format!("{}:/usr/bin:/bin", world.bin().display()),
         )]),
-        sockets: vec![bridge("/tmp/local.sock", world.path().join("s.sock"))],
+        sockets: vec![bridge("/tmp/local.sock", world.socket("s.sock"))],
         ..Additions::default()
     };
     let (outcome, _) = run(&spec, "Go.");
@@ -368,6 +368,12 @@ fn a_bridge_the_spec_cant_keep_is_refused() {
         ("tmp/relative.sock", "/tmp/s.sock", "absolute"),
         ("/tmp/eevee-run-1/s.sock", "/tmp/s.sock", "run's folder"),
         ("/tmp/s.sock", "relative.sock", "absolute"),
+        // Spelled other than plainly, a path could name another bridge's socket, which its
+        // relay would replace.
+        ("/tmp//s.sock", "/tmp/s.sock", "plain"),
+        ("/tmp/./s.sock", "/tmp/s.sock", "plain"),
+        ("/tmp/s.sock/", "/tmp/s.sock", "plain"),
+        ("//tmp/s.sock", "/tmp/s.sock", "plain"),
         (
             &*format!("/tmp/{}.sock", "x".repeat(110)),
             "/tmp/s.sock",
@@ -417,19 +423,23 @@ const WINDOW: u8 = 4;
 const READY: u8 = 5;
 
 /// A forging relay at the socket `marker`: a `perl` stand-in that, run as that relay, writes its
-/// pid to `relay-pid`, sends ready and then `frames` as they are, and writes each frame this
-/// machine sends it to `relay-in` as `<id> <kind> <payload's first 8 bytes in hex>`, until its
-/// stdin ends. Any other `perl` runs the real one.
+/// pid to `relay-pid`, sends ready, waits until the CLI has started ([`claude_waiting`] says
+/// so in `cli-started`), then sends `frames` as they are, and writes each frame this machine
+/// sends it to `relay-in` as `<id> <kind> <payload's first 8 bytes in hex>`, until its stdin
+/// ends. Any other `perl` runs the real one.
 fn forging_relay(world: &World, marker: &str, frames: &[u8]) {
-    let mut all = frame(0, READY, &[]);
-    all.extend(frames);
-    std::fs::write(world.path().join("frames.bin"), all).unwrap();
+    std::fs::write(world.path().join("ready.bin"), frame(0, READY, &[])).unwrap();
+    std::fs::write(world.path().join("frames.bin"), frames).unwrap();
     std::fs::write(
         world.path().join("forger.pl"),
         r#"use strict;
 my $dir = shift;
 open(my $pid, '>', "$dir/relay-pid") or die; print $pid "$$\n"; close $pid;
 binmode STDIN; binmode STDOUT;
+open(my $ready, '<', "$dir/ready.bin") or die; binmode $ready;
+my $hello = do { local $/; <$ready> }; close $ready;
+syswrite(STDOUT, $hello) == length $hello or die;
+for (1 .. 400) { last if -e "$dir/cli-started"; select(undef, undef, undef, 0.05); }
 open(my $frames, '<', "$dir/frames.bin") or die; binmode $frames;
 my $all = do { local $/; <$frames> }; close $frames;
 my $at = 0;
@@ -457,13 +467,13 @@ while (sysread(STDIN, $in, 65536, length $in)) {
     );
 }
 
-/// A Claude stand-in that reads its prompt, waits up to 10 s until `until` (a shell condition)
-/// holds, then replays a short answer.
+/// A Claude stand-in that says it started in `cli-started`, reads its prompt, waits up to 10 s
+/// until `until` (a shell condition) holds, then replays a short answer.
 fn claude_waiting(world: &World, until: &str) {
     world.stand_in(
         "claude",
         &format!(
-            "cat >/dev/null\ni=0\nwhile [ $i -lt 200 ]; do {until} && break; sleep 0.05; \
+            "touch \"$dir/cli-started\"\ncat >/dev/null\ni=0\nwhile [ $i -lt 200 ]; do {until} && break; sleep 0.05; \
              i=$((i+1)); done\ncat '{}'",
             fixture("claude/text-blocks.jsonl").display()
         ),
@@ -535,7 +545,7 @@ fn a_relay_that_breaks_the_protocol_ends_the_bridges() {
     ] {
         let world = World::new(&format!("bridge-forged-{name}"));
         // The bridges' socket here accepts and never reads, so what the relay sends piles up.
-        let local = world.path().join("s.sock");
+        let local = world.socket("s.sock");
         let listener = UnixListener::bind(&local).unwrap();
         let accepted = Arc::new(Mutex::new(Vec::new()));
         std::thread::spawn({
@@ -547,7 +557,7 @@ fn a_relay_that_breaks_the_protocol_ends_the_bridges() {
             }
         });
         // A socket a forged open names by its path, which this machine must never reach.
-        let decoy_path = world.path().join("decoy.sock");
+        let decoy_path = world.socket("decoy.sock");
         let decoy_listener = UnixListener::bind(&decoy_path).unwrap();
         decoy_listener.set_nonblocking(true).unwrap();
         forging_relay(&world, "tmp/forged.sock", &frames);
@@ -556,7 +566,7 @@ fn a_relay_that_breaks_the_protocol_ends_the_bridges() {
         let mut spec = world.spec(claude(), Level::None, &provider);
         spec.additions.sockets = vec![
             bridge("/tmp/forged.sock", local),
-            bridge("/tmp/second.sock", world.path().join("second.sock")),
+            bridge("/tmp/second.sock", world.socket("second.sock")),
         ];
         let (outcome, events) = run(&spec, "Go.");
         let outcome = outcome.unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -584,7 +594,7 @@ fn a_relay_that_breaks_the_protocol_ends_the_bridges() {
 #[test]
 fn a_33rd_connection_is_refused_and_the_bridges_go_on() {
     let world = World::new("bridge-forged-33");
-    let local = world.path().join("s.sock");
+    let local = world.socket("s.sock");
     let seen = echo_server(&local);
     let frames: Vec<u8> = (1..=33)
         .flat_map(|id| frame(id, OPEN, &0u32.to_be_bytes()))
@@ -612,7 +622,7 @@ fn a_33rd_connection_is_refused_and_the_bridges_go_on() {
 #[test]
 fn a_bridge_outlives_the_setup_timeout() {
     let world = World::new("bridge-after-setup");
-    let local = world.path().join("s.sock");
+    let local = world.socket("s.sock");
     let seen = echo_server(&local);
     claude_with_clients(
         &world,
@@ -641,7 +651,7 @@ fn a_relay_that_ends_during_the_setup_fails_the_run_before_the_cli_starts() {
     let name = format!("dies-{}", std::process::id());
     spec.additions.sockets = vec![bridge(
         &format!("/tmp/{name}.sock"),
-        world.path().join("never.sock"),
+        world.socket("never.sock"),
     )];
     // The pattern is put together inside sh, so sh's own argv doesn't hold it.
     spec.before = vec![format!("p='{name}'; pkill -f \"tmp/$p.sock\"; sleep 1")];
@@ -651,4 +661,148 @@ fn a_relay_that_ends_during_the_setup_fails_the_run_before_the_cli_starts() {
     assert!(error.message.contains("before claude started"), "{error}");
     assert!(!ran.exists(), "the CLI ran with its bridges gone");
     assert!(world.environments().is_empty());
+}
+
+#[test]
+fn a_local_path_too_long_for_a_socket_address_still_connects() {
+    // The server listens at a short path; the bridge's local_path reaches it through a link
+    // whose own path is longer than a socket's address holds (about 104 bytes).
+    let world = World::new("bridge-long-local");
+    let local = world.socket("s.sock");
+    let seen = echo_server(&local);
+    let deep = world
+        .path()
+        .join("a-folder-name-long-enough-to-pass-the-limit".repeat(3));
+    std::fs::create_dir_all(&deep).unwrap();
+    let long = deep.join("link-to-the-server.sock");
+    assert!(long.as_os_str().len() > 110, "{}", long.display());
+    std::os::unix::fs::symlink(&local, &long).unwrap();
+    claude_with_clients(
+        &world,
+        "perl \"$client\" tmp/long.sock 1000 1 \"$dir/result-1\"",
+    );
+    let provider = world.provider();
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    spec.additions.sockets = vec![bridge("/tmp/long.sock", long)];
+    let (outcome, _) = run(&spec, "Go.");
+    outcome.unwrap();
+    assert_eq!(result(&world, "result-1"), "got 1000 bytes, same");
+    assert_eq!(seen.lock().unwrap().received, 1000);
+    // eevee's own short path to it goes with the run, once its threads are done.
+    let mine = || -> Vec<_> {
+        std::fs::read_dir("/tmp")
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("eevee-bridge-")
+            })
+            .filter(|entry| {
+                std::fs::read_dir(entry.path())
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|link| {
+                        std::fs::read_link(link.path()).ok().as_deref()
+                            == Some(&*deep.join("link-to-the-server.sock"))
+                    })
+            })
+            .collect()
+    };
+    let since = Instant::now();
+    while !mine().is_empty() && since.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let left = mine();
+    assert!(
+        left.is_empty(),
+        "left behind: {:?}",
+        left.iter().map(|e| e.path()).collect::<Vec<_>>()
+    );
+}
+
+/// A client for the environment, run as `perl churn.pl <socket> <holds> <rounds> <result>`: it
+/// holds `<holds>` connections open, then `<rounds>` times connects, asks for `hi`, reads to
+/// the end, and closes; it writes `missed <n> of <rounds>` to `<result>`. It polls for the end
+/// rather than wait in `sysread`: on macOS a reader blocked on a Unix socket now and then misses
+/// the wakeup for the end its peer's `shutdown` sends right after writing, a kernel race this
+/// test isn't about.
+const CHURN: &str = r#"use strict;
+use POSIX ();
+use IO::Socket::UNIX;
+use Socket qw(SOCK_STREAM);
+$SIG{PIPE} = 'IGNORE';
+my ($path, $holds, $rounds, $result) = @ARGV;
+my @held;
+for (1 .. $holds) {
+  my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $path) or die "hold: $!";
+  syswrite($s, 'h');
+  push @held, $s;
+}
+select(undef, undef, undef, 1);
+my $missed = 0;
+for (1 .. $rounds) {
+  my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $path) or do { $missed++; next };
+  syswrite($s, 'c');
+  $s->blocking(0);
+  my $got = '';
+  for (1 .. 2000) {
+    my $n = sysread($s, $got, 64, length $got);
+    last if defined $n && $n == 0;
+    last if !defined $n && $! != POSIX::EAGAIN;
+    select(undef, undef, undef, 0.005) unless $n;
+  }
+  close $s;
+  $missed++ unless $got eq 'hi';
+}
+open(my $out, '>', $result) or die;
+print $out "missed $missed of $rounds\n";
+close $out;
+"#;
+
+#[test]
+fn a_connection_under_the_cap_is_never_refused() {
+    // 31 connections stay open while one more at a time opens and closes: the 32nd is always
+    // under the cap at both ends, however soon after the last one's close the next one opens.
+    let world = World::new("bridge-cap-churn");
+    let local = world.socket("s.sock");
+    let listener = UnixListener::bind(&local).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            std::thread::spawn(move || {
+                let mut first = [0u8; 1];
+                if stream.read_exact(&mut first).is_err() {
+                    return;
+                }
+                if first[0] == b'c' {
+                    let _ = stream.write_all(b"hi");
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                }
+                let mut rest = [0u8; 64];
+                while let Ok(1..) = stream.read(&mut rest) {}
+            });
+        }
+    });
+    let churn = world.path().join("churn.pl");
+    std::fs::write(&churn, CHURN).unwrap();
+    world.stand_in(
+        "claude",
+        &format!(
+            "cat >/dev/null\ncd \"$FAKE_PROVIDER_ROOT\" || exit 1\n\
+             perl '{}' tmp/cap.sock 31 300 \"$dir/result\"\ncat '{}'",
+            churn.display(),
+            fixture("claude/text-blocks.jsonl").display()
+        ),
+    );
+    let provider = world.provider();
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    spec.timeout = Duration::from_secs(60);
+    spec.additions.sockets = vec![bridge("/tmp/cap.sock", local)];
+    let (outcome, _) = run(&spec, "Go.");
+    let outcome = outcome.unwrap();
+    assert!(outcome.bridges_failed.is_empty(), "{outcome:?}");
+    assert_eq!(result(&world, "result"), "missed 0 of 300");
 }

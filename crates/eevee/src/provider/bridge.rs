@@ -26,7 +26,9 @@
 //! went both ways, or at once after a close with the byte 1. Frames for a connection an end has
 //! forgotten are dropped. At most 32 connections are open at once: the relay closes one more as
 //! it comes, and this machine answers the open of one more with a close with the byte 1, as it
-//! does a connection its `local_path` refuses. This machine connects only to the `local_path` of
+//! does a connection its `local_path` refuses. Both ends count alike: a connection whose close
+//! went both ways no longer counts at this end, though it may still be writing what the relay
+//! sent before, since the relay may already have forgotten it and admitted the next. This machine connects only to the `local_path` of
 //! the bridge the open names by index: never to a path the environment sends.
 //!
 //! The relay's output isn't redacted, unlike everything else a run reads back: it is a byte
@@ -234,7 +236,10 @@ pub(crate) struct Bridges {
 /// What the relay's reader and each connection's threads share.
 struct Shared {
     relay: Arc<Running>,
+    /// Each bridge's path to connect to: its `local_path`, or a short link to it ([`Aliases`]).
     locals: Vec<PathBuf>,
+    /// Removed when the last thread is done with the bridges.
+    _aliases: Aliases,
     connections: Mutex<HashMap<u32, Arc<Connection>>>,
     /// The id of the relay's last open: each open's must be above it.
     last_open: AtomicU32,
@@ -333,9 +338,11 @@ pub(crate) fn start(
         Err(_) if cancelled() || Instant::now() >= stop_at => return Err(over()),
         Err(error) => return Err(Unstarted::Provider("start", error)),
     };
+    let (aliases, locals) = Aliases::new(sockets);
     let shared = Arc::new(Shared {
         relay: Arc::clone(&relay),
-        locals: sockets.iter().map(|s| s.local_path.clone()).collect(),
+        locals,
+        _aliases: aliases,
         connections: Mutex::new(HashMap::new()),
         last_open: AtomicU32::new(0),
         stopped: AtomicBool::new(false),
@@ -367,6 +374,65 @@ pub(crate) fn start(
             let _ = relay.cancel();
             shared.stopped.store(true, Ordering::SeqCst);
             return Err(over());
+        }
+    }
+}
+
+/// Short links, in a folder of eevee's own in `/tmp` (mode 0700, a random name), to each
+/// `local_path` too long for a socket's address (about 104 bytes on macOS, 108 on Linux), so
+/// eevee connects to it whatever its length, and whatever `TMPDIR` is. The folder is removed
+/// when dropped. A path that fits is connected to as it is.
+struct Aliases(Option<PathBuf>);
+
+impl Aliases {
+    /// The links for `sockets`, and the path to connect to for each. A link that can't be made
+    /// leaves its `local_path`, which then fails to connect, as a refused connection does.
+    fn new(sockets: &[SocketBridge]) -> (Aliases, Vec<PathBuf>) {
+        use std::os::unix::net::SocketAddr;
+        let mut aliases = Aliases(None);
+        let mut paths = Vec::new();
+        for (index, socket) in sockets.iter().enumerate() {
+            let local = &socket.local_path;
+            if SocketAddr::from_pathname(local).is_ok() {
+                paths.push(local.clone());
+                continue;
+            }
+            let folder = match &aliases.0 {
+                Some(folder) => Some(folder.clone()),
+                None => Aliases::folder(),
+            };
+            aliases.0 = folder.clone();
+            let link = folder.map(|folder| folder.join(index.to_string()));
+            match link {
+                Some(link) if std::os::unix::fs::symlink(local, &link).is_ok() => paths.push(link),
+                _ => paths.push(local.clone()),
+            }
+        }
+        (aliases, paths)
+    }
+
+    /// A new folder of eevee's own, `/tmp/eevee-bridge-<random>`, only this user may use.
+    fn folder() -> Option<PathBuf> {
+        use std::io::Read;
+        use std::os::unix::fs::DirBuilderExt;
+        let mut bytes = [0u8; 8];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut random| random.read_exact(&mut bytes))
+            .ok()?;
+        let name: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let folder = PathBuf::from(format!("/tmp/eevee-bridge-{name}"));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&folder)
+            .ok()?;
+        Some(folder)
+    }
+}
+
+impl Drop for Aliases {
+    fn drop(&mut self) {
+        if let Some(folder) = &self.0 {
+            let _ = std::fs::remove_dir_all(folder);
         }
     }
 }
@@ -490,7 +556,16 @@ impl Shared {
                 }
                 self.last_open.store(id, Ordering::SeqCst);
                 let mut connections = lock(&self.connections);
-                if connections.len() >= MAX_CONNECTIONS {
+                // As the relay counts them: one whose close went both ways is over for it,
+                // though this end may still be writing what it sent before. (The list's lock
+                // is taken before a connection's, never after.)
+                let open = (connections.values())
+                    .filter(|connection| {
+                        let state = connection.lock();
+                        !(state.sent_close && state.relay_closed)
+                    })
+                    .count();
+                if open >= MAX_CONNECTIONS {
                     drop(connections);
                     self.send(id, CLOSE, ABORT);
                     return Ok(());
@@ -592,8 +667,9 @@ impl Shared {
             };
             match reader.read(&mut buffer[..allowed]) {
                 Ok(0) => {
-                    self.send(connection.id, CLOSE, &[]);
+                    // Marked before it goes, so the relay's next open never finds it unmarked.
                     connection.lock().sent_close = true;
+                    self.send(connection.id, CLOSE, &[]);
                     return self.forget_if_done(connection);
                 }
                 Ok(n) => {

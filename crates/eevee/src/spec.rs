@@ -484,15 +484,18 @@ pub(crate) fn mount_putting<'a>(
         })
 }
 
-/// Each socket bridge's `env_path` is a plain absolute path of at most 108 bytes, outside the
-/// run's folder and no other bridge's, and its `local_path` absolute.
+/// Each socket bridge's `env_path` is a plain absolute path of at most 108 bytes, spelled
+/// plainly (no `//`, `/./`, or `/` at its end, so no two spellings name one socket), outside
+/// the run's folder and no other bridge's, and its `local_path` absolute.
 fn check_sockets(sockets: &[SocketBridge]) -> Result<(), Error> {
     for (index, socket) in sockets.iter().enumerate() {
         let env_path = Path::new(&socket.env_path);
-        if !plain_absolute(env_path) || socket.env_path.chars().any(char::is_control) {
+        let plainly =
+            env_path.components().collect::<PathBuf>().as_os_str() == env_path.as_os_str();
+        if !plain_absolute(env_path) || !plainly || socket.env_path.chars().any(char::is_control) {
             return Err(refused(format!(
-                "additions.sockets: {:?} must be a plain absolute path, without `..` or control \
-                 characters",
+                "additions.sockets: {:?} must be a plain absolute path, without `..`, `//`, \
+                 `/./`, a `/` at its end, or control characters",
                 socket.env_path
             )));
         }
@@ -1917,7 +1920,9 @@ pub struct Additions {
 /// for each. Bytes go both ways as they come, in frames of at most 64 KiB, with at most 256
 /// KiB unacknowledged per connection each way, so one slow connection holds up no other; at
 /// most 32 connections are open at once, and one more is closed as it comes. A connection
-/// `local_path` refuses is closed. Every connection here closes, and the relay ends, when the
+/// `local_path` refuses is closed. A `local_path` too long for a socket's address (about 104
+/// bytes on macOS) is connected to through a short link in a folder of eevee's own in `/tmp`,
+/// removed when the bridges end. Every connection here closes, and the relay ends, when the
 /// CLI ends, the run is cancelled, or it times out. A relay that ends before the CLI starts,
 /// such as during the before commands, fails the run, and the CLI doesn't run.
 ///
@@ -1926,8 +1931,8 @@ pub struct Additions {
 /// that reads its login from its variable has; a product treats it as untrusted input. eevee
 /// keeps none of it: not in an event, a transcript, or an error.
 ///
-/// [`RunSpec::check`] refuses, on a provider, an `env_path` that isn't a plain absolute path,
-/// is over 108 bytes (Linux's limit for a socket's path), is or holds the run's folder
+/// [`RunSpec::check`] refuses, on a provider, an `env_path` that isn't a plain absolute path
+/// spelled plainly (no `//`, `/./`, or `/` at its end), is over 108 bytes (Linux's limit for a socket's path), is or holds the run's folder
 /// (`/tmp/eevee-run-…`), or appears twice, and a `local_path` that isn't absolute.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SocketBridge {

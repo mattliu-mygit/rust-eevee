@@ -97,6 +97,8 @@ pub fn python() -> PathBuf {
 /// state, and the provider double's logs.
 pub struct World {
     pub folder: Folder,
+    /// Where the test's sockets on this machine go: a short path, whatever `TMPDIR` says.
+    pub sockets: Folder,
 }
 
 impl World {
@@ -105,7 +107,15 @@ impl World {
         for sub in ["work", "transcripts", "state", "log"] {
             std::fs::create_dir_all(folder.path().join(sub)).unwrap();
         }
-        World { folder }
+        World {
+            folder,
+            sockets: Folder::short(),
+        }
+    }
+
+    /// The path of a socket `name` on this machine, short enough to listen at.
+    pub fn socket(&self, name: &str) -> PathBuf {
+        self.sockets.path().join(name)
     }
 
     pub fn path(&self) -> &Path {
