@@ -1456,18 +1456,25 @@ fn the_events_file_ends_with_the_runs_real_end() {
     let stderr = std::fs::read_to_string(&error.transcript.unwrap().stderr).unwrap();
     assert_eq!(stderr, "cannot reach the model\n");
 
-    // A CLI that can't start: its interpreter is missing, once it has told eevee its version.
+    // A CLI that can't start: its interpreter is missing, once it has told eevee its version. The
+    // new file keeps the stand-in's mode, so the start fails for the interpreter, not for a lost
+    // execute bit. Under qemu's user-mode emulation, as in an amd64 container on an arm64 Mac, a
+    // start that fails this way still spawns and exits 127, since qemu runs glibc's vfork as a fork
+    // and the failure never reaches eevee; real Linux and macOS report it.
     let setup = Setup::running("claude-end-unstarted", "exit 0");
     support::bare_stand_in(
         &setup.folder.bin(),
         "claude",
         "[ \"$1\" = --version ] && echo '2.1.314 (Claude Code)'\n\
-         printf '#!/nonexistent/interpreter\\n' > \"$0.new\" && /bin/mv \"$0.new\" \"$0\"",
+         printf '#!/nonexistent/interpreter\\n' > \"$0.new\" && /bin/chmod 755 \"$0.new\" && \
+         /bin/mv \"$0.new\" \"$0\"",
     );
     let (result, sent, written) = run_with_events(&setup.spec(), "Go.");
     let error = result.unwrap_err();
     assert_eq!(error.kind, Kind::Failed, "{error}");
     assert!(error.message.starts_with("can't start claude"), "{error}");
+    // ENOENT, the missing interpreter, on macOS and Linux alike.
+    assert!(error.message.ends_with("(os error 2)"), "{error}");
     assert!(error.transcript.is_some(), "{error:?}");
     assert_ends(&sent, &written, EndReason::Failed, Some(&error.message));
 }
