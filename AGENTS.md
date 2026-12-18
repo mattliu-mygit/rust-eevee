@@ -138,7 +138,10 @@ Some rules look odd until you see what they close:
   config that isn't a plain folder, such as a link, is refused too, since the check can't follow
   it where the CLI would (`spec::project_config`). Devin's prompt file and Cursor's
   run folder must not sit inside the workdir, and an answer file that already exists is refused,
-  since an earlier run's answer could become this one's.
+  since an earlier run's answer could become this one's. A provider run that starts in its snapshot
+  (`ProviderPlacement::start_in`), which this machine can't see, has the same checks made in the
+  environment just before its CLI starts (`START_CHECK` in `src/provider/run.rs`), read by the
+  step's exit code only; keep its file list in step with the local checks.
 - **Isolated homes.** Codex's login lives in a home of Codex's own (`CODEX_HOME`) with the run's
   `HOME` an empty folder inside it, so a command that reads `$HOME` can't reach the login. Claude
   never gets an isolated home: it always runs in the user's home with its settings turned off by

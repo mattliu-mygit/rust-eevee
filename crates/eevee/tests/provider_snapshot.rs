@@ -386,3 +386,275 @@ fn before_commands_and_snapshots_are_refused_where_they_cant_run() {
     assert!(error.message.contains("snapshot"), "{error}");
     assert!(world.sent("create").is_empty());
 }
+
+/// Makes a setup environment whose `install` fills the snapshot's folder, snapshots it, and
+/// deletes it: the snapshot's id.
+fn snapshot_of(provider: &eevee_sandbox::client::Provider, install: &str) -> String {
+    let setup = provider
+        .create(&CreateRequest {
+            definition: EnvironmentDefinition {
+                image: IMAGE.into(),
+                install: Some(install.into()),
+                workdir: SNAPSHOT_FOLDER.into(),
+                resources: Resources {
+                    cpu: "1".into(),
+                    memory: "1Gi".into(),
+                },
+                lifetime_seconds: 600,
+                network: Network::Off,
+                secrets: Vec::new(),
+                services: None,
+            },
+            labels: BTreeMap::from([("team".to_string(), "agents".to_string())]),
+            idempotency_key: format!("setup-{}", install.len()),
+            from_snapshot: None,
+        })
+        .unwrap();
+    let SnapshotId(snapshot) = provider.snapshot(&setup).unwrap();
+    provider.delete(&setup).unwrap();
+    snapshot
+}
+
+/// A Codex stand-in that notes where it started, relative to the environment's root, and
+/// answers in its `-o` file.
+const CODEX_NOTING: &str = r#"cat >/dev/null
+root=$(cd "${FAKE_PROVIDER_ROOT:?}" && pwd -P)
+pwd -P | sed "s|^$root||" >"$dir/seen-cwd"
+prev=""
+for arg in "$@"; do
+  [ "$prev" = "-o" ] && answer="$FAKE_PROVIDER_ROOT$arg"
+  prev="$arg"
+done
+echo '{"type":"thread.started","thread_id":"t-1"}'
+echo '{"type":"turn.started"}'
+echo '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"done"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1}}'
+printf 'done' >"$answer"
+"#;
+
+/// The argv eevee sent for the CLI's command, from the CLI's name on.
+fn cli_argv(world: &World, cli: &str) -> Vec<String> {
+    let execs = world.sent("exec");
+    let argv: Vec<String> = execs
+        .iter()
+        .map(|exec| exec["argv"].as_array().unwrap().clone())
+        .find(|argv| argv.contains(&json!(cli)))
+        .unwrap_or_else(|| panic!("no exec of {cli}"))
+        .iter()
+        .map(|arg| arg.as_str().unwrap().to_string())
+        .collect();
+    let at = argv.iter().position(|arg| arg == cli).unwrap();
+    argv[at..].to_vec()
+}
+
+#[test]
+fn a_run_starts_in_the_snapshot_and_may_use_its_folders_and_mounts() {
+    // Claude and Codex at level auto, started in the snapshot's checkout, with a folder of the
+    // snapshot and a mounted folder as the profile's folders, mapped as on this machine.
+    for agent in [claude(), codex()] {
+        let name = match agent {
+            eevee::spec::Agent::Claude { .. } => "claude",
+            _ => "codex",
+        };
+        let world = World::new(&format!("start-in-{name}"));
+        world.stand_in(
+            "claude",
+            &claude_then(
+                "root=$(cd \"$FAKE_PROVIDER_ROOT\" && pwd -P)\n\
+                 pwd -P | sed \"s|^$root||\" >\"$dir/seen-cwd\"",
+            ),
+        );
+        world.stand_in("codex", CODEX_NOTING);
+        let provider = world.provider();
+        let snapshot = snapshot_of(&provider, "mkdir -p repo/sub out && echo hi >repo/file");
+        let findings = world.path().join("findings");
+        std::fs::create_dir_all(&findings).unwrap();
+        let mut spec = world.spec(agent, Level::Auto, &provider);
+        spec.profile.network = true;
+        let placement = placement(&mut spec);
+        placement.from_snapshot = Some(snapshot.clone());
+        placement.start_in = Some("/workspace/repo".into());
+        placement.mounts = vec![eevee::spec::Mount {
+            local: findings,
+            at: "/mnt/findings".into(),
+            read_only: false,
+        }];
+        spec.profile.folders = vec!["/workspace/out".into(), "/mnt/findings".into()];
+        let root = "$(cd \"$FAKE_PROVIDER_ROOT\" && pwd -P)";
+        spec.before = vec![format!(
+            "pwd -P | sed \"s|^{root}||\" >'{}'",
+            world.path().join("before-cwd").display()
+        )];
+        let (result, _) = run(&spec, "Go.");
+        result.unwrap_or_else(|e| panic!("{name}: {e}"));
+        let seen = |file: &str| {
+            std::fs::read_to_string(world.path().join(file))
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        assert_eq!(seen("seen-cwd"), "/workspace/repo", "{name}");
+        assert_eq!(seen("before-cwd"), "/workspace/repo", "{name}");
+        let argv = cli_argv(&world, name);
+        let joined = argv.join(" ");
+        match name {
+            "claude" => assert!(
+                joined.contains(" --add-dir /workspace/out /mnt/findings "),
+                "{joined}"
+            ),
+            _ => {
+                assert!(
+                    joined.contains(" --add-dir /workspace/out --add-dir /mnt/findings "),
+                    "{joined}"
+                );
+                assert!(joined.contains(" -C /workspace/repo -"), "{joined}");
+            }
+        }
+        assert!(world.environments().is_empty(), "{name}");
+        world.assert_no_secret();
+        provider.delete_snapshot(&SnapshotId(snapshot)).unwrap();
+    }
+}
+
+#[test]
+fn a_start_folder_or_folders_the_run_cant_keep_are_refused() {
+    let world = World::new("start-in-refusals");
+    let provider = world.provider();
+    let base = |agent, level| {
+        let mut spec = world.spec(agent, level, &provider);
+        spec.profile.network = true;
+        spec.profile.web = true;
+        placement(&mut spec).from_snapshot = Some("snap-1".into());
+        spec
+    };
+    let refusal = |spec: &eevee::spec::RunSpec| {
+        let error = spec.check().unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+        error.message
+    };
+    for (start, why) in [
+        ("workspace/repo", "absolute"),
+        ("/workspace/../etc", ".."),
+        ("/tmp/repo", "/workspace"),
+        ("/workspaces", "/workspace"),
+    ] {
+        let mut spec = base(claude(), Level::Auto);
+        placement(&mut spec).start_in = Some(start.into());
+        let message = refusal(&spec);
+        assert!(message.contains(why), "{start}: {message}");
+    }
+    // A start folder needs the snapshot it is in.
+    let mut spec = base(claude(), Level::Auto);
+    placement(&mut spec).from_snapshot = None;
+    placement(&mut spec).start_in = Some("/workspace/repo".into());
+    assert!(refusal(&spec).contains("from_snapshot"));
+    // Devin's none and read_only, and Cursor's none, need an empty folder to start in.
+    for level in [Level::None, Level::ReadOnly] {
+        let mut spec = base(devin(), level);
+        placement(&mut spec).start_in = Some("/workspace/repo".into());
+        let message = refusal(&spec);
+        assert!(message.contains("empty"), "{level:?}: {message}");
+    }
+    // Folders only in the snapshot or on a mount, as plain absolute paths.
+    for (folder, why) in [
+        ("/etc", "snapshot"),
+        ("out", "absolute"),
+        ("/workspace/../etc", ".."),
+        ("/tmp/eevee-run-1/work", "snapshot"),
+    ] {
+        let mut spec = base(claude(), Level::Auto);
+        spec.profile.folders = vec![folder.into()];
+        let message = refusal(&spec);
+        assert!(message.contains(why), "{folder}: {message}");
+    }
+    let mut spec = base(claude(), Level::Auto);
+    placement(&mut spec).from_snapshot = None;
+    spec.profile.folders = vec!["/workspace/out".into()];
+    assert!(refusal(&spec).contains("snapshot"));
+    // Devin has no flag for folders, here as on this machine.
+    let mut spec = base(devin(), Level::Auto);
+    spec.profile.folders = vec!["/workspace/out".into()];
+    assert!(refusal(&spec).contains("no flag"));
+}
+
+#[test]
+fn the_snapshots_own_config_where_the_cli_starts_is_refused() {
+    let devin_answer = || {
+        let mut agent = devin();
+        if let eevee::spec::Agent::Devin { options, .. } = &mut agent {
+            options.answer_file = Some("answer.json".into());
+        }
+        agent
+    };
+    for (name, agent, install, start, why) in [
+        (
+            "claude-settings",
+            claude(),
+            "mkdir -p repo/.claude && echo {} >repo/.claude/settings.json",
+            "/workspace/repo",
+            ".claude/settings.json",
+        ),
+        (
+            "codex-above",
+            codex(),
+            "mkdir -p repo .codex && echo x >.codex/config.toml",
+            "/workspace/repo",
+            ".codex/config.toml",
+        ),
+        (
+            "devin-folder",
+            devin(),
+            "mkdir -p repo/sub/.devin",
+            "/workspace/repo/sub",
+            ".devin",
+        ),
+        (
+            "claude-linked-config",
+            claude(),
+            "mkdir -p repo elsewhere && ln -s ../elsewhere repo/.claude",
+            "/workspace/repo",
+            ".claude/settings.json",
+        ),
+        (
+            "linked-folder",
+            claude(),
+            "mkdir -p real && ln -s real repo",
+            "/workspace/repo",
+            "link",
+        ),
+        (
+            "missing",
+            claude(),
+            "mkdir -p other",
+            "/workspace/repo",
+            "isn't a folder",
+        ),
+        (
+            "devin-answer",
+            devin_answer(),
+            "mkdir -p repo && echo stale >repo/answer.json",
+            "/workspace/repo",
+            "answer.json",
+        ),
+    ] {
+        let world = World::new(&format!("start-in-{name}"));
+        let ran = world.path().join("ran");
+        for cli in ["claude", "codex", "devin"] {
+            world.stand_in(cli, &format!("echo ran >>'{}'", ran.display()));
+        }
+        let provider = world.provider();
+        let snapshot = snapshot_of(&provider, install);
+        let mut spec = world.spec(agent, Level::Auto, &provider);
+        spec.profile.network = true;
+        spec.profile.web = true;
+        placement(&mut spec).from_snapshot = Some(snapshot);
+        placement(&mut spec).start_in = Some(start.into());
+        let (result, _) = run(&spec, "Go.");
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{name}: {error}");
+        assert!(error.message.contains(why), "{name}: {error}");
+        assert!(!ran.exists(), "{name}: the CLI ran");
+        assert!(world.environments().is_empty(), "{name}");
+        world.assert_no_secret();
+    }
+}

@@ -231,7 +231,7 @@ pub struct Usage {
 /// Runs `spec`'s agent once on `prompt`, until it ends, `spec.timeout` passes, or `cancel` is
 /// set, on this machine or in a provider's environment, as `spec.placement` says. Events go to
 /// `events` as they are read. Checks the spec first ([`RunSpec::check`]), and refuses what this
-/// run can't do: on a provider, `settings: user`, `keep_session`, `resume`, `folders`, and an
+/// run can't do: on a provider, `settings: user`, `keep_session`, `resume`, and an
 /// `additions.env` setting the CLI's login secret. A structured answer that doesn't fit
 /// `answer_schema` is `AnswerInvalid`. A run whose CLI exits non-zero, or that completes with no
 /// answer, ends `Failed`, with the reason in [`Outcome::error`]. A provider's error is

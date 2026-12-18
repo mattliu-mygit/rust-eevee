@@ -25,7 +25,12 @@
 //!
 //! A run from a snapshot (`ProviderPlacement::from_snapshot`) creates its environment with the
 //! snapshot's folder, [`SNAPSHOT_FOLDER`], as its workdir, which the provider restores the
-//! snapshot into; the run's own files, and the CLI's start, stay where they are.
+//! snapshot into; the run's own files stay where they are. The CLI starts in `work/`, or in
+//! the placement's `start_in`, a folder of the snapshot, which eevee checks there just before
+//! the CLI's command ([`START_CHECK`], read by its exit code only), as it can't see the
+//! snapshot from here: refused when it isn't a plain folder, a folder above it up to the
+//! snapshot's is a link, the CLI's project config is in one of them, or Devin's answer file
+//! is there already.
 //!
 //! The before commands (`RunSpec::before`) run as the CLI does, without the secret's variable,
 //! each in the run's workdir with the CLI's environment ([`BEFORE`]); their stdout and stderr go
@@ -184,6 +189,65 @@ const BEFORE_TAIL: usize = 4 * 1024;
 /// The file the before commands' output goes to, in the run's folder.
 const BEFORE_FILE: &str = "before.log";
 
+/// Checks, from `/`, what a CLI started in the snapshot would load, without the login's
+/// variable `$1`: from the start folder `$3` up to the snapshot's folder `$2` (all relative to
+/// `/`), that each folder is a plain folder, not a link (the snapshot's own folder aside, which
+/// is the provider's), and that none holds any of the project config files `$5` on, nor a
+/// folder on the way to one that is a link or not a folder; then that the answer file `$4`
+/// isn't there yet. An empty `$3` or `$4` skips that part. It prints nothing eevee reads: it
+/// exits 0 when all is well, 3 when a folder on the way isn't one, 4 at a link, 5 when the
+/// answer file is there, and `10 + i` at the config file `$(5 + i)`.
+const START_CHECK: &str = r#"unset "$1"
+top=$2 start=$3 answer=$4
+shift 4
+if [ -n "$start" ]; then
+  d=$start
+  while :; do
+    if [ "$d" != "$top" ] && [ -L "$d" ]; then exit 4; fi
+    [ -d "$d" ] || exit 3
+    i=10
+    for n in "$@"; do
+      p=$d rest=$n
+      while :; do
+        part=${rest%%/*}
+        p=$p/$part
+        if [ "$part" = "$rest" ]; then
+          if [ -e "$p" ] || [ -L "$p" ]; then exit $i; fi
+          break
+        fi
+        rest=${rest#*/}
+        if [ -L "$p" ]; then exit $i; fi
+        [ -e "$p" ] || break
+        [ -d "$p" ] || exit $i
+      done
+      i=$((i+1))
+    done
+    [ "$d" = "$top" ] && break
+    d=${d%/*}
+  done
+fi
+if [ -n "$answer" ] && { [ -e "$answer" ] || [ -L "$answer" ]; }; then exit 5; fi
+exit 0
+"#;
+
+/// The project config a CLI started in a folder would load from it or a folder above it, and
+/// that would loosen a run with `settings: none`, as the local checks name it: Claude's project
+/// settings, Codex's project config, and Devin's own folder and the other tools' files it
+/// imports. Cursor never starts in the snapshot.
+fn project_names(cli: Cli) -> Vec<&'static str> {
+    match cli {
+        Cli::Claude => vec![".claude/settings.json", ".claude/settings.local.json"],
+        Cli::Codex => vec![".codex/config.toml"],
+        Cli::Devin => std::iter::once(".devin")
+            .chain(
+                (crate::spec::DEVIN_PROJECT_FILES.iter().copied())
+                    .filter(|file| !file.starts_with(".devin/")),
+            )
+            .collect(),
+        Cli::Cursor => Vec::new(),
+    }
+}
+
 /// The files the CLI's output goes to ([`through_files`]), in the run's folder.
 const STDOUT_FILE: &str = "stdout.log";
 const STDERR_FILE: &str = "stderr.log";
@@ -204,15 +268,13 @@ pub(crate) fn run_once(
     let provider = &placement.provider;
     refuse(spec, placement, cli)?;
     let layout = Layout::new()?;
+    // Where the CLI starts: the placement's folder in the snapshot, else the run's own workdir.
+    let start = (placement.start_in.clone()).unwrap_or_else(|| layout.workdir());
     let line = match (&spec.agent, claude_line) {
         (_, Some(line)) => line,
-        (Agent::Codex { model, options }, None) => codex::command_line(
-            spec,
-            model.as_deref(),
-            options,
-            &layout.folder(),
-            &layout.workdir(),
-        )?,
+        (Agent::Codex { model, options }, None) => {
+            codex::command_line(spec, model.as_deref(), options, &layout.folder(), &start)?
+        }
         (Agent::Devin { model, options }, None) => devin::command_line(
             spec,
             model.as_deref(),
@@ -220,7 +282,7 @@ pub(crate) fn run_once(
             prompt,
             &layout.folder(),
             &layout.home(cli),
-            &layout.workdir(),
+            &start,
             // Never read: `settings: user` was refused above, as the user's home stays here.
             &layout.home(cli),
         )?,
@@ -256,6 +318,8 @@ pub(crate) fn run_once(
         folder: &folder,
         cancel,
         setup_timeout: placement.setup_timeout,
+        start,
+        check_start: placement.start_in.is_some(),
     };
 
     let mut attempt = 0;
@@ -467,12 +531,6 @@ fn refuse(spec: &RunSpec, placement: &ProviderPlacement, cli: Cli) -> Result<(),
             "{name} can't resume on a provider: a new environment holds no session"
         )));
     }
-    if !spec.profile.folders.is_empty() {
-        return Err(refused(format!(
-            "{name} can't give folders besides its workdir on a provider: only the workdir is \
-             put in its environment"
-        )));
-    }
     if spec.additions.env.contains_key(cli.secret()) {
         return Err(refused(format!(
             "additions.env sets {}, which the provider sets from {name}'s login secret",
@@ -583,7 +641,7 @@ fn create_request(
         .or_insert_with(|| job_name(cli).into());
     let lifetime = lifetime_seconds(spec, placement.setup_timeout);
     // A snapshot is restored into the environment's workdir, so its files keep the paths they
-    // had in the setup environment; the CLI still starts in the run's own.
+    // had in the setup environment; the CLI starts in the run's own, or in `start_in`.
     let workdir = match placement.from_snapshot {
         Some(_) => SNAPSHOT_FOLDER.to_string(),
         None => path_text(&layout.workdir()),
@@ -777,6 +835,12 @@ struct Job<'a> {
     cancel: &'a AtomicBool,
     /// The placement's setup timeout, which the steps before the CLI's command share.
     setup_timeout: Duration,
+    /// Where the CLI starts and the before commands run: the placement's `start_in`, else the
+    /// run's own workdir.
+    start: PathBuf,
+    /// Whether the start folder is the placement's, in the snapshot, which eevee checks there
+    /// before the CLI starts ([`START_CHECK`]).
+    check_start: bool,
 }
 
 /// Why an attempt has no outcome.
@@ -1035,6 +1099,13 @@ impl Job<'_> {
                 Err(failure) => Err(failure),
             };
         }
+        if let Err(stop) = self.check_start(id, deadline) {
+            return match stop {
+                Ok(Ended::TimedOut) => late(),
+                Ok(how) => ended(how),
+                Err(failure) => Err(failure),
+            };
+        }
         if self.cancelled() {
             return ended(Ended::Cancelled);
         }
@@ -1055,7 +1126,7 @@ impl Job<'_> {
                 argv.extend([
                     relative(&stdout_path),
                     relative(&stderr_path),
-                    relative(&self.layout.workdir()),
+                    relative(&self.start),
                 ]);
                 if unset {
                     argv.push(self.cli.secret().into());
@@ -1066,7 +1137,7 @@ impl Job<'_> {
         argv.push(self.cli.binary().to_string());
         argv.extend(self.line.args.iter().cloned());
         let cwd = match to_files {
-            false => path_text(&self.layout.workdir()),
+            false => path_text(&self.start),
             true => "/".to_string(),
         };
         // The CLI's command has the run's whole timeout, from now: the setup had its own.
@@ -1322,7 +1393,7 @@ impl Job<'_> {
             argv.extend([
                 self.cli.secret().to_string(),
                 relative(&log),
-                relative(&self.layout.workdir()),
+                relative(&self.start),
                 command.clone(),
             ]);
             let request = ExecRequest {
@@ -1381,6 +1452,91 @@ impl Job<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Checks, in environment `id`, what eevee can't see from here when the CLI starts in the
+    /// snapshot, or writes its answer there ([`START_CHECK`]): the start folder, the folders
+    /// above it up to the snapshot's, the CLI's project config in them, and the answer file.
+    /// Only the step's exit code is read. `Err(Ok(..))` is how the run ended meanwhile.
+    fn check_start(
+        &self,
+        id: &EnvironmentId,
+        deadline: Option<Instant>,
+    ) -> Result<(), Result<Ended, Failure>> {
+        let snapshot = Path::new(SNAPSHOT_FOLDER);
+        let answer = (self.line.answer_file.as_ref()).filter(|file| file.starts_with(snapshot));
+        if !self.check_start && answer.is_none() {
+            return Ok(());
+        }
+        if self.cancelled() {
+            return Err(Ok(Ended::Cancelled));
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(Ok(Ended::TimedOut));
+        }
+        let names = project_names(self.cli);
+        let start = match self.check_start {
+            true => relative(&self.start),
+            false => String::new(),
+        };
+        let mut argv = ["sh", "-c", START_CHECK, "sh"].map(String::from).to_vec();
+        argv.extend([
+            self.cli.secret().to_string(),
+            relative(snapshot),
+            start,
+            answer.map(|file| relative(file)).unwrap_or_default(),
+        ]);
+        argv.extend(names.iter().map(|name| name.to_string()));
+        let name = self.cli.binary();
+        let start = self.start.display();
+        let refuse = |message: String| Err(Err(Failure::Final(refused(message))));
+        // Its output is dropped unread: only its exit code says what it found.
+        match self.step(id, argv, BTreeMap::new(), deadline, |_, _| {}) {
+            Ok(Command::Exited(0)) => Ok(()),
+            Ok(Command::Exited(3)) => refuse(format!(
+                "{name} can't start in {start}: it isn't a folder in the environment"
+            )),
+            Ok(Command::Exited(4)) => refuse(format!(
+                "{name} can't start in {start}: it, or a folder above it in {SNAPSHOT_FOLDER}, \
+                 is a link, so what would load from it can't be checked"
+            )),
+            Ok(Command::Exited(5)) => refuse(format!(
+                "{name}'s answer file {} is already in the environment, where an earlier run's \
+                 answer could become this one's",
+                answer
+                    .map(|file| file.display().to_string())
+                    .unwrap_or_default()
+            )),
+            Ok(Command::Exited(code)) if (10..10 + names.len() as i32).contains(&code) => {
+                refuse(format!(
+                    "{name} can't keep settings: none under the snapshot's own config: {} in \
+                     {start} or a folder above it up to {SNAPSHOT_FOLDER} would load, or a \
+                     folder on the way to it is a link",
+                    names[(code - 10) as usize]
+                ))
+            }
+            Ok(Command::Exited(code)) => Err(Err(Failure::Final(Error::new(
+                Kind::Failed,
+                format!("{name}'s start folder couldn't be checked: the check exited {code}"),
+            )))),
+            Ok(Command::TimedOut) if deadline.is_some_and(|d| Instant::now() >= d) => {
+                Err(Ok(Ended::TimedOut))
+            }
+            Ok(Command::TimedOut) => Err(Err(Failure::Final(Error::new(
+                Kind::Failed,
+                format!(
+                    "{name}'s start folder couldn't be checked: the check ran past \
+                     {STEP_TIMEOUT_SECONDS} seconds"
+                ),
+            )))),
+            Ok(Command::Cancelled) => Err(Ok(Ended::Cancelled)),
+            Err((step, error)) => Err(Err(Failure::Provider {
+                doing: format!("{step} the start folder's check"),
+                error,
+                exited: None,
+                cli_started: false,
+            })),
+        }
     }
 
     /// Reads `files` in environment `id` through the redaction, which prints them without the

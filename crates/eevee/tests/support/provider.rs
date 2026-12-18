@@ -195,6 +195,7 @@ impl World {
                 outputs: Vec::new(),
                 from_snapshot: None,
                 setup_timeout: eevee::spec::DEFAULT_SETUP_TIMEOUT,
+                start_in: None,
             }),
             login: Login::Secret,
             additions: Additions::default(),

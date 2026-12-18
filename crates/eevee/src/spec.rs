@@ -313,6 +313,7 @@ fn check_placement(spec: &RunSpec) -> Result<(), Error> {
             }
             check_read_only(&spec.workdir, &placement.read_only)?;
             check_mounts(placement)?;
+            check_start(spec, placement)?;
             check_sockets(&spec.additions.sockets)
         }
         _ => Ok(()),
@@ -378,6 +379,68 @@ fn plain_absolute(path: &Path) -> bool {
     let mut parts = path.components();
     parts.next() == Some(std::path::Component::RootDir)
         && parts.all(|part| matches!(part, std::path::Component::Normal(_)))
+}
+
+/// A provider run's start folder ([`ProviderPlacement::start_in`]) is a plain absolute path at
+/// or under [`SNAPSHOT_FOLDER`], with the snapshot it is in, and not for a CLI that needs an
+/// empty folder to start in; each of the profile's `folders` is a plain absolute path in the
+/// snapshot's folder, with a snapshot, or at or under a mount's `at`: nothing else of this
+/// machine is put in the environment.
+fn check_start(spec: &RunSpec, placement: &ProviderPlacement) -> Result<(), Error> {
+    let snapshot = Path::new(SNAPSHOT_FOLDER);
+    if let Some(start) = &placement.start_in {
+        if !plain_absolute(start) {
+            return Err(refused(format!(
+                "placement.start_in: {:?} must be a plain absolute path, without `..`",
+                start.display().to_string()
+            )));
+        }
+        if !start.starts_with(snapshot) {
+            return Err(refused(format!(
+                "placement.start_in: {} must be {SNAPSHOT_FOLDER} or a folder in it, where the \
+                 snapshot is",
+                start.display()
+            )));
+        }
+        if placement.from_snapshot.is_none() {
+            return Err(refused(format!(
+                "placement.start_in: {} is in the snapshot's folder, but from_snapshot names no \
+                 snapshot",
+                start.display()
+            )));
+        }
+        let empty = match (&spec.agent, spec.profile.level) {
+            (Agent::Devin { .. }, Level::None | Level::ReadOnly) => Some("devin"),
+            (Agent::Cursor { .. }, _) => Some("cursor"),
+            _ => None,
+        };
+        if let Some(cli) = empty {
+            return Err(refused(format!(
+                "{cli} can't start in placement.start_in at level {}: it needs an empty folder \
+                 to start in, as it can't turn its reading tools off",
+                spec.profile.level.name()
+            )));
+        }
+    }
+    for folder in &spec.profile.folders {
+        if !plain_absolute(folder) {
+            return Err(refused(format!(
+                "profile.folders: {:?} must be a plain absolute path, without `..`, on a provider",
+                folder.display().to_string()
+            )));
+        }
+        let in_snapshot = placement.from_snapshot.is_some() && folder.starts_with(snapshot);
+        let on_mount = (placement.mounts.iter()).any(|mount| folder.starts_with(&mount.at));
+        if !in_snapshot && !on_mount {
+            return Err(refused(format!(
+                "profile.folders: {} must be in the snapshot ({SNAPSHOT_FOLDER}, with \
+                 from_snapshot) or on a mount: nothing else of this machine is put in the \
+                 environment",
+                folder.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Whether the plain absolute `path` is `/`, the folder holding the run's folders (`/tmp`), or
@@ -898,7 +961,7 @@ const DEVIN_PROJECT_CONFIG: &str = ".devin";
 /// The project files Devin loads from each folder between the repository's root and its workdir:
 /// its config, hooks, and MCP servers, and the files of other tools it imports that can hold
 /// hooks or MCP servers (Claude's, Cursor's, OpenCode's, Zed's).
-const DEVIN_PROJECT_FILES: [&str; 11] = [
+pub(crate) const DEVIN_PROJECT_FILES: [&str; 11] = [
     ".devin/config.json",
     ".devin/config.local.json",
     ".devin/hooks.v1.json",
@@ -1447,7 +1510,11 @@ pub enum Agent {
 pub struct Profile {
     pub level: Level,
     pub settings: Settings,
-    /// Folders the run may use besides its workdir.
+    /// Folders the run may use besides its workdir: Claude's `--add-dir`, Codex's writable
+    /// roots at `auto` (`--add-dir`); Devin and Cursor have no flag for them and refuse any. On
+    /// a provider each must be a plain absolute path in the snapshot
+    /// ([`SNAPSHOT_FOLDER`], with [`ProviderPlacement::from_snapshot`]) or at or under a
+    /// mount's `at`, such as a folder of findings the run writes.
     pub folders: Vec<PathBuf>,
     /// Whether the agent's commands, and the tools of the MCP servers it loads, may reach the
     /// network.
@@ -1697,10 +1764,10 @@ pub struct ProviderPlacement {
     /// A snapshot (`eevee_sandbox`'s `snapshot`) the environment is created from: the provider
     /// restores its files into [`SNAPSHOT_FOLDER`], the environment's workdir, so the snapshot
     /// of a setup environment whose workdir was that folder finds each file, and each absolute
-    /// path in them, where the setup left it. The CLI still starts in the run's own workdir,
-    /// which holds the local workdir's contents, so the workdir checks still cover what it
-    /// starts in; a prompt names the snapshot's files by their paths there. A provider without
-    /// snapshots refuses it before anything is created.
+    /// path in them, where the setup left it. The CLI starts in the run's own workdir, which
+    /// holds the local workdir's contents, unless [`ProviderPlacement::start_in`] names a
+    /// folder of the snapshot; a prompt names the snapshot's files by their paths there. A
+    /// provider without snapshots refuses it before anything is created.
     pub from_snapshot: Option<String>,
     /// How long the run's setup may take before its CLI starts: creating the environment,
     /// writing the login, putting the run's files and mounts, starting the socket bridges, and
@@ -1711,6 +1778,24 @@ pub struct ProviderPlacement {
     /// ends the run as [`crate::error::Kind::Timeout`], saying so. The environment lives both
     /// plus 5 minutes. [`DEFAULT_SETUP_TIMEOUT`] is 10 minutes.
     pub setup_timeout: Duration,
+    /// Where the CLI starts, and the before commands run, instead of the run's own workdir: a
+    /// folder in the snapshot ([`SNAPSHOT_FOLDER`] or one in it), such as a checkout's, so a
+    /// level that writes, such as `auto`, writes there. `None` starts in the run's own workdir,
+    /// which holds the local workdir's contents. [`RunSpec::check`] refuses one that isn't a
+    /// plain absolute path at or under [`SNAPSHOT_FOLDER`], one without `from_snapshot`, and one
+    /// for Devin at `none` or `read_only`, or Cursor, which need an empty folder to start in.
+    ///
+    /// The snapshot's files are on the provider, where eevee's checks of the local workdir
+    /// can't see them, so eevee checks the start folder in the environment, just before the
+    /// CLI's command, after the before commands: it refuses the run ([`Kind::Refused`]) when
+    /// the start folder is missing or isn't a plain folder, when any folder from it up to
+    /// [`SNAPSHOT_FOLDER`] is a link, when the CLI's project config that would loosen the run
+    /// is in any of them (Claude's `.claude/settings.json` and `.claude/settings.local.json`,
+    /// Codex's `.codex/config.toml`, Devin's `.devin/` and the other tools' files it imports),
+    /// or when Devin's answer file is there already. That check reads only the step's exit
+    /// code. What it doesn't cover stays the product's: instructions the CLI reads from the
+    /// snapshot (`CLAUDE.md`, `AGENTS.md`) and anything a folder of `profile.folders` holds.
+    pub start_in: Option<PathBuf>,
 }
 
 /// The usual [`ProviderPlacement::setup_timeout`]: 10 minutes.
@@ -1741,7 +1826,8 @@ pub struct Mount {
 }
 
 /// Two placements are equal when they name the same started provider (the same `Arc`) and the
-/// same image, labels, resources, read-only inputs, mounts, outputs, snapshot, and setup timeout.
+/// same image, labels, resources, read-only inputs, mounts, outputs, snapshot, setup timeout,
+/// and start folder.
 impl PartialEq for ProviderPlacement {
     fn eq(&self, other: &ProviderPlacement) -> bool {
         Arc::ptr_eq(&self.provider, &other.provider)
@@ -1754,6 +1840,7 @@ impl PartialEq for ProviderPlacement {
             && self.outputs == other.outputs
             && self.from_snapshot == other.from_snapshot
             && self.setup_timeout == other.setup_timeout
+            && self.start_in == other.start_in
     }
 }
 
@@ -1773,6 +1860,7 @@ impl fmt::Debug for ProviderPlacement {
             .field("outputs", &self.outputs)
             .field("from_snapshot", &self.from_snapshot)
             .field("setup_timeout", &self.setup_timeout)
+            .field("start_in", &self.start_in)
             .finish()
     }
 }

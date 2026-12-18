@@ -283,7 +283,10 @@ What runs where today (anything else is refused):
   OpenCode, and Zed, from the workdir up to the repository's root (`.git` or `.jj`), or, outside a
   repository, up to `/`, stopping below the user's home, whose `.claude` and `.devin` are the
   user's own config, not a project's. Claude reads project settings only from its workdir.
-- `folders`: extra folders the run may use besides its workdir.
+- `folders`: extra folders the run may use besides its workdir: Claude's `--add-dir`, and
+  Codex's writable roots at `auto` (`--add-dir`); Devin and Cursor have no flag for them and
+  refuse any. On a provider each must be in the snapshot or on a mount (see
+  [Runs from a snapshot](#runs-from-a-snapshot)).
 - `network`: whether the agent's commands may reach the network. `network: false` covers the
   user's MCP servers too, whose tools can reach the network: Claude at `ask`, `auto`, and `full`
   and Codex at every level load them with `settings: user`, so that pair is refused there.
@@ -441,6 +444,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Creating the environment (its image pull included), the login, the puts, and
             // any before commands get 10 minutes; `timeout` is the CLI's alone.
             setup_timeout: DEFAULT_SETUP_TIMEOUT,
+            start_in: None,
         }),
         login: Login::Secret,
         additions: Additions {
@@ -519,6 +523,8 @@ refusing a provider that doesn't speak contract version 1, are the product's.
   same rules, and comes back the same way, as the run's answer.
 - `from_snapshot`: a snapshot to create the environment from (see
   [Runs from a snapshot](#runs-from-a-snapshot)), or `None`.
+- `start_in`: a folder in the snapshot the CLI starts in, or `None` for the run's own `work/`
+  (see [Runs from a snapshot](#runs-from-a-snapshot)).
 - `setup_timeout`: how long the run's setup may take before its CLI starts, usually
   `DEFAULT_SETUP_TIMEOUT` (10 minutes); see [Timeouts](#timeouts).
 
@@ -532,9 +538,10 @@ of it still ends soon after the run would have. Before anything is created, eeve
   from a file), one that can't give a command stdin;
 - whose files are over the contract's 64 MiB for one `put` as a tar, which in practice means the
   workdir is too large, or whose mounts are, which go in a put of their own;
-- that asks for `settings: user`, `keep_session`, `resume`, or `folders`: the user's settings
-  exist only on this machine, the environment and any session in it are deleted when the run
-  ends, and only the workdir is put;
+- that asks for `settings: user`, `keep_session`, or `resume`: the user's settings exist only on
+  this machine, and the environment and any session in it are deleted when the run ends;
+- with `folders` outside the snapshot's folder (with `from_snapshot`) and every mount's `at`, or
+  a `start_in` `RunSpec::check` refuses (see [Runs from a snapshot](#runs-from-a-snapshot));
 - whose `additions.env` sets the CLI's login secret, or whose `additions.hosts` holds anything but
   plain host names;
 - of a custom ACP agent, which has no provider secret to sign in with;
@@ -547,8 +554,8 @@ spec's, with the CLI's login secret and the labels; writes Codex's or Devin's lo
 secret; puts the run's files at `/tmp/eevee-run-<random>`: the local workdir's contents as
 `work/` (links kept as links, never followed), the run's folder (`run/`, holding the files the
 command line names, such as Devin's prompt and Codex's schema), and a fresh home (`home/`);
-starts the socket bridges, if any; runs the before commands, if any; runs the CLI in `work/`;
-reads its output back through the redaction step; and deletes the environment. The CLI's environment there is its home (and Codex's `CODEX_HOME`), the spec's
+starts the socket bridges, if any; runs the before commands, if any; with a `start_in`, checks
+the start folder; runs the CLI in `work/`, or in `start_in`; reads its output back through the redaction step; and deletes the environment. The CLI's environment there is its home (and Codex's `CODEX_HOME`), the spec's
 `additions.env`, and what its command line sets; the image's `PATH` and locale apply, and nothing
 of this machine's environment is passed on.
 
@@ -563,11 +570,36 @@ and every absolute path in them, are where the setup left them. A snapshot keeps
 folder, so caches the setup fills (`GOMODCACHE`, `npm_config_cache`) must be in it too. The
 product deletes the snapshot (`delete_snapshot`) when its runs are done.
 
-The CLI still starts in the run's own `work/`, holding the local workdir's contents, which is
-what eevee checks for project config that would loosen the run (see
+By default the CLI still starts in the run's own `work/`, holding the local workdir's contents,
+which is what eevee checks for project config that would loosen the run (see
 [Levels on a provider](#levels-on-a-provider)); its prompt names the snapshot's files by their
-paths under `/workspace`. eevee doesn't read the snapshot: project config in it loads only for a
-CLI started there, which eevee never does.
+paths under `/workspace`. `start_in: Some("/workspace/<folder>")` starts it, and the before
+commands, in a folder of the snapshot instead, such as a checkout, so a level that writes, such
+as `auto`, writes there, and `profile.folders` may name other folders of the snapshot, or a
+mount's folder, such as one the run writes its findings to: Claude gets them as `--add-dir`,
+Codex at `auto` as writable roots (`--add-dir`). So a run gets exactly the folders it needs.
+`RunSpec::check` refuses a `start_in` that isn't a plain absolute path at or under `/workspace`
+(no `..`), one without `from_snapshot`, and one for Devin at `none` or `read_only` or for
+Cursor, which need an empty folder to start in; and folders outside the snapshot's folder and
+every mount.
+
+The snapshot's files aren't on this machine, so eevee's checks of the workdir can't see them.
+Instead, just before the CLI's command and after the before commands, eevee checks the start
+folder in the environment, reading only the check's exit code, and refuses the run
+(`Kind::Refused`) when:
+
+- the start folder is missing or isn't a folder, or it or a folder above it in `/workspace` is a
+  link;
+- the start folder or a folder above it, up to `/workspace`, holds the CLI's project config that
+  would loosen the run, or a link on the way to it: Claude's `.claude/settings.json` and
+  `.claude/settings.local.json`, Codex's `.codex/config.toml`, and Devin's `.devin/` and the
+  Claude, Cursor, OpenCode, and Zed files it imports;
+- Devin's answer file, relative to the start folder or absolute under `/workspace`, is there
+  already.
+
+The product stays responsible for the rest of what the snapshot holds: the instructions the CLI
+reads from it (`CLAUDE.md`, `AGENTS.md`), which steer the agent but don't loosen its
+permissions, and what the `folders` hold.
 
 ### Before commands
 
