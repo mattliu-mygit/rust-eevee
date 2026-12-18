@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use eevee::error::Kind;
+use eevee::error::{Kind, Stage};
 use eevee::events::Event;
 use eevee::once::Outcome;
 use eevee::registry::Cli;
@@ -458,6 +458,7 @@ exit 3
     let spec = world.spec(codex(), Level::Auto, &provider);
     let error = run(&spec, "Link it.").0.unwrap_err();
     assert_eq!(error.kind, Kind::Unreadable, "{error}");
+    assert_eq!(error.stage, Some(Stage::Readback), "{error}");
     assert_eq!(error.exit_code, Some(3));
     // The CLI's own failure comes first, then why its output is missing.
     assert!(
@@ -1830,4 +1831,52 @@ fn a_setup_that_times_out_at_once_leaves_no_environment() {
             world.environments()
         );
     }
+}
+
+#[test]
+fn a_setups_timeout_and_the_clis_are_told_apart_by_their_stage() {
+    // The provider holds the create back 8 seconds, past the setup's 2.
+    let world = World::new("stage-setup");
+    world.stand_in("claude", &counting_replay());
+    let provider = world.provider_with(json!([{"method": "create", "delay": 8}]), json!({}));
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    placement(&mut spec).setup_timeout = Duration::from_secs(2);
+    let error = run(&spec, "Go.").0.unwrap_err();
+    assert_eq!(error.kind, Kind::Timeout, "{error}");
+    assert_eq!(error.stage, Some(Stage::Setup), "{error}");
+    assert_eq!(cli_runs(&world), 0);
+
+    // The CLI runs past the run's 1 second.
+    let world = World::new("stage-cli");
+    world.stand_in("claude", "cat >/dev/null\nsleep 30");
+    let provider = world.provider();
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    spec.timeout = Duration::from_secs(1);
+    let error = run(&spec, "Go.").0.unwrap_err();
+    assert_eq!(error.kind, Kind::Timeout, "{error}");
+    assert_eq!(error.stage, Some(Stage::Cli), "{error}");
+
+    // On this machine too.
+    let world = World::new("stage-local");
+    world.stand_in("claude", "cat >/dev/null\nsleep 30");
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    spec.placement = Placement::Local;
+    spec.login = Login::Stored;
+    spec.timeout = Duration::from_secs(2);
+    spec.parent_env = Some(BTreeMap::from([
+        (
+            "PATH".to_string(),
+            format!("{}:/usr/bin:/bin", world.bin().display()),
+        ),
+        ("HOME".to_string(), world.path().display().to_string()),
+    ]));
+    let error = run(&spec, "Go.").0.unwrap_err();
+    assert_eq!(error.kind, Kind::Timeout, "{error}");
+    assert_eq!(error.stage, Some(Stage::Cli), "{error}");
+
+    // A refusal of the spec has none.
+    spec.before = vec!["true".into()];
+    let error = run(&spec, "Go.").0.unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert_eq!(error.stage, None, "{error}");
 }

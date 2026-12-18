@@ -220,6 +220,7 @@ impl World {
             allow_full_locally: false,
             parent_env: None,
             before: Vec::new(),
+            services: Vec::new(),
         }
     }
 

@@ -145,7 +145,12 @@ Some rules look odd until you see what they close:
   config there (a clone's `.codex/`), its emptiness included. A check is only as good as the
   moment it runs, so each before command runs in a session of its own whose every process is
   killed when it ends (`BEFORE_SCRIPT`): nothing it left in the background can write config
-  after the check. Keep its file list in step with the local checks: only the files each CLI
+  after the check. Services (`RunSpec::services`, such as a review's database) are what a
+  product needs kept running, so they aren't killed, and the check runs after they start and
+  again just before the CLI: still, a service runs product-chosen code (for a review, the
+  repository's own scripts) that could write config after it. That is the product's risk to
+  take, written on the field and in README; don't move what a before command leaves running
+  back into the run. Keep its file list in step with the local checks: only the files each CLI
   loads at the run's level.
 - **Isolated homes.** Codex's login lives in a home of Codex's own (`CODEX_HOME`) with the run's
   `HOME` an empty folder inside it, so a command that reads `$HOME` can't reach the login. Claude
@@ -192,8 +197,9 @@ change to `src/provider/` (`README.md`'s "Running on a provider" says why for us
   file the login step wrote, so their CLI runs, at every level, under `unset "<secret>"`
   (`UNSET`, `WRAPPER_UNSET`); only eevee's own steps (the login and the redaction) keep it. A new
   CLI that reads its login from a file does the same.
-- **Before commands and the bridges' relay run without the login's variable.** A before command
-  (`RunSpec::before`) runs under `unset "<secret>"` (`BEFORE`), its output to a file read back
+- **Before commands, services, and the bridges' relay run without the login's variable.** A
+  before command (`RunSpec::before`) or a service (`RunSpec::services`) runs under
+  `unset "<secret>"` (`BEFORE`, `SERVICE`), its output to a file read back
   only through the redaction, and only to quote a failure. The socket bridges' relay
   (`src/provider/bridge.rs`) runs under `UNSET`, and its stdout is the only output eevee reads
   unredacted: a live frame stream to sockets, never kept. Keep it so: no frame's contents in an

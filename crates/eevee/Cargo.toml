@@ -33,3 +33,7 @@ required-features = ["fake"]
 [[test]]
 name = "provider_full"
 required-features = ["fake"]
+
+[[test]]
+name = "provider_services"
+required-features = ["fake"]

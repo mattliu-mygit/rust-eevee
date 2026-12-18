@@ -31,6 +31,43 @@ pub struct Error {
     /// for its command, as a shell reports a signal `N` (1 to 64), since the contract reports only
     /// that. So on a provider a CLI that itself exits with 129 to 192 reads as a signal too.
     pub signal: Option<i32>,
+    /// Which part of a `run_once` the error came from, so a product can tell a setup that ran
+    /// out of [`crate::spec::ProviderPlacement::setup_timeout`] from a CLI that ran out of the
+    /// run's `timeout` (both [`Kind::Timeout`]), or a provider's failure before the CLI started
+    /// from one after. `None` for an error before the run started anything: a refusal of the
+    /// spec, a provider that can't run it, or a cancel before it started; and for every session
+    /// error.
+    pub stage: Option<Stage>,
+}
+
+/// Which part of a `run_once` an [`Error`] came from ([`Error::stage`]). New stages may come, so
+/// a `match` on it needs a `_` arm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Stage {
+    /// Before the CLI's command started. On a provider: creating the environment, the login
+    /// step, putting the run's files, the socket bridges, the before commands, the services,
+    /// and the start checks; a timeout here is the setup's (`setup_timeout`), which a product
+    /// may retry, as the agent hasn't acted. On this machine: finding the CLI, reading its
+    /// version, and making its home.
+    Setup,
+    /// The CLI's command, from its start: its timeout, its cancel, its exit without a result,
+    /// a provider's failure while it ran, and an answer that doesn't fit `answer_schema`. The
+    /// agent may have acted.
+    Cli,
+    /// On a provider, reading the CLI's output back through the redaction once it ended, such
+    /// as [`Kind::Unreadable`], or a cancel or a provider's failure then.
+    Readback,
+}
+
+impl fmt::Display for Stage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Stage::Setup => "setup",
+            Stage::Cli => "cli",
+            Stage::Readback => "readback",
+        })
+    }
 }
 
 impl Error {
@@ -42,6 +79,7 @@ impl Error {
             transcript: None,
             exit_code: None,
             signal: None,
+            stage: None,
         }
     }
 
@@ -62,6 +100,18 @@ impl Error {
     /// This error with the CLI's exit status `exit_code`.
     pub fn with_exit_code(mut self, exit_code: Option<i32>) -> Error {
         self.exit_code = exit_code;
+        self
+    }
+
+    /// This error from `stage` of the run.
+    pub fn with_stage(mut self, stage: Stage) -> Error {
+        self.stage = Some(stage);
+        self
+    }
+
+    /// This error from `stage`, unless it says a stage already.
+    pub(crate) fn or_stage(mut self, stage: Option<Stage>) -> Error {
+        self.stage = self.stage.or(stage);
         self
     }
 

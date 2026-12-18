@@ -65,6 +65,9 @@ pub(crate) const MAX_FRAME: usize = 64 * 1024;
 pub(crate) const WINDOW: usize = 256 * 1024;
 /// The most connections open at once.
 pub(crate) const MAX_CONNECTIONS: usize = 32;
+/// The most bridges one run has: the relay exits `10 + <index>` at one it can't listen at,
+/// which must stay below 256.
+pub(crate) const MAX_BRIDGES: usize = 32;
 /// The longest `env_path`: Linux's 108 bytes for a socket's path, less its closing NUL, plus
 /// the `/` the relay's relative path drops.
 pub(crate) const MAX_ENV_PATH: usize = 108;

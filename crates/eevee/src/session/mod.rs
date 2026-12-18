@@ -1796,6 +1796,7 @@ mod tests {
             allow_full_locally: false,
             parent_env: None,
             before: Vec::new(),
+            services: Vec::new(),
         };
         let session = Session::start(&spec).unwrap();
         let conn = session.link.conn().unwrap();

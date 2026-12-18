@@ -168,6 +168,7 @@ impl World {
             allow_full_locally: false,
             parent_env: Some(self.parent_env()),
             before: Vec::new(),
+            services: Vec::new(),
         }
     }
 

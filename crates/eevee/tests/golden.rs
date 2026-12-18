@@ -201,6 +201,7 @@ fn golden_scenario() {
         allow_full_locally: false,
         parent_env: None,
         before: Vec::new(),
+        services: Vec::new(),
     };
     // Only what the CLI received matters here, not how the stand-in's answer reads; the result
     // goes to stderr for a failure's message.

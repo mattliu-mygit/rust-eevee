@@ -394,6 +394,21 @@ fn a_bridge_the_spec_cant_keep_is_refused() {
     let error = spec.check().unwrap_err();
     assert!(error.message.contains("twice"), "{error}");
 
+    // The relay's exit code says which bridge it couldn't listen at, as 10 + its index: at most
+    // 32 bridges keep it under 256.
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    let many = |count: usize| {
+        (0..count)
+            .map(|i| bridge(&format!("/tmp/s{i}.sock"), "/tmp/s.sock".into()))
+            .collect::<Vec<_>>()
+    };
+    spec.additions.sockets = many(32);
+    spec.check().unwrap();
+    spec.additions.sockets = many(33);
+    let error = spec.check().unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("33 bridges"), "{error}");
+
     // A provider that can't give a command stdin can't carry a bridge.
     let provider = world.provider_with(serde_json::json!([]), serde_json::json!({"stdin": false}));
     // Devin, whose prompt is a file, needs no stdin of its own.

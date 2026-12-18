@@ -61,8 +61,8 @@ pub struct RunSpec {
     /// ([`ProviderPlacement::setup_timeout`]) and honour its cancel. Nothing a command starts
     /// outlives it: when it ends, eevee stops every process still in its session, such as one
     /// it left in the background, and only then runs the next command or the check below; so
-    /// a service the agent needs, such as a database, can't be started from one (a process that
-    /// leaves the session, as a daemon does with `setsid`, isn't stopped). What they leave can't
+    /// a service the agent needs, such as a database, goes in [`RunSpec::services`] instead (a
+    /// process that leaves the session, as a daemon does with `setsid`, isn't stopped). What they leave can't
     /// loosen the run: after them, eevee checks the folder the CLI starts in, as it does a
     /// start folder in the snapshot ([`ProviderPlacement::start_in`]), and refuses the run
     /// ([`Kind::Refused`]) at the project config the CLI would load there, a link, an answer
@@ -72,6 +72,29 @@ pub struct RunSpec {
     /// environment, as for the other steps before the CLI starts. On this machine
     /// they are refused: run them before `run_once` instead.
     pub before: Vec<String>,
+    /// Shell commands that start services the agent needs for the whole run, such as the
+    /// database a repository's tests use, run in a provider's environment after the before
+    /// commands, in order: each as `sh -c <command>` in the run's workdir there, with the same
+    /// environment as a before command (no login variable), as a command of its own that eevee
+    /// keeps running until the run ends, when it is stopped with the environment. A command
+    /// starts its service and returns, leaving it running in the background, such as
+    /// `(postgres -D "$PGDATA" &) && until pg_isready -q; do sleep 0.2; done`; eevee waits
+    /// for each to return before starting the next, so a command that waits until its service
+    /// is ready makes the run wait too. What it leaves running is kept, unlike a before
+    /// command's. Their output goes to a file there, never streamed back; one that exits
+    /// non-zero fails the run with [`Kind::Failed`], quoting the last 4 KiB of the services'
+    /// output as the redaction prints it. They count against the run's setup timeout
+    /// ([`ProviderPlacement::setup_timeout`]): one that hasn't returned by then ends the run as
+    /// its setup's timeout. On this machine they are refused: start them before `run_once`.
+    ///
+    /// The start check (see [`RunSpec::before`]) runs once every service's command has
+    /// returned, and again just before the CLI's command starts. A service still runs code the
+    /// product chose (for a review, the repository's own scripts) while the CLI runs, and could
+    /// write project config the CLI loads after either check: a product puts in `services`
+    /// only what it accepts that risk for. On the fake provider (macOS), stopping a service
+    /// stops only its command's process group: a process that leaves it, as a daemon does,
+    /// runs on there until it exits; a real provider's delete ends it.
+    pub services: Vec<String>,
 }
 
 impl RunSpec {
@@ -147,6 +170,7 @@ fn check_nul(spec: &RunSpec) -> Result<(), Error> {
     texts.extend(spec.resume.iter().map(|id| ("resume", id.as_bytes())));
     texts.extend((spec.system_prompt.iter()).map(|prompt| ("system_prompt", prompt.as_bytes())));
     texts.extend(strings("before", &spec.before));
+    texts.extend(strings("services", &spec.services));
     texts.extend(paths("profile.folders", &spec.profile.folders));
     texts.extend(
         spec.parent_env
@@ -419,6 +443,11 @@ fn check_placement(spec: &RunSpec) -> Result<(), Error> {
              before the run"
                 .into(),
         )),
+        (Placement::Local, _) if !spec.services.is_empty() => Err(refused(
+            "services run only in a provider's environment; on this machine, start them before \
+             the run"
+                .into(),
+        )),
         (Placement::Local, Login::Secret) => Err(refused(
             "a secret login needs a provider placement: the provider holds the secret, and this \
              machine has none to give the CLI"
@@ -653,6 +682,13 @@ fn check_sockets(spec: &RunSpec, placement: &ProviderPlacement) -> Result<(), Er
     let reads_back = (placement.outputs.iter().map(|output| ("output", output)))
         .chain(answer.iter().map(|answer| ("Devin's answer file", answer)));
     let reads_back: Vec<_> = reads_back.collect();
+    if sockets.len() > crate::provider::bridge::MAX_BRIDGES {
+        return Err(refused(format!(
+            "additions.sockets: {} bridges, over the {} one relay serves",
+            sockets.len(),
+            crate::provider::bridge::MAX_BRIDGES
+        )));
+    }
     for (index, socket) in sockets.iter().enumerate() {
         let env_path = Path::new(&socket.env_path);
         let plainly =
@@ -2119,7 +2155,8 @@ pub struct Additions {
 ///
 /// [`RunSpec::check`] refuses, on a provider, an `env_path` that isn't a plain absolute path
 /// spelled plainly (no `//`, `/./`, or `/` at its end), is over 108 bytes (Linux's limit for a socket's path), is or holds the run's folder
-/// (`/tmp/eevee-run-…`), or appears twice, and a `local_path` that isn't absolute; and an
+/// (`/tmp/eevee-run-…`), or appears twice, and a `local_path` that isn't absolute; more than
+/// 32 bridges in one run; and an
 /// `env_path` where the relay's socket would stand in the way: at, above, or under one of
 /// [`ProviderPlacement::outputs`] or Devin's answer file ([`DevinOptions::answer_file`]), at
 /// or above a mount's `at`, or at something a folder mount puts.

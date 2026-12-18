@@ -45,7 +45,10 @@
 //! to `before.log` in the run's folder, read back only through the redaction, and only when one
 //! fails, whose error quotes its last 4 KiB, or says why it couldn't be read back, still
 //! naming the command, and isn't retried; a cancel while it is read back ends the run as
-//! cancelled. The socket bridges are `super::bridge`'s; a relay that ended before the CLI's
+//! cancelled. The services (`RunSpec::services`) run after them the same way ([`SERVICE`]), each
+//! as a command eevee keeps running until the run ends, waited for until its own command has
+//! returned, their output to `services.log`, read back as the before commands' is; the start
+//! check runs after them, and again just before the CLI's command. The socket bridges are `super::bridge`'s; a relay that ended before the CLI's
 //! command starts fails the run, never retried, rather than run the CLI without its bridges.
 //!
 //! eevee's own steps (the login, the CLI's wrapper, the redaction) run from `/` with paths
@@ -119,6 +122,7 @@
 //! lifetime is refused, as is
 //! one whose files are over the contract's 64 MiB for one `put`.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
@@ -129,7 +133,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use eevee_sandbox::client::{Provider, StdinBehind};
+use eevee_sandbox::client::{Provider, Running, StdinBehind};
 use eevee_sandbox::error::{Error as SandboxError, ErrorKind};
 use eevee_sandbox::types::{
     CreateRequest, EnvironmentDefinition, EnvironmentId, ExecRequest, Network, Resources,
@@ -140,7 +144,7 @@ use super::bridge::{self, Bridges, Unstarted};
 use super::redact::{REDACT_LIMIT, redact_command, redacted_files, too_large};
 use super::{full, login};
 use crate::env::parent_of;
-use crate::error::{Error, Kind};
+use crate::error::{Error, Kind, Stage};
 use crate::events::{EndReason, Event};
 use crate::home::user_home_in;
 use crate::once::{
@@ -257,6 +261,17 @@ exit(($status & 127) ? 128 + ($status & 127) : $status >> 8);
 const BEFORE_TAIL: usize = 4 * 1024;
 /// The file the before commands' output goes to, in the run's folder.
 const BEFORE_FILE: &str = "before.log";
+/// Starts a service (`$4`) in the folder `$3` with the login's variable `$1` unset, its stdout
+/// and stderr added to the file `$2`, all relative to `/`, where it starts; once its command
+/// has returned, prints `ready` on the step's own stdout, the only thing it prints there, and
+/// stays, so the provider keeps the service's command, and what it left running in its process
+/// group, until eevee cancels it or the environment is deleted. A command that fails ends the
+/// step with its exit code, before `ready`.
+const SERVICE: &str = "unset \"$1\" && exec 3>&1 >>\"$2\" 2>&1 </dev/null && cd \"$3\" && \
+                       sh -c \"$4\" 3>&- && printf ready >&3 && exec 3>&- && \
+                       while :; do sleep 3600; done";
+/// The file the services' output goes to, in the run's folder.
+const SERVICES_FILE: &str = "services.log";
 
 /// Checks, from `/`, what a CLI would load where it starts, without the login's variable `$1`:
 /// from the start folder `$3` up to the folder `$2` (all relative to `/`), the snapshot's or the
@@ -353,6 +368,34 @@ pub(crate) fn run_once(
     claude_line: Option<CommandLine>,
     validator: Option<&jsonschema::Validator>,
 ) -> Result<Outcome, Error> {
+    let stage = Cell::new(None);
+    run_staged(
+        spec,
+        placement,
+        prompt,
+        cancel,
+        events,
+        cli,
+        claude_line,
+        validator,
+        &stage,
+    )
+    .map_err(|error| error.or_stage(stage.get()))
+}
+
+/// [`run_once`], keeping in `stage` the part of the run going on.
+#[allow(clippy::too_many_arguments)]
+fn run_staged(
+    spec: &RunSpec,
+    placement: &ProviderPlacement,
+    prompt: &str,
+    cancel: &AtomicBool,
+    events: Option<&mpsc::Sender<Event>>,
+    cli: Cli,
+    claude_line: Option<CommandLine>,
+    validator: Option<&jsonschema::Validator>,
+    stage: &Cell<Option<Stage>>,
+) -> Result<Outcome, Error> {
     let provider = &placement.provider;
     refuse(spec, placement, cli)?;
     let layout = Layout::new()?;
@@ -408,6 +451,7 @@ pub(crate) fn run_once(
         setup_timeout: placement.setup_timeout,
         start,
         check_start: placement.start_in.is_some(),
+        stage,
     };
 
     let mut attempt = 0;
@@ -437,6 +481,7 @@ pub(crate) fn run_once(
             }
         };
         job.clear_outputs();
+        stage.set(Some(Stage::Setup));
         let mut created = false;
         let attempted = job.attempt(
             &request,
@@ -927,6 +972,9 @@ struct Job<'a> {
     /// before the CLI starts ([`START_CHECK`]), as it does the run's own workdir after before
     /// commands.
     check_start: bool,
+    /// The part of the run going on, for the stage of an error ([`Error::stage`]): `None` until
+    /// the first attempt starts.
+    stage: &'a Cell<Option<Stage>>,
 }
 
 /// Why an attempt has no outcome.
@@ -948,6 +996,18 @@ enum Failure {
 /// environment (its redacted contents, or `None` when it was missing), and the `env_path` of
 /// each socket bridge that broke before the CLI ended.
 type Attempted = (Ran, BTreeMap<PathBuf, Option<Vec<u8>>>, Vec<String>);
+
+/// The run's services' commands ([`SERVICE`]), cancelled when dropped, just before the
+/// environment's delete, which ends whatever is left.
+struct Services(Vec<Arc<Running>>);
+
+impl Drop for Services {
+    fn drop(&mut self) {
+        for service in &self.0 {
+            let _ = service.cancel();
+        }
+    }
+}
 
 /// An environment, deleted when dropped, on every path, a panic included. A provider that can't
 /// delete it, such as one that died, leaves it until its lifetime ends; the run says so in an
@@ -1188,19 +1248,21 @@ impl Job<'_> {
             Err(Ok(how)) => return ended(how),
             Err(Err(failure)) => return Err(failure),
         };
+        let stopped = |stop: Result<Ended, Failure>| match stop {
+            Ok(Ended::TimedOut) => late(),
+            Ok(how) => ended(how),
+            Err(failure) => Err(failure),
+        };
         if let Err(stop) = self.before(id, deadline) {
-            return match stop {
-                Ok(Ended::TimedOut) => late(),
-                Ok(how) => ended(how),
-                Err(failure) => Err(failure),
-            };
+            return stopped(stop);
         }
+        // Kept running until this returns, before the environment is deleted.
+        let services = match self.services(id, deadline) {
+            Ok(services) => services,
+            Err(stop) => return stopped(stop),
+        };
         if let Err(stop) = self.check_start(id, deadline) {
-            return match stop {
-                Ok(Ended::TimedOut) => late(),
-                Ok(how) => ended(how),
-                Err(failure) => Err(failure),
-            };
+            return stopped(stop);
         }
         if self.cancelled() {
             return ended(Ended::Cancelled);
@@ -1216,6 +1278,12 @@ impl Job<'_> {
                     self.cli.binary()
                 ),
             )));
+        }
+        // The services run on: the start folder is checked again just before the CLI starts.
+        if !services.0.is_empty()
+            && let Err(stop) = self.check_start(id, deadline)
+        {
+            return stopped(stop);
         }
 
         // The CLI, its output written to files there ([`through_files`]), else streamed back.
@@ -1249,6 +1317,7 @@ impl Job<'_> {
             true => "/".to_string(),
         };
         // The CLI's command has the run's whole timeout, from now: the setup had its own.
+        self.stage.set(Some(Stage::Cli));
         environment
             .deadline
             .set(Instant::now().checked_add(self.spec.timeout));
@@ -1341,6 +1410,7 @@ impl Job<'_> {
             environment.hurry.set(true);
         }
         if !files.is_empty() && !matches!(ended, Ended::Cancelled) {
+            self.stage.set(Some(Stage::Readback));
             let read = match stuck {
                 true => Err(Failure::Final(Error::new(
                     Kind::Unreadable,
@@ -1379,6 +1449,8 @@ impl Job<'_> {
                 }
             }
         }
+        // What the run says from here on is the CLI's: its timeout, its exit, its answer.
+        self.stage.set(Some(Stage::Cli));
         let mut sink = sink.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(Some(stdout)) = outputs.remove(&stdout_path) {
             sink.stdout(&stdout);
@@ -1523,38 +1595,7 @@ impl Job<'_> {
                 Ok(Command::Exited(0)) => {}
                 Ok(Command::Exited(code)) => {
                     let exited = format!("before command {} of {total} exited {code}", index + 1);
-                    // The command's failure comes first, with why its output is missing: a
-                    // final failure, as a retry would run the failed command again.
-                    let read = match self.redact(id, std::slice::from_ref(&log)) {
-                        Ok(read) => read,
-                        // A cancel while it was read back ends the run as cancelled.
-                        Err(_) if self.cancelled() => return Err(Ok(Ended::Cancelled)),
-                        Err(failure) => {
-                            let why = match failure {
-                                Failure::Final(error) => error.message,
-                                Failure::Provider { doing, error, .. } => {
-                                    provider_message(self.cli, &doing, &error)
-                                }
-                            };
-                            return Err(Err(Failure::Final(Error::new(
-                                Kind::Failed,
-                                format!("{exited}; its output couldn't be read back: {why}"),
-                            ))));
-                        }
-                    };
-                    let output = read.into_iter().next().flatten().unwrap_or_default();
-                    let mut start = output.len().saturating_sub(BEFORE_TAIL);
-                    while start < output.len() && (output[start] & 0xc0) == 0x80 {
-                        start += 1;
-                    }
-                    let output = String::from_utf8_lossy(&output[start..]);
-                    return Err(Err(Failure::Final(Error::new(
-                        Kind::Failed,
-                        format!(
-                            "{exited}; the end of the before commands' output, redacted:\n{}",
-                            output.trim_end()
-                        ),
-                    ))));
+                    return Err(self.failed_with_output(id, &log, &exited, "before commands"));
                 }
                 // The setup's time ran out.
                 Ok(Command::TimedOut) if deadline.is_some_and(|d| Instant::now() >= d) => {
@@ -1587,6 +1628,157 @@ impl Job<'_> {
         Ok(())
     }
 
+    /// Why a before command or a service that `exited` failed the run: `Ok(Cancelled)` when
+    /// the run was cancelled while its output was read back, else a final failure quoting the
+    /// last 4 KiB of the output in the file `log` (`what`'s), as the redaction prints it, or
+    /// saying why it couldn't be read back. Never retried, as a retry would run it again.
+    fn failed_with_output(
+        &self,
+        id: &EnvironmentId,
+        log: &Path,
+        exited: &str,
+        what: &str,
+    ) -> Result<Ended, Failure> {
+        let read = match self.redact(id, &[log.to_path_buf()]) {
+            Ok(read) => read,
+            // A cancel while it was read back ends the run as cancelled.
+            Err(_) if self.cancelled() => return Ok(Ended::Cancelled),
+            Err(failure) => {
+                let why = match failure {
+                    Failure::Final(error) => error.message,
+                    Failure::Provider { doing, error, .. } => {
+                        provider_message(self.cli, &doing, &error)
+                    }
+                };
+                return Err(Failure::Final(Error::new(
+                    Kind::Failed,
+                    format!("{exited}; its output couldn't be read back: {why}"),
+                )));
+            }
+        };
+        let output = read.into_iter().next().flatten().unwrap_or_default();
+        let mut start = output.len().saturating_sub(BEFORE_TAIL);
+        while start < output.len() && (output[start] & 0xc0) == 0x80 {
+            start += 1;
+        }
+        let output = String::from_utf8_lossy(&output[start..]);
+        Err(Failure::Final(Error::new(
+            Kind::Failed,
+            format!(
+                "{exited}; the end of the {what}' output, redacted:\n{}",
+                output.trim_end()
+            ),
+        )))
+    }
+
+    /// Starts the spec's services in environment `id`, in order ([`SERVICE`]), each waited for
+    /// until its command has returned, within the setup's deadline: they run on until the
+    /// returned [`Services`] is dropped, or the environment is deleted. `Err(Ok(..))` is how the
+    /// run ended meanwhile; a service whose command fails fails the run, quoting their output.
+    fn services(
+        &self,
+        id: &EnvironmentId,
+        deadline: Option<Instant>,
+    ) -> Result<Services, Result<Ended, Failure>> {
+        let mut services = Services(Vec::new());
+        let log = self.layout.folder().join(SERVICES_FILE);
+        let total = self.spec.services.len();
+        for (index, command) in self.spec.services.iter().enumerate() {
+            let number = index + 1;
+            if self.cancelled() {
+                return Err(Ok(Ended::Cancelled));
+            }
+            let left = match deadline {
+                Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+                None => Duration::MAX,
+            };
+            if left.is_zero() {
+                return Err(Ok(Ended::TimedOut));
+            }
+            let mut argv = ["sh", "-c", SERVICE, "sh"].map(String::from).to_vec();
+            argv.extend([
+                self.cli.secret().to_string(),
+                relative(&log),
+                relative(&self.start),
+                command.clone(),
+            ]);
+            let request = ExecRequest {
+                argv,
+                cwd: Some("/".into()),
+                env: self.env.clone(),
+                // It runs for the CLI's whole timeout too.
+                timeout_seconds: whole_seconds(left.saturating_add(self.spec.timeout))
+                    .clamp(1, self.lifetime()),
+                stdin: false,
+            };
+            let running = match self
+                .provider
+                .start_within(id, &request, left, &|| self.cancelled())
+            {
+                Ok(running) => Arc::new(running),
+                Err(_) if self.cancelled() => return Err(Ok(Ended::Cancelled)),
+                Err(_) if deadline.is_some_and(|d| Instant::now() >= d) => {
+                    return Err(Ok(Ended::TimedOut));
+                }
+                Err(error) => {
+                    return Err(Err(Failure::Provider {
+                        doing: format!("start service {number}"),
+                        error,
+                        exited: None,
+                        cli_started: false,
+                    }));
+                }
+            };
+            // Its step prints only `ready`, once its command has returned; the rest of what
+            // comes back is dropped unread.
+            let (ready, returned) = mpsc::channel();
+            let reader = std::thread::spawn({
+                let running = Arc::clone(&running);
+                move || {
+                    let mut ready = Some(ready);
+                    while let Some((stream, data)) = running.next() {
+                        if stream == Stream::Stdout && !data.is_empty() {
+                            ready.take().map(|ready| ready.send(()));
+                        }
+                    }
+                }
+            });
+            loop {
+                match returned.recv_timeout(POLL) {
+                    Ok(()) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        let _ = reader.join();
+                        let exited = match Arc::try_unwrap(running).map(Running::wait) {
+                            Ok(Ok(code)) => format!("service {number} of {total} exited {code}"),
+                            Ok(Err(error)) => {
+                                return Err(Err(Failure::Provider {
+                                    doing: format!("run service {number}"),
+                                    error,
+                                    exited: None,
+                                    cli_started: false,
+                                }));
+                            }
+                            Err(_) => format!("service {number} of {total} ended"),
+                        };
+                        let exited = format!("{exited} before its command returned");
+                        return Err(self.failed_with_output(id, &log, &exited, "services"));
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                let over = deadline.is_some_and(|d| Instant::now() >= d);
+                if self.cancelled() || over {
+                    let _ = running.cancel();
+                    return Err(Ok(match over {
+                        true => Ended::TimedOut,
+                        false => Ended::Cancelled,
+                    }));
+                }
+            }
+            services.0.push(running);
+        }
+        Ok(services)
+    }
+
     /// Checks, in environment `id`, what eevee can't see from here ([`START_CHECK`]): when the
     /// CLI starts in the snapshot, the start folder and the folders above it up to the
     /// snapshot's; after before commands, which may have changed the run's own workdir, that
@@ -1599,7 +1791,7 @@ impl Job<'_> {
         deadline: Option<Instant>,
     ) -> Result<(), Result<Ended, Failure>> {
         let snapshot = Path::new(SNAPSHOT_FOLDER);
-        let before = !self.spec.before.is_empty();
+        let before = !self.spec.before.is_empty() || !self.spec.services.is_empty();
         let answer =
             (self.line.answer_file.as_ref()).filter(|file| before || file.starts_with(snapshot));
         let top = match (self.check_start, before) {
@@ -1655,7 +1847,7 @@ impl Job<'_> {
             )),
             Ok(Command::Exited(6)) => refuse(format!(
                 "{name}'s level {} needs an empty workdir, since it can't turn its reading tools \
-                 off, and the before commands left files in {start}",
+                 off, and the before commands or services left files in {start}",
                 level.name()
             )),
             Ok(Command::Exited(code)) if (10..10 + names.len() as i32).contains(&code) => {

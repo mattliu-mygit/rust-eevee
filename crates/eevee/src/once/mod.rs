@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::env::{parent_of, run_env_from};
-use crate::error::{Error, Kind};
+use crate::error::{Error, Kind, Stage};
 use crate::events::{AgentInfo, EndReason, Event};
 use crate::home::{RunHome, user_home_in};
 use crate::process::{GRACE, POLL, exited, kill_tree, run_folder, stop, tail, tree};
@@ -293,7 +293,20 @@ pub fn run_once(
     }
 
     match &spec.placement {
-        Placement::Local => run_here(spec, prompt, cancel, events, cli, claude_line, validator),
+        Placement::Local => {
+            let stage = std::cell::Cell::new(Stage::Setup);
+            run_here(
+                spec,
+                prompt,
+                cancel,
+                events,
+                cli,
+                claude_line,
+                validator,
+                &stage,
+            )
+            .map_err(|error| error.or_stage(Some(stage.get())))
+        }
         Placement::Provider(placement) => crate::provider::run::run_once(
             spec,
             placement,
@@ -309,6 +322,7 @@ pub fn run_once(
 
 /// [`run_once`] on this machine, once the spec is checked: `claude_line` is Claude's command
 /// line, built before anything else.
+#[allow(clippy::too_many_arguments)]
 fn run_here(
     spec: &RunSpec,
     prompt: &str,
@@ -317,6 +331,7 @@ fn run_here(
     cli: Cli,
     claude_line: Option<CommandLine>,
     validator: Option<jsonschema::Validator>,
+    stage: &std::cell::Cell<Stage>,
 ) -> Result<Outcome, Error> {
     // The run's timeout covers its version check too: what that takes, the CLI doesn't get.
     let started = Instant::now();
@@ -383,6 +398,7 @@ fn run_here(
         stdin,
         checked,
     };
+    stage.set(Stage::Cli);
     let ran = process.run(
         cli,
         stream,

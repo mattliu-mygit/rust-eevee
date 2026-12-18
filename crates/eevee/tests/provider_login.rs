@@ -178,6 +178,7 @@ fn spec(workdir: &Path, level: Level, placement: Placement, login: Login) -> Run
         allow_full_locally: false,
         parent_env: None,
         before: Vec::new(),
+        services: Vec::new(),
     }
 }
 
