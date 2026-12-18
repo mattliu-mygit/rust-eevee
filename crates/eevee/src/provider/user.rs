@@ -1,0 +1,240 @@
+//! A session's agent on a provider runs as a user of its own ([`AGENT_ID`]), not as eevee's
+//! steps' user, which must be root.
+//!
+//! The agent's output comes back only through the line redactor (`super::redact::REDACT_STREAM`),
+//! which runs beside it in the environment. An agent running as the redactor's user could open
+//! `/proc/<pid>/fd/1` of the redactor, or of any process holding the command's output, and write
+//! past it. Linux lets a process open another's `/proc/<pid>/fd/*` only when it may trace that
+//! process, which a process of another user, without capabilities, may not; it can't read
+//! another user's `/proc/<pid>/environ` either. So the agent runs as uid and gid [`AGENT_ID`]
+//! (no passwd entry needed), with no supplementary groups and no way to gain privileges
+//! (`no_new_privs`, which turns off setuid programs such as `sudo` and file capabilities), and
+//! eevee's own steps (the login, the redactors, the socket bridges' relay, the services, and the
+//! before commands) stay root, out of its reach.
+//!
+//! [`AGENT_SETUP`] readies that before the agent starts, as one of eevee's steps read by its exit
+//! code only: it refuses a session whose steps don't run as root, switches to the agent's user
+//! ([`AS_AGENT`]) to check that the switch took and that the agent's user can't open the step's
+//! own `/proc/<pid>/fd/1` for writing, then gives the agent's user the run's folders (its home
+//! and login file, the workdir, the run's folder), the snapshot's folder, and the socket
+//! bridges' sockets (`chown -R -h`, which changes a link itself, never what it points to). The
+//! mounts keep their owners: one at a folder root's steps run programs from, such as
+//! `/usr/local/bin`, would otherwise let the agent replace them. The check runs with the agent's
+//! `PATH`, from `/`, where the agent's command finds its `perl` too, so both switch alike. A recursive `chown` takes about 5 s per 100,000 files on CoreWeave; making the folders
+//! group-writable instead would walk the same files.
+//!
+//! A run (`run_once`) keeps running its CLI as the image's user: its output is read only once the
+//! CLI has exited, through the redaction. An agent at `full` that sets out to can still get past
+//! that (a process it leaves running can write into the redaction's output, as it can put its own
+//! `perl` first on `PATH`), which reveals no more than disguising the login already does.
+
+/// The uid and gid a session's agent runs as on a provider: not 0, and above the ids images give
+/// their own users (1000 and up), so it owns nothing of the image's.
+pub(crate) const AGENT_ID: u32 = 10001;
+
+/// Runs `$ARGV[1]` on as the user and group `$ARGV[0]`, from root: with `setpriv` when an
+/// absolute folder of the `PATH` has one (`--reuid --regid --clear-groups --no-new-privs`; a
+/// relative folder could find another wherever it runs), else in Perl itself
+/// (`setgroups`, `setgid`, `setuid`, then `prctl(PR_SET_NO_NEW_PRIVS)` by its syscall number on
+/// x86-64 and arm64), checking each took. It first gives that user its stdout and stderr when
+/// they are pipes (eevee's own, to the redactors), so the agent can open `/dev/stdout` and
+/// `/dev/stderr`. It exits 126, running nothing, when it can't switch.
+pub(crate) const AS_AGENT: &str = r#"use strict;
+use POSIX ();
+my $id = shift @ARGV;
+exit 126 unless defined $id && $id =~ /\A[1-9][0-9]*\z/ && @ARGV;
+for my $handle (\*STDOUT, \*STDERR) { chown $id, $id, $handle if -p $handle; }
+for my $folder (split /:/, defined $ENV{PATH} ? $ENV{PATH} : '') {
+  next unless $folder =~ m{\A/};
+  my $setpriv = "$folder/setpriv";
+  next unless -f $setpriv && -x _;
+  exec { $setpriv } 'setpriv', "--reuid=$id", "--regid=$id", '--clear-groups',
+    '--no-new-privs', '--', @ARGV;
+  exit 126;
+}
+my $prctl = { x86_64 => 157, aarch64 => 167 }->{(POSIX::uname())[4]} or exit 126;
+$) = "$id $id";
+POSIX::setgid($id) or exit 126;
+POSIX::setuid($id) or exit 126;
+exit 126 unless $< == $id && $> == $id && "$(" eq "$id $id" && "$)" eq "$id $id";
+exit 126 unless syscall($prctl, 38, 1, 0, 0, 0) == 0;
+exec { $ARGV[0] } @ARGV;
+exit 127;
+"#;
+
+/// Readies the agent's user, run from `/` as `sh -c AGENT_SETUP sh <secret> <id> <AS_AGENT>
+/// <paths…>`, with the agent's `PATH`, without the login's variable `<secret>`: exits 25 when
+/// there is no `id`, and 20 when it isn't root; switches to
+/// the user `<id>` through [`AS_AGENT`] to run a check that exits 22 when its user, group, and
+/// groups aren't `<id>` alone and 23 when it can open this step's `/proc/<pid>/fd/1`, the
+/// provider's pipe, for writing, and exits 21 when the switch fails any other way; then gives
+/// `<id>` every path (relative to `/`), recursively, never following a link, and exits 24 when
+/// that fails. Exit 0 means the agent's user is ready and kept out of root's processes. It prints
+/// nothing eevee reads.
+pub(crate) const AGENT_SETUP: &str = r#"unset "$1"
+id=$2 as=$3
+shift 3
+command -v id >/dev/null 2>&1 || exit 25
+[ "$(id -u)" = 0 ] || exit 20
+perl -e "$as" -- "$id" sh -c '
+[ "$(id -u)" = "$1" ] && [ "$(id -g)" = "$1" ] && [ "$(id -G)" = "$1" ] || exit 22
+if { true >>"/proc/$2/fd/1"; } 2>/dev/null; then exit 23; fi
+exit 0' sh "$id" "$$" </dev/null >/dev/null 2>&1
+checked=$?
+case $checked in 0) ;; 22|23) exit $checked ;; *) exit 21 ;; esac
+if [ $# -gt 0 ]; then chown -R -h "$id:$id" -- "$@" >/dev/null 2>&1 || exit 24; fi
+exit 0
+"#;
+
+/// The command that runs [`AGENT_SETUP`] for the login in the secret `secret`, giving the agent's
+/// user `paths`, each relative to `/`.
+pub(crate) fn setup_command(secret: &str, paths: &[String]) -> Vec<String> {
+    let mut command: Vec<String> = ["sh", "-c", AGENT_SETUP, "sh", secret]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    command.extend([AGENT_ID.to_string(), AS_AGENT.to_string()]);
+    command.extend(paths.iter().cloned());
+    command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::redact::stream_command;
+    use std::process::Command;
+
+    /// The image the container test runs in, native on both architectures, with `perl`'s core
+    /// modules and `setpriv`.
+    const IMAGE: &str = "debian:bookworm-slim";
+
+    /// Whether `docker` can run [`IMAGE`] here without pulling it.
+    fn docker() -> bool {
+        Command::new("docker")
+            .args(["image", "inspect", IMAGE])
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+
+    /// Hex of each argument, space-separated, for the container's runner to decode.
+    fn hex(argv: &[String]) -> String {
+        (argv.iter())
+            .map(|arg| arg.bytes().map(|b| format!("{b:02x}")).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// As the agent's user, writes the login it can read into every process's stdout and stderr
+    /// it can open, and prints it as itself; it can read the login file, as Devin can.
+    const ATTACK: &str = r#"s=$(cat /tmp/r/home/creds)
+echo "uid $(id -u) gid $(id -g) groups $(id -G)"
+echo "plain $s"
+for f in /proc/[0-9]*/fd/1 /proc/[0-9]*/fd/2; do
+  { printf 'LEAK %s\n' "$s" >>"$f"; } 2>/dev/null
+done
+echo done"#;
+
+    /// Runs in `IMAGE`, with the login in `DEVIN_CREDS`, the run's folders made and its login
+    /// file written as the login step would, then the setup step, then the session's command
+    /// with the attack as its agent, with `setpriv` removed first when `fallback`. Returns
+    /// everything the container printed.
+    fn contained(fallback: bool) -> String {
+        let setup = setup_command("DEVIN_CREDS", &["tmp/r".to_string()]);
+        let agent = ["sh", "-c", ATTACK].map(String::from);
+        let stream = stream_command(
+            "DEVIN_CREDS",
+            true,
+            "tmp/r/home/creds",
+            "tmp/r/work",
+            &agent,
+        );
+        // The control: the same attack as root, behind a filter it can write past.
+        let prepare = format!(
+            "exec 2>&1 && {}mkdir -p tmp/r/home tmp/r/work && (umask 077; printf 'token = \"%s\"\\n' \
+             \"$DEVIN_CREDS\" >tmp/r/home/creds) && \
+             {{ sh -c \"$ATTACK\" | sed 's/{SECRET}/[filtered]/g; s/^/control /'; }} && \
+             exec perl -e \"$RUN\"",
+            if fallback {
+                "rm /usr/bin/setpriv && "
+            } else {
+                ""
+            },
+        );
+        let run = r#"my @setup = map { pack "H*", $_ } split / /, $ENV{SETUP};
+my @stream = map { pack "H*", $_ } split / /, $ENV{STREAM};
+system { $setup[0] } @setup;
+print "setup exited ", $? >> 8, "\n";
+exec { $stream[0] } @stream;"#;
+        let out = Command::new("docker")
+            .args(["run", "--rm", "--network", "none", "-w", "/"])
+            .args(["-e", &format!("DEVIN_CREDS={SECRET}")])
+            .args(["-e", &format!("ATTACK={ATTACK}")])
+            .args(["-e", &format!("RUN={run}")])
+            .args(["-e", &format!("SETUP={}", hex(&setup))])
+            .args(["-e", &format!("STREAM={}", hex(&stream))])
+            .args([IMAGE, "sh", "-c", &prepare])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        // Everything went to stdout, in order (`exec 2>&1`).
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    const SECRET: &str = "devin-secret-token-31415926";
+
+    #[test]
+    fn a_relative_path_folder_cant_find_the_switch_in_the_workdir() {
+        let root = std::env::temp_dir().join(format!("eevee-test-switch-{}", std::process::id()));
+        let work = root.join("work");
+        std::fs::create_dir_all(work.join("bin")).unwrap();
+        for name in ["perl", "setpriv"] {
+            let fake = work.join("bin").join(name);
+            std::fs::write(&fake, format!("#!/bin/sh\necho \"workdir's {name} ran\"\n")).unwrap();
+            std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+        }
+        let agent = ["sh", "-c", "echo agent ran"].map(String::from);
+        let argv = stream_command("CRED", true, "", work.to_str().unwrap(), &agent);
+        let out = Command::new(&argv[0])
+            .args(&argv[1..])
+            .current_dir("/")
+            .env_clear()
+            .env("PATH", "bin:/usr/bin:/bin")
+            .env("CRED", "credential-value-1234")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        let out = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // Neither was found where the agent starts: the switch is the PATH's own from `/`.
+        assert!(!out.contains("workdir's"), "{out}");
+    }
+
+    #[test]
+    fn the_agent_user_cant_write_the_redactors_output() {
+        if !docker() {
+            eprintln!("skipped: needs docker and {IMAGE} (docker pull {IMAGE})");
+            return;
+        }
+        for fallback in [false, true] {
+            let out = contained(fallback);
+            // The attack works where it runs as root: it wrote the login past the filter.
+            assert!(out.contains(&format!("LEAK token = \"{SECRET}\"")), "{out}");
+            assert!(out.contains("control done"), "{out}");
+            let (_, session) = out.split_once("control done").unwrap();
+            assert!(session.contains("setup exited 0\n"), "{session}");
+            assert!(
+                session.contains("uid 10001 gid 10001 groups 10001\n"),
+                "{session}"
+            );
+            // The login file's whole text is one of the values replaced.
+            assert!(session.contains("plain [redacted]\n"), "{session}");
+            assert!(session.contains("done\n"), "{session}");
+            assert!(!session.contains(SECRET), "fallback {fallback}: {session}");
+        }
+    }
+}

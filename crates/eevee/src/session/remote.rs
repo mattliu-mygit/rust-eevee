@@ -1,7 +1,9 @@
 //! A session's agent on a provider ([`ProviderProcess`]): one long-running command in an
 //! environment of the session's own (`provider::run::start_agent`), its stdin held open for the
 //! session's messages, its stdout and stderr each coming back through the redactor there
-//! (`provider::redact::REDACT_STREAM`), a line at a time, with the login replaced.
+//! (`provider::redact::REDACT_STREAM`), a line at a time, with the login replaced. The agent
+//! runs as a user of its own and the redactors as root (`provider::user`), so it can't write
+//! past them.
 //!
 //! The provider sends output in chunks of any size; they are put back together into lines here.
 //! A line the redactor ([`STREAM_OVER_CAP`]) or this side refused for passing the 16 MiB cap, or

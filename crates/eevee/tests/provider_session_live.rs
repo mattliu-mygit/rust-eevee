@@ -16,7 +16,7 @@ use std::time::Duration;
 use eevee::error::Kind;
 use eevee::events::{EndReason, Event};
 use eevee::session::{Answer, Session, Turn};
-use eevee::spec::{Agent, CursorOptions, Level, Login, Placement, RunSpec, Settings};
+use eevee::spec::{Agent, CursorOptions, Level, Login, Mount, Placement, RunSpec, Settings};
 use eevee_sandbox::error::ErrorKind;
 use provider::*;
 use serde_json::{Value, json};
@@ -24,9 +24,50 @@ use serde_json::{Value, json};
 /// How long a test waits for an event before it fails.
 const WAIT: Duration = Duration::from_secs(30);
 
-/// A world with the stand-in ACP agent as `devin`, logging to the world's folder, and a user
-/// home of its own with no Devin login, so Devin's hosts are its own.
+/// A world with the stand-in ACP agent as `devin`, logging to the world's folder, a user home
+/// of its own with no Devin login, so Devin's hosts are its own, and stand-ins for the user
+/// switch ([`switch_stand_ins`]).
 fn world(name: &str) -> World {
+    let world = bare_world(name);
+    switch_stand_ins(&world);
+    world
+}
+
+/// Stand-ins for what readies the agent's user, which the fake provider, running commands as
+/// this test's user, can't do: `id` says root, or the user `setpriv` switched to; `setpriv` logs
+/// its arguments to `setpriv.log`, a line per call, and runs its command as that user
+/// (`STANDIN_UID`), giving the setup's check (`sh -c <check> sh <id> <pid>`) pid 0, which no
+/// process has, as the real switch would keep it out of the step's process, which on Linux this
+/// test's user could open; `chown` logs its arguments to `chown.log`.
+fn switch_stand_ins(world: &World) {
+    world.stand_in(
+        "id",
+        "case \"$1\" in -u|-g|-G) echo \"${STANDIN_UID:-0}\" ;; *) exit 1 ;; esac",
+    );
+    world.stand_in(
+        "setpriv",
+        "{ printf '%s' \"$*\" | tr '\\n' ' '; echo; } >>\"$dir/setpriv.log\"
+for arg; do
+  shift
+  case $arg in --reuid=*) STANDIN_UID=${arg#--reuid=}; export STANDIN_UID ;; --) break ;; esac
+done
+if [ $# -eq 6 ] && [ \"$1 $2 $4\" = 'sh -c sh' ]; then set -- \"$1\" \"$2\" \"$3\" sh \"$5\" 0; fi
+exec \"$@\"",
+    );
+    world.stand_in("chown", "printf '%s\\n' \"$*\" >>\"$dir/chown.log\"");
+}
+
+/// The lines a stand-in logged to `file` in the world's folder.
+fn log_lines(world: &World, file: &str) -> Vec<String> {
+    std::fs::read_to_string(world.path().join(file))
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+/// [`world`] without the switch's stand-ins: this machine's `id`, no `setpriv`.
+fn bare_world(name: &str) -> World {
     let world = World::new(name);
     world.stand_in(
         "devin",
@@ -327,4 +368,91 @@ fn only_devins_sessions_run_on_a_provider() {
         assert_eq!(error.kind, Kind::Refused, "{error}");
     }
     assert!(world.sent("create").is_empty());
+}
+
+#[test]
+fn a_provider_session_runs_its_agent_as_its_own_user() {
+    let world = world("session-live-user");
+    let provider = world.provider();
+    let mut spec = provider_spec(&world, &provider);
+    let mounted = world.path().join("mounted");
+    std::fs::create_dir_all(&mounted).unwrap();
+    placement(&mut spec).mounts = vec![Mount {
+        local: mounted,
+        at: "/opt/inputs".into(),
+        read_only: false,
+    }];
+    let session = Session::start(&spec).unwrap();
+    run_turn(&session, "Look around.");
+    session.stop().unwrap();
+
+    // The check ran as the agent's user, then the agent did, with nothing but its own ids.
+    let switched = log_lines(&world, "setpriv.log");
+    assert_eq!(switched.len(), 2, "{switched:?}");
+    let flags = "--reuid=10001 --regid=10001 --clear-groups --no-new-privs --";
+    assert!(
+        switched[0].starts_with(&format!("{flags} sh -c ")),
+        "{switched:?}"
+    );
+    assert!(
+        switched[1].starts_with(&format!("{flags} devin ")) && switched[1].ends_with(" acp"),
+        "{switched:?}"
+    );
+    let started = &logged(&world, "started")[0];
+    assert_eq!(started["env"]["STANDIN_UID"], "10001", "{started}");
+    // It was given the run's folders before it started, but not the mount, which could be a
+    // folder root's steps run programs from.
+    let chowned = log_lines(&world, "chown.log");
+    assert_eq!(chowned.len(), 1, "{chowned:?}");
+    let given: Vec<&str> = chowned[0].split(' ').collect();
+    assert_eq!(given.len(), 5, "{chowned:?}");
+    assert_eq!(given[..4], ["-R", "-h", "10001:10001", "--"], "{chowned:?}");
+    assert!(given[4].starts_with("tmp/eevee-run-"), "{chowned:?}");
+    let execs = world.sent("exec");
+    let at = |wanted: &dyn Fn(&Value) -> bool| execs.iter().position(wanted).unwrap();
+    let setup = at(&|exec| exec["argv"][4] == "DEVIN_CREDS" && exec["argv"][5] == "10001");
+    let agent = at(&|exec| exec["stdin"] == true);
+    assert!(setup < agent, "{execs:?}");
+    world.assert_no_secret();
+    assert!(world.environments().is_empty());
+}
+
+#[test]
+fn a_session_where_the_user_switch_is_impossible_is_refused() {
+    // This machine's `id`, not root; root without `setpriv`, where perl's switch fails; and a
+    // `setpriv` that switches nothing.
+    type Prepare = fn(&World);
+    let cases: [(&str, Prepare, &str); 3] = [
+        ("session-live-not-root", |_| {}, "don't run as root"),
+        (
+            "session-live-no-switch",
+            |world| world.stand_in("id", "case \"$1\" in -u|-g|-G) echo 0 ;; *) exit 1 ;; esac"),
+            "the switch to that user failed there",
+        ),
+        (
+            "session-live-no-change",
+            |world| {
+                switch_stand_ins(world);
+                world.stand_in("setpriv", "shift 5\nexec \"$@\"");
+            },
+            "didn't take there",
+        ),
+    ];
+    for (name, prepare, says) in cases {
+        let world = bare_world(name);
+        prepare(&world);
+        let provider = world.provider();
+        let error = Session::start(&provider_spec(&world, &provider))
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+        assert!(error.message.contains(says), "{error}");
+        assert!(error.message.contains("uid 10001"), "{error}");
+        // The agent never started, and its environment is gone.
+        let execs = world.sent("exec");
+        assert!(execs.iter().all(|exec| exec["stdin"] != true), "{execs:?}");
+        assert!(logged(&world, "started").is_empty());
+        assert!(log_lines(&world, "chown.log").is_empty());
+        assert!(world.environments().is_empty());
+    }
 }

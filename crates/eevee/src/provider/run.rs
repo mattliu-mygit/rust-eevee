@@ -164,6 +164,7 @@ use super::redact::{
     REDACT_LIMIT, Redacted, TreeEntry, redact_command, redacted, stream_command, too_large,
 };
 use super::session::{self, SessionFile};
+use super::user;
 use crate::env::parent_of;
 use crate::error::{Error, Kind, Stage};
 use crate::events::{EndReason, Event};
@@ -691,10 +692,12 @@ pub(crate) struct StartedAgent {
 static NO_CANCEL: AtomicBool = AtomicBool::new(false);
 
 /// Starts a session's agent on `placement`: an environment set up as a run's is ([`Job::open`],
-/// retried as a run's steps before its CLI are), then `cli` with the arguments `line` gives for
-/// the run's home, in the folder a run's CLI starts in, its stdin held open, and its stdout
-/// and stderr each through [`super::redact::REDACT_STREAM`] ([`stream_command`]), so the
-/// agent's output comes back as it goes, with the login replaced. A CLI whose login is a file runs
+/// retried as a run's steps before its CLI are), the agent's own user readied there
+/// ([`Job::agent_user`], refused when eevee's steps aren't root or the switch doesn't keep it
+/// out of their processes), then `cli` with the arguments `line` gives for the run's home, as
+/// that user, in the folder a run's CLI starts in, its stdin held open, and its stdout and
+/// stderr each through [`super::redact::REDACT_STREAM`] ([`stream_command`]), which stays
+/// root, so the agent's output comes back as it goes, with the login replaced. A CLI whose login is a file runs
 /// without the secret's variable, as a run's does. Notes go to `notes`, and the transcript
 /// folder named in errors is `folder`.
 ///
@@ -785,7 +788,11 @@ pub(crate) fn start_agent(
     let late = |deadline: Option<Instant>| deadline.is_some_and(|d| Instant::now() >= d);
     loop {
         let mut created = false;
-        let failure = match job.open(&request, deadline, &mut created) {
+        let opened = (job.open(&request, deadline, &mut created)).and_then(|environment| {
+            job.agent_user(&environment.environment.id, placement, deadline)?;
+            Ok(environment)
+        });
+        let failure = match opened {
             Ok(environment) => {
                 let wait = deadline.map_or(Duration::MAX, |deadline| {
                     deadline.saturating_duration_since(Instant::now())
@@ -2383,6 +2390,109 @@ impl<'c> Job<'_, 'c> {
             Ok(Command::Cancelled) => Err(Ok(Ended::Cancelled)),
             Err((step, error)) => Err(Err(Failure::Provider {
                 doing: format!("{step} the start folder's check"),
+                error,
+                exited: None,
+                cli_started: false,
+            })),
+        }
+    }
+
+    /// Readies, in environment `id`, the user a session's agent runs as
+    /// ([`user::AGENT_SETUP`]): checks that eevee's steps there are root and that the agent's
+    /// user can't reach their processes, then gives it the run's folders, the snapshot's, and the
+    /// bridges' sockets.
+    /// Bounded by the setup's `deadline`, not a step's minute, as the `chown` walks every file
+    /// of the snapshot. Only the step's exit code is read.
+    fn agent_user(
+        &self,
+        id: &EnvironmentId,
+        placement: &ProviderPlacement,
+        deadline: Option<Instant>,
+    ) -> Result<(), Result<Ended, Failure>> {
+        let mut paths = vec![relative(&self.layout.root)];
+        if placement.from_snapshot.is_some() {
+            paths.push(relative(Path::new(SNAPSHOT_FOLDER)));
+        }
+        // Not the mounts: one at a folder root's steps run programs from would become the
+        // agent's.
+        paths.extend(
+            (self.spec.additions.sockets.iter())
+                .map(|socket| socket.env_path.trim_start_matches('/').to_string()),
+        );
+        let until =
+            deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(STEP_TIMEOUT_SECONDS));
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Ok(Ended::TimedOut));
+        }
+        // The agent's variables, so the check finds the `perl` and `setpriv` its command will.
+        let step = ExecRequest {
+            argv: user::setup_command(self.cli.secret(), &paths),
+            cwd: Some("/".into()),
+            env: self.env.clone(),
+            timeout_seconds: (left.as_secs_f64().ceil() as u64).max(1),
+            stdin: false,
+        };
+        let name = self.cli.binary();
+        let id_text = user::AGENT_ID;
+        let refuse = |why: String| {
+            Err(Err(Failure::Final(refused(format!(
+                "{name}'s session on a provider runs its agent as a user of its own (uid \
+                 {id_text}), so it can't reach the redactor that its output passes: {why}"
+            )))))
+        };
+        // Its output is dropped unread: only its exit code says what it found.
+        match self.command(id, &step, Vec::new(), Some(until), &mut None, |_, _| {}) {
+            Ok(Command::Exited(0)) => Ok(()),
+            Ok(Command::Exited(20)) => refuse(
+                "eevee's steps there don't run as root, so they can't switch users; use an \
+                 image whose user is root"
+                    .into(),
+            ),
+            Ok(Command::Exited(21)) => refuse(
+                "the switch to that user failed there; the image needs `setpriv` (util-linux) \
+                 on its PATH, or perl's POSIX on x86-64 or arm64, and eevee's steps running as \
+                 root"
+                    .into(),
+            ),
+            Ok(Command::Exited(22)) => refuse(format!(
+                "the switch to that user didn't take there: its user, group, or groups weren't \
+                 {id_text} alone"
+            )),
+            Ok(Command::Exited(23)) => refuse(
+                "that user could still open the output of eevee's processes there \
+                 (/proc/<pid>/fd/1) for writing"
+                    .into(),
+            ),
+            Ok(Command::Exited(25)) => refuse(
+                "the image has no `id` on the agent's PATH, which the switch's check needs".into(),
+            ),
+            Ok(Command::Exited(24)) => Err(Err(Failure::Final(Error::new(
+                Kind::Failed,
+                format!(
+                    "{name}'s agent user couldn't be given its folders there: chown of {} \
+                     failed",
+                    paths.join(", ")
+                ),
+            )))),
+            Ok(Command::Exited(code)) => Err(Err(Failure::Final(Error::new(
+                Kind::Failed,
+                format!("{name}'s agent user couldn't be readied: the step exited {code}"),
+            )))),
+            // The `chown` walks every file of the snapshot: say so, as a larger setup_timeout
+            // is what helps.
+            Ok(Command::TimedOut) => Err(Err(Failure::Final(Error::new(
+                Kind::Timeout,
+                format!(
+                    "{name}'s setup on the provider timed out after {}s (its setup_timeout) \
+                     while giving the agent's user its folders and the snapshot (chown -R, \
+                     about 5 s per 100,000 files); raise setup_timeout for a larger snapshot",
+                    self.setup_timeout.as_secs_f64()
+                ),
+            )))),
+            Ok(Command::Cancelled) => Err(Ok(Ended::Cancelled)),
+            Err((step, error)) => Err(Err(Failure::Provider {
+                doing: format!("{step} the agent user's setup"),
                 error,
                 exited: None,
                 cli_started: false,

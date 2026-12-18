@@ -855,8 +855,16 @@ holds:
 - a writable `/tmp`, and whatever the provider itself needs (the CoreWeave provider unpacks puts
   with `tar` and stops commands through `setsid -w`; its README says more).
 
-Run the image's commands as a user other than root: root ignores the modes that make read-only
-inputs read-only, and Claude Code refuses `--dangerously-skip-permissions` (level `full`) as root.
+For runs (`run_once`), run the image's commands as a user other than root: root ignores the
+modes that make read-only inputs read-only, and Claude Code refuses
+`--dangerously-skip-permissions` (level `full`) as root.
+
+For sessions, the image's user must be root instead, as eevee's steps switch the agent to a user
+of its own (uid 10001; [Sessions on a provider](#sessions-on-a-provider)), and it needs `id` and
+`chown`, and `setpriv` (util-linux, in Debian's base images) on its `PATH` or `perl`'s `POSIX` on
+x86-64 or arm64. The CLI must be runnable by that user: installed where any user can read and
+run it, not under a `/root` only root can enter. One image serves both when its runs don't need
+read-only inputs to hold.
 
 ### Logins
 
@@ -992,11 +1000,36 @@ with Perl's core `JSON::PP`. A line over 16 MiB is never sent: the session ends,
 only the cap, as it does when the redactor can't read the login file (a link, say). Devin runs
 without the secret's variable, as in a run; the redactors keep it.
 
-The redactor's limits are the redaction's, plus two. A value split across two lines passes
+The agent runs as a user of its own, uid and gid 10001 with no other groups, and can't gain
+privileges (`no_new_privs`, so `sudo` and other setuid programs don't work for it). Everything
+of eevee's there (the login, the redactors, the socket bridges' relay, the before commands, and
+the services) stays the image's user, which must be root. An agent running as the redactor's
+user could write past it, into a pipe that leads to the command's output, such as
+`/proc/<pid>/fd/1` of a process holding it; Linux doesn't let another user's process open
+those, nor read another user's `/proc/<pid>/environ`. Just before the agent starts, eevee checks
+that in the environment: as the agent's user, it must have only that user's ids and must fail
+to open the check's own `/proc/<pid>/fd/1` for writing. Then it gives that user the run's folders
+(its home and login file, the workdir), the snapshot's folder (`/workspace`), and the bridges'
+sockets (`chown -R`, never following a link; about 5 s per 100,000 files on CoreWeave, which
+`setup_timeout` must allow for). The mounts keep the owners and modes they were put with, so
+the agent reads them as their modes let any user, and writes none of them: a mount at a folder
+root's steps run programs from, such as `/usr/local/bin`, must not become the agent's. The switch
+uses `setpriv` (util-linux) from the absolute folders of the agent's `PATH`, else Perl's `POSIX`
+on x86-64 or arm64, through the `perl` that `PATH` names, found from `/`; the check runs with
+that same `PATH`. A session is refused, before the agent starts and with its environment
+deleted, when eevee's steps there aren't root, the switch fails, or the check finds the agent's
+user could still write to eevee's processes. What this costs the agent: it can't install system
+packages or write outside the folders it was given, `/tmp`, and what it creates; a service it
+uses, such as a repository's database, runs as root, out of its reach.
+
+The redactor's limits are the redaction's, plus one: a value split across two lines passes
 through. And it keeps out a login the agent prints by accident, not one an agent at level `full`
-sets out to send: besides disguising it, such an agent can write past the redactor into a pipe
-that leads to the command's output, such as `/proc/<pid>/fd/1` of a process holding it, as the
-redactor runs as the agent's user.
+sets out to send disguised.
+
+A run (`run_once`) on a provider keeps its CLI as the image's user. Its output comes back only
+through the redaction once the CLI has exited, so nothing it streams needs keeping apart; a
+process it left running could still write into the redaction's output, as the CLI can put its
+own `perl` first on `PATH`, which reveals no more than a disguised login does.
 
 A provider that ends the agent's command itself, such as one that refuses it with `quota` or one
 whose process dies, fails the session with its own error (`Kind::Sandbox`), not as the agent's

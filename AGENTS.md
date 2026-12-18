@@ -106,6 +106,7 @@ Where each mapping came from, and what pins it:
 | `run_once` on a provider: secret logins, hosts, redaction, retries, and cleanup | the experiment calls' secret mode, login preambles, and in-environment redaction | `tests/provider_login.rs`, `tests/provider_run.rs`, and `src/provider/redact.rs`'s unit tests |
 | Runs from a snapshot, before commands, services, after commands, session carry, and socket bridges on a provider | new in eevee, for a review tool's agent steps and ask conversations on a provider | `tests/provider_snapshot.rs`, `tests/provider_services.rs`, `tests/provider_after.rs`, `tests/provider_session.rs`, `tests/provider_bridge.rs` |
 | ACP sessions (Devin, Cursor, custom agents) | an experiment-planning chat's ACP client | `tests/session_acp.rs` with `tests/fixtures/acp-agent` |
+| Sessions on a provider: the line redactor and the agent's own user | new in eevee, for a review tool's ask conversations on a provider | `tests/provider_session_live.rs`, `src/provider/redact.rs`'s and `src/provider/user.rs`'s unit tests (the latter in a Linux container when `docker` has `debian:bookworm-slim`) |
 | Claude sessions | a desktop chat app's Claude adapter (stream-json control protocol) | `tests/session_claude.rs` with `tests/fixtures/claude-session` |
 | Codex sessions | the desktop chat app's `codex app-server` adapter | `tests/session_codex.rs` with `tests/fixtures/codex-app-server` and the recorded protocol in `tests/fixtures/codex-app/` |
 | Streams read into events | each CLI's recorded streams in `tests/fixtures/{claude,codex,cursor,devin}/` | `tests/once_*.rs`, `tests/session_claude.rs` |
@@ -186,10 +187,16 @@ change to `src/provider/` (`README.md`'s "Running on a provider" says why for us
   on a provider (`src/session/remote.rs`) streams back only through the line redactor
   (`REDACT_STREAM`), stdout and stderr each, in the environment; a line it refuses or a
   redactor that fails ends the session, saying why and never what. Never read the agent's
-  command's output any other way. That keeps out a login the agent prints by accident; an agent
-  with tools that sets out to can write past the redactor (`/proc/<pid>/fd/1` of a process
-  holding the command's output, as it runs as the agent's user), as it can disguise the login,
-  and `README.md`'s limits say so. For `run_once`: at the levels with tools, and
+  command's output any other way. The agent runs as a user of its own (uid 10001,
+  `src/provider/user.rs`), and the redactors, like every step of eevee's, as root: an agent
+  running as the redactor's user could open `/proc/<pid>/fd/1` of a process holding the
+  command's output and write past it. A session is refused unless a check in the environment,
+  run as that user just before the agent starts, finds it can't (`AGENT_SETUP`, read by its
+  exit code only); never start the agent another way, or as root. That keeps out a login the
+  agent prints by accident; one an agent with tools disguises still passes, and `README.md`'s
+  limits say so. `run_once` keeps its CLI as the image's user: its output is read only after
+  the CLI exits, and what a process the CLI left running could write past the redaction
+  reveals no more than a disguised login. For `run_once`: at the levels with tools, and
   for Codex at every level (`through_files`), the CLI's stdout and stderr go to files there, read
   back through the redaction; what the provider sends back on the CLI's command is dropped
   unread, and only its size is noted. Don't read it, log it, or parse it. Only Claude, Cursor,

@@ -338,21 +338,26 @@ exit 0;
 "#
 );
 
-/// Runs a session's agent, `$7` on, in the folder `$5`, its stdout and stderr each through
-/// [`REDACT_STREAM`] (`$6`) to the command's own, from `/`, where it starts: `$1` names the
-/// login's variable, which the agent runs without when `$2` is `1` (a CLI whose login is a
-/// file), `$3` is the login file relative to `/` (empty for none), and `$4` the line cap. The
-/// agent reads the command's stdin; the redactors have the variable, the agent's subshell
-/// doesn't.
-pub(crate) const STREAM: &str = "n=$1 u=$2 l=$3 c=$4 d=$5 s=$6; shift 6; \
-     { ( if [ \"$u\" = 1 ]; then unset \"$n\" || exit 125; fi; cd \"$d\" && exec \"$@\" ) \
+/// Runs a session's agent, `$9` on, in the folder `$5`, as the user `$7` through the switch
+/// `$8` ([`super::user::AS_AGENT`]), run by the `perl` the `PATH` names, found from `/` before
+/// the `cd`, as the setup's check finds it (an absolute path, else exit 125), so a relative folder
+/// of the `PATH` can't find another in the workdir, its stdout and stderr each through [`REDACT_STREAM`] (`$6`)
+/// to the command's own, from `/`, where it starts: `$1` names the login's variable, which the
+/// agent runs without when `$2` is `1` (a CLI whose login is a file), `$3` is the login file
+/// relative to `/` (empty for none), and `$4` the line cap. The agent reads the command's stdin;
+/// the redactors have the variable and stay this command's user, root, which the agent's user
+/// can't reach; the agent's subshell has no variable.
+pub(crate) const STREAM: &str = "n=$1 u=$2 l=$3 c=$4 d=$5 s=$6 a=$7 w=$8; shift 8; \
+     { ( if [ \"$u\" = 1 ]; then unset \"$n\" || exit 125; fi; \
+     p=$(command -v perl) || exit 125; case $p in /*) ;; *) exit 125 ;; esac; \
+     cd \"$d\" && exec \"$p\" -e \"$w\" -- \"$a\" \"$@\" ) \
      2>&1 1>&3 3>&- | perl -e \"$s\" -- \"$c\" \"$n\" \"$l\" >&2 3>&-; } 3>&1 | \
      perl -e \"$s\" -- \"$c\" \"$n\" \"$l\"";
 
 /// The command that runs `agent` in the folder `start` with its output through
 /// [`REDACT_STREAM`] ([`STREAM`]), for the login in the secret `secret`, also written at
-/// `login_file`, the agent without the secret's variable when `unset`; paths absolute in the
-/// environment, given relative to `/`.
+/// `login_file`, the agent without the secret's variable when `unset` and as its own user
+/// ([`super::user::AGENT_ID`]); paths absolute in the environment, given relative to `/`.
 pub(crate) fn stream_command(
     secret: &str,
     unset: bool,
@@ -370,6 +375,8 @@ pub(crate) fn stream_command(
         STREAM_LINE_CAP.to_string(),
         start.trim_start_matches('/').to_string(),
         REDACT_STREAM.to_string(),
+        super::user::AGENT_ID.to_string(),
+        super::user::AS_AGENT.to_string(),
     ]);
     command.extend(agent.iter().cloned());
     command
