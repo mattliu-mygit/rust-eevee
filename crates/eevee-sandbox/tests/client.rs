@@ -786,3 +786,42 @@ fn a_provider_that_closed_its_stdin_is_closed_saying_so() {
     assert!(provider.is_closed());
     assert!(started.elapsed() < Duration::from_secs(2));
 }
+
+#[test]
+fn a_put_on_one_fake_and_a_delete_on_another_leave_no_folder() {
+    // Two fake providers on one state folder: the delete through one waits for a put the other
+    // is still unpacking, so the put can't make the deleted environment's folder again.
+    let fake = Fake::try_start(&[("FAKE_PROVIDER_PUT_DELAY_MS", "1000")]).unwrap();
+    let command = [env!("CARGO_BIN_EXE_fake-provider").to_string()];
+    let env = [(
+        "FAKE_PROVIDER_STATE".to_string(),
+        fake.state.display().to_string(),
+    )];
+    let other = Provider::spawn(&command, &serde_json::json!({}), &env).unwrap();
+    let id = fake.create(&create_request(&labels())).unwrap();
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(2);
+    header.set_mode(0o644);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, "in/a", &b"hi"[..])
+        .unwrap();
+    let tar = builder.into_inner().unwrap();
+    std::thread::scope(|scope| {
+        let put = scope.spawn(|| fake.put(&id, "/workspace", &tar));
+        std::thread::sleep(Duration::from_millis(300));
+        other.delete(&id).unwrap();
+        let put = put.join().unwrap();
+        assert!(
+            put.as_ref()
+                .map_or_else(|error| error.kind == ErrorKind::NotFound, |()| true),
+            "{put:?}"
+        );
+    });
+    drop(other);
+    assert!(
+        !fake.state.join("envs").join(&id.0).exists(),
+        "the put made the deleted environment's folder again"
+    );
+}

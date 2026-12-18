@@ -2,13 +2,15 @@
 //! `root/`, the folder that stands for the environment's `/`. Snapshot `<id>` is
 //! `<state>/snapshots/<id>/`, a copy of an environment's `root/<workdir>`. A deleted or expired
 //! environment's folder moves to `<state>/trash/<id>/` in one rename, and is removed from there.
+//! `<state>/unpacking.lock` keeps a `put` and a delete apart, across fake providers sharing the
+//! state folder.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -34,9 +36,11 @@ pub(super) struct Store {
     trash: PathBuf,
     /// Held across a `create`, so two with one idempotency key can't both create.
     creating: Mutex<()>,
-    /// Read across a `put`'s unpacking, written across a move to the trash, so a put still
-    /// unpacking when its environment is deleted can't make its folder again.
-    unpacking: RwLock<()>,
+    /// `<state>/unpacking.lock`: locked shared across a `put`'s unpacking, and exclusive across
+    /// a move to the trash, so a put still unpacking when its environment is deleted can't make
+    /// its folder again, even when another fake provider on the same state folder deletes it.
+    /// The lock is the operating system's, so a provider that dies holds none.
+    unpacking: PathBuf,
 }
 
 /// What `meta.json` holds. Secret values are never written; each command reads them again from
@@ -64,7 +68,7 @@ impl Store {
             snapshots: state.join("snapshots"),
             trash: state.join("trash"),
             creating: Mutex::new(()),
-            unpacking: RwLock::new(()),
+            unpacking: state.join("unpacking.lock"),
         };
         fs::create_dir_all(&store.envs)?;
         fs::create_dir_all(&store.snapshots)?;
@@ -191,12 +195,18 @@ impl Store {
         path: &str,
         tar_base64: &str,
     ) -> Result<(), Error> {
-        let _unpacking = self.unpacking.read().unwrap_or_else(|e| e.into_inner());
+        let _unpacking = self.lock_unpacking(false)?;
         if !environment.exists() {
             return Err(error(
                 ErrorKind::NotFound,
                 format!("no environment {}", environment.id.0),
             ));
+        }
+        if let Some(delay) = std::env::var("FAKE_PROVIDER_PUT_DELAY_MS")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+        {
+            std::thread::sleep(Duration::from_millis(delay));
         }
         environment.put(path, tar_base64)
     }
@@ -209,12 +219,31 @@ impl Store {
             return Ok(None);
         };
         let trashed = self.trash.join(&id.0);
-        let _moving = self.unpacking.write().unwrap_or_else(|e| e.into_inner());
+        let _moving = self.lock_unpacking(true)?;
         match fs::rename(&folder, &trashed) {
             Ok(()) => Ok(Some(trashed)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(provider(format!("can't remove {}: {e}", id.0))),
         }
+    }
+
+    /// Locks `unpacking.lock`, exclusive or shared, until the returned file closes. Each call
+    /// opens the file anew, so it conflicts with this process's other holders as with another's.
+    fn lock_unpacking(&self, exclusive: bool) -> Result<fs::File, Error> {
+        let locked = (|| {
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&self.unpacking)?;
+            if exclusive {
+                file.lock()?;
+            } else {
+                file.lock_shared()?;
+            }
+            Ok::<_, io::Error>(file)
+        })();
+        locked.map_err(|e| provider(format!("can't lock {}: {e}", self.unpacking.display())))
     }
 
     /// Removes a trashed folder once nothing runs in it. A failure only leaves the folder until

@@ -23,6 +23,8 @@ use crate::types::*;
 /// `FAKE_PROVIDER_CONTRACT_VERSIONS` (a JSON list, default `[1]`) sets the contract versions
 /// `initialize` reports, and `FAKE_PROVIDER_CAPABILITIES` (a JSON object) overrides any of the
 /// capabilities, which default to all `true` and a 30-day `max_lifetime_seconds`.
+/// `FAKE_PROVIDER_PUT_DELAY_MS` makes each `put` wait that long before it unpacks, as a large
+/// tar would, for tests of what happens meanwhile.
 pub fn serve(state: &Path) -> io::Result<()> {
     let provider = Arc::new(Provider {
         store: Store::open(state)?,
