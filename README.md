@@ -483,10 +483,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 A product's settings screen changes the config with `config::Document`: `Document::load(path)`
 (a missing file is empty), then `set_default`, `set_job`, and `set_setting` (`None` removes a
-key) and `set_provider_command(name, &command)`, then `save(path)` (it takes `&mut self`), which
-makes the document's changes to the file as it is then, under a lock on its folder, so a change
-another product saved since this one loaded the file stays, and writes a temporary file in the
-same folder and renames it over the old one; the document then holds what was written. A
+key) and `set_provider_command(name, &command)`, then `save(path)` (it takes `&mut self`). Saved
+to the file it was loaded from or last saved to, the document makes its changes to the file as
+it is then, under a lock on its folder, so a change another product saved since this one loaded
+the file stays; saved to any other path, such as when moving a config, it writes its whole text
+there. Either way it writes a temporary file in the same folder and renames it over the old one;
+the document then holds what was written. A
 provider's command is a slice of words: one word is written as a string, several as an array,
 the program and its leading arguments. Each setter returns an `Invalid` error, changing nothing,
 for a value holding a control character (such as a line break or a tab), an empty command,

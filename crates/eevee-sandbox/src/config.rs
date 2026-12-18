@@ -315,15 +315,20 @@ fn json(value: &Value) -> Json {
 /// values; anything else reads as unset. Its text, as `save` would write it, is its `Display`.
 ///
 /// Several programs may change the file, such as two products' settings screens open at once:
-/// a document keeps the changes made to it since it was loaded or last saved, and `save` makes
-/// them to the file as it is then, holding a lock on the file's folder while it reads and
-/// writes, so a change another program saved meanwhile stays. Of two changes to the same key,
-/// the one saved last wins.
+/// a document keeps the changes made to it since it was loaded or last saved, and `save` to the
+/// file it was loaded from or last saved to makes them to that file as it is then, holding a
+/// lock on the file's folder while it reads and writes, so a change another program saved
+/// meanwhile stays. Of two changes to the same key, the one saved last wins. Saved to any other
+/// path, such as when moving a config, a document writes its whole text there, as does a
+/// [`Document::default`], which no file was loaded into.
 #[derive(Clone, Debug, Default)]
 pub struct Document {
     document: toml_edit::DocumentMut,
     /// The changes made since the document was loaded or last saved, in order.
     edits: Vec<Edit>,
+    /// The file the document was loaded from or last saved to: the path as given, and as
+    /// [`same_file_path`] resolves it.
+    origin: Option<(PathBuf, PathBuf)>,
 }
 
 /// One change to a document, made again to the file as `save` finds it.
@@ -338,10 +343,14 @@ impl Document {
     /// Reads the config file at `path`; a missing file is an empty document, which saving
     /// creates, with its folder.
     pub fn load(path: &Path) -> Result<Document, Error> {
+        let origin = Some((path.to_path_buf(), same_file_path(path)));
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && !exists(path) => {
-                return Ok(Document::default());
+                return Ok(Document {
+                    origin,
+                    ..Document::default()
+                });
             }
             Err(error) => return Err(invalid(format!("can't read {}: {error}", path.display()))),
         };
@@ -355,6 +364,7 @@ impl Document {
         Ok(Document {
             document,
             edits: Vec::new(),
+            origin,
         })
     }
 
@@ -509,17 +519,27 @@ impl Document {
         }
     }
 
-    /// Makes the document's changes since it was loaded or last saved to the file at `path` as
-    /// it is now, and writes that: to a temporary file in the same folder, then renamed over it,
-    /// so a reader sees the old file or the new one, never part of one. A lock on the folder,
-    /// held from the read to the rename, keeps another save, by this program or another, from
-    /// writing in between, so what it saved stays; the document then holds what was written. A
-    /// link at `path` is followed, so the file it points to changes and the link stays; a link
-    /// to a file that doesn't exist is refused rather than replaced. The file keeps its
-    /// permissions; a new one gets the process's defaults.
+    /// Writes the document to `path`. When `path` is the file it was loaded from or last saved
+    /// to, it makes the changes since then to the file as it is now, and writes that; at any
+    /// other path it writes the document's whole text, replacing what is there. It writes to a
+    /// temporary file in the same folder, then renames it over the file, so a reader sees the
+    /// old file or the new one, never part of one. A lock on the folder, held from the read to
+    /// the rename, keeps another save, by this program or another, from writing in between, so
+    /// what it saved stays; the document then holds what was written, and `path` becomes the
+    /// file it saves its changes to. The lock is the operating system's, so a program that
+    /// crashed mid-save holds none, and the temporary file it left is replaced. A link at `path`
+    /// is followed, so the file it points to changes and the link stays; a link to a file that
+    /// doesn't exist is refused rather than replaced. The file keeps its permissions; a new one
+    /// gets the process's defaults.
     pub fn save(&mut self, path: &Path) -> Result<(), Error> {
         use std::io::Write;
 
+        let given = path.to_path_buf();
+        let resolved = same_file_path(path);
+        let merge = self
+            .origin
+            .as_ref()
+            .is_some_and(|(raw, at)| *raw == given || *at == resolved);
         let path = match std::fs::canonicalize(path) {
             Ok(path) => path,
             Err(_)
@@ -550,20 +570,33 @@ impl Document {
             std::fs::File::open(&folder).map_err(|error| failed("lock the folder of", error))?;
         lock.lock()
             .map_err(|error| failed("lock the folder of", error))?;
-        let mut current = Document::load(&path)?;
-        for edit in &self.edits {
-            current.apply(edit);
-        }
+        let mut current = if merge {
+            let mut current = Document::load(&path)?;
+            for edit in &self.edits {
+                current.apply(edit);
+            }
+            current
+        } else {
+            Document {
+                document: self.document.clone(),
+                ..Document::default()
+            }
+        };
+        current.origin = Some((given, resolved));
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        // Unique in this process, so two saves at once never share a temporary file.
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let count = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let temporary = folder.join(format!(".{name}.{}.{count}.tmp", std::process::id()));
+        // Every save to this file holds the folder's lock while it uses this name, so a file
+        // already there was left by a save that crashed: it is removed, a link without
+        // following it, and the name made anew.
+        let temporary = folder.join(format!(".{name}.tmp"));
         let mut created = false;
         let written = (|| {
+            match std::fs::remove_file(&temporary) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -705,6 +738,25 @@ fn named(what: &str, value: &str) -> Result<(), Error> {
         return Err(invalid(format!("{what} can't be an empty name")));
     }
     Ok(())
+}
+
+/// `path` resolved as far as it exists, to tell whether two paths name the same config file:
+/// the file's own path through every link, else its folder's joined with its name, else
+/// `path` made absolute.
+fn same_file_path(path: &Path) -> PathBuf {
+    if let Ok(resolved) = std::fs::canonicalize(path) {
+        return resolved;
+    }
+    if let (Some(folder), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(folder) = std::fs::canonicalize(if folder.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            folder
+        })
+    {
+        return folder.join(name);
+    }
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The text of a parsed decoration.

@@ -603,3 +603,67 @@ fn documents_saving_at_once_all_succeed_and_keep_every_change() {
     }
     assert_eq!(files(&folder.0), ["config.toml"]);
 }
+
+#[test]
+fn a_document_saved_to_another_path_writes_its_whole_text_there() {
+    // Moving a config: the document loaded from one path is written whole at the other,
+    // replacing what was there, and saves its later changes to it.
+    let folder = Folder::new();
+    let old = folder.file(HAND_EDITED);
+    let new = folder.0.join("eevee/config.toml");
+    let mut document = Document::load(&old).unwrap();
+    document.save(&new).unwrap();
+    assert_eq!(read(&new), HAND_EDITED);
+    let over = folder.0.join("over.toml");
+    std::fs::write(&over, "default = \"elsewhere\"\n[other]\nk = \"v\"\n").unwrap();
+    let mut document = Document::load(&old).unwrap();
+    document.set_default(Some("coreweave")).unwrap();
+    document.save(&over).unwrap();
+    assert_eq!(
+        read(&over),
+        HAND_EDITED.replace("\"local\"", "\"coreweave\"")
+    );
+    assert_eq!(read(&old), HAND_EDITED);
+    // Now `over` is the document's file: a change saved there meanwhile stays.
+    let mut other = Document::load(&over).unwrap();
+    other.set_setting("other", "k", Some("w")).unwrap();
+    other.save(&over).unwrap();
+    document.set_default(Some("local")).unwrap();
+    document.save(&over).unwrap();
+    let config = Config::load_from(&over).unwrap();
+    assert_eq!(config.setting("other", "k").unwrap().as_deref(), Some("w"));
+    // A document no file was loaded into writes its whole text.
+    let mut fresh = Document::default();
+    fresh.set_default(Some("local")).unwrap();
+    fresh.save(&over).unwrap();
+    assert_eq!(read(&over), "default = \"local\"\n");
+}
+
+#[test]
+fn a_save_replaces_the_temporary_file_a_crashed_save_left() {
+    // A process that crashed mid-save left its temporary file, maybe under the pid this one
+    // now has: the folder's lock is the operating system's, so it went with the process, and
+    // the next save succeeds without touching what a link there points to.
+    let folder = Folder::new();
+    let path = folder.file("default = \"a\"\n");
+    for n in 0..256 {
+        std::fs::write(
+            folder
+                .0
+                .join(format!(".config.toml.{}.{n}.tmp", std::process::id())),
+            "half",
+        )
+        .unwrap();
+    }
+    let elsewhere = folder.0.join("elsewhere");
+    std::fs::write(&elsewhere, "keep").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, folder.0.join(".config.toml.tmp")).unwrap();
+    for round in 0..4 {
+        let mut document = Document::load(&path).unwrap();
+        document.set_default(Some(&format!("p{round}"))).unwrap();
+        document.save(&path).unwrap();
+        assert_eq!(read(&path), format!("default = \"p{round}\"\n"));
+    }
+    assert_eq!(read(&elsewhere), "keep");
+    assert!(!folder.0.join(".config.toml.tmp").exists());
+}
