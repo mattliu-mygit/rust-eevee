@@ -344,7 +344,8 @@ team = "n"
     assert_eq!(config.provider_options("missing").unwrap(), None);
     assert_eq!(
         config.provider_names().unwrap(),
-        ["cw", "inline", "nocommand"]
+        ["inline", "cw", "nocommand"],
+        "the file's order"
     );
     let (_folder, _path, empty) = load("");
     assert_eq!(empty.provider_names().unwrap(), Vec::<String>::new());

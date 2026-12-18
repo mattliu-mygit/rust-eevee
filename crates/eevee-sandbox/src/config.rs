@@ -263,7 +263,7 @@ fn provider_options(table: &Table, name: &str) -> Result<Option<Json>, String> {
     )
 }
 
-/// The names of the `[providers.<name>]` tables in the config `table`.
+/// The names of the `[providers.<name>]` tables in the config `table`, in the file's order.
 fn provider_names(table: &Table) -> Result<Vec<String>, String> {
     Ok(providers(table)?
         .into_iter()
@@ -429,24 +429,25 @@ impl Document {
     /// unsaved changes included, exactly as [`Config::provider_command`] reads the file:
     /// `None` without a `[providers.<name>]` table, and an error when its command is malformed.
     pub fn provider_command(&self, name: &str) -> Result<Option<Vec<String>>, Error> {
-        provider_command(&self.table()?, name).map_err(invalid)
+        provider_command(&self.parsed()?, name).map_err(invalid)
     }
 
     /// The options a job on the provider `name` would initialize it with, read from the
     /// document, unsaved changes included, exactly as [`Config::provider_options`] reads the
     /// file: `None` without a `[providers.<name>]` table.
     pub fn provider_options(&self, name: &str) -> Result<Option<Json>, Error> {
-        provider_options(&self.table()?, name).map_err(invalid)
+        provider_options(&self.parsed()?, name).map_err(invalid)
     }
 
     /// The names of the document's `[providers.<name>]` tables, unsaved changes included, as
-    /// [`Config::provider_names`] reads the file.
+    /// [`Config::provider_names`] reads the file: in the document's order, a table added since
+    /// it was loaded after those it had.
     pub fn provider_names(&self) -> Result<Vec<String>, Error> {
-        provider_names(&self.table()?).map_err(invalid)
+        provider_names(&self.parsed()?).map_err(invalid)
     }
 
     /// The document as the reader parses it.
-    fn table(&self) -> Result<Table, Error> {
+    fn parsed(&self) -> Result<Table, Error> {
         self.document
             .to_string()
             .parse()
@@ -593,6 +594,13 @@ impl Document {
     /// points to changes and the link stays; a link to a file that doesn't exist is refused
     /// rather than replaced. The file keeps its permissions; a new one gets the process's
     /// defaults.
+    ///
+    /// The folders `path` names are made as it names them, so a path through a `..` reads back
+    /// what was saved; one through a link to nowhere, then `..`, is refused. A file at `path`
+    /// that can't be read or parsed is refused, saying so and that nothing was written, rather
+    /// than replaced with what the user may not have meant to lose: they fix or remove it
+    /// first. Anything there that isn't a regular file, or a link to one, such as a folder or a
+    /// FIFO, is refused without being opened.
     pub fn save(&mut self, path: &Path) -> Result<(), Error> {
         use std::io::Write;
 
@@ -610,6 +618,19 @@ impl Document {
                     .unwrap_or_else(|_| "nothing".into())
             )));
         }
+        // The folders as the path names them, so that a `..` after one that wasn't there reads
+        // back through the same path, which the operating system resolves only once it is.
+        if let Some(folder) = given
+            .parent()
+            .filter(|folder| !folder.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(folder).map_err(|error| {
+                invalid(format!(
+                    "can't create the folder of {}: {error}",
+                    given.display()
+                ))
+            })?;
+        }
         let path = same_file_path(path);
         let own = self
             .origin
@@ -622,14 +643,21 @@ impl Document {
             Some(folder) if !folder.as_os_str().is_empty() => folder.to_path_buf(),
             _ => PathBuf::from("."),
         };
-        std::fs::create_dir_all(&folder).map_err(|error| failed("create the folder of", error))?;
         // Unlocked when it closes, on every path.
         let lock =
             std::fs::File::open(&folder).map_err(|error| failed("lock the folder of", error))?;
         lock.lock()
             .map_err(|error| failed("lock the folder of", error))?;
+        // Checked without opening it: reading a FIFO would wait for a writer, holding the lock.
+        if std::fs::metadata(&path).is_ok_and(|metadata| !metadata.is_file()) {
+            return Err(invalid(format!(
+                "can't write {}: it isn't a regular file, so nothing was written",
+                path.display()
+            )));
+        }
         let mut current = if own || exists(&path) {
-            let mut current = Document::load(&path)?;
+            let mut current = Document::load(&path)
+                .map_err(|error| invalid(format!("nothing was written: {}", error.message)))?;
             for edit in &self.edits {
                 current.apply(edit);
             }
@@ -819,15 +847,23 @@ fn same_file_path(path: &Path) -> PathBuf {
     }
 }
 
+/// The longest file name, in bytes, that macOS and Linux file systems take.
+const NAME_MAX: usize = 255;
+
 /// A file made new in `folder` for a save of `name`, and its path: `.<name>.<pid>.<n>.tmp`,
 /// with `n` counting up past any name already taken, by a file, a folder, or a link, which it
-/// never opens.
+/// never opens. `name` is cut short as needed to keep the whole within [`NAME_MAX`] bytes.
 fn new_file(folder: &Path, name: &str) -> std::io::Result<(std::fs::File, PathBuf)> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut tries = 0;
     loop {
         let count = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = folder.join(format!(".{name}.{}.{count}.tmp", std::process::id()));
+        let suffix = format!(".{}.{count}.tmp", std::process::id());
+        let mut end = name.len().min(NAME_MAX - 1 - suffix.len());
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        let path = folder.join(format!(".{}{suffix}", &name[..end]));
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)

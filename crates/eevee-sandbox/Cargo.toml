@@ -17,7 +17,8 @@ base64 = "0.23.1"
 libc = "0.2.191"
 # 0.4.47 was published on 2026-12-14, less than 7 days ago.
 tar = { version = "=0.4.46", default-features = false, optional = true }
-toml = { version = "1.2.3", default-features = false, features = ["std", "serde", "parse"] }
+# `preserve_order` keeps a table's keys in the file's order, as `provider_names` gives them.
+toml = { version = "1.2.3", default-features = false, features = ["std", "serde", "parse", "preserve_order"] }
 # Writes the config keeping its comments and the keys it doesn't know. 0.25.22 was published on
 # 2026-12-17, less than 7 days ago.
 toml_edit = { version = "=0.25.21", default-features = false, features = ["parse", "display"] }

@@ -427,7 +427,7 @@ team = "n"
     document
         .set_provider_command("b", &words(&["/opt/b/provider"]))
         .unwrap();
-    assert_eq!(document.provider_names().unwrap(), ["a", "b", "nocommand"]);
+    assert_eq!(document.provider_names().unwrap(), ["a", "nocommand", "b"]);
     assert_eq!(
         document.provider_options("b").unwrap(),
         Some(serde_json::json!({}))
@@ -789,4 +789,128 @@ fn a_save_never_touches_what_is_at_another_saves_temporary_name() {
     assert_eq!(read(&elsewhere), "keep");
     assert_eq!(read(&folder.0.join(".config.toml.tmp/inside")), "keep");
     assert_eq!(files(&folder.0), before);
+}
+
+#[test]
+fn saving_over_a_file_that_cant_be_parsed_writes_nothing_and_says_so() {
+    // A save makes its changes to the file there, so it can't save over a file it can't
+    // parse; it leaves the file as it is rather than replace what the user wrote.
+    let folder = Folder::new();
+    let broken = "default = \"unterminated\n# mine\n";
+    let path = folder.file(broken);
+    let mut document = Document::default();
+    document.set_default(Some("coreweave")).unwrap();
+    let error = document.save(&path).unwrap_err();
+    assert!(
+        error.message.contains("can't parse") && error.message.contains("nothing was written"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(read(&path), broken);
+    assert_eq!(files(&folder.0), ["config.toml"]);
+}
+
+#[test]
+fn provider_names_are_in_the_files_order() {
+    let folder = Folder::new();
+    let path = folder.file(
+        "[providers.zeta]\ncommand = \"z\"\n[providers.alpha]\ncommand = \"a\"\n\
+         [providers.mid]\ncommand = \"m\"\n",
+    );
+    let order = ["zeta", "alpha", "mid"];
+    assert_eq!(
+        Config::load_from(&path).unwrap().provider_names().unwrap(),
+        order
+    );
+    assert_eq!(
+        Document::load(&path).unwrap().provider_names().unwrap(),
+        order
+    );
+}
+
+#[test]
+fn a_save_through_dot_dot_reads_back_through_the_same_path() {
+    // The folder before a `..` is made, as the operating system needs it to read the path.
+    let folder = Folder::new();
+    std::fs::write(folder.0.join("config.toml"), "# mine\n").unwrap();
+    let target = folder.0.join("missing/../config.toml");
+    let mut document = Document::default();
+    document.set_default(Some("coreweave")).unwrap();
+    document.save(&target).unwrap();
+    assert_eq!(
+        Document::load(&target)
+            .unwrap()
+            .default_provider()
+            .as_deref(),
+        Some("coreweave")
+    );
+    let error = Config::load_from(&target)
+        .unwrap()
+        .provider_for("p", "j")
+        .unwrap_err();
+    assert!(error.message.contains("`coreweave`"), "{error}");
+    assert_eq!(
+        read(&folder.0.join("config.toml")),
+        "default = \"coreweave\"\n# mine\n"
+    );
+}
+
+#[test]
+fn a_save_through_a_dangling_link_then_dot_dot_is_refused() {
+    // `link/..` names the folder above where the link points, which doesn't exist, so the
+    // save is refused rather than written where the same path can't read it.
+    let folder = Folder::new();
+    std::os::unix::fs::symlink(folder.0.join("other/not/yet"), folder.0.join("link")).unwrap();
+    let target = folder.0.join("link/../config.toml");
+    let mut document = Document::default();
+    document.set_default(Some("coreweave")).unwrap();
+    assert!(document.save(&target).is_err());
+    assert_eq!(files(&folder.0), ["link"]);
+}
+
+#[test]
+fn saving_over_a_fifo_is_refused_without_opening_it() {
+    // Opening a FIFO waits for a writer, so a save that read one would hang, holding the
+    // folder's lock against every other save there.
+    use std::os::unix::fs::FileTypeExt;
+
+    let folder = Folder::new();
+    let fifo = folder.0.join("config.toml");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let (sent, received) = std::sync::mpsc::channel();
+    let target = fifo.clone();
+    std::thread::spawn(move || {
+        let mut document = Document::default();
+        document.set_default(Some("coreweave")).unwrap();
+        sent.send(document.save(&target)).unwrap();
+    });
+    let saved = received.recv_timeout(std::time::Duration::from_secs(5));
+    if saved.is_err() {
+        // Free the hung save before failing.
+        drop(std::fs::OpenOptions::new().write(true).open(&fifo));
+    }
+    let error = saved.expect("the save hung on the FIFO").unwrap_err();
+    assert!(
+        error.message.contains("isn't a regular file"),
+        "unexpected error: {error}"
+    );
+    assert!(fifo.symlink_metadata().unwrap().file_type().is_fifo());
+    let mut other = Document::default();
+    other.set_default(Some("local")).unwrap();
+    other.save(&folder.0.join("other.toml")).unwrap();
+}
+
+#[test]
+fn a_config_name_of_up_to_250_bytes_still_saves() {
+    // The temporary file's name stays within the 255 bytes a file name may have.
+    let folder = Folder::new();
+    for length in [240, 245, 250] {
+        let path = folder.0.join("c".repeat(length - 5) + ".toml");
+        std::fs::write(&path, "x = 1\n").unwrap();
+        let mut document = Document::default();
+        document.set_default(Some("coreweave")).unwrap();
+        document.save(&path).unwrap();
+        assert_eq!(read(&path), "x = 1\ndefault = \"coreweave\"\n", "{length}");
+    }
+    assert_eq!(files(&folder.0).len(), 3, "no temporary file is left");
 }

@@ -501,11 +501,13 @@ and keys the screen doesn't know are written back as they were, and a value that
 the comment beside it. Clearing a key keeps the comment lines above it, on the key after it or,
 after a table's last key, before what the file holds next; a product's table that clearing
 empties is removed, unless it or the cleared key had a comment. `save` follows a link at `path`
-and refuses one that leads to no file, rather than replace the link.
+and refuses one that leads to no file, rather than replace the link. It also refuses, writing
+nothing, a file there it can't read or parse, which the user fixes or removes first, and anything
+there that isn't a regular file, such as a FIFO, which it never opens.
 `Document::provider_command(name)` reads a provider's command from the document, unsaved changes
 included, exactly as `Config::provider_command` reads the file; `provider_options(name)`, the
 options `initialize` gives it (its table without `command`, as JSON), and `provider_names()`,
-the `[providers.<name>]` tables, read likewise, on both.
+the `[providers.<name>]` tables in the file's order, read likewise, on both.
 
 Providers are installed each in a folder of its own, named after the provider, in
 `~/.local/share/eevee` or the folder `$EEVEE_PROVIDERS_HOME` names
