@@ -558,8 +558,8 @@ spec's, with the CLI's login secret and the labels; writes Codex's or Devin's lo
 secret; puts the run's files at `/tmp/eevee-run-<random>`: the local workdir's contents as
 `work/` (links kept as links, never followed), the run's folder (`run/`, holding the files the
 command line names, such as Devin's prompt and Codex's schema), and a fresh home (`home/`);
-starts the socket bridges, if any; runs the before commands, if any; with a `start_in`, checks
-the start folder; runs the CLI in `work/`, or in `start_in`; reads its output back through the redaction step; and deletes the environment. The CLI's environment there is its home (and Codex's `CODEX_HOME`), the spec's
+starts the socket bridges, if any; runs the before commands, if any; with a `start_in` or before
+commands, checks the start folder; fails if the socket bridges ended meanwhile; runs the CLI in `work/`, or in `start_in`; reads its output back through the redaction step; and deletes the environment. The CLI's environment there is its home (and Codex's `CODEX_HOME`), the spec's
 `additions.env`, and what its command line sets; the image's `PATH` and locale apply, and nothing
 of this machine's environment is passed on.
 
@@ -594,10 +594,12 @@ folder in the environment, reading only the check's exit code, and refuses the r
 
 - the start folder is missing or isn't a folder, or it or a folder above it in `/workspace` is a
   link;
-- the start folder or a folder above it, up to `/workspace`, holds the CLI's project config that
-  would loosen the run, or a link on the way to it: Claude's `.claude/settings.json` and
-  `.claude/settings.local.json`, Codex's `.codex/config.toml`, and Devin's `.devin/` and the
-  Claude, Cursor, OpenCode, and Zed files it imports;
+- the start folder or a folder above it, up to `/workspace`, holds project config the CLI loads
+  at the run's level that would loosen the run, or a link on the way to it: Claude's
+  `.claude/settings.json` and `.claude/settings.local.json` at the levels with tools (its safe
+  mode at `none` loads neither), Codex's `.codex/config.toml`, and Devin's `.devin/` (at the
+  levels with tools its config imports no other tool's files, so a checkout's `.mcp.json` or
+  `.claude/` doesn't stop it);
 - Devin's answer file, relative to the start folder or absolute under `/workspace`, is there
   already.
 
@@ -621,6 +623,14 @@ names the command and says why instead, and the run isn't retried. They count ag
 `setup_timeout` and honour its cancel, and a provider's `no_response` or `quota` on one is retried in a
 new environment, as on the other steps before the CLI starts (see [Retries](#retries)).
 
+The before commands run after eevee checked the local workdir, and could leave there what it
+refuses, such as a clone's `.codex/config.toml`. So after them, without a `start_in`, eevee
+checks `work/` in the environment as it checks a start folder in the snapshot, up to the run's
+folder: the CLI's project config, links, an answer file already there, and, for Devin at `none`
+or `read_only` and for Cursor, that `work/` is still empty; it refuses the run
+(`Kind::Refused`) otherwise. Devin at `none` imports the Claude, Cursor, OpenCode, and Zed files
+too, so those count there.
+
 On this machine, `RunSpec::check` refuses before commands: run them before `run_once` instead.
 
 ### Socket bridges
@@ -632,13 +642,15 @@ local_path }` makes `env_path` there a socket whose every connection becomes a n
 script using only core modules, as one long-running command whose stdin and stdout carry every
 connection, in frames of at most 64 KiB (the protocol is in `src/provider/bridge.rs`'s docs). The
 relay listens before the before commands and the CLI run; one that can't listen at an
-`env_path` fails the run, naming it.
+`env_path` fails the run, naming it, and so does one that ends before the CLI starts, which then
+doesn't run.
 
 - Each connection may have at most 256 KiB in flight each way that the other end hasn't written
   out yet, so one whose reader is slow holds up no other, and memory stays bounded. At most 32
   connections are open at once; one more is closed as it comes.
 - A connection `local_path` refuses, as when nothing listens there, is closed at once in the
-  environment.
+  environment. A `local_path` of any length works: one too long for a socket's address (about
+  104 bytes on macOS) is reached through a short link in a folder of eevee's own in `/tmp`.
 - When the CLI ends, the run is cancelled, or it times out, every connection here closes and the
   relay's command is cancelled; the environment's delete ends anything left.
 - This machine connects only to the `local_path` the spec names: the environment names a bridge
@@ -657,7 +669,7 @@ else the agent may send to a host it can reach.
 
 On this machine a bridge does nothing: the product points the variable its tools read at
 `local_path` there, and at `env_path` on a provider. `RunSpec::check` refuses, on a provider, an
-`env_path` that isn't a plain absolute path, is over 108 bytes (Linux's limit for a socket's
+`env_path` that isn't a plain absolute path spelled plainly (no `//`, `/./`, or `/` at its end), is over 108 bytes (Linux's limit for a socket's
 path), is or holds a run's folder (`/tmp/eevee-run-…`), or appears twice, and a `local_path`
 that isn't absolute.
 
@@ -842,8 +854,8 @@ or `quota` is retried as the steps before the CLI are: up to 3 times, after 1, 2
 or the provider's `retry_after_seconds`, whichever is longer, but not after a wait over 10
 minutes or once the provider's connection has closed; a retry's `not_found` counts as deleted. A
 run its cancel or its timeout ended, or whose prompt the provider stopped reading, waits at most 5
-seconds for the delete, as does one whose cancel or timeout comes while it waits for the delete
-(5 seconds from then); the delete, with its retries, then goes on after the run, which says
+seconds for the delete, as does one whose cancel or timeout comes while it waits for the delete,
+or whose delete the provider asks to retry (5 seconds from then); the delete, with its retries, then goes on after the run, which says
 `still deleting environment <id> after 5s; the delete goes on after the run`; whether that delete
 succeeds isn't reported. A product sweeps such leftovers when it starts:
 `Provider::list` with the labels it gives its runs, then `delete` for each. The CoreWeave
