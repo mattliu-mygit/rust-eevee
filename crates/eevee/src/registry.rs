@@ -105,17 +105,29 @@ impl Cli {
     /// of them); Codex's rollouts (`sessions/<yyyy>/<mm>/<dd>/rollout-…-<id>.jsonl`, which
     /// `codex exec resume <id>` finds there); Devin's session store, a SQLite database with
     /// its write-ahead log (its shared-memory index is rebuilt from them), and the summaries it
-    /// keeps beside it. Each path is a folder or a file; none holds the CLI's login
-    /// ([`Cli::login_file`]). `None` for Cursor, whose session store eevee doesn't carry.
-    pub fn session_paths(self) -> Option<&'static [&'static str]> {
+    /// keeps beside it. None holds the CLI's login ([`Cli::login_file`]). `None` for Cursor,
+    /// whose session store eevee doesn't carry.
+    pub fn session_paths(self) -> Option<&'static [SessionPath]> {
+        const fn folder(path: &'static str) -> SessionPath {
+            SessionPath { path, folder: true }
+        }
+        const fn file(path: &'static str) -> SessionPath {
+            SessionPath {
+                path,
+                folder: false,
+            }
+        }
+        const CLAUDE: &[SessionPath] = &[folder(".claude/projects")];
+        const CODEX: &[SessionPath] = &[folder("sessions")];
+        const DEVIN: &[SessionPath] = &[
+            file(".local/share/devin/cli/sessions.db"),
+            file(".local/share/devin/cli/sessions.db-wal"),
+            folder(".local/share/devin/cli/summaries"),
+        ];
         match self {
-            Cli::Claude => Some(&[".claude/projects"]),
-            Cli::Codex => Some(&["sessions"]),
-            Cli::Devin => Some(&[
-                ".local/share/devin/cli/sessions.db",
-                ".local/share/devin/cli/sessions.db-wal",
-                ".local/share/devin/cli/summaries",
-            ]),
+            Cli::Claude => Some(CLAUDE),
+            Cli::Codex => Some(CODEX),
+            Cli::Devin => Some(DEVIN),
             Cli::Cursor => None,
         }
     }
@@ -142,6 +154,26 @@ impl Cli {
             Cli::Devin => Some(login::DEVIN_LOGIN_SCRIPT),
             Cli::Claude | Cli::Cursor => None,
         }
+    }
+}
+
+/// One of a CLI's session paths ([`Cli::session_paths`]), relative to the run's home: a folder,
+/// which carries with everything in it, or a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionPath {
+    pub path: &'static str,
+    pub folder: bool,
+}
+
+impl SessionPath {
+    /// Whether a folder (`folder`) or a file at `path`, relative to the run's home, is one of
+    /// `paths` or in one of its folders: what a session archive may hold.
+    pub fn carries(paths: &[SessionPath], path: &Path, folder: bool) -> bool {
+        paths.iter().any(|session| {
+            let at = Path::new(session.path);
+            (path == at && folder == session.folder)
+                || (session.folder && path != at && path.starts_with(at))
+        })
     }
 }
 

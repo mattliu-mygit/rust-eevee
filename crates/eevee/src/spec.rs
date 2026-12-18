@@ -105,8 +105,10 @@ pub struct RunSpec {
     /// its own whose processes are all stopped when it ends. They run before the CLI's output
     /// and the outputs are read back, so what they write comes back through the redaction like
     /// the CLI's own files. They share the run's [`RunSpec::timeout`] with the CLI's command
-    /// and honour its cancel; a CLI that timed out or was cancelled runs none. Their output goes
-    /// to a file there, never streamed back; one that exits non-zero fails the run with
+    /// and honour its cancel; a CLI that timed out or was cancelled runs none, and commands
+    /// that run out of that time fail the run with [`Kind::Timeout`] at
+    /// [`crate::error::Stage::Readback`], saying so. Their output goes to a file there, never
+    /// streamed back; one that exits non-zero fails the run with
     /// [`Kind::Failed`] at [`crate::error::Stage::Readback`], naming it and quoting the last
     /// 4 KiB of their output as the redaction prints it, and is never retried, as the CLI has
     /// acted. On this machine they are refused: run them after `run_once`.
@@ -595,11 +597,6 @@ fn plain_absolute(path: &Path) -> bool {
         && parts.all(|part| matches!(part, std::path::Component::Normal(_)))
 }
 
-/// A provider run's start folder ([`ProviderPlacement::start_in`]) is a plain absolute path at
-/// or under [`SNAPSHOT_FOLDER`], with the snapshot it is in, and not for a CLI that needs an
-/// empty folder to start in; each of the profile's `folders` is a plain absolute path in the
-/// snapshot's folder, with a snapshot, or at or under a mount's `at`: nothing else of this
-/// machine is put in the environment.
 /// Session carry ([`ProviderPlacement::session`]) fits the run: a CLI whose session store eevee
 /// knows on a provider (not Cursor's), a run that keeps its session, and a resume only from an
 /// archive it restores.
@@ -636,6 +633,11 @@ fn carries_session(spec: &RunSpec) -> bool {
     matches!(&spec.placement, Placement::Provider(placement) if placement.session.is_some())
 }
 
+/// A provider run's start folder ([`ProviderPlacement::start_in`]) is a plain absolute path at
+/// or under [`SNAPSHOT_FOLDER`], with the snapshot it is in, and not for a CLI that needs an
+/// empty folder to start in; each of the profile's `folders` is a plain absolute path in the
+/// snapshot's folder, with a snapshot, or at or under a mount's `at`: nothing else of this
+/// machine is put in the environment.
 fn check_start(spec: &RunSpec, placement: &ProviderPlacement) -> Result<(), Error> {
     let snapshot = Path::new(SNAPSHOT_FOLDER);
     if let Some(start) = &placement.start_in {
@@ -2125,8 +2127,10 @@ pub struct ProviderPlacement {
 /// between. Before the CLI starts, eevee puts the files of `restore`, when given, in the run's
 /// home; after it, and after the after commands, eevee reads the CLI's session files back
 /// through the redaction and writes them to `save` as a new archive (a gzip tar; replaced
-/// whole, never partly), which [`crate::once::Outcome::session_archive`] then names. `save`
-/// may be `restore`.
+/// whole, never partly), which [`crate::once::Outcome::session_archive`] then names. It does
+/// so whenever the CLI exited and its session was read back whole, even when the run then
+/// fails, as the CLI's own store would keep the turn; an archive that can't be written sends
+/// an [`crate::events::Event::Status`] instead and names none. `save` may be `restore`.
 ///
 /// The session files are the CLI's own, relative to the run's home (Codex's `CODEX_HOME`):
 /// Claude's `.claude/projects`, Codex's `sessions`, and Devin's session store
@@ -2134,8 +2138,10 @@ pub struct ProviderPlacement {
 /// none of them holds the login's file, a restore refuses an archive holding anything else
 /// (the login's file, a link, a path with `..`), and a session holding the login's value, or a
 /// value of it the redaction would replace, fails the run ([`Kind::Unreadable`]) with no
-/// archive, as the session can't be redacted without breaking it. A session over 64 MiB fails
-/// the run too, saying so. Cursor's can't carry, and is refused.
+/// archive, as the session can't be redacted without breaking it. A session the next run
+/// couldn't restore fails the run too, saying so: files over 64 MiB, or more than 56 MiB of a
+/// put as a tar, which leaves room for the run's own files. Cursor's can't carry, and is
+/// refused.
 ///
 /// With it the run's folder in the environment is the same in every run,
 /// `/tmp/eevee-run-session`, so the session's own record of its home and workdir (Claude's

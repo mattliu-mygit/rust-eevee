@@ -206,8 +206,9 @@ pub struct Outcome {
     pub bridges_failed: Vec<String>,
     /// On a provider with session carry ([`crate::spec::ProviderPlacement::session`]), the
     /// archive this run wrote its CLI's session to: the placement's `session.save`, written
-    /// once the CLI had exited and its session was read back whole. `None` on this machine
-    /// and without session carry.
+    /// once the CLI had exited and its session was read back whole. `None` on this machine,
+    /// without session carry, and when the archive couldn't be written, which an
+    /// [`crate::events::Event::Status`] then says.
     pub session_archive: Option<PathBuf>,
 }
 

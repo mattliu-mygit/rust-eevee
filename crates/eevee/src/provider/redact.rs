@@ -42,8 +42,9 @@ pub(crate) const REDACT_LIMIT: usize = 64 * 1024 * 1024;
 /// path>`) and file (`entry <base64 of its path> <base64 of its contents>`) in it, the tree's
 /// own path first, folders before what they hold, names in byte order; a missing tree prints
 /// `tree 0`. Each path is the one it read, relative to `/`. Every file is opened as above, once;
-/// a link or anything but a plain file or folder in a tree makes it exit 1, a tree whose files
-/// together pass the limit makes it exit 2 having printed only `too-large <size> <tree>`, and
+/// a link or anything but a plain file or folder in a tree makes it exit 1, trees whose files
+/// together pass the limit make it exit 2 having printed only `too-large <size> <tree>`, the
+/// tree it was reading, and
 /// any value it would replace, in a path or a file of a tree, makes it exit 3 having printed
 /// nothing: a tree comes back whole without the login, or not at all.
 pub(crate) const REDACT_SCRIPT: &str = r#"use strict;
@@ -159,9 +160,9 @@ for my $file (@files) {
   for my $secret (@secrets) { $content =~ s/\Q$secret\E/[redacted]/g; }
   $out .= "file " . base64($content) . "\n";
 }
+my $total = 0;
 for my $tree (@trees) {
   my @entries;
-  my $total = 0;
   walk($tree, $tree, \@entries, \$total);
   $out .= "tree " . scalar(@entries) . "\n" . join("", @entries);
 }
@@ -191,11 +192,12 @@ pub(crate) fn redact_command(
     command
 }
 
-/// A folder or a file of a tree [`REDACT_SCRIPT`] read: its path relative to `/`, and a file's
-/// contents, as read (`None` for a folder).
+/// A folder or a file of a tree [`REDACT_SCRIPT`] read: its path relative to `/`, as the
+/// environment's bytes, which need not be UTF-8, and a file's contents, as read (`None` for a
+/// folder).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct TreeEntry {
-    pub path: String,
+    pub path: Vec<u8>,
     pub contents: Option<Vec<u8>>,
 }
 
@@ -236,9 +238,8 @@ pub(crate) fn redacted(stdout: &[u8], count: usize, trees: usize) -> Result<Reda
                 ["entry", path, contents] => (path, Some(decode(contents)?)),
                 _ => return Err(unexpected()),
             };
-            let path = String::from_utf8(decode(entry.0)?).map_err(|_| unexpected())?;
             entries.push(TreeEntry {
-                path,
+                path: decode(entry.0)?,
                 contents: entry.1,
             });
         }
@@ -437,7 +438,7 @@ mod tests {
         let (files, trees) = redacted(&stdout, 1, 2).unwrap();
         assert_eq!(files[0].as_deref(), Some(&b"[redacted]"[..]));
         let entry = |path: &str, contents: Option<&[u8]>| TreeEntry {
-            path: path.into(),
+            path: path.as_bytes().to_vec(),
             contents: contents.map(<[u8]>::to_vec),
         };
         assert_eq!(
@@ -480,5 +481,17 @@ mod tests {
             Some((REDACT_LIMIT as u64 + 23, "sessions".into()))
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_tree_path_need_not_be_utf8() {
+        let path = b"tmp/home/.claude/projects/caf\xe9.jsonl";
+        let stdout = format!(
+            "tree 1\nentry {} {}\n",
+            BASE64.encode(path),
+            BASE64.encode("x")
+        );
+        let (_, trees) = redacted(stdout.as_bytes(), 0, 1).unwrap();
+        assert_eq!(trees[0][0].path, path);
     }
 }

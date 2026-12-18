@@ -297,6 +297,12 @@ fn the_archive_never_holds_the_login_file() {
         ),
         (codex(), vec![("auth.json", Some("{}"))], None, "auth.json"),
         (
+            devin(),
+            vec![(".local/share/devin/cli/sessions.db/x", Some("x"))],
+            None,
+            ".local/share/devin/cli/sessions.db/x",
+        ),
+        (
             codex(),
             vec![("sessions/../auth.json", Some("{}"))],
             None,
@@ -425,12 +431,58 @@ fn resume_on_a_provider_without_session_is_still_refused() {
 
 #[test]
 fn an_archive_past_64_mib_fails_saying_so() {
-    // Two files of 33 MiB each: each fits the redaction's limit, together they don't.
-    let world = World::new("session-large");
+    // Claude's two files of 33 MiB each, each within the redaction's limit; Devin's database
+    // and its log, 40 and 30 MiB, two session paths; and one Claude file of 60 MiB, within the
+    // redaction's limit but more than the next run's put could restore with its other files.
+    for (name, agent, stand_in, extra, says) in [
+        (
+            "claude",
+            claude(),
+            CLAUDE,
+            "for n in 1 2; do head -c 34603008 /dev/zero >\"${session%/*}/big-$n\"; done",
+            "bytes (64 MiB) its archive may hold",
+        ),
+        (
+            "devin",
+            devin(),
+            DEVIN,
+            "head -c 41943040 /dev/zero >\"$session\"; \
+             head -c 31457280 /dev/zero >\"$store/sessions.db-wal\"",
+            "bytes (64 MiB) its archive may hold",
+        ),
+        (
+            "claude",
+            claude(),
+            CLAUDE,
+            "head -c 62914560 /dev/zero >\"${session%/*}/big\"",
+            "(56 MiB) a session may take of the next run's put, whose limit is 64 MiB",
+        ),
+    ] {
+        let world = World::new(&format!("session-large-{name}"));
+        world.stand_in(name, stand_in);
+        std::fs::write(world.path().join("extra"), extra).unwrap();
+        let provider = world.provider();
+        let save = world.path().join("state.tar.gz");
+        let spec = carrying(&world, agent, &provider, None, &save);
+        let error = run(&spec, "Go.").0.unwrap_err();
+        assert_eq!(error.kind, Kind::Unreadable, "{error}");
+        assert!(
+            error.message.starts_with(&format!("{name}'s session ")),
+            "{error}"
+        );
+        assert!(error.message.contains(says), "{error}");
+        assert!(!save.exists());
+        assert!(world.environments().is_empty());
+    }
+}
+
+#[test]
+fn a_link_in_the_session_fails_naming_it() {
+    let world = World::new("session-link");
     world.stand_in("claude", CLAUDE);
     std::fs::write(
         world.path().join("extra"),
-        "for n in 1 2; do head -c 34603008 /dev/zero >\"${session%/*}/big-$n\"; done",
+        "ln -s s1.jsonl \"${session%/*}/latest\"",
     )
     .unwrap();
     let provider = world.provider();
@@ -438,8 +490,42 @@ fn an_archive_past_64_mib_fails_saying_so() {
     let spec = carrying(&world, claude(), &provider, None, &save);
     let error = run(&spec, "Go.").0.unwrap_err();
     assert_eq!(error.kind, Kind::Unreadable, "{error}");
-    assert!(error.message.contains("claude's session"), "{error}");
-    assert!(error.message.contains("64 MiB"), "{error}");
+    assert!(
+        error.message.contains(
+            "claude's session at /tmp/eevee-run-session/home/.claude/projects hold only \
+             folders and plain files, no link"
+        ),
+        "{error}"
+    );
     assert!(!save.exists());
-    assert!(world.environments().is_empty());
+}
+
+#[test]
+fn a_session_that_cant_be_saved_keeps_the_answer() {
+    // The folder the archive goes in can't be written: the run still answers, says why, and
+    // names no archive.
+    let world = World::new("session-unsaved");
+    world.stand_in("claude", CLAUDE);
+    let provider = world.provider();
+    let folder = world.path().join("sessions");
+    std::fs::create_dir(&folder).unwrap();
+    let save = folder.join("state.tar.gz");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let spec = carrying(&world, claude(), &provider, None, &save);
+    let (result, events) = run(&spec, "Go.");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let outcome = result.unwrap();
+    assert_eq!(outcome.answer, "ok");
+    assert_eq!(outcome.session_archive, None);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            eevee::events::Event::Status { text }
+                if text.starts_with("can't write the session archive")
+                    && text.ends_with("the session wasn't saved")
+        )),
+        "{events:?}"
+    );
+    assert!(std::fs::read_dir(&folder).unwrap().next().is_none());
 }

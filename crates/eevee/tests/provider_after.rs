@@ -149,3 +149,23 @@ fn after_on_a_local_run_is_refused() {
         "after commands run on a provider only; on this machine, run them after the run"
     );
 }
+
+#[test]
+fn after_commands_past_the_timeout_fail_saying_so() {
+    // The CLI answers at once; the after command takes the rest of the run's 2 s and more.
+    let world = World::new("after-timeout");
+    world.stand_in("claude", &claude_then(""));
+    let provider = world.provider();
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    spec.timeout = std::time::Duration::from_secs(2);
+    spec.after = vec!["sleep 10".into()];
+    let (result, _) = run(&spec, "Go.");
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, Kind::Timeout, "{error}");
+    assert_eq!(error.stage, Some(Stage::Readback), "{error}");
+    assert_eq!(
+        error.message,
+        "claude's after commands ran past the run's timeout of 2s, which they share with it"
+    );
+    assert!(world.environments().is_empty());
+}

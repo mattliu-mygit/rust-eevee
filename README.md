@@ -731,10 +731,11 @@ its own whose processes are all stopped when it ends, its stdout and stderr in a
 run's folder, never streamed back. They run before the CLI's output and the placement's
 `outputs` are read back, so the files they write come back through the redaction like the CLI's
 own. They share the run's `timeout` with the CLI's command and honour its cancel; a CLI that
-timed out or was cancelled runs none. One that exits non-zero fails the run with `Kind::Failed`
-at `Stage::Readback`, naming it, such as `after command 2 of 3 exited 4`, and quoting the last
-4 KiB of their output through the redaction; the commands after it don't run, and the run isn't
-retried, since the CLI has acted. On this machine, `RunSpec::check` refuses them: run them after
+timed out or was cancelled runs none, and after commands that run out of that time fail the
+run with `Kind::Timeout` at `Stage::Readback`, saying so. One that exits non-zero fails the run
+with `Kind::Failed` at `Stage::Readback`, naming it, such as `after command 2 of 3 exited 4`, and
+quoting the last 4 KiB of their output through the redaction; the commands after it don't run,
+and the run isn't retried, since the CLI has acted. On this machine, `RunSpec::check` refuses them: run them after
 `run_once`.
 
 ### Session carry
@@ -755,9 +756,12 @@ spec.resume = Some(session_id); // the id the first run's Outcome::session_id ga
 Before the CLI starts, eevee reads `restore` here and puts its files in the run's home with the
 run's other files; after the CLI and the after commands, the redaction step reads the CLI's
 session files back whole, and eevee writes them to `save` as a new archive, a gzip tar replaced
-whole (written beside it, then renamed), and names it in `Outcome::session_archive`. A run that
-timed out, was cancelled, or failed before it had an outcome writes nothing, and the previous
-archive stays.
+whole (written beside it, then renamed), and names it in `Outcome::session_archive`. It does so
+whenever the CLI exited and its session was read back whole, even when the run then fails (an
+answer that doesn't fit its schema), as the CLI's own store would keep the turn. A run that timed
+out, was cancelled, or whose after commands failed writes nothing, and the previous archive
+stays. An archive that can't be written doesn't fail the run: it sends an `Event::Status` saying
+why and that the session wasn't saved, and `Outcome::session_archive` is `None`.
 
 The session files are the CLI's own, relative to the run's home (Codex's `CODEX_HOME`):
 
@@ -783,7 +787,11 @@ would replace anywhere in it, in a file or a name, fails the run with `Kind::Unr
 `Stage::Readback`, saying the session holds the login, and no archive is written. That also
 fails a session that merely mentions a token-like value of the login, such as a host Devin's
 login names. A link or anything but a plain file or folder in the session fails it the same
-way, and so does a session over 64 MiB, saying so; a restored archive over 64 MiB is refused.
+way, and so does a session the next run couldn't restore: one whose files pass 64 MiB, or that
+would take more than 56 MiB of the next run's put as a tar, leaving the rest of the contract's
+64 MiB for the run's own files and workdir. A restored archive past that is refused, as is one
+holding anything but the CLI's session paths (a file where the table names a file, a folder
+where it names a folder) and what their folders hold.
 
 `RunSpec::check` refuses session carry for Cursor, without `keep_session: true`, and with
 `resume` but no `restore`.

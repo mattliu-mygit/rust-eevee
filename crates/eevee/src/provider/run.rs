@@ -52,8 +52,9 @@
 //! check runs after them, and again just before the CLI's command. The after commands
 //! (`RunSpec::after`) run as the before commands do ([`BEFORE`], output to `after.log`), once
 //! the CLI has exited, not after a timeout or a cancel, within what is left of the CLI's
-//! timeout; one that fails fails the run at `Stage::Readback`, naming it and quoting the end of
-//! their output, and isn't retried, as the CLI has acted. The socket bridges are
+//! timeout, past which they fail the run as a timeout; one that fails fails the run at
+//! `Stage::Readback`, naming it and quoting the end of their output, and isn't retried, as the
+//! CLI has acted. The socket bridges are
 //! `super::bridge`'s; a relay that ended before the CLI's command starts fails the run, never
 //! retried, rather than run the CLI without its bridges.
 //!
@@ -63,8 +64,8 @@
 //! run's other files, after the login step, read and checked here before anything is created
 //! (`super::session`). Once the CLI has exited, after the after commands, the redaction reads
 //! the CLI's session paths (`Cli::session_paths`) whole, with the output files: a session
-//! holding a value it would replace fails the run, as one over 64 MiB does, and only a run with
-//! an outcome writes its archive.
+//! holding a value it would replace fails the run, as one the next run couldn't restore does
+//! (`session::SESSION_LIMIT`), and the archive is written before the answer is checked.
 //!
 //! eevee's own steps (the login, the CLI's wrapper, the redaction) run from `/` with paths
 //! relative to it, so a provider that runs commands outside the environment's own `/`, as the
@@ -142,6 +143,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
@@ -168,7 +170,7 @@ use crate::once::{
     CommandLine, Ended, Outcome, Ran, Shared, codex, cursor, devin, finish, stream, transcript,
 };
 use crate::process::{run_folder, tail};
-use crate::registry::Cli;
+use crate::registry::{Cli, SessionPath};
 use crate::spec::{Agent, Level, ProviderPlacement, RunSpec, SNAPSHOT_FOLDER, Settings};
 
 /// Where each run's files go in its environment, followed by a random name.
@@ -461,7 +463,7 @@ fn run_staged(
         .as_ref()
         .and_then(|s| s.restore.as_deref())
     {
-        Some(archive) => session::restore(cli, archive, PUT_LIMIT)?,
+        Some(archive) => session::restore(cli, archive)?,
         None => Vec::new(),
     };
     let layout = Layout::new(placement.session.is_some())?;
@@ -638,6 +640,21 @@ fn run_staged(
         lock(&shared).ended(end, Some(error.message.clone()));
         return Err(error.with_transcript(&transcript));
     };
+    // The session, read back whole, replaces the archive, as the CLI's own store would keep the
+    // turn, whatever the run's outcome. One that can't be written keeps the CLI's answer: the
+    // run says why, and its outcome names no archive.
+    let archive = match (&placement.session, carried) {
+        (Some(carry), Some(files)) => match session::save(&carry.save, &files, now_seconds()) {
+            Ok(()) => Some(carry.save.clone()),
+            Err(error) => {
+                lock(&shared).send(Event::Status {
+                    text: format!("{}; the session wasn't saved", error.message),
+                });
+                None
+            }
+        },
+        _ => None,
+    };
     let answer_file = line.answer_file.clone();
     let mut outcome = finish(
         spec,
@@ -661,11 +678,7 @@ fn run_staged(
         .filter_map(|path| Some((path.clone(), outputs.get(path).cloned().flatten()?)))
         .collect();
     outcome.bridges_failed = bridges_failed;
-    // The session, read back whole, replaces the archive: only once the run has an outcome.
-    if let (Some(carry), Some(files)) = (&placement.session, carried) {
-        session::save(&carry.save, &files, now_seconds())?;
-        outcome.session_archive = Some(carry.save.clone());
-    }
+    outcome.session_archive = archive;
     Ok(outcome)
 }
 
@@ -952,7 +965,7 @@ impl Layout {
     /// The CLI's session paths there ([`Cli::session_paths`]), in its own home.
     fn session_paths(&self, cli: Cli) -> Vec<PathBuf> {
         (cli.session_paths().unwrap_or_default().iter())
-            .map(|path| self.home_root().join(path))
+            .map(|session| self.home_root().join(session.path))
             .collect()
     }
 
@@ -971,9 +984,16 @@ impl Layout {
         restored: &[SessionFile],
     ) -> Result<Vec<u8>, Error> {
         let too_large = |size: u64| {
+            let session = match restored.is_empty() {
+                true => String::new(),
+                false => format!(
+                    " with the restored session's {} bytes",
+                    session::put_size(restored)
+                ),
+            };
             refused(format!(
                 "the run's files are at least {size} bytes as a tar, over the contract's limit \
-                 of 64 MiB ({PUT_LIMIT} bytes) for one put: the workdir {} is too large to put",
+                 of 64 MiB ({PUT_LIMIT} bytes) for one put: the workdir {} is too large to put{session}",
                 spec.workdir.display()
             ))
         };
@@ -1533,6 +1553,18 @@ impl Job<'_> {
             self.stage.set(Some(Stage::Readback));
             match self.commands(Commands::After, id, environment.deadline.get(), shared) {
                 Ok(()) => {}
+                // The CLI ended in time: the after commands are what ran out of it.
+                Err(Ok(Ended::TimedOut)) => {
+                    return Err(Failure::Final(Error::new(
+                        Kind::Timeout,
+                        format!(
+                            "{}'s after commands ran past the run's timeout of {}s, which they \
+                             share with it",
+                            self.cli.binary(),
+                            self.spec.timeout.as_secs_f64()
+                        ),
+                    )));
+                }
                 Err(Ok(how)) => ended = how,
                 Err(Err(failure)) => return Err(failure),
             }
@@ -1651,24 +1683,50 @@ impl Job<'_> {
     }
 
     /// The session's files the redaction read in `trees`, by their paths relative to the run's
-    /// home, as an archive holds them.
+    /// home, as an archive holds them: only the CLI's session paths and what their folders
+    /// hold, taking at most [`session::SESSION_LIMIT`] of the next run's put, else the run
+    /// fails, as the next run couldn't restore them.
     fn session_files(&self, trees: Vec<Vec<TreeEntry>>) -> Result<Vec<SessionFile>, Failure> {
+        let name = self.cli.binary();
+        let fail = |why: String| {
+            Failure::Final(Error::new(
+                Kind::Unreadable,
+                format!("{name}'s session {why}"),
+            ))
+        };
+        let paths = self.cli.session_paths().unwrap_or_default();
         let home = relative(&self.layout.home_root());
         let mut files = Vec::new();
         for entry in trees.into_iter().flatten() {
-            let path = (entry.path.strip_prefix(&home))
-                .and_then(|path| path.strip_prefix('/'))
+            let path = (entry.path.strip_prefix(home.as_bytes()))
+                .and_then(|path| path.strip_prefix(b"/"))
+                .map(|path| PathBuf::from(std::ffi::OsStr::from_bytes(path)))
                 .ok_or_else(|| {
-                    Failure::Final(Error::new(
-                        Kind::Unreadable,
-                        format!(
-                            "{}'s session couldn't be read back: the redaction named a file \
-                             outside its home",
-                            self.cli.binary()
-                        ),
-                    ))
+                    fail(
+                        "couldn't be read back: the redaction named a file outside its home".into(),
+                    )
                 })?;
-            files.push((PathBuf::from(path), entry.contents));
+            if !SessionPath::carries(paths, &path, entry.contents.is_none()) {
+                return Err(fail(format!(
+                    "holds {}, a {} where eevee carries only {}",
+                    path.display(),
+                    if entry.contents.is_none() {
+                        "folder"
+                    } else {
+                        "file"
+                    },
+                    session::listed(paths)
+                )));
+            }
+            files.push((path, entry.contents));
+        }
+        let size = session::put_size(&files);
+        if size > session::SESSION_LIMIT {
+            return Err(fail(format!(
+                "takes {size} bytes as a tar, over the {} bytes (56 MiB) a session may take of \
+                 the next run's put, whose limit is 64 MiB",
+                session::SESSION_LIMIT
+            )));
         }
         Ok(files)
     }
@@ -2195,6 +2253,19 @@ impl Job<'_> {
                     None => "the redaction printed something unexpected".into(),
                 }));
             }
+            Ok(Command::Exited(1)) if !trees.is_empty() => {
+                let paths = tree_names
+                    .iter()
+                    .map(|tree| format!("/{}", tree.trim_start_matches('/')));
+                let paths: Vec<String> = paths.collect();
+                return Err(unread(format!(
+                    "the redaction exited 1; each of {} must be a plain file or missing, and \
+                     {}'s session at {} hold only folders and plain files, no link",
+                    names.join(", "),
+                    self.cli.binary(),
+                    paths.join(", ")
+                )));
+            }
             Ok(Command::Exited(code)) => {
                 return Err(unread(format!(
                     "the redaction exited {code}; each of {} must be a plain file or missing",
@@ -2675,7 +2746,7 @@ fn idempotency_key() -> String {
 }
 
 /// 16 random hex digits.
-fn random_hex() -> Result<String, Error> {
+pub(crate) fn random_hex() -> Result<String, Error> {
     use std::io::Read;
     let mut bytes = [0u8; 8];
     File::open("/dev/urandom")
