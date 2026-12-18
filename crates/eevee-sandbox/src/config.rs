@@ -294,9 +294,25 @@ fn json(value: &Value) -> Json {
 /// or, for a table's last key, to whatever the file holds next; a product's table that clearing
 /// empties goes too, unless it or the cleared key has a comment. Getters return only string
 /// values; anything else reads as unset. Its text, as `save` would write it, is its `Display`.
+///
+/// Several programs may change the file, such as two products' settings screens open at once:
+/// a document keeps the changes made to it since it was loaded or last saved, and `save` makes
+/// them to the file as it is then, holding a lock on the file's folder while it reads and
+/// writes, so a change another program saved meanwhile stays. Of two changes to the same key,
+/// the one saved last wins.
 #[derive(Clone, Debug, Default)]
 pub struct Document {
     document: toml_edit::DocumentMut,
+    /// The changes made since the document was loaded or last saved, in order.
+    edits: Vec<Edit>,
+}
+
+/// One change to a document, made again to the file as `save` finds it.
+#[derive(Clone, Debug)]
+enum Edit {
+    Default(Option<String>),
+    Setting(String, String, Option<String>),
+    ProviderCommand(String, Vec<String>),
 }
 
 impl Document {
@@ -317,7 +333,10 @@ impl Document {
                 error.to_string().trim_end()
             ))
         })?;
-        Ok(Document { document })
+        Ok(Document {
+            document,
+            edits: Vec::new(),
+        })
     }
 
     /// The top-level `default`: the provider a job runs on when nothing else names one.
@@ -338,74 +357,131 @@ impl Document {
 
     /// Sets the top-level `default`, or removes it for `None`. A value holding a control
     /// character, such as a line break or a tab, is refused, and the document is left as it was.
+    /// An empty name is refused too.
     pub fn set_default(&mut self, provider: Option<&str>) -> Result<(), Error> {
-        let Some(provider) = provider else {
-            self.clear(None, "default");
-            return Ok(());
-        };
-        plain("default", provider)?;
-        set(self.document.as_table_mut(), "default", provider.into());
+        if let Some(provider) = provider {
+            plain("default", provider)?;
+            named("default", provider)?;
+        }
+        self.edit(Edit::Default(provider.map(str::to_string)));
         Ok(())
     }
 
     /// Sets the provider `product`'s `job` runs on, or removes the job's key for `None`, so the
-    /// job falls back to the defaults. A value holding a control character is refused.
+    /// job falls back to the defaults. A value holding a control character, or an empty one, is
+    /// refused, as for [`Document::set_setting`].
     pub fn set_job(
         &mut self,
         product: &str,
         job: &str,
         provider: Option<&str>,
     ) -> Result<(), Error> {
+        if let Some(provider) = provider {
+            named(&format!("{product}.{job}"), provider)?;
+        }
         self.set_setting(product, job, provider)
     }
 
     /// Sets the string `key` in `product`'s table, or removes it for `None`. A missing table is
     /// added at the end of the file; a `product` key that isn't a table, which no reader accepts,
-    /// is replaced by one. A value holding a control character is refused.
+    /// is replaced by one. A value holding a control character is refused, as are an empty
+    /// product or key, and the product `providers` or `default`, which aren't a product's table.
     pub fn set_setting(
         &mut self,
         product: &str,
         key: &str,
         value: Option<&str>,
     ) -> Result<(), Error> {
-        let Some(value) = value else {
-            self.clear(Some(product), key);
-            return Ok(());
-        };
-        plain(&format!("{product}.{key}"), value)?;
-        let root = self.document.as_table_mut();
-        set(table(root, product, false), key, value.into());
+        if product.is_empty() || key.is_empty() {
+            let empty = if product.is_empty() { "product" } else { "key" };
+            return Err(invalid(format!("a setting's {empty} can't be empty")));
+        }
+        if matches!(product, "providers" | "default") {
+            return Err(invalid(format!(
+                "`{product}` isn't a product: [{product}] is the config's own"
+            )));
+        }
+        if let Some(value) = value {
+            plain(&format!("{product}.{key}"), value)?;
+        }
+        self.edit(Edit::Setting(
+            product.to_string(),
+            key.to_string(),
+            value.map(str::to_string),
+        ));
         Ok(())
     }
 
     /// Sets `[providers.<name>] command`, keeping the rest of the provider's table: a string for
-    /// a program alone, an array for a program and its leading arguments. An empty command, or
-    /// a word holding a control character, is refused.
+    /// a program alone, an array for a program and its leading arguments. An empty command or
+    /// program, a word holding a control character, an empty name, and the name `local`, which
+    /// is the product's own code path, are refused.
     pub fn set_provider_command(&mut self, name: &str, command: &[String]) -> Result<(), Error> {
+        plain("a provider's name", name)?;
+        named("a provider", name)?;
+        if name == LOCAL {
+            return Err(invalid(format!(
+                "[providers.{LOCAL}] can't be a provider: `{LOCAL}` is reserved for the \
+                 product's own code path"
+            )));
+        }
         let key = format!("providers.{name}.command");
         for word in command {
             plain(&key, word)?;
         }
-        let value = match command {
-            [] => {
+        match command.first() {
+            None => {
                 return Err(invalid(format!(
                     "{key} can't be empty: it names the program"
                 )));
             }
-            [program] => toml_edit::Value::from(program.as_str()),
-            words => toml_edit::Value::Array(words.iter().map(String::as_str).collect()),
-        };
-        let providers = table(self.document.as_table_mut(), "providers", true);
-        set(table(providers, name, false), "command", value);
+            Some(program) if program.is_empty() => {
+                return Err(invalid(format!("{key} names an empty program")));
+            }
+            Some(_) => {}
+        }
+        self.edit(Edit::ProviderCommand(name.to_string(), command.to_vec()));
         Ok(())
     }
 
-    /// Writes the document to `path`: to a temporary file in the same folder, then renamed over
-    /// it, so a reader sees the old file or the new one, never part of one. A link at `path` is
-    /// followed, so the file it points to changes and the link stays; a link to a file that
-    /// doesn't exist is refused rather than replaced. The file keeps its permissions; a new one
-    /// gets the process's defaults.
-    pub fn save(&self, path: &Path) -> Result<(), Error> {
+    /// Makes `edit` to the document, and keeps it for `save` to make to the file.
+    fn edit(&mut self, edit: Edit) {
+        self.apply(&edit);
+        self.edits.push(edit);
+    }
+
+    /// Makes `edit`, already checked, to the document.
+    fn apply(&mut self, edit: &Edit) {
+        match edit {
+            Edit::Default(None) => self.clear(None, "default"),
+            Edit::Default(Some(provider)) => {
+                set(self.document.as_table_mut(), "default", provider.into());
+            }
+            Edit::Setting(product, key, None) => self.clear(Some(product), key),
+            Edit::Setting(product, key, Some(value)) => {
+                let root = self.document.as_table_mut();
+                set(table(root, product, false), key, value.into());
+            }
+            Edit::ProviderCommand(name, command) => {
+                let value = match command.as_slice() {
+                    [program] => toml_edit::Value::from(program.as_str()),
+                    words => toml_edit::Value::Array(words.iter().map(String::as_str).collect()),
+                };
+                let providers = table(self.document.as_table_mut(), "providers", true);
+                set(table(providers, name, false), "command", value);
+            }
+        }
+    }
+
+    /// Makes the document's changes since it was loaded or last saved to the file at `path` as
+    /// it is now, and writes that: to a temporary file in the same folder, then renamed over it,
+    /// so a reader sees the old file or the new one, never part of one. A lock on the folder,
+    /// held from the read to the rename, keeps another save, by this program or another, from
+    /// writing in between, so what it saved stays; the document then holds what was written. A
+    /// link at `path` is followed, so the file it points to changes and the link stays; a link
+    /// to a file that doesn't exist is refused rather than replaced. The file keeps its
+    /// permissions; a new one gets the process's defaults.
+    pub fn save(&mut self, path: &Path) -> Result<(), Error> {
         use std::io::Write;
 
         let path = match std::fs::canonicalize(path) {
@@ -433,30 +509,47 @@ impl Document {
             _ => PathBuf::from("."),
         };
         std::fs::create_dir_all(&folder).map_err(|error| failed("create the folder of", error))?;
+        // Unlocked when it closes, on every path.
+        let lock =
+            std::fs::File::open(&folder).map_err(|error| failed("lock the folder of", error))?;
+        lock.lock()
+            .map_err(|error| failed("lock the folder of", error))?;
+        let mut current = Document::load(&path)?;
+        for edit in &self.edits {
+            current.apply(edit);
+        }
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos());
-        let temporary = folder.join(format!(".{name}.{}.{nanos}.tmp", std::process::id()));
+        // Unique in this process, so two saves at once never share a temporary file.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let count = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temporary = folder.join(format!(".{name}.{}.{count}.tmp", std::process::id()));
+        let mut created = false;
         let written = (|| {
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&temporary)?;
+            created = true;
             if let Ok(metadata) = std::fs::metadata(&path) {
                 file.set_permissions(metadata.permissions())?;
             }
-            file.write_all(self.document.to_string().as_bytes())?;
+            file.write_all(current.document.to_string().as_bytes())?;
             file.sync_all()?;
             std::fs::rename(&temporary, &path)
         })();
-        written.map_err(|error| {
-            let _ = std::fs::remove_file(&temporary);
-            failed("write", error)
-        })
+        if let Err(error) = written {
+            // Only a file this save made: another's is never touched.
+            if created {
+                let _ = std::fs::remove_file(&temporary);
+            }
+            return Err(failed("write", error));
+        }
+        drop(lock);
+        *self = current;
+        Ok(())
     }
 
     /// Removes `key` from `product`'s table, or from the top level for `None`, keeping the
@@ -566,6 +659,14 @@ fn plain(key: &str, value: &str) -> Result<(), Error> {
             "the value for {key} holds a control character, such as a line break or a tab, \
              which the config doesn't take"
         )));
+    }
+    Ok(())
+}
+
+/// Refuses an empty `value` for `what`, which names a provider.
+fn named(what: &str, value: &str) -> Result<(), Error> {
+    if value.is_empty() {
+        return Err(invalid(format!("{what} can't be an empty name")));
     }
     Ok(())
 }

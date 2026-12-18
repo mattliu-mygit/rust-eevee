@@ -471,11 +471,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 A product's settings screen changes the config with `config::Document`: `Document::load(path)`
 (a missing file is empty), then `set_default`, `set_job`, and `set_setting` (`None` removes a
-key) and `set_provider_command(name, &command)`, then `save(path)`, which writes a temporary file
-in the same folder and renames it over the old one. A provider's command is a slice of words: one
-word is written as a string, several as an array, the program and its leading arguments. Each
-setter returns an `Invalid` error, changing nothing, for a value holding a control character
-(such as a line break or a tab) or an empty command. Comments, blank lines, the order of keys,
+key) and `set_provider_command(name, &command)`, then `save(path)` (it takes `&mut self`), which
+makes the document's changes to the file as it is then, under a lock on its folder, so a change
+another product saved since this one loaded the file stays, and writes a temporary file in the
+same folder and renames it over the old one; the document then holds what was written. A
+provider's command is a slice of words: one word is written as a string, several as an array,
+the program and its leading arguments. Each setter returns an `Invalid` error, changing nothing,
+for a value holding a control character (such as a line break or a tab), an empty command,
+program, or provider name, a provider named `local`, and a setting in `[providers]` or
+`[default]`, which aren't a product's tables. Comments, blank lines, the order of keys,
 and keys the screen doesn't know are written back as they were, and a value that changes keeps
 the comment beside it. Clearing a key keeps the comment lines above it, on the key after it or,
 after a table's last key, before what the file holds next; a product's table that clearing

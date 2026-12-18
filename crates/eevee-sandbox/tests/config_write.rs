@@ -404,3 +404,161 @@ fn saving_through_a_dangling_link_is_refused_and_keeps_the_link() {
     assert!(!folder.0.join("missing.toml").exists());
     assert_eq!(files(&folder.0), ["link.toml"]);
 }
+
+#[test]
+fn a_provider_named_local_or_an_empty_name_is_refused() {
+    // Each of these would write a file `Config` refuses, or a setting that fails only when a
+    // job is resolved; the document stays as it was.
+    let text = "default = \"local\"\n";
+    let folder = Folder::new();
+    let path = folder.file(text);
+    let mut document = Document::load(&path).unwrap();
+    let refused = [
+        (
+            "local",
+            document.set_provider_command("local", &words(&["/bin/p"])),
+        ),
+        (
+            "name",
+            document.set_provider_command("", &words(&["/bin/p"])),
+        ),
+        ("program", document.set_provider_command("p", &words(&[""]))),
+        ("name", document.set_default(Some(""))),
+        (
+            "name",
+            document.set_job("example-product", "review", Some("")),
+        ),
+        (
+            "providers",
+            document.set_job("providers", "local", Some("x")),
+        ),
+        (
+            "providers",
+            document.set_setting("providers", "x", Some("y")),
+        ),
+        ("default", document.set_setting("default", "x", Some("y"))),
+        ("product", document.set_setting("", "x", Some("y"))),
+        (
+            "key",
+            document.set_setting("example-product", "", Some("y")),
+        ),
+    ];
+    for (why, result) in refused {
+        let error = result.expect_err(why);
+        assert_eq!(
+            error.kind,
+            eevee_sandbox::error::ErrorKind::Invalid,
+            "{why}"
+        );
+        assert!(error.message.contains(why), "{why}: {error}");
+    }
+    assert_eq!(document.to_string(), text);
+    document.save(&path).unwrap();
+    assert_eq!(read(&path), text);
+    Config::load_from(&path).unwrap();
+}
+
+#[test]
+fn a_save_keeps_what_another_document_saved_since_it_was_loaded() {
+    // Two products' settings screens open on the same file: each save writes its own changes
+    // into the file as it is then, so neither loses the other's.
+    let folder = Folder::new();
+    let path = folder.file(HAND_EDITED);
+    let mut golem = Document::load(&path).unwrap();
+    let mut whooper = Document::load(&path).unwrap();
+    golem
+        .set_job("golem", "experiments", Some("coreweave"))
+        .unwrap();
+    golem.save(&path).unwrap();
+    whooper
+        .set_job("whooper", "review", Some("coreweave"))
+        .unwrap();
+    whooper.set_default(Some("coreweave")).unwrap();
+    whooper.save(&path).unwrap();
+    // Golem's next save keeps Whooper's default, which it never set.
+    golem
+        .set_setting("golem", "image", Some("ghcr.io/example/golem:1"))
+        .unwrap();
+    golem.save(&path).unwrap();
+    let text = read(&path);
+    let config = Config::load_from(&path).unwrap();
+    assert_eq!(
+        config.setting("golem", "experiments").unwrap().as_deref(),
+        Some("coreweave"),
+        "{text}"
+    );
+    assert_eq!(
+        config.setting("golem", "image").unwrap().as_deref(),
+        Some("ghcr.io/example/golem:1"),
+        "{text}"
+    );
+    assert_eq!(
+        config.setting("whooper", "review").unwrap().as_deref(),
+        Some("coreweave"),
+        "{text}"
+    );
+    assert!(
+        text.starts_with("# Where my jobs run; edited by hand.\ndefault = \"coreweave\"\n"),
+        "{text}"
+    );
+    assert!(text.contains("# installed by hand"), "{text}");
+    // A document shows what its save wrote, others' changes included.
+    assert_eq!(golem.default_provider().as_deref(), Some("coreweave"));
+    assert_eq!(golem.job("whooper", "review").as_deref(), Some("coreweave"));
+    assert_eq!(golem.to_string(), text);
+    assert_eq!(files(&folder.0), ["config.toml"]);
+}
+
+#[test]
+fn documents_saving_at_once_all_succeed_and_keep_every_change() {
+    let folder = Folder::new();
+    let path = folder.file("default = \"local\"\n");
+    let threads = 8;
+    let rounds = 40;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+    let handles: Vec<_> = (0..threads)
+        .map(|thread| {
+            let (path, barrier) = (path.clone(), std::sync::Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                let mut errors = Vec::new();
+                for round in 0..rounds {
+                    let mut document = Document::load(&path).unwrap();
+                    document
+                        .set_setting("golem", &format!("k{thread}-{round}"), Some("v"))
+                        .unwrap();
+                    if round == 0 {
+                        barrier.wait();
+                    }
+                    if let Err(error) = document.save(&path) {
+                        errors.push(error.message);
+                    }
+                }
+                errors
+            })
+        })
+        .collect();
+    let errors: Vec<String> = handles
+        .into_iter()
+        .flat_map(|handle| handle.join().unwrap())
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "{} saves failed, such as {:?}",
+        errors.len(),
+        errors.first()
+    );
+    let config = Config::load_from(&path).unwrap();
+    for thread in 0..threads {
+        for round in 0..rounds {
+            assert_eq!(
+                config
+                    .setting("golem", &format!("k{thread}-{round}"))
+                    .unwrap()
+                    .as_deref(),
+                Some("v"),
+                "k{thread}-{round} was lost"
+            );
+        }
+    }
+    assert_eq!(files(&folder.0), ["config.toml"]);
+}
