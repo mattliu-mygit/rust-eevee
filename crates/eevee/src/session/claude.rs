@@ -85,7 +85,6 @@ use crate::events::{
 use crate::home::{RunHome, user_home_in};
 use crate::once::claude::effort_value;
 use crate::once::{CommandLine, Transcript};
-use crate::process::kill_tree;
 use crate::process::run_folder;
 use crate::registry::Cli;
 use crate::spec::{CLAUDE_WEB_TOOLS, ClaudeOptions, Level, RunSpec, Settings};
@@ -1054,7 +1053,7 @@ impl Conn {
     fn claude_failed(&self, state: &mut State, why: String) {
         state.closed = Some(why.clone());
         state.calls.clear();
-        kill_tree(self.pid);
+        self.process.kill();
         self.end_turn(
             state,
             EndReason::Failed,

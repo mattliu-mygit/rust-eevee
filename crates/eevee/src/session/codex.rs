@@ -113,7 +113,7 @@ use crate::events::{
     AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, FileChange, FileChangeKind,
     Question, StepStatus, ToolCall, ToolKind, labelled,
 };
-use crate::process::{GRACE, exited, kill_tree};
+use crate::process::GRACE;
 use crate::registry::Cli;
 use crate::spec::{Agent, CodexOptions, Effort, Level, RunSpec, Settings};
 use crate::streams::result_text;
@@ -933,22 +933,17 @@ impl Conn {
             Err(Error::new(kind, why)),
         );
         // Closing its stdin lets the writer finish what is queued; then Codex is stopped.
-        self.outgoing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        let pid = self.pid;
+        self.process.close_stdin();
         let me = self.me.clone();
         std::thread::spawn(move || {
             std::thread::sleep(GRACE);
             let Some(conn) = me.upgrade() else {
                 return;
             };
-            // Held across the signal: a stop sets `stopped` under it before reaping Codex, so
-            // Codex is still unreaped here and its group is still its own.
+            // Held across the signal: a stop sets `stopped` under it before stopping Codex.
             let state = conn.lock();
-            if !state.stopped && !exited(pid) {
-                kill_tree(pid);
+            if !state.stopped && !conn.process.exited() {
+                conn.process.kill();
             }
         });
     }
@@ -968,11 +963,8 @@ impl Conn {
             None,
             Err(Error::new(kind, why)),
         );
-        self.outgoing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        kill_tree(self.pid);
+        self.process.close_stdin();
+        self.process.kill();
     }
 
     /// The turn fails because of a request or item it can't take, `why`; Codex's turn is

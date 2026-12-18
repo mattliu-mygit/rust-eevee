@@ -499,6 +499,10 @@ fn run_staged(
     let mut request = create_request(spec, placement, cli, &layout)?;
     let folder = run_folder(spec, cli.binary())?;
     let transcript = transcript(cli, &folder);
+
+    let (first_stdin, first_stream) = stream(spec, cli, prompt, &folder, &line);
+    let (shared, stderr_file) = Shared::create(first_stream, &transcript, events.cloned())?;
+    let mut next = Some((first_stdin, stderr_file));
     let job = Job {
         spec,
         provider,
@@ -521,12 +525,12 @@ fn run_staged(
         check_start: placement.start_in.is_some(),
         carry: placement.session.is_some(),
         stage,
+        notes: {
+            let shared = Arc::clone(&shared);
+            Arc::new(move |text| lock(&shared).send(Event::Status { text }))
+        },
     };
-
     let mut attempt = 0;
-    let (first_stdin, first_stream) = stream(spec, cli, prompt, &folder, &line);
-    let (shared, stderr_file) = Shared::create(first_stream, &transcript, events.cloned())?;
-    let mut next = Some((first_stdin, stderr_file));
     // When the run's setup time is up: its setup timeout from now, moved on by each wait between
     // attempts, so create, login, put, the bridges, the before commands, and every earlier
     // attempt's count, and the waits don't. The CLI's own timeout starts with its command.
@@ -1119,6 +1123,8 @@ struct Job<'a> {
     /// The part of the run going on, for the stage of an error ([`Error::stage`]): `None` until
     /// the first attempt starts.
     stage: &'a Cell<Option<Stage>>,
+    /// Where the run's notes go.
+    notes: Notes,
 }
 
 /// Why an attempt has no outcome.
@@ -1167,6 +1173,17 @@ impl Drop for Services {
     }
 }
 
+/// Where an environment's notes go, each the text of an [`Event::Status`]: the run's events.
+type Notes = Arc<dyn Fn(String) + Send + Sync>;
+
+/// An environment set up for its CLI ([`Job::open`]): dropping it cancels the services'
+/// commands, stops the socket bridges, then deletes the environment.
+struct OpenEnvironment<'a> {
+    services: Services,
+    bridges: Option<Bridges>,
+    environment: Environment<'a>,
+}
+
 /// An environment, deleted when dropped, on every path, a panic included. A provider that can't
 /// delete it, such as one that died, leaves it until its lifetime ends; the run says so in an
 /// [`Event::Status`], and its labels let a product find it with `list`. A run that its cancel
@@ -1176,9 +1193,9 @@ impl Drop for Services {
 /// the drop waits for the delete does the same, [`DELETE_WAIT`] from when it came, as does a
 /// delete the provider answers with a passing error, whose retries go on after the run.
 struct Environment<'a> {
-    provider: &'a Arc<Provider>,
+    provider: Arc<Provider>,
     id: EnvironmentId,
-    shared: &'a Arc<Mutex<Shared>>,
+    notes: Notes,
     cancel: &'a AtomicBool,
     /// When the run's time is up: its setup's, then, once the CLI's command starts, the CLI's.
     deadline: std::cell::Cell<Option<Instant>>,
@@ -1193,7 +1210,7 @@ impl Drop for Environment<'_> {
         // Set once the provider asked for the delete to be tried again.
         let retrying = Arc::new(AtomicBool::new(false));
         std::thread::spawn({
-            let (provider, id) = (Arc::clone(self.provider), self.id.clone());
+            let (provider, id) = (Arc::clone(&self.provider), self.id.clone());
             let retrying = Arc::clone(&retrying);
             move || {
                 let _ = send.send(delete(&provider, &id, &retrying));
@@ -1240,7 +1257,7 @@ impl Drop for Environment<'_> {
                 format!("couldn't delete environment {id}: {}", ErrorKind::Provider)
             }
         };
-        lock(self.shared).send(Event::Status { text });
+        (self.notes)(text);
     }
 }
 
@@ -1287,162 +1304,26 @@ impl Job<'_> {
         deadline: Option<Instant>,
         created: &mut bool,
     ) -> Result<Attempted, Failure> {
-        let provider_failure = |doing: &str| {
-            let doing = doing.to_string();
-            move |error| Failure::Provider {
-                doing,
-                error,
-                exited: None,
-                cli_started: false,
-            }
-        };
         let ended = |ended| Ok((self.ran(shared, ended), BTreeMap::new(), Vec::new(), None));
         // The setup ran out of its time before the CLI started.
         let late = || Err(Failure::Final(self.setup_timed_out()));
         if self.cancelled() {
             return ended(Ended::Cancelled);
         }
-        let id = match self.create(request, deadline, shared) {
-            Ok(Some(id)) => id,
-            Ok(None) if self.cancelled() => return ended(Ended::Cancelled),
-            Ok(None) => return late(),
-            Err(error) => return Err(provider_failure("create the run's environment")(error)),
-        };
-        *created = true;
-        let environment = Environment {
-            provider: self.provider,
-            id,
-            shared,
-            cancel: self.cancel,
-            deadline: std::cell::Cell::new(deadline),
-            hurry: std::cell::Cell::new(false),
-        };
-        let id = &environment.id;
-
-        if let Some(script) = self.cli.login_script() {
-            // Where the login goes, relative to `/`, where the step runs.
-            let place = match self.cli {
-                Cli::Codex => ("CODEX_HOME", self.layout.home_root()),
-                _ => ("HOME", self.layout.home(self.cli)),
-            };
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return late();
-            }
-            let login = self.step(
-                id,
-                ["sh", "-c", script].map(String::from).to_vec(),
-                BTreeMap::from([(place.0.to_string(), relative(&place.1))]),
-                deadline,
-                |_, _| {},
-            );
-            match login {
-                Ok(Command::Exited(0)) => {}
-                // The run's time ran out first.
-                Ok(Command::TimedOut)
-                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) =>
-                {
-                    return late();
-                }
-                Ok(Command::Exited(code)) => {
-                    return Err(Failure::Final(
-                        self.login_failed(&format!("the login step exited {code}")),
-                    ));
-                }
-                Ok(Command::TimedOut) => {
-                    return Err(Failure::Final(self.login_failed(&format!(
-                        "the login step ran past {STEP_TIMEOUT_SECONDS} seconds"
-                    ))));
-                }
-                Ok(Command::Cancelled) => return ended(Ended::Cancelled),
-                Err((step, error)) => {
-                    return Err(Failure::Provider {
-                        doing: format!("{step} the login step"),
-                        error,
-                        exited: None,
-                        cli_started: false,
-                    });
-                }
-            }
-        }
-        // Each put stops at the run's timeout or its cancel; the environment, deleted then, takes
-        // whatever the provider still unpacks with it.
-        let mut puts = vec![(
-            "put the run's files",
-            path_text(&self.layout.root),
-            &self.tar,
-        )];
-        if let Some(mounts) = &self.mounts {
-            puts.push(("put the run's mounts", "/".to_string(), mounts));
-        }
-        for (doing, path, tar) in puts {
-            if self.cancelled() {
-                return ended(Ended::Cancelled);
-            }
-            let wait = self.provider.deadlines().transfer;
-            let wait = match deadline {
-                Some(deadline) => wait.min(deadline.saturating_duration_since(Instant::now())),
-                None => wait,
-            };
-            let put = self
-                .provider
-                .put_within(id, &path, tar, wait, &|| self.cancelled());
-            match put {
-                Ok(()) => {}
-                Err(_) if self.cancelled() => return ended(Ended::Cancelled),
-                Err(_) if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
-                    return late();
-                }
-                Err(error) => return Err(provider_failure(doing)(error)),
-            }
-        }
-        if self.cancelled() {
-            return ended(Ended::Cancelled);
-        }
-        // The socket bridges listen before the before commands and the CLI run, and stop
-        // when the CLI ends, or when this returns, before the environment is deleted.
-        let bridges = match self.bridges(id, deadline) {
-            Ok(bridges) => bridges,
+        let opened = match self.open(request, deadline, created) {
+            Ok(opened) => opened,
             Err(Ok(Ended::TimedOut)) => return late(),
             Err(Ok(how)) => return ended(how),
             Err(Err(failure)) => return Err(failure),
         };
-        let stopped = |stop: Result<Ended, Failure>| match stop {
-            Ok(Ended::TimedOut) => late(),
-            Ok(how) => ended(how),
-            Err(failure) => Err(failure),
-        };
-        if let Err(stop) = self.commands(Commands::Before, id, deadline, shared) {
-            return stopped(stop);
-        }
-        // Kept running until this returns, before the environment is deleted.
-        let services = match self.services(id, deadline) {
-            Ok(services) => services,
-            Err(stop) => return stopped(stop),
-        };
-        if let Err(stop) = self.check_start(id, deadline) {
-            return stopped(stop);
-        }
-        if self.cancelled() {
-            return ended(Ended::Cancelled);
-        }
-        // A relay that ended during the setup ended every bridge: the CLI never starts without
-        // them.
-        if let Some(why) = bridges.as_ref().and_then(Bridges::ended) {
-            return Err(Failure::Final(Error::new(
-                Kind::Failed,
-                format!(
-                    "{}'s socket bridges ended before {} started: {why}",
-                    self.cli.binary(),
-                    self.cli.binary()
-                ),
-            )));
-        }
-        // The services run on: the start folder is checked again just before the CLI starts.
-        if !services.0.is_empty()
-            && let Err(stop) = self.check_start(id, deadline)
-        {
-            return stopped(stop);
-        }
+        // Bound in this order, so an early return drops the services, the bridges, then the
+        // environment, as the open environment does.
+        let OpenEnvironment {
+            environment,
+            bridges,
+            services,
+        } = opened;
+        let id = &environment.id;
 
         // The CLI, its output written to files there ([`through_files`]), else streamed back.
         // A CLI whose login is the file the login step wrote runs with the secret's variable
@@ -1551,7 +1432,7 @@ impl Job<'_> {
         // they write is read back with its output below.
         if matches!(ended, Ended::Exited(_)) && !self.spec.after.is_empty() {
             self.stage.set(Some(Stage::Readback));
-            match self.commands(Commands::After, id, environment.deadline.get(), shared) {
+            match self.commands(Commands::After, id, environment.deadline.get()) {
                 Ok(()) => {}
                 // The CLI ended in time: the after commands are what ran out of it.
                 Err(Ok(Ended::TimedOut)) => {
@@ -1680,6 +1561,156 @@ impl Job<'_> {
             bridges_failed,
             carried,
         ))
+    }
+
+    /// The attempt's environment, ready for the CLI: created, with the login written, the
+    /// run's files and mounts put, the socket bridges listening, the before commands run, the
+    /// services started, and the start folder checked; the steps all within `deadline`, when
+    /// the run's setup time is up. `created` says whether an environment was made.
+    /// `Err(Ok(..))` is how the attempt ended meanwhile, `TimedOut` when the setup ran out of
+    /// its time; the environment made is deleted then.
+    fn open(
+        &self,
+        request: &CreateRequest,
+        deadline: Option<Instant>,
+        created: &mut bool,
+    ) -> Result<OpenEnvironment<'_>, Result<Ended, Failure>> {
+        let provider_failure = |doing: &str| {
+            let doing = doing.to_string();
+            move |error| Failure::Provider {
+                doing,
+                error,
+                exited: None,
+                cli_started: false,
+            }
+        };
+        let id = match self.create(request, deadline) {
+            Ok(Some(id)) => id,
+            Ok(None) if self.cancelled() => return Err(Ok(Ended::Cancelled)),
+            Ok(None) => return Err(Ok(Ended::TimedOut)),
+            Err(error) => return Err(Err(provider_failure("create the run's environment")(error))),
+        };
+        *created = true;
+        let environment = Environment {
+            provider: Arc::clone(self.provider),
+            id,
+            notes: Arc::clone(&self.notes),
+            cancel: self.cancel,
+            deadline: std::cell::Cell::new(deadline),
+            hurry: std::cell::Cell::new(false),
+        };
+        let id = &environment.id;
+
+        if let Some(script) = self.cli.login_script() {
+            // Where the login goes, relative to `/`, where the step runs.
+            let place = match self.cli {
+                Cli::Codex => ("CODEX_HOME", self.layout.home_root()),
+                _ => ("HOME", self.layout.home(self.cli)),
+            };
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(Ok(Ended::TimedOut));
+            }
+            let login = self.step(
+                id,
+                ["sh", "-c", script].map(String::from).to_vec(),
+                BTreeMap::from([(place.0.to_string(), relative(&place.1))]),
+                deadline,
+                |_, _| {},
+            );
+            match login {
+                Ok(Command::Exited(0)) => {}
+                // The run's time ran out first.
+                Ok(Command::TimedOut)
+                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) =>
+                {
+                    return Err(Ok(Ended::TimedOut));
+                }
+                Ok(Command::Exited(code)) => {
+                    return Err(Err(Failure::Final(
+                        self.login_failed(&format!("the login step exited {code}")),
+                    )));
+                }
+                Ok(Command::TimedOut) => {
+                    return Err(Err(Failure::Final(self.login_failed(&format!(
+                        "the login step ran past {STEP_TIMEOUT_SECONDS} seconds"
+                    )))));
+                }
+                Ok(Command::Cancelled) => return Err(Ok(Ended::Cancelled)),
+                Err((step, error)) => {
+                    return Err(Err(Failure::Provider {
+                        doing: format!("{step} the login step"),
+                        error,
+                        exited: None,
+                        cli_started: false,
+                    }));
+                }
+            }
+        }
+        // Each put stops at the run's timeout or its cancel; the environment, deleted then, takes
+        // whatever the provider still unpacks with it.
+        let mut puts = vec![(
+            "put the run's files",
+            path_text(&self.layout.root),
+            &self.tar,
+        )];
+        if let Some(mounts) = &self.mounts {
+            puts.push(("put the run's mounts", "/".to_string(), mounts));
+        }
+        for (doing, path, tar) in puts {
+            if self.cancelled() {
+                return Err(Ok(Ended::Cancelled));
+            }
+            let wait = self.provider.deadlines().transfer;
+            let wait = match deadline {
+                Some(deadline) => wait.min(deadline.saturating_duration_since(Instant::now())),
+                None => wait,
+            };
+            let put = self
+                .provider
+                .put_within(id, &path, tar, wait, &|| self.cancelled());
+            match put {
+                Ok(()) => {}
+                Err(_) if self.cancelled() => return Err(Ok(Ended::Cancelled)),
+                Err(_) if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
+                    return Err(Ok(Ended::TimedOut));
+                }
+                Err(error) => return Err(Err(provider_failure(doing)(error))),
+            }
+        }
+        if self.cancelled() {
+            return Err(Ok(Ended::Cancelled));
+        }
+        // The socket bridges listen before the before commands and the CLI run, and stop
+        // when the CLI ends, or when this returns, before the environment is deleted.
+        let bridges = self.bridges(id, deadline)?;
+        self.commands(Commands::Before, id, deadline)?;
+        // Kept running until the environment is deleted, just before it.
+        let services = self.services(id, deadline)?;
+        self.check_start(id, deadline)?;
+        if self.cancelled() {
+            return Err(Ok(Ended::Cancelled));
+        }
+        // A relay that ended during the setup ended every bridge: the CLI never starts without
+        // them.
+        if let Some(why) = bridges.as_ref().and_then(Bridges::ended) {
+            return Err(Err(Failure::Final(Error::new(
+                Kind::Failed,
+                format!(
+                    "{}'s socket bridges ended before {} started: {why}",
+                    self.cli.binary(),
+                    self.cli.binary()
+                ),
+            ))));
+        }
+        // The services run on: the start folder is checked again just before the CLI starts.
+        if !services.0.is_empty() {
+            self.check_start(id, deadline)?;
+        }
+        Ok(OpenEnvironment {
+            services,
+            bridges,
+            environment,
+        })
     }
 
     /// The session's files the redaction read in `trees`, by their paths relative to the run's
@@ -1814,7 +1845,6 @@ impl Job<'_> {
         which: Commands,
         id: &EnvironmentId,
         deadline: Option<Instant>,
-        shared: &Arc<Mutex<Shared>>,
     ) -> Result<(), Result<Ended, Failure>> {
         let name = which.name();
         let log = self.layout.folder().join(which.file());
@@ -1870,13 +1900,11 @@ impl Job<'_> {
                             }
                             Commands::After => "",
                         };
-                        lock(shared).send(Event::Status {
-                            text: format!(
-                                "{name} command {} of {total} left processes running, which \
-                                 were stopped when it ended{hint}",
-                                index + 1
-                            ),
-                        });
+                        (self.notes)(format!(
+                            "{name} command {} of {total} left processes running, which were \
+                             stopped when it ended{hint}",
+                            index + 1
+                        ));
                     }
                 }
                 Ok(Command::Exited(code)) => {
@@ -2377,7 +2405,6 @@ impl Job<'_> {
         &self,
         request: &CreateRequest,
         deadline: Option<Instant>,
-        shared: &Arc<Mutex<Shared>>,
     ) -> Result<Option<EnvironmentId>, SandboxError> {
         // Set, under its lock, once the run stops waiting: the thread then deletes what comes.
         let abandoned = Arc::new(Mutex::new(false));
@@ -2419,9 +2446,9 @@ impl Job<'_> {
                 // An answer that came just before is this run's to delete.
                 if let Ok(Ok(id)) = created.try_recv() {
                     drop(Environment {
-                        provider: self.provider,
+                        provider: Arc::clone(self.provider),
                         id,
-                        shared,
+                        notes: Arc::clone(&self.notes),
                         cancel: self.cancel,
                         deadline: std::cell::Cell::new(deadline),
                         hurry: std::cell::Cell::new(false),

@@ -62,13 +62,12 @@
 mod acp;
 mod claude;
 mod codex;
+mod process;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::process::CommandExt;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
@@ -81,9 +80,10 @@ use crate::events::{AgentInfo, EndReason, Event};
 use crate::home::{RunHome, user_home_in};
 use crate::once::Transcript;
 use crate::once::devin;
-use crate::process::{self, GRACE, POLL, exited, kill_tree, tail};
+use crate::process::{GRACE, POLL, run_folder, tail};
 use crate::registry::{Cli, which};
 use crate::spec::{Agent, Level, Placement, RunSpec, Settings};
+use process::{AgentProcess, LocalProcess};
 
 /// How long the agent may take to answer each of eevee's requests: `initialize`,
 /// `authenticate`, `session/new` or `session/load`, setting the mode or a config option, and
@@ -585,12 +585,9 @@ impl Done {
 /// The agent's process and connection, which the session, its turns, and its threads share.
 struct Conn {
     state: Mutex<State>,
-    /// Lines for the writer thread, which owns the agent's stdin; `None` once closed.
-    outgoing: Mutex<Option<mpsc::Sender<String>>>,
     raw: Mutex<File>,
-    pid: u32,
-    /// The agent, reaped only when the session stops.
-    child: Mutex<Option<Child>>,
+    /// The agent, released only when the session stops.
+    process: Box<dyn AgentProcess>,
     stderr: Arc<Mutex<Vec<u8>>>,
     stderr_done: Mutex<mpsc::Receiver<()>>,
     /// The agent's name in messages.
@@ -827,7 +824,7 @@ impl Conn {
         };
         let folder = match resumed.and_then(|t| t.raw.parent()) {
             Some(folder) => folder.to_path_buf(),
-            None => process::run_folder(spec, if preset.is_some() { &name } else { "acp" })?,
+            None => run_folder(spec, if preset.is_some() { &name } else { "acp" })?,
         };
         let mut args: Vec<String> = Vec::new();
         let mut cleanup = None;
@@ -893,37 +890,17 @@ impl Conn {
         let raw = create(&transcript.raw)?;
         let events = create(&transcript.events)?;
         let mut stderr_file = create(&transcript.stderr)?;
-        let mut child = Command::new(&binary)
-            .args(&args)
-            .env_clear()
-            .envs(&env)
-            .current_dir(&spec.workdir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .map_err(|e| {
+        let mut process: Box<dyn AgentProcess> = Box::new(
+            LocalProcess::spawn(&binary, &args, &env, &spec.workdir).map_err(|e| {
                 failed(format!(
                     "can't start {name} in {}: {e}",
                     spec.workdir.display()
                 ))
                 .with_transcript(&transcript)
-            })?;
-        let pid = child.id();
-        let mut stdin = child.stdin.take().expect("stdin is piped");
-        let stdout = child.stdout.take().expect("stdout is piped");
-        let mut errors = child.stderr.take().expect("stderr is piped");
-
-        // The writer owns stdin, so nobody waits on a full pipe while holding the state.
-        let (outgoing, lines) = mpsc::channel::<String>();
-        std::thread::spawn(move || {
-            for line in lines {
-                if stdin.write_all(line.as_bytes()).is_err() || stdin.flush().is_err() {
-                    break;
-                }
-            }
-        });
+            })?,
+        );
+        let mut stdout = process.take_stdout();
+        let mut errors = process.take_stderr();
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let (stderr_tx, stderr_done) = mpsc::channel();
         let collected = Arc::clone(&stderr);
@@ -966,10 +943,8 @@ impl Conn {
                 cli_version: checked.as_ref().map(|checked| checked.version.clone()),
                 version_warning: checked.and_then(|checked| checked.warning),
             }),
-            outgoing: Mutex::new(Some(outgoing)),
             raw: Mutex::new(raw),
-            pid,
-            child: Mutex::new(Some(child)),
+            process,
             stderr,
             stderr_done: Mutex::new(stderr_done),
             name,
@@ -987,7 +962,6 @@ impl Conn {
         });
         let reader = Arc::clone(&conn);
         std::thread::spawn(move || {
-            let mut stdout = BufReader::new(stdout);
             let mut line = Vec::new();
             loop {
                 line.clear();
@@ -1016,14 +990,7 @@ impl Conn {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .write_all(line.as_bytes());
-        if let Some(outgoing) = self
-            .outgoing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            let _ = outgoing.send(line);
-        }
+        self.process.write_line(line);
     }
 
     /// Sends the JSON-RPC request `method` and waits at most [`SETUP_TIMEOUT`] for its result;
@@ -1386,16 +1353,10 @@ impl Conn {
             state.emit(usage);
         }
         // A Claude process runs one turn, its sub-agents' included: it is ended before the
-        // turn's end is told, so no Claude runs once a turn has ended. (Unreaped until the
-        // session stops, after this, so the group is its.)
-        if self.wire == Wire::Claude
-            && self
-                .child
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some()
-        {
-            process::end(self.pid, process::tree(self.pid));
+        // turn's end is told, so no Claude runs once a turn has ended. (Kept until the session
+        // stops, after this.)
+        if self.wire == Wire::Claude {
+            self.process.end();
         }
         state.emit(Event::TurnEnded { reason, error });
         if self.wire == Wire::Codex {
@@ -1453,11 +1414,10 @@ impl Conn {
         if state.stopped {
             return false;
         }
-        // Unreaped until the session stops (which sets `stopped` first), so the group is its.
-        if !state.swept && exited(self.pid) {
+        if !state.swept && self.process.exited() {
             state.swept = true;
             state.exited_at = Some(Instant::now());
-            kill_tree(self.pid);
+            self.process.kill();
         }
         // Its stdout's end, which normally follows, with the lines before it: a child the agent
         // left, out of reach of its tree, can hold the pipe open, so past a grace its exit
@@ -1493,7 +1453,7 @@ impl Conn {
         );
         state.closed = Some(why.clone());
         state.calls.clear();
-        kill_tree(self.pid);
+        self.process.kill();
         let result = if timed_out {
             Err(Error::new(
                 Kind::Timeout,
@@ -1529,16 +1489,7 @@ impl Conn {
                 Ok(EndReason::Interrupted),
             );
         }
-        // What the agent started itself is found before closing its stdin can end it.
-        let child = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let groups = child.as_ref().map(|_| process::tree(self.pid));
-        self.outgoing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let (Some(mut child), Some(groups)) = (child, groups) {
-            process::stop(self.pid, &mut child, groups);
-        }
+        self.process.stop();
         let session_id = self.lock().session_id.clone();
         if let Some(cleanup) = self
             .cleanup
