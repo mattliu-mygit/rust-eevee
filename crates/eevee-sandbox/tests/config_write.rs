@@ -392,6 +392,50 @@ team = "t"
 }
 
 #[test]
+fn a_documents_provider_options_and_names_are_the_ones_eevee_reads() {
+    let folder = Folder::new();
+    let path = folder.file(
+        r#"default = "a"
+[providers.a]
+command = "a"
+team = "t"
+[providers.a.limits]
+cpus = 2
+[providers.nocommand]
+team = "n"
+"#,
+    );
+    let mut document = Document::load(&path).unwrap();
+    let config = Config::load_from(&path).unwrap();
+    for name in ["a", "nocommand", "missing"] {
+        assert_eq!(
+            document.provider_options(name).unwrap(),
+            config.provider_options(name).unwrap(),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        document.provider_options("a").unwrap(),
+        Some(serde_json::json!({"team": "t", "limits": {"cpus": 2}}))
+    );
+    assert_eq!(document.provider_names().unwrap(), ["a", "nocommand"]);
+    assert_eq!(
+        document.provider_names().unwrap(),
+        config.provider_names().unwrap()
+    );
+    // A change not yet saved counts.
+    document
+        .set_provider_command("b", &words(&["/opt/b/provider"]))
+        .unwrap();
+    assert_eq!(document.provider_names().unwrap(), ["a", "b", "nocommand"]);
+    assert_eq!(
+        document.provider_options("b").unwrap(),
+        Some(serde_json::json!({}))
+    );
+    assert!(Document::default().provider_names().unwrap().is_empty());
+}
+
+#[test]
 fn an_empty_provider_command_is_refused() {
     let mut document = Document::default();
     let error = document.set_provider_command("coreweave", &[]).unwrap_err();
@@ -618,47 +662,111 @@ fn documents_saving_at_once_all_succeed_and_keep_every_change() {
 }
 
 #[test]
-fn a_document_saved_to_another_path_writes_its_whole_text_there() {
-    // Moving a config: the document loaded from one path is written whole at the other,
-    // replacing what was there, and saves its later changes to it.
+fn a_document_saved_to_where_no_file_is_writes_its_whole_text_there() {
+    // Moving a config: the document loaded from one path is written whole where no file is,
+    // and saves its later changes to it.
     let folder = Folder::new();
     let old = folder.file(HAND_EDITED);
     let new = folder.0.join("eevee/config.toml");
     let mut document = Document::load(&old).unwrap();
-    document.save(&new).unwrap();
-    assert_eq!(read(&new), HAND_EDITED);
-    let over = folder.0.join("over.toml");
-    std::fs::write(&over, "default = \"elsewhere\"\n[other]\nk = \"v\"\n").unwrap();
-    let mut document = Document::load(&old).unwrap();
     document.set_default(Some("coreweave")).unwrap();
-    document.save(&over).unwrap();
+    document.save(&new).unwrap();
     assert_eq!(
-        read(&over),
+        read(&new),
         HAND_EDITED.replace("\"local\"", "\"coreweave\"")
     );
     assert_eq!(read(&old), HAND_EDITED);
-    // Now `over` is the document's file: a change saved there meanwhile stays.
-    let mut other = Document::load(&over).unwrap();
+    // Now `new` is the document's file: a change saved there meanwhile stays.
+    let mut other = Document::load(&new).unwrap();
     other.set_setting("other", "k", Some("w")).unwrap();
-    other.save(&over).unwrap();
+    other.save(&new).unwrap();
     document.set_default(Some("local")).unwrap();
-    document.save(&over).unwrap();
-    let config = Config::load_from(&over).unwrap();
+    document.save(&new).unwrap();
+    let config = Config::load_from(&new).unwrap();
     assert_eq!(config.setting("other", "k").unwrap().as_deref(), Some("w"));
-    // A document no file was loaded into writes its whole text.
-    let mut fresh = Document::default();
-    fresh.set_default(Some("local")).unwrap();
-    fresh.save(&over).unwrap();
-    assert_eq!(read(&over), "default = \"local\"\n");
+    assert_eq!(config.setting("golem", "k").unwrap(), None);
 }
 
 #[test]
-fn a_save_replaces_the_temporary_file_a_crashed_save_left() {
-    // A process that crashed mid-save left its temporary file, maybe under the pid this one
-    // now has: the folder's lock is the operating system's, so it went with the process, and
-    // the next save succeeds without touching what a link there points to.
+fn a_document_not_loaded_from_a_file_there_never_replaces_it() {
+    // A document saved over a file it wasn't loaded from makes its changes to that file, as a
+    // save to its own file does, rather than replace what the file holds.
+    let folder = Folder::new();
+    let old = folder.file(HAND_EDITED);
+    let over = folder.0.join("over.toml");
+    let there = "# theirs\ndefault = \"elsewhere\"\n[other]\nk = \"v\"\n";
+    std::fs::write(&over, there).unwrap();
+    let mut document = Document::load(&old).unwrap();
+    document.set_default(Some("coreweave")).unwrap();
+    document.save(&over).unwrap();
+    assert_eq!(read(&over), there.replace("\"elsewhere\"", "\"coreweave\""));
+    assert_eq!(read(&old), HAND_EDITED);
+    assert_eq!(document.to_string(), read(&over));
+    // A document no file was loaded into, as `Document::load(path).unwrap_or_default()` gives
+    // for a config it can't parse, keeps what the file holds too.
+    let mut fresh = Document::default();
+    fresh.set_setting("golem", "image", Some("i")).unwrap();
+    fresh.save(&over).unwrap();
+    let config = Config::load_from(&over).unwrap();
+    assert_eq!(config.setting("other", "k").unwrap().as_deref(), Some("v"));
+    assert_eq!(
+        config.setting("golem", "image").unwrap().as_deref(),
+        Some("i")
+    );
+    assert!(read(&over).starts_with("# theirs\ndefault = \"coreweave\"\n"));
+    // Where no file is, it writes what it holds.
+    let new = folder.0.join("new.toml");
+    let mut fresh = Document::default();
+    fresh.set_default(Some("local")).unwrap();
+    fresh.save(&new).unwrap();
+    assert_eq!(read(&new), "default = \"local\"\n");
+}
+
+#[test]
+fn a_document_loaded_before_its_folder_existed_merges_under_another_spelling() {
+    // Loaded through a link before the config's folder existed, then saved through the real
+    // path after another program created the file there: both changes stay.
+    let folder = Folder::new();
+    std::fs::create_dir(folder.0.join("real")).unwrap();
+    std::os::unix::fs::symlink(folder.0.join("real"), folder.0.join("link")).unwrap();
+    let via_link = folder.0.join("link/eevee/config.toml");
+    let direct = folder.0.join("real/eevee/config.toml");
+    let mut late = Document::load(&via_link).unwrap();
+    late.set_setting("golem", "mine", Some("v")).unwrap();
+    let mut other = Document::load(&direct).unwrap();
+    other.set_setting("other", "theirs", Some("v")).unwrap();
+    other.save(&direct).unwrap();
+    late.save(&direct).unwrap();
+    // And the other way: saved first, its folder made, then saved through the link.
+    other.set_setting("other", "again", Some("v")).unwrap();
+    other.save(&via_link).unwrap();
+    late.set_setting("golem", "later", Some("v")).unwrap();
+    late.save(&direct).unwrap();
+    let config = Config::load_from(&direct).unwrap();
+    for (product, key) in [
+        ("golem", "mine"),
+        ("other", "theirs"),
+        ("other", "again"),
+        ("golem", "later"),
+    ] {
+        assert_eq!(
+            config.setting(product, key).unwrap().as_deref(),
+            Some("v"),
+            "{product}.{key} lost: {}",
+            read(&direct)
+        );
+    }
+}
+
+#[test]
+fn a_save_never_touches_what_is_at_another_saves_temporary_name() {
+    // Whatever sits beside the config under a temporary-looking name, such as a folder, a file
+    // another tool left, or one a crashed save left under the pid this process now has, is
+    // left alone, and the save succeeds without touching what a link there points to.
     let folder = Folder::new();
     let path = folder.file("default = \"a\"\n");
+    std::fs::create_dir(folder.0.join(".config.toml.tmp")).unwrap();
+    std::fs::write(folder.0.join(".config.toml.tmp/inside"), "keep").unwrap();
     for n in 0..256 {
         std::fs::write(
             folder
@@ -670,7 +778,8 @@ fn a_save_replaces_the_temporary_file_a_crashed_save_left() {
     }
     let elsewhere = folder.0.join("elsewhere");
     std::fs::write(&elsewhere, "keep").unwrap();
-    std::os::unix::fs::symlink(&elsewhere, folder.0.join(".config.toml.tmp")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, folder.0.join(".config.toml.link.tmp")).unwrap();
+    let before = files(&folder.0);
     for round in 0..4 {
         let mut document = Document::load(&path).unwrap();
         document.set_default(Some(&format!("p{round}"))).unwrap();
@@ -678,5 +787,6 @@ fn a_save_replaces_the_temporary_file_a_crashed_save_left() {
         assert_eq!(read(&path), format!("default = \"p{round}\"\n"));
     }
     assert_eq!(read(&elsewhere), "keep");
-    assert!(!folder.0.join(".config.toml.tmp").exists());
+    assert_eq!(read(&folder.0.join(".config.toml.tmp/inside")), "keep");
+    assert_eq!(files(&folder.0), before);
 }

@@ -315,6 +315,43 @@ memory_gib = 8
 }
 
 #[test]
+fn provider_options_and_names_are_what_a_job_on_the_provider_gets() {
+    let (_folder, _path, config) = load(
+        r#"
+default = "cw"
+providers.inline = { command = "i", team = "u" }
+[providers.cw]
+command = "cw"
+team = "t"
+since = 2026-12-16T00:00:00Z
+[providers.nocommand]
+team = "n"
+"#,
+    );
+    let spec = config
+        .provider_for("example-product", "draft_calls")
+        .unwrap()
+        .unwrap();
+    assert_eq!(config.provider_options("cw").unwrap(), Some(spec.options));
+    assert_eq!(
+        config.provider_options("nocommand").unwrap(),
+        Some(json!({"team": "n"}))
+    );
+    assert_eq!(
+        config.provider_options("inline").unwrap(),
+        Some(json!({"team": "u"}))
+    );
+    assert_eq!(config.provider_options("missing").unwrap(), None);
+    assert_eq!(
+        config.provider_names().unwrap(),
+        ["cw", "inline", "nocommand"]
+    );
+    let (_folder, _path, empty) = load("");
+    assert_eq!(empty.provider_names().unwrap(), Vec::<String>::new());
+    assert_eq!(empty.provider_options("cw").unwrap(), None);
+}
+
+#[test]
 fn a_provider_named_local_is_invalid() {
     let folder = Folder::new();
     let path = folder.write("[providers.local]\ncommand = \"x\"\n");

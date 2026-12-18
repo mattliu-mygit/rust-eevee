@@ -19,7 +19,7 @@
 //! [`Config`] reads the file for a product's jobs; [`Document`] changes it for a settings screen,
 //! keeping its comments, its layout, and every key the screen doesn't know.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value as Json;
 use toml::{Table, Value};
@@ -176,15 +176,10 @@ impl Config {
             )));
         };
         let command = command(name, provider.get("command")).map_err(|p| self.invalid(p))?;
-        let options = provider
-            .iter()
-            .filter(|(key, _)| key.as_str() != "command")
-            .map(|(key, value)| (key.clone(), json(value)))
-            .collect();
         Ok(Some(ProviderSpec {
             name: name.clone(),
             command,
-            options: Json::Object(options),
+            options: options(provider),
         }))
     }
 
@@ -216,6 +211,19 @@ impl Config {
         provider_command(&self.table, name).map_err(|problem| self.invalid(problem))
     }
 
+    /// The options a job on the provider `name` initializes it with, as [`Config::provider_for`]
+    /// gives them: its `[providers.<name>]` table without `command`, as JSON, dates and times as
+    /// their TOML text. `None` when there is no such table.
+    pub fn provider_options(&self, name: &str) -> Result<Option<Json>, Error> {
+        provider_options(&self.table, name).map_err(|problem| self.invalid(problem))
+    }
+
+    /// The names of the `[providers.<name>]` tables, in the file's order, whether or not their
+    /// command is one a job could run.
+    pub fn provider_names(&self) -> Result<Vec<String>, Error> {
+        provider_names(&self.table).map_err(|problem| self.invalid(problem))
+    }
+
     /// The `[providers]` table, if there is one.
     fn providers(&self) -> Result<Option<&Table>, Error> {
         providers(&self.table).map_err(|problem| self.invalid(problem))
@@ -242,6 +250,38 @@ fn provider_command(table: &Table, name: &str) -> Result<Option<Vec<String>>, St
         Some(Value::Table(provider)) => command(name, provider.get("command")).map(Some),
         _ => Ok(None),
     }
+}
+
+/// The options of the provider `name` in the config `table`, as [`Config::provider_options`]
+/// reads them; the problem, without the file's path, when `[providers]` isn't a table.
+fn provider_options(table: &Table, name: &str) -> Result<Option<Json>, String> {
+    Ok(
+        match providers(table)?.and_then(|providers| providers.get(name)) {
+            Some(Value::Table(provider)) => Some(options(provider)),
+            _ => None,
+        },
+    )
+}
+
+/// The names of the `[providers.<name>]` tables in the config `table`.
+fn provider_names(table: &Table) -> Result<Vec<String>, String> {
+    Ok(providers(table)?
+        .into_iter()
+        .flatten()
+        .filter(|(_, provider)| provider.is_table())
+        .map(|(name, _)| name.clone())
+        .collect())
+}
+
+/// A provider's table without its `command`, as JSON: the options `initialize` gives it.
+fn options(provider: &Table) -> Json {
+    Json::Object(
+        provider
+            .iter()
+            .filter(|(key, _)| key.as_str() != "command")
+            .map(|(key, value)| (key.clone(), json(value)))
+            .collect(),
+    )
 }
 
 /// A provider's `command`: a program, or a program and its arguments, with `~` expanded; the
@@ -315,12 +355,13 @@ fn json(value: &Value) -> Json {
 /// values; anything else reads as unset. Its text, as `save` would write it, is its `Display`.
 ///
 /// Several programs may change the file, such as two products' settings screens open at once:
-/// a document keeps the changes made to it since it was loaded or last saved, and `save` to the
-/// file it was loaded from or last saved to makes them to that file as it is then, holding a
-/// lock on the file's folder while it reads and writes, so a change another program saved
-/// meanwhile stays. Of two changes to the same key, the one saved last wins. Saved to any other
-/// path, such as when moving a config, a document writes its whole text there, as does a
-/// [`Document::default`], which no file was loaded into.
+/// a document keeps the changes made to it since it was loaded or last saved, and `save` makes
+/// them to the file as it is then, holding a lock on the file's folder while it reads and
+/// writes, so a change another program saved meanwhile stays. Of two changes to the same key,
+/// the one saved last wins. That holds for a file the document wasn't loaded from too, a
+/// [`Document::default`]'s included: a document never replaces what another file holds. Only
+/// where no file is, such as when moving a config, does a save write the document's whole
+/// text.
 #[derive(Clone, Debug, Default)]
 pub struct Document {
     document: toml_edit::DocumentMut,
@@ -388,17 +429,33 @@ impl Document {
     /// unsaved changes included, exactly as [`Config::provider_command`] reads the file:
     /// `None` without a `[providers.<name>]` table, and an error when its command is malformed.
     pub fn provider_command(&self, name: &str) -> Result<Option<Vec<String>>, Error> {
-        let table: Table =
-            self.document
-                .to_string()
-                .parse()
-                .map_err(|error: toml::de::Error| {
-                    invalid(format!(
-                        "can't read the config: {}",
-                        error.to_string().trim_end()
-                    ))
-                })?;
-        provider_command(&table, name).map_err(invalid)
+        provider_command(&self.table()?, name).map_err(invalid)
+    }
+
+    /// The options a job on the provider `name` would initialize it with, read from the
+    /// document, unsaved changes included, exactly as [`Config::provider_options`] reads the
+    /// file: `None` without a `[providers.<name>]` table.
+    pub fn provider_options(&self, name: &str) -> Result<Option<Json>, Error> {
+        provider_options(&self.table()?, name).map_err(invalid)
+    }
+
+    /// The names of the document's `[providers.<name>]` tables, unsaved changes included, as
+    /// [`Config::provider_names`] reads the file.
+    pub fn provider_names(&self) -> Result<Vec<String>, Error> {
+        provider_names(&self.table()?).map_err(invalid)
+    }
+
+    /// The document as the reader parses it.
+    fn table(&self) -> Result<Table, Error> {
+        self.document
+            .to_string()
+            .parse()
+            .map_err(|error: toml::de::Error| {
+                invalid(format!(
+                    "can't read the config: {}",
+                    error.to_string().trim_end()
+                ))
+            })
     }
 
     /// Sets the top-level `default`, or removes it for `None`. A value holding a control
@@ -520,43 +577,44 @@ impl Document {
     }
 
     /// Writes the document to `path`. When `path` is the file it was loaded from or last saved
-    /// to, it makes the changes since then to the file as it is now, and writes that; at any
-    /// other path it writes the document's whole text, replacing what is there. It writes to a
-    /// temporary file in the same folder, then renames it over the file, so a reader sees the
-    /// old file or the new one, never part of one. A lock on the folder, held from the read to
-    /// the rename, keeps another save, by this program or another, from writing in between, so
-    /// what it saved stays; the document then holds what was written, and `path` becomes the
-    /// file it saves its changes to. The lock is the operating system's, so a program that
-    /// crashed mid-save holds none, and the temporary file it left is replaced. A link at `path`
-    /// is followed, so the file it points to changes and the link stays; a link to a file that
-    /// doesn't exist is refused rather than replaced. The file keeps its permissions; a new one
-    /// gets the process's defaults.
+    /// to, or any file that is there, it makes the changes since it was loaded or last saved to
+    /// the file as it is now, and writes that; so a document never replaces a file with what
+    /// another file, or none, held, even a [`Document::default`] saved over a config. Only where
+    /// no file is, such as when moving a config, does it write its whole text. Paths are told
+    /// apart resolved through every link, the folder's included even before the folder exists,
+    /// so two spellings of one file are one file. It writes to a temporary file of a name no
+    /// other file has, in the same folder, then renames it over the file, so a reader sees the
+    /// old file or the new one, never part of one; whatever else is in the folder, such as a
+    /// temporary file a crashed save left, is never touched. A lock on the folder, held from the
+    /// read to the rename, keeps another save, by this program or another, from writing in
+    /// between, so what it saved stays; the document then holds what was written, and `path`
+    /// becomes the file it saves its changes to. The lock is the operating system's, so a
+    /// program that crashed mid-save holds none. A link at `path` is followed, so the file it
+    /// points to changes and the link stays; a link to a file that doesn't exist is refused
+    /// rather than replaced. The file keeps its permissions; a new one gets the process's
+    /// defaults.
     pub fn save(&mut self, path: &Path) -> Result<(), Error> {
         use std::io::Write;
 
         let given = path.to_path_buf();
-        let resolved = same_file_path(path);
-        let merge = self
+        if std::fs::canonicalize(path).is_err()
+            && path
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(invalid(format!(
+                "can't write {}: it is a link to {}, which doesn't exist",
+                path.display(),
+                std::fs::read_link(path)
+                    .map(|target| target.display().to_string())
+                    .unwrap_or_else(|_| "nothing".into())
+            )));
+        }
+        let path = same_file_path(path);
+        let own = self
             .origin
             .as_ref()
-            .is_some_and(|(raw, at)| *raw == given || *at == resolved);
-        let path = match std::fs::canonicalize(path) {
-            Ok(path) => path,
-            Err(_)
-                if path
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.file_type().is_symlink()) =>
-            {
-                return Err(invalid(format!(
-                    "can't write {}: it is a link to {}, which doesn't exist",
-                    path.display(),
-                    std::fs::read_link(path)
-                        .map(|target| target.display().to_string())
-                        .unwrap_or_else(|_| "nothing".into())
-                )));
-            }
-            Err(_) => path.to_path_buf(),
-        };
+            .is_some_and(|(raw, at)| *raw == given || *at == path);
         let failed = |what: &str, error: std::io::Error| {
             invalid(format!("can't {what} {}: {error}", path.display()))
         };
@@ -570,7 +628,7 @@ impl Document {
             std::fs::File::open(&folder).map_err(|error| failed("lock the folder of", error))?;
         lock.lock()
             .map_err(|error| failed("lock the folder of", error))?;
-        let mut current = if merge {
+        let mut current = if own || exists(&path) {
             let mut current = Document::load(&path)?;
             for edit in &self.edits {
                 current.apply(edit);
@@ -582,40 +640,30 @@ impl Document {
                 ..Document::default()
             }
         };
-        current.origin = Some((given, resolved));
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        // Every save to this file holds the folder's lock while it uses this name, so a file
-        // already there was left by a save that crashed: it is removed, a link without
-        // following it, and the name made anew.
-        let temporary = folder.join(format!(".{name}.tmp"));
-        let mut created = false;
+        let mut temporary = None;
         let written = (|| {
-            match std::fs::remove_file(&temporary) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-                _ => {}
-            }
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)?;
-            created = true;
+            let (mut file, at) = new_file(&folder, &name)?;
+            let at = temporary.insert(at);
             if let Ok(metadata) = std::fs::metadata(&path) {
                 file.set_permissions(metadata.permissions())?;
             }
             file.write_all(current.document.to_string().as_bytes())?;
             file.sync_all()?;
-            std::fs::rename(&temporary, &path)
+            std::fs::rename(at, &path)
         })();
         if let Err(error) = written {
-            // Only a file this save made: another's is never touched.
-            if created {
-                let _ = std::fs::remove_file(&temporary);
+            // Only the file this save made: another's is never touched.
+            if let Some(temporary) = temporary {
+                let _ = std::fs::remove_file(temporary);
             }
             return Err(failed("write", error));
         }
+        // Resolved now that the file is there, so it matches however it is named next.
+        current.origin = Some((given.clone(), same_file_path(&given)));
         drop(lock);
         *self = current;
         Ok(())
@@ -740,23 +788,58 @@ fn named(what: &str, value: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// `path` resolved as far as it exists, to tell whether two paths name the same config file:
-/// the file's own path through every link, else its folder's joined with its name, else
-/// `path` made absolute.
+/// `path` resolved, to tell whether two paths name the same config file and to lock and write
+/// it: absolute, its longest part that exists resolved through every link, and the rest, which
+/// doesn't exist yet, joined to it, a `..` there undoing the part before it, as it will once
+/// saving creates the folders. A file there is its own path through every link.
 fn same_file_path(path: &Path) -> PathBuf {
-    if let Ok(resolved) = std::fs::canonicalize(path) {
-        return resolved;
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut missing = Vec::new();
+    let mut existing = absolute.clone();
+    loop {
+        if let Ok(mut resolved) = std::fs::canonicalize(&existing) {
+            for part in missing.iter().rev() {
+                match Path::new(part).components().next() {
+                    Some(Component::ParentDir) => {
+                        resolved.pop();
+                    }
+                    Some(Component::CurDir) | None => {}
+                    Some(_) => resolved.push(part),
+                }
+            }
+            return resolved;
+        }
+        let Some(last) = existing.components().next_back() else {
+            return absolute;
+        };
+        missing.push(last.as_os_str().to_os_string());
+        if !existing.pop() {
+            return absolute;
+        }
     }
-    if let (Some(folder), Some(name)) = (path.parent(), path.file_name())
-        && let Ok(folder) = std::fs::canonicalize(if folder.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            folder
-        })
-    {
-        return folder.join(name);
+}
+
+/// A file made new in `folder` for a save of `name`, and its path: `.<name>.<pid>.<n>.tmp`,
+/// with `n` counting up past any name already taken, by a file, a folder, or a link, which it
+/// never opens.
+fn new_file(folder: &Path, name: &str) -> std::io::Result<(std::fs::File, PathBuf)> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut tries = 0;
+    loop {
+        let count = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = folder.join(format!(".{name}.{}.{count}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((file, path)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && tries < 10_000 => {
+                tries += 1;
+            }
+            Err(error) => return Err(error),
+        }
     }
-    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The text of a parsed decoration.

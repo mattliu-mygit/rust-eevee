@@ -483,12 +483,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 A product's settings screen changes the config with `config::Document`: `Document::load(path)`
 (a missing file is empty), then `set_default`, `set_job`, and `set_setting` (`None` removes a
-key) and `set_provider_command(name, &command)`, then `save(path)` (it takes `&mut self`). Saved
-to the file it was loaded from or last saved to, the document makes its changes to the file as
-it is then, under a lock on its folder, so a change another product saved since this one loaded
-the file stays; saved to any other path, such as when moving a config, it writes its whole text
-there. Either way it writes a temporary file in the same folder and renames it over the old one;
-the document then holds what was written. A
+key) and `set_provider_command(name, &command)`, then `save(path)` (it takes `&mut self`). The
+document makes the changes made since it was loaded or last saved to the file as it is then,
+under a lock on its folder, so a change another product saved since this one loaded the file
+stays. That goes for any file at `path`, not only the one it was loaded from: a document, even a
+`Document::default()`, never replaces what a file holds. Only where no file is, such as when
+moving a config, does it write its whole text. Two spellings of a path, such as one through a
+linked folder, are the same file, even before its folder exists. Either way it writes a
+temporary file of a new name in the same folder, touching nothing else there, and renames it
+over the old one; the document then holds what was written. A
 provider's command is a slice of words: one word is written as a string, several as an array,
 the program and its leading arguments. Each setter returns an `Invalid` error, changing nothing,
 for a value holding a control character (such as a line break or a tab), an empty command, an
@@ -500,7 +503,9 @@ after a table's last key, before what the file holds next; a product's table tha
 empties is removed, unless it or the cleared key had a comment. `save` follows a link at `path`
 and refuses one that leads to no file, rather than replace the link.
 `Document::provider_command(name)` reads a provider's command from the document, unsaved changes
-included, exactly as `Config::provider_command` reads the file.
+included, exactly as `Config::provider_command` reads the file; `provider_options(name)`, the
+options `initialize` gives it (its table without `command`, as JSON), and `provider_names()`,
+the `[providers.<name>]` tables, read likewise, on both.
 
 Providers are installed each in a folder of its own, named after the provider, in
 `~/.local/share/eevee` or the folder `$EEVEE_PROVIDERS_HOME` names
