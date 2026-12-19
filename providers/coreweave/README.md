@@ -143,6 +143,20 @@ new definition. If another create takes the name first, CoreWeave refuses this o
 that sandbox is gone, the key creates a new one. Names are unique per organization, so products'
 keys must be too.
 
+### Waiting for a sandbox to run
+
+`create` answers once the sandbox is `running`, and gives it 9 minutes from its creation to get
+there, under the contract's 10-minute deadline for `create`, so the answer reaches the client
+before it gives up. The SDK's own wait, 60 seconds, was too short to restore a large snapshot,
+such as one holding two checkouts of a big repository, or to pull a large image the first time.
+The provider creates with `waitUntilRunning: false` and waits itself, because the SDK's `create`
+stops a sandbox whose wait runs out. A sandbox still starting after its 9 minutes is `no_response`
+and is left starting: a retry with the same key finds it by name and answers it once it runs. The
+9 minutes count from the sandbox's creation, not from each call, so a retry waits only for what is
+left of them, and a product's retries of a `no_response` add no more than its waits between them.
+A sandbox that no retry claims runs until the product deletes it by its labels or its lifetime
+ends.
+
 ### Commands
 
 `commands.start` has no environment option and no server-side deadline, so `exec` runs:

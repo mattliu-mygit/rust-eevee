@@ -3,11 +3,11 @@
 // calls `process.dispatch(frame)` for every frame, and the process decodes output as UTF-8 text.
 
 import type { SandboxClient } from "@coreweave/cwsandbox";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { toKind } from "../src/errors.js";
 import { MAX_TAR_BYTES } from "../src/errors.js";
-import { PART_BYTES, sandboxesOver } from "../src/sdk.js";
+import { PART_BYTES, START_WAIT_MS, sandboxesOver } from "../src/sdk.js";
 import { sdkError } from "./double.js";
 
 type Frame =
@@ -301,5 +301,144 @@ describe("snapshot", () => {
     const error = await sandboxesOver(fake.client()).snapshot(ID).catch((caught) => caught);
     expect((error as { reason: string }).reason).toBe("CWSANDBOX_FSS_TRANSPORT_FAILED");
     expect(fake.deletedSnapshots).toEqual(["s-1"]);
+  });
+});
+
+/**
+ * CoreWeave's side of sandboxes that take a while to start, as the SDK's client sees them. A wait
+ * gives up after its `timeoutMs`, or the SDK's default of 60 s, and moves the clock on by what it
+ * waited; `create` without `waitUntilRunning: false` waits and stops a sandbox that didn't run, as
+ * the SDK's does.
+ */
+class Starting {
+  readonly creates: Record<string, unknown>[] = [];
+  readonly waits: (number | undefined)[] = [];
+  readonly stopped: string[] = [];
+  readonly sandboxes = new Map<string, { name: string; createdAt: Date; runsAt: number; status: string }>();
+  /** How long after its creation a new sandbox runs. */
+  startsInMs = 0;
+
+  /** A sandbox named `name`, created `agoMs` ago, which runs `runsInMs` from now. */
+  add(name: string, agoMs: number, runsInMs: number): string {
+    const id = `00000000-0000-4000-8000-${String(this.sandboxes.size + 1).padStart(12, "0")}`;
+    const now = Date.now();
+    this.sandboxes.set(id, { name, createdAt: new Date(now - agoMs), runsAt: now + runsInMs, status: "creating" });
+    return id;
+  }
+
+  private handle(id: string) {
+    return {
+      sandboxId: id,
+      wait: async (options?: { timeoutMs?: number }) => {
+        this.waits.push(options?.timeoutMs);
+        const sandbox = this.sandboxes.get(id)!;
+        const limit = options?.timeoutMs ?? 60_000;
+        if (sandbox.runsAt - Date.now() > limit) {
+          vi.setSystemTime(Date.now() + limit);
+          throw sdkError(`Timed out waiting for sandbox '${id}' to reach status 'running'.`, { code: "timeout_error" });
+        }
+        vi.setSystemTime(Math.max(Date.now(), sandbox.runsAt));
+        sandbox.status = "running";
+      },
+    };
+  }
+
+  client(): SandboxClient {
+    return {
+      create: async (options: { displayName: string; waitUntilRunning?: boolean; timeoutMs?: number }) => {
+        this.creates.push(options);
+        const id = this.add(options.displayName, 0, this.startsInMs);
+        const sandbox = this.handle(id);
+        if (options.waitUntilRunning !== false) {
+          try {
+            await sandbox.wait(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs });
+          } catch (error) {
+            this.stopped.push(id);
+            this.sandboxes.get(id)!.status = "terminated";
+            throw error;
+          }
+        }
+        return sandbox;
+      },
+      get: async (name: string) => {
+        for (const [id, sandbox] of this.sandboxes) {
+          if (sandbox.name === name && sandbox.status !== "terminated") {
+            return { sandboxId: id, status: sandbox.status, createdAt: sandbox.createdAt };
+          }
+        }
+        throw sdkError(`sandbox ${name} not found`, { code: "not_found" });
+      },
+      fromId: async (id: string) => this.handle(id),
+    } as unknown as SandboxClient;
+  }
+}
+
+/** `create`'s options, as `methods.ts` builds them, for a sandbox named `name`. */
+function createOptions(name: string) {
+  return {
+    containerImage: "python:3.12-slim",
+    resources: { cpu: "1", memory: "1Gi" },
+    maxLifetimeSeconds: 3600,
+    displayName: name,
+    tags: [],
+    workingDir: "/workspace",
+    fileSystemSnapshot: { mountPath: "/workspace" },
+    network: {},
+    secrets: [],
+  };
+}
+
+describe("create", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("waits up to 9 minutes for the sandbox to run, not the SDK's 60 s, so a slow restore succeeds", async () => {
+    const fake = new Starting();
+    fake.startsInMs = 4 * 60_000;
+    const id = await sandboxesOver(fake.client()).create(createOptions("ep-slow"));
+    expect(id).toBe([...fake.sandboxes.keys()][0]);
+    expect(START_WAIT_MS).toBe(9 * 60_000);
+    expect(fake.creates[0]).toMatchObject({ displayName: "ep-slow", waitUntilRunning: false });
+    expect(fake.waits).toHaveLength(1);
+    expect(fake.waits[0]).toBeLessThanOrEqual(START_WAIT_MS);
+    expect(fake.waits[0]).toBeGreaterThan(START_WAIT_MS - 1000);
+  });
+
+  it("a sandbox not running after 9 minutes is no_response, left starting for a retry to find by name", async () => {
+    const fake = new Starting();
+    fake.startsInMs = 20 * 60_000;
+    const sandboxes = sandboxesOver(fake.client());
+    const error = await sandboxes.create(createOptions("ep-stuck")).catch((caught) => caught);
+    expect(toKind(error).kind).toBe("no_response");
+    expect(toKind(error).message).toMatch(/didn't run within 9 minutes of its creation/);
+    expect(fake.stopped).toEqual([]);
+    const [id] = fake.sandboxes.keys();
+    // Its 9 minutes are spent, so the retry answers at once rather than waiting another 9.
+    const again = await sandboxes.findByName("ep-stuck").catch((caught) => caught);
+    expect(toKind(again).kind).toBe("no_response");
+    expect(toKind(again).message).toContain(id);
+    expect(fake.waits).toHaveLength(1);
+    // Once it runs, a retry answers it.
+    fake.sandboxes.get(id!)!.status = "running";
+    expect(await sandboxes.findByName("ep-stuck")).toBe(id);
+  });
+
+  it("a retry waits on a sandbox still starting only for what is left of its 9 minutes", async () => {
+    const fake = new Starting();
+    const id = fake.add("ep-retry", 2 * 60_000, 3 * 60_000);
+    expect(await sandboxesOver(fake.client()).findByName("ep-retry")).toBe(id);
+    expect(fake.waits).toEqual([START_WAIT_MS - 2 * 60_000]);
+  });
+
+  it("a sandbox whose creation CoreWeave's clock puts in the future gets no more than 9 minutes", async () => {
+    const fake = new Starting();
+    fake.add("ep-ahead", -60_000, 20 * 60_000);
+    const error = await sandboxesOver(fake.client()).findByName("ep-ahead").catch((caught) => caught);
+    expect(toKind(error).kind).toBe("no_response");
+    expect(fake.waits).toEqual([START_WAIT_MS]);
   });
 });

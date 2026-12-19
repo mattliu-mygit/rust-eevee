@@ -18,6 +18,16 @@ import { NOTHING_AT_PATH, extractArgv, packArgv, removeTarArgv } from "./scripts
  */
 export const PART_BYTES = 16 * 1024 * 1024;
 
+/**
+ * How long a sandbox has to reach `running`, counted from its creation, across every `create` that
+ * waits on it: 9 minutes, under the contract's 10-minute `create` deadline, so the answer reaches
+ * the client before it gives up. The SDK's own default, 60 s, is too short to restore a large
+ * snapshot or pull a large image. Counting from the creation rather than from each call means a
+ * product's retries of a `no_response` add no more waiting, so its own setup budget still bounds
+ * them.
+ */
+export const START_WAIT_MS = 9 * 60 * 1000;
+
 /** An egress rule: one HTTPS host, or anywhere. */
 export type EgressRule = { dnsName: string } | { any: true };
 
@@ -79,9 +89,15 @@ export interface Described {
 export interface Sandboxes {
   /** Succeeds when the key works. */
   check(): Promise<void>;
-  /** Creates a sandbox, waits until it runs, and returns its id. */
+  /**
+   * Creates a sandbox, waits until it runs, and returns its id. One that isn't running
+   * `START_WAIT_MS` after its creation is `no_response`, and is left starting for `findByName`.
+   */
   create(options: CreateOptions): Promise<string>;
-  /** The id of the active sandbox named `displayName`, waiting until it runs, or `undefined`. */
+  /**
+   * The id of the active sandbox named `displayName`, waiting until it runs, or `undefined`. One
+   * still starting `START_WAIT_MS` after its creation is `no_response`.
+   */
   findByName(displayName: string): Promise<string | undefined>;
   describe(id: string): Promise<Described>;
   /** Runs `argv` and answers its exit code once all its output has gone to `onOutput`. */
@@ -142,6 +158,28 @@ function takeOutput(command: object, onOutput: ExecOptions["onOutput"]): boolean
   return true;
 }
 
+/**
+ * Waits until `sandbox` runs, until `deadline` (in ms since the epoch). Past it the sandbox is
+ * `no_response` and left as it is, starting, so a `create` with the same key finds it by name; the
+ * caller's own cleanup, by its labels, or its lifetime ends it if none does.
+ */
+async function running(sandbox: Sandbox, deadline: number): Promise<void> {
+  const left = deadline - Date.now();
+  try {
+    if (left > 0) {
+      await sandbox.wait({ timeoutMs: left });
+      return;
+    }
+  } catch (error) {
+    if ((error as { code?: unknown }).code !== "timeout_error") throw error;
+  }
+  throw new ContractError(
+    "no_response",
+    `sandbox ${sandbox.sandboxId} didn't run within ${START_WAIT_MS / 60_000} minutes of its creation; ` +
+      "it is left starting, and a create with the same idempotency key answers it once it runs",
+  );
+}
+
 class CoreWeave implements Sandboxes {
   private readonly handles = new Map<string, Sandbox>();
 
@@ -160,8 +198,12 @@ class CoreWeave implements Sandboxes {
   }
 
   async create(options: CreateOptions): Promise<string> {
-    const sandbox = await this.client.create(options);
+    const deadline = Date.now() + START_WAIT_MS;
+    // Waiting here rather than in the SDK's `create`, which stops a sandbox whose wait runs out:
+    // a retry with the same key then finds it by name instead of starting over.
+    const sandbox = await this.client.create({ ...options, waitUntilRunning: false });
     this.handles.set(sandbox.sandboxId, sandbox);
+    await running(sandbox, deadline);
     return sandbox.sandboxId;
   }
 
@@ -175,7 +217,12 @@ class CoreWeave implements Sandboxes {
     }
     if (TERMINAL.has(found.status)) return undefined;
     const sandbox = await this.sandbox(found.sandboxId);
-    if (found.status !== "running") await sandbox.wait();
+    if (found.status !== "running") {
+      // `createdAt` comes from CoreWeave's clock; never wait past this call's own 9 minutes.
+      const now = Date.now();
+      const created = Math.min(found.createdAt?.getTime() ?? now, now);
+      await running(sandbox, created + START_WAIT_MS);
+    }
     return found.sandboxId;
   }
 
