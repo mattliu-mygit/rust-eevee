@@ -1074,7 +1074,7 @@ environment lost mid-turn, such as one whose provider died, fails only that turn
 provider's error; the next turn resumes from the last checkpoint, saying which, as does a turn
 that finds its environment gone between turns or its agent exited. After an exit, the first turn
 saves the session when the archive lacks a turn that ended in that environment with the agent
-running on (a timed-out one included), and when that save fails the environment stays and each
+running on (a timed-out or interrupted one included), and when that save fails the environment stays and each
 turn fails at once, saying to stop the session, so `Session::stop` can still save it. Until a save reaches the
 carry's `save`, a resume restores the archive the session started from (`restore`). A session
 lost before its first checkpoint, and not resumed from an archive, can't resume, and says so. An idle pause first saves the session

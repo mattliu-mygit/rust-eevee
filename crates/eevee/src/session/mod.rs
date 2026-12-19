@@ -661,6 +661,9 @@ struct Done {
     ready: Condvar,
     /// Set when its [`Turn`] was dropped before the turn ended.
     abandoned: AtomicBool,
+    /// Set when the agent had exited, or eevee had stopped it, by the time the turn ended, so a
+    /// carried session knows the turn didn't end with its agent running on.
+    agent_gone: AtomicBool,
 }
 
 impl Done {
@@ -677,6 +680,11 @@ impl Done {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
+    }
+
+    /// Whether the agent had exited, or eevee had stopped it, by the time the turn ended.
+    fn agent_gone(&self) -> bool {
+        self.agent_gone.load(Ordering::SeqCst)
     }
 
     fn wait(&self) -> Result<EndReason, Error> {
@@ -1606,6 +1614,8 @@ impl Conn {
         result: Result<EndReason, Error>,
     ) {
         if let Some(done) = self.close_turn(state, reason, error, usage) {
+            done.agent_gone
+                .store(state.closed.is_some(), Ordering::SeqCst);
             done.set(result);
         }
     }

@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 use super::remote::Remote;
 use super::{Done, Link, Session, failed, refused};
 use crate::error::{Error, Kind};
-use crate::events::{EndReason, Event};
+use crate::events::Event;
 use crate::once::Transcript;
 use crate::spec::{DEFAULT_IDLE, Placement, RunSpec, SessionCarry};
 
@@ -84,9 +84,9 @@ struct Carried {
     /// The archive that holds it: the one the session started from (`SessionCarry::restore`)
     /// until a save reaches `SessionCarry::save`.
     archive: Option<PathBuf>,
-    /// The newest turn that ended in this environment with its agent still running after it,
-    /// which a resume would lose unless the archive holds it; `None` before any, as in an
-    /// environment just resumed.
+    /// The newest turn that ended in this environment with its agent still running, whatever it
+    /// ended with, which a resume would lose unless the archive holds it; `None` before any, as in
+    /// an environment just resumed.
     done: Option<u32>,
     /// Whether a send tried to save the session since its agent exited, so a save that fails or
     /// hangs holds up only the first send.
@@ -320,8 +320,7 @@ impl Pausable {
             }
         };
         let mut state = self.lock();
-        // The turn before this one ended with its agent running, as this one started.
-        state.note_done(false);
+        state.note_done();
         state.turns += 1;
         state.last = Some(Arc::clone(&done));
         state.active = Instant::now();
@@ -347,7 +346,7 @@ impl Pausable {
     }
 
     /// Whether a session whose agent exited, in an environment that is still there, can resume
-    /// losing nothing but the turn the agent exited in, which is the last unless that completed:
+    /// losing nothing but the turn the agent exited in, if it exited in one:
     /// when the archive lacks a turn that ended with the agent running, or there is no archive, the
     /// first send after the exit saves the session, and when that fails the environment stays,
     /// each send fails at once, and `stop` can still save it.
@@ -357,7 +356,7 @@ impl Pausable {
         };
         let (turns, remote, link) = {
             let mut state = self.lock();
-            state.note_done(true);
+            state.note_done();
             if holds(&state) || state.exit_saved {
                 return holds(&state);
             }
@@ -489,18 +488,10 @@ fn release(link: &Link, remote: Arc<Remote>) {
 }
 
 impl Carried {
-    /// Notes the last turn as done in this environment once it ended: whatever it ended with when
-    /// its agent ran on after it, or, when the agent has exited since (`exited`), only once it
-    /// completed, since a turn the agent exited in, or that eevee stopped it in, ends otherwise.
-    fn note_done(&mut self, exited: bool) {
-        let ended = (self.last.as_ref()).is_some_and(|last| {
-            let result = last.result.lock().unwrap_or_else(|e| e.into_inner());
-            match exited {
-                true => matches!(&*result, Some(Ok(EndReason::Completed))),
-                false => result.is_some(),
-            }
-        });
-        if ended {
+    /// Notes the last turn as done in this environment once it ended with its agent running,
+    /// whatever it ended with: a timeout, an interrupt, or a stop reason such as max_tokens.
+    fn note_done(&mut self) {
+        if (self.last.as_ref()).is_some_and(|last| last.is_set() && !last.agent_gone()) {
             self.done = Some(self.turns);
         }
     }

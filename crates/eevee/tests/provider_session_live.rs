@@ -1214,6 +1214,36 @@ fn after_the_agent_exits_an_environment_holding_unsaved_turns_stays_and_the_send
 }
 
 #[test]
+fn a_turn_the_user_interrupted_counts_when_the_agent_exits_between_turns() {
+    let world = world("session-live-agent-exit-interrupted");
+    let provider = world.provider();
+    let (session, _) = counting_saves(&world, &provider, "[ $n -gt 1 ]");
+    run_turn(&session, "remember kiwi");
+    until("the checkpoint", || {
+        world.path().join("session.tar.gz").exists()
+    });
+    // The agent ends the turn as asked, and runs on.
+    let turn = session.turn("remember mango slow").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    turn.interrupt().unwrap();
+    let _ = events(&turn);
+    assert!(matches!(turn.wait(), Ok(EndReason::Interrupted)));
+    until("the failed checkpoint after turn 2", || {
+        failed_save(&session, 2)
+    });
+    let pid = logged(&world, "started").last().unwrap()["pid"]
+        .as_i64()
+        .unwrap() as i32;
+    // SAFETY: kill(2) takes plain integers and touches no memory of ours.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    std::thread::sleep(Duration::from_secs(1));
+    let error = session.turn("recall").map(|_| ()).unwrap_err();
+    assert!(error.message.contains("stop the session"), "{error}");
+    assert_eq!(world.environments().len(), 1);
+    let _ = session.stop();
+}
+
+#[test]
 fn a_turn_that_timed_out_counts_and_one_eevee_stopped_its_agent_in_doesnt() {
     // A turn that timed out, its agent running on, and whose checkpoint failed: when the agent
     // exits in the next turn, the environment, which alone holds it, stays.
