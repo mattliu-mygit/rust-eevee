@@ -838,6 +838,22 @@ fn a_session_pauses_before_its_lifetime_ends() {
 }
 
 #[test]
+fn a_session_that_paused_before_its_first_turn_says_it_resumed_from_that_checkpoint() {
+    let world = world("session-live-lifetime-first");
+    let provider = world.provider_with(json!([]), json!({"max_lifetime_seconds": 5 + 30 + 300}));
+    let mut spec = carried_spec(&world, &provider, Duration::from_secs(3600));
+    placement(&mut spec).setup_timeout = Duration::from_secs(5);
+    let session = Session::start(&spec).unwrap();
+    until("the pause", || world.environments().is_empty());
+    let resumed = run_turn(&session, "hello");
+    assert!(
+        statuses(&resumed).contains(&"resumed from the checkpoint before its first turn".into()),
+        "{resumed:?}"
+    );
+    session.stop().unwrap();
+}
+
+#[test]
 fn a_killed_environment_mid_turn_fails_the_turn_and_resumes_from_the_checkpoint() {
     let world = world("session-live-killed");
     let provider = world.provider();
@@ -1031,6 +1047,71 @@ fn an_idle_session_whose_save_fails_stays_unpaused() {
     let resumed = run_turn(&session, "recall");
     assert!(said(&resumed).contains("remember quince"), "{resumed:?}");
     session.stop().unwrap();
+}
+
+#[test]
+fn a_session_lost_before_it_saved_elsewhere_resumes_from_the_archive_it_started_from() {
+    let world = world("session-live-restore-elsewhere");
+    let provider = world.provider();
+    let spec = carried_spec(&world, &provider, Duration::from_secs(3600));
+    let session = Session::start(&spec).unwrap();
+    let id = session.id().to_string();
+    run_turn(&session, "remember kiwi");
+    session.stop().unwrap();
+
+    // Started again from one archive, saving to another, and lost before anything was saved
+    // there.
+    let mut again = spec.clone();
+    let elsewhere = world.path().join("session-b.tar.gz");
+    placement(&mut again).session = Some(SessionCarry {
+        restore: Some(world.path().join("session.tar.gz")),
+        save: elsewhere.clone(),
+        outputs: None,
+    });
+    let session = Session::resume(&again, &id).unwrap();
+    for env in world.environments() {
+        provider
+            .delete(&eevee_sandbox::types::EnvironmentId(env))
+            .unwrap();
+    }
+    assert!(!elsewhere.exists());
+    let resumed = run_turn(&session, "recall");
+    assert!(
+        statuses(&resumed).contains(&"resumed from the archive the session started from".into()),
+        "{resumed:?}"
+    );
+    assert!(
+        said(&resumed).contains("you said: remember kiwi"),
+        "{resumed:?}"
+    );
+    session.stop().unwrap();
+    assert!(elsewhere.exists());
+}
+
+#[test]
+fn after_the_agent_exits_the_next_send_resumes_from_the_checkpoint() {
+    let world = world("session-live-agent-exit");
+    let provider = world.provider();
+    let session =
+        Session::start(&carried_spec(&world, &provider, Duration::from_secs(3600))).unwrap();
+    run_turn(&session, "remember fig");
+    until("the checkpoint", || {
+        world.path().join("session.tar.gz").exists()
+    });
+    let turn = session.turn("crash").unwrap();
+    let _ = events(&turn);
+    assert!(turn.wait().is_err());
+    // The environment is still there, but the agent isn't: the next send resumes, and the
+    // dead agent's environment goes.
+    let resumed = run_turn(&session, "recall");
+    assert_eq!(statuses(&resumed)[0], "resuming: starting the environment");
+    assert!(
+        said(&resumed).contains("you said: remember fig"),
+        "{resumed:?}"
+    );
+    assert_eq!(world.environments().len(), 1);
+    session.stop().unwrap();
+    assert!(world.environments().is_empty());
 }
 
 #[test]
@@ -1242,11 +1323,18 @@ fn after_commands_and_outputs_a_session_cant_bring_back_are_refused() {
     placement(&mut missing).session.as_mut().unwrap().outputs = Some(world.path().join("nowhere"));
     let mut twice = saving_spec(&world, &provider, Duration::from_secs(60), &[]);
     placement(&mut twice).outputs = vec!["/out/a/edits.txt".into(), "/out/b/edits.txt".into()];
+    // Names that differ only in case are one file in a folder that ignores case, as macOS's do.
+    let mut cased = saving_spec(&world, &provider, Duration::from_secs(60), &[]);
+    placement(&mut cased).outputs = vec!["/out/a/Notes.md".into(), "/out/b/notes.md".into()];
     for (spec, says) in [
         (uncarried, "need session carry"),
         (no_folder, "names no folder"),
         (missing, "it isn't a folder"),
         (twice, "two of the session's outputs are named edits.txt"),
+        (
+            cased,
+            "two of the session's outputs are named Notes.md and notes.md",
+        ),
     ] {
         let error = Session::start(&spec).map(|_| ()).unwrap_err();
         assert_eq!(error.kind, Kind::Refused, "{error}");

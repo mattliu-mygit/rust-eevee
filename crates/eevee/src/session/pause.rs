@@ -15,10 +15,11 @@
 //! `turn` returns once the agent is back, which takes as long as a session's start.
 //!
 //! After each turn eevee saves the session to the archive while the agent runs (a checkpoint),
-//! so an environment lost mid-turn (the provider's error ends the turn), or between turns, costs
-//! only that turn: the next turn resumes from the checkpoint, saying which turn it holds. A
-//! session lost before its first checkpoint, with no archive it started from, can't resume, and
-//! says so. An idle pause saves first, while the agent runs, unless the checkpoint after the last
+//! so an environment lost mid-turn (the provider's error ends the turn), or between turns, or an
+//! agent that exited, costs only that turn: the next turn resumes from the checkpoint, in a new
+//! environment, saying which turn it holds. Until a save reaches the carry's archive, a resume
+//! restores the archive the session started from. A session lost before its first checkpoint,
+//! with no archive it started from, can't resume, and says so. An idle pause saves first, while the agent runs, unless the checkpoint after the last
 //! turn holds the session already, and stays unpaused when that fails
 //! or there is nothing to resume yet (no turn, no archive), so it never deletes the only copy;
 //! a pause near the environment's end goes ahead regardless.
@@ -29,6 +30,7 @@
 //! turn to answer or interrupt: [`super::Turn::respond`] says it is paused. `stop` saves the
 //! session one last time and deletes the environment; while paused there is none to delete.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc};
 use std::time::{Duration, Instant};
@@ -38,7 +40,7 @@ use super::{Done, Link, Session, failed, refused};
 use crate::error::{Error, Kind};
 use crate::events::Event;
 use crate::once::Transcript;
-use crate::spec::{DEFAULT_IDLE, Placement, RunSpec};
+use crate::spec::{DEFAULT_IDLE, Placement, RunSpec, SessionCarry};
 
 /// How much of its environment's lifetime a session keeps in hand beyond a turn's timeout: less
 /// left, and it pauses between turns, so a turn it starts can finish.
@@ -52,6 +54,8 @@ pub(crate) const RESUMING: &str = "resuming: starting the environment";
 /// A carried session: what it runs on now, and what pausing and resuming it need.
 pub(crate) struct Pausable {
     spec: RunSpec,
+    /// The spec's session carry.
+    carry: SessionCarry,
     id: String,
     transcript: Transcript,
     idle: Duration,
@@ -73,6 +77,9 @@ struct Carried {
     /// The turn after which the archive holds the session: `Some(0)` for the archive the
     /// session started from; `None` before any.
     saved: Option<u32>,
+    /// The archive that holds it: the one the session started from (`SessionCarry::restore`)
+    /// until a save reaches `SessionCarry::save`.
+    archive: Option<PathBuf>,
     /// The last turn after which a checkpoint was tried.
     tried: u32,
     /// When the session last did something: opened, resumed, or ran a turn.
@@ -98,6 +105,7 @@ pub(super) fn open(spec: &RunSpec) -> Result<Session, Error> {
     let (link, id) = session.into_link();
     let pausable = Arc::new(Pausable {
         spec: spec.clone(),
+        carry: carry.clone(),
         id: id.clone(),
         transcript: transcript.clone(),
         idle: placement.idle.unwrap_or(DEFAULT_IDLE),
@@ -108,6 +116,7 @@ pub(super) fn open(spec: &RunSpec) -> Result<Session, Error> {
             last: None,
             turns: 0,
             saved: carry.restore.as_ref().map(|_| 0),
+            archive: carry.restore.clone(),
             tried: 0,
             active: Instant::now(),
         }),
@@ -144,6 +153,13 @@ impl Pausable {
         self.gate.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Notes that the save after `turn` reached the carry's archive.
+    fn saved(&self, turn: u32) {
+        let mut state = self.lock();
+        state.saved = Some(turn);
+        state.archive = Some(self.carry.save.clone());
+    }
+
     /// What the session runs on now; `None` while paused.
     pub(super) fn current(&self) -> Option<Link> {
         self.lock().link.clone()
@@ -171,7 +187,7 @@ impl Pausable {
         };
         if let Some(turn) = checkpoint {
             match remote.save() {
-                Ok(_) => self.lock().saved = Some(turn),
+                Ok(_) => self.saved(turn),
                 Err(error) => note(
                     &link,
                     format!("couldn't save the session after turn {turn}: {error}"),
@@ -204,7 +220,7 @@ impl Pausable {
         let checkpointed = self.lock().saved == Some(turns);
         if !nothing && !checkpointed {
             match remote.save() {
-                Ok(_) => self.lock().saved = Some(turns),
+                Ok(_) => self.saved(turns),
                 Err(error) if !ending => {
                     note(
                         &link,
@@ -227,9 +243,8 @@ impl Pausable {
         let turns = self.lock().turns;
         match remote.save() {
             Ok(_) => {
-                let mut state = self.lock();
-                state.saved = Some(turns);
-                state.tried = turns;
+                self.saved(turns);
+                self.lock().tried = turns;
             }
             Err(error) => note(
                 link,
@@ -253,9 +268,11 @@ impl Pausable {
         if self.stopped.load(Ordering::SeqCst) {
             return Err(refused("the session has stopped".into()));
         }
+        // An environment the provider ended, or one whose agent has exited, takes no turn.
         let (link, gone) = {
             let state = self.lock();
-            (state.link.clone(), lost(&state))
+            let gone = lost(&state) || state.link.as_ref().is_some_and(Link::exited);
+            (state.link.clone(), gone)
         };
         let mut said = Vec::new();
         let (link, (events, done)) = match link {
@@ -322,19 +339,19 @@ impl Pausable {
     /// Opens the session again in a new environment, from the archive, its transcript going on
     /// in the same files.
     fn resume(&self) -> Result<Link, Error> {
-        if self.lock().saved.is_none() {
+        let Some(archive) = self.lock().archive.clone() else {
             return Err(failed(
                 "the session's environment was lost before its first checkpoint, so it can't \
                  resume; start a new session"
                     .into(),
             ));
-        }
+        };
         let mut spec = self.spec.clone();
         spec.resume = Some(self.id.clone());
         if let Placement::Provider(placement) = &mut spec.placement
             && let Some(carry) = &mut placement.session
         {
-            carry.restore = Some(carry.save.clone());
+            carry.restore = Some(archive);
         }
         let session = Session::open_in(&spec, Some(&self.transcript))?;
         let (link, _) = session.into_link();
@@ -348,8 +365,12 @@ impl Pausable {
 
     /// Which checkpoint the archive holds, as a status says it.
     fn checkpoint_text(&self) -> String {
-        match self.lock().saved {
-            Some(0) => "the archive the session started from".into(),
+        let state = self.lock();
+        match state.saved {
+            Some(0) if state.archive == self.carry.restore => {
+                "the archive the session started from".into()
+            }
+            Some(0) => "the checkpoint before its first turn".into(),
             None => "no checkpoint, so it can't resume".into(),
             Some(turn) => format!("the checkpoint after turn {turn}"),
         }

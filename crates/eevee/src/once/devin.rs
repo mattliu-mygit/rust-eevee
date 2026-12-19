@@ -28,8 +28,9 @@
 //!   the command line tool-using calls already run there with (`-p --permission-mode dangerous
 //!   --respect-workspace-trust false`), plus eevee's own `--config`, `--prompt-file`, and
 //!   `--export`. There, with `settings: none`, a workdir's own `.devin/` loads (its rules,
-//!   skills, allow and deny rules, hooks, and MCP servers), as it would loosen nothing: the run's
-//!   deny rules still win over a project's allow rules.
+//!   skills, allow and deny rules, hooks, and MCP servers): its allow rules loosen nothing, as
+//!   the run's deny rules still win over them, and its hooks and stdio MCP servers start as
+//!   commands the deny rules don't bind, as the repository's own scripts run at `full`.
 //! - `ask` needs someone to answer approvals, which a one-shot run hasn't, and is refused.
 //!
 //! With `settings: user` the config is the user's own `~/.config/devin/config.json` (under the

@@ -1072,8 +1072,9 @@ after turn <n>`.
 After each turn eevee also saves the session while the agent runs (a checkpoint), so an
 environment lost mid-turn, such as one whose provider died, fails only that turn, with the
 provider's error; the next turn resumes from the last checkpoint, saying which, as does a turn
-that finds its environment gone between turns. A session lost before its first checkpoint, and
-not resumed from an archive, can't resume, and says so. An idle pause first saves the session
+that finds its environment gone between turns or its agent exited. Until a save reaches the
+carry's `save`, a resume restores the archive the session started from (`restore`). A session
+lost before its first checkpoint, and not resumed from an archive, can't resume, and says so. An idle pause first saves the session
 while the agent runs, unless the checkpoint after its last turn holds it already: when that fails, the session stays unpaused, saying why, and tries again
 when next idle; a session with nothing to resume yet (no turn, no archive it started from) stays
 too. Only an environment near its end pauses regardless. The carry's `save` must be in a folder
@@ -1111,7 +1112,9 @@ spec.before = vec!["[ ! -s /carried/edits.patch ] || git apply /carried/edits.pa
 
 An after command that exits non-zero, or runs out of time, fails that save, which then writes
 nothing: a checkpoint says why in the session's events, an idle session stays unpaused, and a
-stop returns the error. The outputs' file names must differ, and the folder must exist.
+stop returns the error. The outputs' file names must differ, in case too, since a folder that
+ignores case (as macOS's do) holds `Notes.md` and `notes.md` as one file; and the folder must
+exist.
 
 Refused there for now: Cursor (whose session needs `settings: user`) and custom ACP agents;
 `outputs` and after commands without session carry, and outputs without

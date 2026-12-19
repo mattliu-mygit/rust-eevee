@@ -1166,7 +1166,9 @@ fn check_saved_outputs(
             folder.display()
         )));
     }
-    let mut names = std::collections::BTreeSet::new();
+    // By name in lower case: a folder that ignores case, as macOS's do, holds Notes.md and
+    // notes.md as one file.
+    let mut names = std::collections::BTreeMap::new();
     for output in &placement.outputs {
         let Some(file) = output.file_name() else {
             return Err(refused(format!(
@@ -1174,11 +1176,16 @@ fn check_saved_outputs(
                 output.display()
             )));
         };
-        if !names.insert(file) {
+        let file = file.to_string_lossy();
+        if let Some(earlier) = names.insert(file.to_lowercase(), file.clone()) {
+            let named = if earlier == file {
+                file.into_owned()
+            } else {
+                format!("{earlier} and {file}")
+            };
             return Err(refused(format!(
-                "{name}: two of the session's outputs are named {}, and each comes back under \
-                 its file name",
-                Path::new(file).display()
+                "{name}: two of the session's outputs are named {named}, and each comes back \
+                 under its file name, which a folder that ignores case holds as one"
             )));
         }
     }

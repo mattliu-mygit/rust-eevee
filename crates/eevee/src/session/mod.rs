@@ -325,6 +325,15 @@ impl Link {
         Ok((events, done))
     }
 
+    /// Whether the agent it runs on has exited or was stopped, so it takes no more turns. Never
+    /// for Claude's, which starts its process at each turn.
+    fn exited(&self) -> bool {
+        match self {
+            Link::Claude(_) => false,
+            link => link.conn().is_some_and(|conn| conn.lock().closed.is_some()),
+        }
+    }
+
     /// Whether a turn runs on it, or a Claude turn's process is starting.
     fn busy(&self) -> bool {
         match self {
