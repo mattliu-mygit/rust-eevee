@@ -1167,6 +1167,50 @@ fn after_the_agent_exits_with_nothing_saved_the_next_send_saves_first_or_keeps_t
 }
 
 #[test]
+fn after_the_agent_exits_an_environment_holding_unsaved_turns_stays_and_the_send_says_so() {
+    let world = world("session-live-agent-exit-newer");
+    let provider = world.provider();
+    // Each save runs this; only the first, the checkpoint after turn 1, succeeds.
+    let count = world.path().join("saves");
+    let after = format!(
+        "echo x >>'{0}'; [ \"$(wc -l <'{0}')\" -le 1 ]",
+        count.display()
+    );
+    let saves = || std::fs::read_to_string(&count).map_or(0, |t| t.lines().count());
+    let session = Session::start(&saving_spec(
+        &world,
+        &provider,
+        Duration::from_secs(3600),
+        &[after.as_str()],
+    ))
+    .unwrap();
+    run_turn(&session, "remember kiwi");
+    until("the checkpoint", || {
+        world.path().join("session.tar.gz").exists()
+    });
+    run_turn(&session, "remember mango");
+    let failed = |turn: u32| {
+        file_statuses(&session)
+            .iter()
+            .any(|s| s.contains(&format!("couldn't save the session after turn {turn}")))
+    };
+    until("the failed checkpoint after turn 2", || failed(2));
+    let turn = session.turn("crash").unwrap();
+    let _ = events(&turn);
+    assert!(turn.wait().is_err());
+    until("the failed checkpoint after turn 3", || failed(3));
+    assert_eq!(saves(), 3);
+    // The archive holds turn 1 only: resuming would lose turn 2, so the environment stays, and
+    // the send doesn't run again the save the checkpoint just tried.
+    let error = session.turn("recall").map(|_| ()).unwrap_err();
+    assert!(error.message.contains("devin exited"), "{error}");
+    assert!(error.message.contains("stop the session"), "{error}");
+    assert_eq!(saves(), 3);
+    assert_eq!(world.environments().len(), 1);
+    let _ = session.stop();
+}
+
+#[test]
 fn an_environment_lost_between_turns_resumes_at_the_next_turn() {
     let world = world("session-live-lost-between");
     let provider = world.provider();
