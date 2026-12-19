@@ -281,16 +281,26 @@ sub scrub {
   return $text;
 }
 my $json = eval { require JSON::PP; JSON::PP->new->utf8->allow_nonref };
+# A decoded string holds characters and the values are bytes, so it is scrubbed as UTF-8.
+sub scrub_text {
+  my ($text) = @_;
+  my $bytes = $text;
+  utf8::encode($bytes);
+  my $out = scrub($bytes);
+  return $text if $out eq $bytes;
+  utf8::decode($out);
+  return $out;
+}
 sub tree {
   my ($value) = @_;
   if (ref $value eq 'HASH') {
     my %out;
-    $out{scrub($_)} = tree($value->{$_}) for keys %$value;
+    $out{scrub_text($_)} = tree($value->{$_}) for keys %$value;
     return \%out;
   }
   return [map { tree($_) } @$value] if ref $value eq 'ARRAY';
   return $value if !defined $value || ref $value;
-  my $text = scrub("$value");
+  my $text = scrub_text("$value");
   return $text eq "$value" ? $value : $text;
 }
 sub parses {
@@ -808,6 +818,40 @@ mod tests {
                                                    "text": "a\nABCDEFGH9 [redacted]"}})
         );
         assert!(out.ends_with('\n'));
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn a_decoded_line_replaces_a_value_that_isnt_ascii() {
+        use std::io::{Read, Write};
+        let root = folder("stream-json-utf8");
+        // The number makes the line decode; the other value is UTF-8 beside it, in a string.
+        let mut child = stream(
+            &root,
+            "token=p\u{e4}ssw\u{f6}rd-12\npassword=20261218",
+            "",
+            1024,
+        );
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(
+                "{\"v\":20261218,\"t\":\"x p\u{e4}ssw\u{f6}rd-12 y\",\"k\":\"\u{e9}\"}\n"
+                    .as_bytes(),
+            )
+            .unwrap();
+        drop(stdin);
+        let mut out = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        let read: serde_json::Value = serde_json::from_str(&out).expect("the line is still JSON");
+        assert_eq!(
+            read,
+            serde_json::json!({"v": "[redacted]", "t": "x [redacted] y", "k": "\u{e9}"})
+        );
         assert!(child.wait().unwrap().success());
     }
 }
