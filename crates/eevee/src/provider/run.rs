@@ -291,6 +291,15 @@ if (stop($child, $watcher) && open(my $out, '>&=', 3)) {
 }
 exit(($status & 127) ? 128 + ($status & 127) : $status >> 8);
 "#;
+/// [`BEFORE`] for a session's after commands, which read what its agent left: it switches to the
+/// agent's user `$6` through [`user::AS_AGENT`] (`$7`) first, and only then opens the log `$2`,
+/// goes to the folder `$3`, and runs the command `$4` through [`BEFORE_SCRIPT`] (`$5`), so nothing
+/// the agent wrote, such as a repository's config, a program it put on the way, or a link it left
+/// in place of the log in the run's folder, which is the agent's, is followed or run as root, where
+/// it could reach the redactors. The switch exits 126 when it can't be made, running nothing.
+const AFTER_AS_AGENT: &str = "unset \"$1\" && exec perl -e \"$7\" -- \"$6\" sh -c \
+                              'exec 3>&1 >>\"$1\" 2>&1 && cd \"$2\" && exec perl -e \"$3\" -- \"$4\"' \
+                              sh \"$2\" \"$3\" \"$5\" \"$4\"";
 /// How much of the before commands' output a failing one's error quotes.
 const BEFORE_TAIL: usize = 4 * 1024;
 /// The file the before commands' output goes to, in the run's folder.
@@ -460,6 +469,17 @@ fn run_staged(
 ) -> Result<Outcome, Error> {
     let provider = &placement.provider;
     refuse(spec, placement, cli)?;
+    if placement
+        .session
+        .as_ref()
+        .is_some_and(|s| s.outputs.is_some())
+    {
+        return Err(refused(format!(
+            "{}: SessionCarry::outputs is a session's: a run's outputs come back in \
+             Outcome::outputs",
+            cli.binary()
+        )));
+    }
     // The archive to restore, read and checked before anything is created.
     let restored = match placement
         .session
@@ -534,6 +554,7 @@ fn run_staged(
             Arc::new(move |text| lock(&shared).send(Event::Status { text }))
         },
         lifetime,
+        after_as_agent: false,
     };
     let mut attempt = 0;
     // When the run's setup time is up: its setup timeout from now, moved on by each wait between
@@ -717,8 +738,9 @@ impl SessionEnvironment {
     /// The environment lives the provider's longest lifetime, since a session has no end eevee
     /// knows. With session carry, the run's folder is a carried run's
     /// (`/tmp/eevee-run-session`) and the carry's `restore` goes in its home, as for a run.
-    /// Refused besides what a run refuses: a provider without stdin, outputs, and after
-    /// commands, which a session doesn't have yet, and session carry without `keep_session`;
+    /// Refused besides what a run refuses: a provider without stdin; outputs and after
+    /// commands without session carry, as they run at each save, and outputs without a folder
+    /// to come back into ([`check_saved_outputs`]); and session carry without `keep_session`;
     /// without carry, `keep_session` is Claude's alone, whose turns resume the session the turn
     /// before saved there, which ends with the environment.
     pub(crate) fn open(
@@ -751,18 +773,7 @@ impl SessionEnvironment {
                  keep it (keep_session: true), or there is nothing to resume"
             )));
         }
-        if !placement.outputs.is_empty() {
-            return Err(refused(format!(
-                "{name}: a session on a provider reads back no outputs \
-                 (ProviderPlacement::outputs)"
-            )));
-        }
-        if !spec.after.is_empty() {
-            return Err(refused(format!(
-                "{name}: a session on a provider has no after commands yet; they run once a \
-                 run's CLI has exited"
-            )));
-        }
+        check_saved_outputs(spec, placement, name)?;
         // The archive to restore, read and checked before anything is created.
         let restored = match (placement.session.as_ref()).and_then(|s| s.restore.as_deref()) {
             Some(archive) => session::restore(cli, archive)?,
@@ -796,6 +807,7 @@ impl SessionEnvironment {
             stage: &stage,
             notes: Arc::clone(&notes),
             lifetime,
+            after_as_agent: false,
         };
         let created_at = Instant::now();
         let mut attempt = 0;
@@ -907,10 +919,14 @@ impl SessionEnvironment {
     }
 
     /// Saves the session to the placement's carry archive (`SessionCarry::save`), as a run does
-    /// once its CLI has exited, without ending anything: the redaction reads the CLI's session
-    /// paths there whole, failing when they hold a value it would replace, and the archive is
-    /// replaced whole. Taken while the agent runs, between its turns, it is a checkpoint, as
-    /// consistent as the CLI's store is then. Returns where it went; `None` without carry.
+    /// once its CLI has exited, without ending anything: first the after commands run, as the
+    /// agent's user ([`AFTER_AS_AGENT`]), within the session's `timeout`; then the redaction reads
+    /// the placement's outputs and the CLI's session paths there, the latter whole, failing when
+    /// they hold a value it would replace; each output goes into `SessionCarry::outputs` by its
+    /// file name (one the environment lacked is removed there), and the archive is replaced
+    /// whole. Taken while the agent runs, between its turns, it is a checkpoint, as consistent as
+    /// the CLI's store is then. An after command that fails or runs out of time fails the save,
+    /// which then writes nothing. Returns where the archive went; `None` without carry.
     pub(crate) fn save_session(&self) -> Result<Option<PathBuf>, Error> {
         let Placement::Provider(placement) = &self.spec.placement else {
             return Ok(None);
@@ -939,7 +955,9 @@ impl SessionEnvironment {
             stage: &stage,
             notes: Arc::clone(&self.notes),
             lifetime: self.lifetime,
+            after_as_agent: true,
         };
+        let name = self.cli.binary();
         let failed = |failure: Failure| match failure {
             Failure::Final(error) => error,
             Failure::Provider { doing, error, .. } => Error::new(
@@ -948,9 +966,43 @@ impl SessionEnvironment {
             ),
         };
         let id = &self.environment.environment.id;
+        if !self.spec.after.is_empty() {
+            let deadline = Instant::now().checked_add(self.spec.timeout);
+            match job.commands(Commands::After, id, deadline) {
+                Ok(()) => {}
+                Err(Ok(_)) => {
+                    return Err(Error::new(
+                        Kind::Timeout,
+                        format!(
+                            "{name}'s after commands ran past the session's timeout of {}s \
+                             before its save",
+                            self.spec.timeout.as_secs_f64()
+                        ),
+                    ));
+                }
+                Err(Err(failure)) => return Err(failed(failure)),
+            }
+        }
         let trees = self.layout.session_paths(self.cli);
-        let (_, read) = job.redact(id, &[], &trees).map_err(failed)?;
-        let files = job.session_files(read).map_err(failed)?;
+        let (read, read_trees) = job.redact(id, &placement.outputs, &trees).map_err(failed)?;
+        let files = job.session_files(read_trees).map_err(failed)?;
+        if let Some(folder) = &carry.outputs {
+            for (output, contents) in placement.outputs.iter().zip(read) {
+                let Some(file) = output.file_name() else {
+                    continue;
+                };
+                keep_output(&folder.join(file), contents.as_deref()).map_err(|e| {
+                    Error::new(
+                        Kind::Failed,
+                        format!(
+                            "couldn't write the session's output {} into {}: {e}",
+                            output.display(),
+                            folder.display()
+                        ),
+                    )
+                })?;
+            }
+        }
         session::save(&carry.save, &files, now_seconds())?;
         Ok(Some(carry.save.clone()))
     }
@@ -1052,6 +1104,81 @@ fn pack_mounts(placement: &ProviderPlacement) -> Result<Option<Vec<u8>>, Error> 
         return Err(too_large(tar.len() as u64));
     }
     Ok(Some(tar))
+}
+
+/// Writes `contents` to `path` whole (to a file of a random name beside it, then renamed, as the
+/// session's archive is; removed when that fails), or removes `path` when there are none.
+fn keep_output(path: &Path, contents: Option<&[u8]>) -> std::io::Result<()> {
+    let Some(contents) = contents else {
+        return match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    };
+    let mut beside = path.as_os_str().to_owned();
+    beside.push(format!(
+        ".{}.partial",
+        random_hex().map_err(std::io::Error::other)?
+    ));
+    let beside = PathBuf::from(beside);
+    let written = std::fs::write(&beside, contents).and_then(|()| std::fs::rename(&beside, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&beside);
+    }
+    written
+}
+
+/// Refuses a session's after commands and outputs it can't run or bring back: they run at each
+/// save ([`SessionEnvironment::save_session`]), so only with session carry, and the outputs need
+/// a folder that exists to come back into ([`SessionCarry::outputs`]), each under a file name of
+/// its own.
+fn check_saved_outputs(
+    spec: &RunSpec,
+    placement: &ProviderPlacement,
+    name: &str,
+) -> Result<(), Error> {
+    let Some(carry) = &placement.session else {
+        if !placement.outputs.is_empty() || !spec.after.is_empty() {
+            return Err(refused(format!(
+                "{name}: a session on a provider runs its after commands and reads back its \
+                 outputs at each save of its session, so they need session carry \
+                 (ProviderPlacement::session)"
+            )));
+        }
+        return Ok(());
+    };
+    if placement.outputs.is_empty() {
+        return Ok(());
+    }
+    let Some(folder) = &carry.outputs else {
+        return Err(refused(format!(
+            "{name}: a session's outputs come back at each save into SessionCarry::outputs, \
+             which names no folder"
+        )));
+    };
+    if !folder.is_dir() {
+        return Err(refused(format!(
+            "{name}: the session's outputs can't come back into {}: it isn't a folder",
+            folder.display()
+        )));
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for output in &placement.outputs {
+        let Some(file) = output.file_name() else {
+            return Err(refused(format!(
+                "{name}: the session's output {} has no file name to come back under",
+                output.display()
+            )));
+        };
+        if !names.insert(file) {
+            return Err(refused(format!(
+                "{name}: two of the session's outputs are named {}, and each comes back under \
+                 its file name",
+                Path::new(file).display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Refuses what a provider run can't keep, before anything is created.
@@ -1449,6 +1576,9 @@ struct Job<'a, 'c> {
     notes: Notes,
     /// How long its environment lives, in seconds.
     lifetime: u64,
+    /// Whether the after commands run as the session's agent's user ([`AFTER_AS_AGENT`]), as a
+    /// session's do at each save, rather than as eevee's steps' user.
+    after_as_agent: bool,
 }
 
 /// Why an attempt has no outcome.
@@ -2216,7 +2346,9 @@ impl<'c> Job<'_, 'c> {
             if left.is_zero() {
                 return Err(Ok(Ended::TimedOut));
             }
-            let mut argv = ["sh", "-c", BEFORE, "sh"].map(String::from).to_vec();
+            let as_agent = which == Commands::After && self.after_as_agent;
+            let script = if as_agent { AFTER_AS_AGENT } else { BEFORE };
+            let mut argv = ["sh", "-c", script, "sh"].map(String::from).to_vec();
             argv.extend([
                 self.cli.secret().to_string(),
                 relative(&log),
@@ -2224,6 +2356,9 @@ impl<'c> Job<'_, 'c> {
                 command.clone(),
                 BEFORE_SCRIPT.to_string(),
             ]);
+            if as_agent {
+                argv.extend([user::AGENT_ID.to_string(), user::AS_AGENT.to_string()]);
+            }
             let request = ExecRequest {
                 argv,
                 cwd: Some("/".into()),

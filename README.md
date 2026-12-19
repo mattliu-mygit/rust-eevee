@@ -561,7 +561,7 @@ refusing a provider that doesn't speak contract version 1, are the product's.
   (see [Runs from a snapshot](#runs-from-a-snapshot)).
 - `setup_timeout`: how long the run's setup may take before its CLI starts, usually
   `DEFAULT_SETUP_TIMEOUT` (10 minutes); see [Timeouts](#timeouts).
-- `session`: `Some(SessionCarry { restore, save })` carries the CLI's session from run to run
+- `session`: `Some(SessionCarry { restore, save, outputs })` carries the CLI's session from run to run
   as an archive on this machine, or `None` (see [Session carry](#session-carry)).
 
 The spec takes `login: Login::Secret` and `settings: none`. The environment lives the
@@ -751,6 +751,7 @@ machine, and the next restores it and resumes.
 placement.session = Some(SessionCarry {
     restore: Some(state.clone()), // None for the first message
     save: state.clone(),
+    outputs: None, // a session's, below
 });
 spec.profile.keep_session = true;
 spec.resume = Some(session_id); // the id the first run's Outcome::session_id gave
@@ -1072,7 +1073,7 @@ environment lost mid-turn, such as one whose provider died, fails only that turn
 provider's error; the next turn resumes from the last checkpoint, saying which, as does a turn
 that finds its environment gone between turns. A session lost before its first checkpoint, and
 not resumed from an archive, can't resume, and says so. An idle pause first saves the session
-while the agent runs: when that fails, the session stays unpaused, saying why, and tries again
+while the agent runs, unless the checkpoint after its last turn holds it already: when that fails, the session stays unpaused, saying why, and tries again
 when next idle; a session with nothing to resume yet (no turn, no archive it started from) stays
 too. Only an environment near its end pauses regardless. The carry's `save` must be in a folder
 that exists when the session starts. `Session::stop` saves the session one last time, returning
@@ -1082,10 +1083,39 @@ turn's approvals and interrupts reach only a running agent: while the session is
 `Turn::respond` is refused, saying so. Two turns started at once resume the session once; the
 second is refused as any turn is while another runs.
 
-Refused there for now: Cursor (whose session needs `settings: user`), custom ACP agents,
-`outputs`, and after commands; a carried session that doesn't keep its session; and, as for a
-run, `settings: user`, `resume` without session carry, and `keep_session` without it but
-Claude's.
+A carried session's after commands (`RunSpec::after`) run before each of its saves (each
+checkpoint, pause, and stop), not once: in the folder the agent started in, as before commands
+do (`sh -c`, the login's variable unset, in a session of their own whose processes are stopped
+when it ends, their output in a file never streamed back), but as the agent's user, which also
+opens that file, so nothing the agent left, such as a repository's config or hooks, or a link in
+place of the file, runs or is followed as root, where it could reach the redactors. They share the session's turn `timeout`. Then the redaction reads the placement's
+`outputs` with the session, and each goes into the folder `SessionCarry::outputs` names, under
+its file name, replacing what was there; one the environment lacked is removed there. That lets
+a product carry what the agent left outside its session across a pause, such as its edits to a
+checkout: an after command packs them into an output, and a before command of the next
+environment applies them from a mount of that folder, as each environment a session starts or
+resumes in is given its mounts from this machine as they are then.
+
+```rust,ignore
+spec.after = vec!["mkdir -p /tmp/changes && git diff --binary >/tmp/changes/edits.patch".into()];
+placement.outputs = vec!["/tmp/changes/edits.patch".into()];
+placement.session = Some(SessionCarry {
+    restore: None,
+    save: state.clone(),
+    outputs: Some(carried.clone()), // a folder that exists; edits.patch goes there
+});
+placement.mounts.push(Mount { local: carried.clone(), at: "/carried".into(), read_only: true });
+spec.before = vec!["[ ! -s /carried/edits.patch ] || git apply /carried/edits.patch".into()];
+```
+
+An after command that exits non-zero, or runs out of time, fails that save, which then writes
+nothing: a checkpoint says why in the session's events, an idle session stays unpaused, and a
+stop returns the error. The outputs' file names must differ, and the folder must exist.
+
+Refused there for now: Cursor (whose session needs `settings: user`) and custom ACP agents;
+`outputs` and after commands without session carry, and outputs without
+`SessionCarry::outputs`; a carried session that doesn't keep its session; and, as for a run,
+`settings: user`, `resume` without session carry, and `keep_session` without it but Claude's.
 
 ### Retries
 

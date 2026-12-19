@@ -106,7 +106,7 @@ Where each mapping came from, and what pins it:
 | `run_once` on a provider: secret logins, hosts, redaction, retries, and cleanup | the experiment calls' secret mode, login preambles, and in-environment redaction | `tests/provider_login.rs`, `tests/provider_run.rs`, and `src/provider/redact.rs`'s unit tests |
 | Runs from a snapshot, before commands, services, after commands, session carry, and socket bridges on a provider | new in eevee, for a review tool's agent steps and ask conversations on a provider | `tests/provider_snapshot.rs`, `tests/provider_services.rs`, `tests/provider_after.rs`, `tests/provider_session.rs`, `tests/provider_bridge.rs` |
 | ACP sessions (Devin, Cursor, custom agents) | an experiment-planning chat's ACP client | `tests/session_acp.rs` with `tests/fixtures/acp-agent` |
-| Sessions on a provider (Devin, Claude, Codex): the line redactor, the agent's own user, and pausing to session carry (`src/session/pause.rs`) | new in eevee, for a review tool's ask conversations on a provider | `tests/provider_session_live.rs`, `src/provider/redact.rs`'s and `src/provider/user.rs`'s unit tests (the latter in a Linux container when `docker` has `debian:bookworm-slim`) |
+| Sessions on a provider (Devin, Claude, Codex): the line redactor, the agent's own user, pausing to session carry (`src/session/pause.rs`), and a carried session's after commands and outputs at each save | new in eevee, for a review tool's ask conversations on a provider | `tests/provider_session_live.rs`, `src/provider/redact.rs`'s and `src/provider/user.rs`'s unit tests (the latter in a Linux container when `docker` has `debian:bookworm-slim`) |
 | Claude sessions | a desktop chat app's Claude adapter (stream-json control protocol) | `tests/session_claude.rs` with `tests/fixtures/claude-session` |
 | Codex sessions | the desktop chat app's `codex app-server` adapter | `tests/session_codex.rs` with `tests/fixtures/codex-app-server` and the recorded protocol in `tests/fixtures/codex-app/` |
 | Streams read into events | each CLI's recorded streams in `tests/fixtures/{claude,codex,cursor,devin}/` | `tests/once_*.rs`, `tests/session_claude.rs` |
@@ -192,7 +192,9 @@ change to `src/provider/` (`README.md`'s "Running on a provider" says why for us
   running as the redactor's user could open `/proc/<pid>/fd/1` of a process holding the
   command's output and write past it. A session is refused unless a check in the environment,
   run as that user just before the agent starts, finds it can't (`AGENT_SETUP`, read by its
-  exit code only); never start the agent another way, or as root. That keeps out a login the
+  exit code only); never start the agent another way, or as root. A carried session's after
+  commands, which read what the agent left (a repository's config, its hooks), run as that user
+  too (`AFTER_AS_AGENT`): never run anything of the agent's as root. That keeps out a login the
   agent prints by accident; one an agent with tools disguises still passes, and `README.md`'s
   limits say so. `run_once` keeps its CLI as the image's user: its output is read only after
   the CLI exits, and what a process the CLI left running could write past the redaction

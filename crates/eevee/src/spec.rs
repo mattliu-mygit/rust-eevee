@@ -111,7 +111,9 @@ pub struct RunSpec {
     /// streamed back; one that exits non-zero fails the run with
     /// [`Kind::Failed`] at [`crate::error::Stage::Readback`], naming it and quoting the last
     /// 4 KiB of their output as the redaction prints it, and is never retried, as the CLI has
-    /// acted. On this machine they are refused: run them after `run_once`.
+    /// acted. On this machine they are refused: run them after `run_once`. A session with
+    /// session carry runs them before each save instead, as its agent's user, within the
+    /// session's `timeout` (see [`SessionCarry`]); one without carry refuses them.
     pub after: Vec<String>,
 }
 
@@ -265,6 +267,7 @@ fn check_nul(spec: &RunSpec) -> Result<(), Error> {
         texts.extend((placement.session.iter()).flat_map(|session| {
             (session.restore.iter())
                 .chain([&session.save])
+                .chain(session.outputs.iter())
                 .map(|path| ("placement.session", path.as_os_str().as_bytes()))
         }));
         texts.extend(paths("placement.start_in", placement.start_in.as_slice()));
@@ -2075,7 +2078,8 @@ pub struct ProviderPlacement {
     /// redaction, as every output is: each must end up a plain file or missing, and a link or a
     /// folder there fails the run. [`RunSpec::check`] refuses a path that isn't absolute, holds
     /// `..`, is in the run's folder (`/tmp/eevee-run-…`), that a mount puts, or that is a folder
-    /// above a mount.
+    /// above a mount. A session with session carry reads them back at each save, into
+    /// [`SessionCarry::outputs`]; one without carry refuses them.
     pub outputs: Vec<PathBuf>,
     /// A snapshot (`eevee_sandbox`'s `snapshot`) the environment is created from: the provider
     /// restores its files into [`SNAPSHOT_FOLDER`], the environment's workdir, so the snapshot
@@ -2158,6 +2162,11 @@ pub const DEFAULT_IDLE: Duration = Duration::from_secs(15 * 60);
 /// project folder, Codex's and Devin's working folder) names the same paths in the next run;
 /// give each run of one conversation the same `start_in` too. The run must keep its session
 /// (`keep_session: true`), and a run that resumes one must restore it.
+///
+/// A [`crate::session::Session`] saves at each checkpoint, pause, and stop instead. Before each
+/// save it runs the spec's after commands, as the agent's user, and reads the placement's
+/// `outputs` back with the session into `outputs`, so a product can carry what the agent left
+/// outside the session, such as its edits, across a pause.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionCarry {
     /// The archive an earlier run saved, put in this run's home before the CLI starts.
@@ -2165,6 +2174,11 @@ pub struct SessionCarry {
     /// Where this run's archive goes, once the CLI and the after commands have ended and the
     /// session was read back whole.
     pub save: PathBuf,
+    /// For a session: the folder on this machine each save writes the placement's `outputs`
+    /// into, each by its file name, replacing it, and removing it when the environment had none.
+    /// It must exist, and the outputs' file names must differ. `None` for a run, whose outputs
+    /// come back in [`crate::once::Outcome::outputs`], and for a session without outputs.
+    pub outputs: Option<PathBuf>,
 }
 
 /// The usual [`ProviderPlacement::setup_timeout`]: 10 minutes.

@@ -710,6 +710,7 @@ fn carried_spec(
     placement.session = Some(SessionCarry {
         restore: None,
         save: world.path().join("session.tar.gz"),
+        outputs: None,
     });
     placement.idle = Some(idle);
     spec
@@ -934,6 +935,7 @@ fn resume_after_a_product_restart_uses_the_archive() {
     placement(&mut again).session = Some(SessionCarry {
         restore: Some(archive.clone()),
         save: archive,
+        outputs: None,
     });
     let session = Session::resume(&again, &id).unwrap();
     let recalled = run_turn(&session, "recall");
@@ -1075,4 +1077,154 @@ fn a_session_on_a_provider_whose_lifetimes_dont_end_opens() {
     run_turn(&session, "remember lemon");
     session.stop().unwrap();
     assert!(world.environments().is_empty());
+}
+
+/// [`carried_spec`] with after commands `after`, whose outputs `/out/edits.txt` and
+/// `/out/gone.txt` come back into the world's `saved` folder.
+fn saving_spec(
+    world: &World,
+    provider: &std::sync::Arc<eevee_sandbox::client::Provider>,
+    idle: Duration,
+    after: &[&str],
+) -> RunSpec {
+    let mut spec = carried_spec(world, provider, idle);
+    spec.after = after.iter().map(|command| command.to_string()).collect();
+    let saved = world.path().join("saved");
+    std::fs::create_dir_all(&saved).unwrap();
+    let placement = placement(&mut spec);
+    placement.outputs = vec!["/out/edits.txt".into(), "/out/gone.txt".into()];
+    placement.session.as_mut().unwrap().outputs = Some(saved);
+    spec
+}
+
+#[test]
+fn a_carried_sessions_after_commands_run_as_its_agent_at_each_save_and_bring_back_its_outputs() {
+    let world = world("session-live-after");
+    let provider = world.provider();
+    let saved = world.path().join("saved");
+    let spec = saving_spec(
+        &world,
+        &provider,
+        Duration::from_secs(60),
+        &["mkdir -p \"$FAKE_PROVIDER_ROOT/out\" && \
+           echo \"save as $(id -u) in $(basename \"$(pwd -P)\")\" \
+           >>\"$FAKE_PROVIDER_ROOT/out/edits.txt\""],
+    );
+    // An output the environment lacks goes from the folder.
+    std::fs::write(saved.join("gone.txt"), "left from before").unwrap();
+    let session = Session::start(&spec).unwrap();
+    run_turn(&session, "remember plum");
+    // The checkpoint after the turn ran them, as the agent's user, in the folder it started in.
+    until("the checkpoint's outputs", || {
+        saved.join("edits.txt").is_file()
+    });
+    let edits = std::fs::read_to_string(saved.join("edits.txt")).unwrap();
+    assert_eq!(edits, "save as 10001 in work\n");
+    assert!(!saved.join("gone.txt").exists());
+    let switched = log_lines(&world, "setpriv.log");
+    assert!(
+        switched.iter().any(|line| line.starts_with(
+            "--reuid=10001 --regid=10001 --clear-groups --no-new-privs -- sh -c exec 3>&1 >>"
+        )),
+        "{switched:?}"
+    );
+    // The stop saves once more, after them again.
+    session.stop().unwrap();
+    let edits = std::fs::read_to_string(saved.join("edits.txt")).unwrap();
+    assert_eq!(edits.lines().count(), 2, "{edits}");
+    assert!(world.environments().is_empty());
+    world.assert_no_secret();
+}
+
+#[test]
+fn a_session_pauses_with_its_outputs_saved() {
+    let world = world("session-live-after-pause");
+    let provider = world.provider();
+    let saved = world.path().join("saved");
+    let mut spec = saving_spec(
+        &world,
+        &provider,
+        Duration::from_secs(1),
+        &[
+            "mkdir -p \"$FAKE_PROVIDER_ROOT/out\" && echo kept >>\"$FAKE_PROVIDER_ROOT/out/edits.txt\" && \
+           echo beside >\"$FAKE_PROVIDER_ROOT/out/edits.txt.new\"",
+        ],
+    );
+    // An output whose name another's partial file could take.
+    placement(&mut spec).outputs = vec!["/out/edits.txt.new".into(), "/out/edits.txt".into()];
+    let session = Session::start(&spec).unwrap();
+    run_turn(&session, "remember fig");
+    until("the pause", || world.environments().is_empty());
+    // The checkpoint after the turn and the pause ran them, but no second checkpoint before the
+    // pause.
+    assert_eq!(
+        std::fs::read_to_string(saved.join("edits.txt")).unwrap(),
+        "kept\nkept\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(saved.join("edits.txt.new")).unwrap(),
+        "beside\n"
+    );
+    let mut names: Vec<String> = std::fs::read_dir(&saved)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["edits.txt", "edits.txt.new"]);
+    let resumed = run_turn(&session, "recall");
+    assert!(said(&resumed).contains("remember fig"), "{resumed:?}");
+    session.stop().unwrap();
+}
+
+#[test]
+fn a_failing_after_command_fails_the_save_and_writes_nothing() {
+    let world = world("session-live-after-fails");
+    let provider = world.provider();
+    let saved = world.path().join("saved");
+    let spec = saving_spec(
+        &world,
+        &provider,
+        Duration::from_secs(1),
+        &["echo broke; exit 3"],
+    );
+    let session = Session::start(&spec).unwrap();
+    run_turn(&session, "remember lime");
+    until("the failed save", || {
+        file_statuses(&session).iter().any(|s| {
+            s.contains("so it stays unpaused") && s.contains("after command 1 of 1 exited 3")
+        })
+    });
+    // Nothing was saved, and the session stays rather than lose its only copy.
+    assert!(!world.path().join("session.tar.gz").exists());
+    assert_eq!(std::fs::read_dir(&saved).unwrap().count(), 0);
+    assert_eq!(world.environments().len(), 1);
+    let _ = session.stop();
+    assert!(world.environments().is_empty());
+}
+
+#[test]
+fn after_commands_and_outputs_a_session_cant_bring_back_are_refused() {
+    let world = world("session-live-after-refused");
+    let provider = world.provider();
+    // Without session carry, nothing saves.
+    let mut uncarried = provider_spec(&world, &provider);
+    uncarried.after = vec!["true".into()];
+    // Outputs with no folder to come back into, one that isn't there, and two of one name.
+    let mut no_folder = saving_spec(&world, &provider, Duration::from_secs(60), &[]);
+    placement(&mut no_folder).session.as_mut().unwrap().outputs = None;
+    let mut missing = saving_spec(&world, &provider, Duration::from_secs(60), &[]);
+    placement(&mut missing).session.as_mut().unwrap().outputs = Some(world.path().join("nowhere"));
+    let mut twice = saving_spec(&world, &provider, Duration::from_secs(60), &[]);
+    placement(&mut twice).outputs = vec!["/out/a/edits.txt".into(), "/out/b/edits.txt".into()];
+    for (spec, says) in [
+        (uncarried, "need session carry"),
+        (no_folder, "names no folder"),
+        (missing, "it isn't a folder"),
+        (twice, "two of the session's outputs are named edits.txt"),
+    ] {
+        let error = Session::start(&spec).map(|_| ()).unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+        assert!(error.message.contains(says), "{error}");
+    }
+    assert!(world.sent("create").is_empty());
 }

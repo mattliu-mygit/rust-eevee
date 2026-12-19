@@ -140,6 +140,7 @@ fn carrying(
     placement(&mut spec).session = Some(SessionCarry {
         restore: restore.map(Path::to_path_buf),
         save: save.to_path_buf(),
+        outputs: None,
     });
     spec
 }
@@ -411,6 +412,13 @@ fn resume_on_a_provider_without_session_is_still_refused() {
         "resume on a provider needs a session archive to restore (session.restore): a new \
          environment holds no session"
     );
+
+    // A session's outputs folder isn't a run's: its outputs come back in its Outcome.
+    let mut spec = carrying(&world, claude(), &provider, None, &save);
+    placement(&mut spec).session.as_mut().unwrap().outputs = Some(world.path().into());
+    let error = run(&spec, "Go.").0.unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("Outcome::outputs"), "{error}");
 
     // Cursor's sessions can't carry.
     let cursor = Agent::Cursor {

@@ -6,7 +6,8 @@
 //! lifetime is left, eevee pauses
 //! it: it writes `paused: the environment is deleted until the next message` to the session's
 //! events, stops the agent, saves the session to the carry's archive
-//! (`SessionEnvironment::save_session`), and deletes the environment. The next
+//! (`SessionEnvironment::save_session`, which first runs the spec's after commands and reads its
+//! outputs back), and deletes the environment. The next
 //! [`super::Session::turn`] resumes it before the turn starts: a new environment with the
 //! archive restored, the agent opening the session again (`session/load`, `thread/resume`, or
 //! Claude's `--resume`), its transcript going on in the same files. That turn's events start
@@ -17,7 +18,8 @@
 //! so an environment lost mid-turn (the provider's error ends the turn), or between turns, costs
 //! only that turn: the next turn resumes from the checkpoint, saying which turn it holds. A
 //! session lost before its first checkpoint, with no archive it started from, can't resume, and
-//! says so. An idle pause saves first, while the agent runs, and stays unpaused when that fails
+//! says so. An idle pause saves first, while the agent runs, unless the checkpoint after the last
+//! turn holds the session already, and stays unpaused when that fails
 //! or there is nothing to resume yet (no turn, no archive), so it never deletes the only copy;
 //! a pause near the environment's end goes ahead regardless.
 //!
@@ -196,9 +198,11 @@ impl Pausable {
             self.lock().active = Instant::now();
             return;
         }
-        // A checkpoint first, while the agent runs: an idle session whose session can't be
-        // saved stays, rather than lose it with its environment, and tries again when next idle.
-        if !nothing {
+        // A checkpoint first, while the agent runs, unless the one after the last turn was taken:
+        // an idle session whose session can't be saved stays, rather than lose it with its
+        // environment, and tries again when next idle.
+        let checkpointed = self.lock().saved == Some(turns);
+        if !nothing && !checkpointed {
             match remote.save() {
                 Ok(_) => self.lock().saved = Some(turns),
                 Err(error) if !ending => {
