@@ -1200,13 +1200,154 @@ fn after_the_agent_exits_an_environment_holding_unsaved_turns_stays_and_the_send
     assert!(turn.wait().is_err());
     until("the failed checkpoint after turn 3", || failed(3));
     assert_eq!(saves(), 3);
-    // The archive holds turn 1 only: resuming would lose turn 2, so the environment stays, and
-    // the send doesn't run again the save the checkpoint just tried.
+    // The archive holds turn 1 only: resuming would lose turn 2, so the send saves again, and
+    // when that fails too, the environment stays.
     let error = session.turn("recall").map(|_| ()).unwrap_err();
     assert!(error.message.contains("devin exited"), "{error}");
     assert!(error.message.contains("stop the session"), "{error}");
-    assert_eq!(saves(), 3);
+    assert_eq!(saves(), 4);
     assert_eq!(world.environments().len(), 1);
+    let _ = session.stop();
+}
+
+/// A carried session whose saves after the first fail while `fails` says so of the save's
+/// number, counted from 1, and how many saves ran.
+fn counting_saves(
+    world: &World,
+    provider: &std::sync::Arc<eevee_sandbox::client::Provider>,
+    fails: &str,
+) -> (Session, impl Fn() -> usize) {
+    let count = world.path().join("saves");
+    let after = format!(
+        "echo x >>'{0}'; n=$(wc -l <'{0}'); ! {{ {fails}; }}",
+        count.display()
+    );
+    let session = Session::start(&saving_spec(
+        world,
+        provider,
+        Duration::from_secs(3600),
+        &[after.as_str()],
+    ))
+    .unwrap();
+    let saves = move || std::fs::read_to_string(&count).map_or(0, |t| t.lines().count());
+    (session, saves)
+}
+
+fn failed_save(session: &Session, turn: u32) -> bool {
+    file_statuses(session)
+        .iter()
+        .any(|s| s.contains(&format!("couldn't save the session after turn {turn}")))
+}
+
+#[test]
+fn after_the_agent_exits_a_send_retries_a_save_that_failed_once() {
+    let world = world("session-live-agent-exit-retry");
+    let provider = world.provider();
+    // The checkpoints after turns 2 and 3 fail; every other save works.
+    let (session, saves) = counting_saves(&world, &provider, "[ $n -eq 2 ] || [ $n -eq 3 ]");
+    run_turn(&session, "remember kiwi");
+    until("the checkpoint", || {
+        world.path().join("session.tar.gz").exists()
+    });
+    run_turn(&session, "remember mango");
+    until("the failed checkpoint after turn 2", || {
+        failed_save(&session, 2)
+    });
+    let turn = session.turn("crash").unwrap();
+    let _ = events(&turn);
+    assert!(turn.wait().is_err());
+    until("the failed checkpoint after turn 3", || {
+        failed_save(&session, 3)
+    });
+    let resumed = run_turn(&session, "recall");
+    assert!(
+        said(&resumed).contains("remember kiwi | remember mango"),
+        "{resumed:?}"
+    );
+    assert_eq!(saves(), 4);
+    let _ = session.stop();
+}
+
+#[test]
+fn after_the_agent_exits_in_a_resumed_environment_the_send_resumes_without_saving() {
+    let world = world("session-live-agent-exit-after-loss");
+    let provider = world.provider();
+    // Only the checkpoint after turn 1 works.
+    let (session, saves) = counting_saves(&world, &provider, "[ $n -gt 1 ]");
+    run_turn(&session, "remember kiwi");
+    until("the checkpoint", || {
+        world.path().join("session.tar.gz").exists()
+    });
+    // Turn 2 loses its environment; turn 3 resumes from turn 1, and its agent exits.
+    let turn = session.turn("slow").unwrap();
+    for id in world.environments() {
+        provider
+            .delete(&eevee_sandbox::types::EnvironmentId(id))
+            .unwrap();
+    }
+    let _ = events(&turn);
+    assert!(turn.wait().is_err());
+    let turn = session.turn("crash").unwrap();
+    let _ = events(&turn);
+    assert!(turn.wait().is_err());
+    until("the failed checkpoint after turn 3", || {
+        failed_save(&session, 3)
+    });
+    // The environment holds nothing past turn 1 but the turn its agent exited in.
+    let resumed = run_turn(&session, "recall");
+    assert!(
+        said(&resumed).contains("you said: remember kiwi"),
+        "{resumed:?}"
+    );
+    assert_eq!(saves(), 2);
+    let _ = session.stop();
+}
+
+#[test]
+fn an_agent_that_exits_before_the_first_turn_or_between_turns_is_resumed_or_kept() {
+    let kill_agent = |world: &World| {
+        let pid = logged(world, "started").last().unwrap()["pid"]
+            .as_i64()
+            .unwrap() as i32;
+        // SAFETY: kill(2) takes plain integers and touches no memory of ours.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    // Before the first turn: the send saves the session and resumes from it.
+    let world = world("session-live-agent-exit-first");
+    let provider = world.provider();
+    let session = Session::start(&saving_spec(
+        &world,
+        &provider,
+        Duration::from_secs(3600),
+        &["true"],
+    ))
+    .unwrap();
+    until("the agent to start", || {
+        !logged(&world, "started").is_empty()
+    });
+    kill_agent(&world);
+    let first = run_turn(&session, "remember kiwi");
+    assert_eq!(statuses(&first)[0], "resuming: starting the environment");
+    let _ = session.stop();
+
+    // Between turns, after a turn whose checkpoint failed and whose save fails again: the
+    // environment, which alone holds that turn, stays.
+    let between = self::world("session-live-agent-exit-idle");
+    let provider = between.provider();
+    let (session, _) = counting_saves(&between, &provider, "[ $n -gt 1 ]");
+    run_turn(&session, "remember kiwi");
+    until("the checkpoint", || {
+        between.path().join("session.tar.gz").exists()
+    });
+    run_turn(&session, "remember mango");
+    until("the failed checkpoint after turn 2", || {
+        failed_save(&session, 2)
+    });
+    kill_agent(&between);
+    let error = session.turn("recall").map(|_| ()).unwrap_err();
+    assert!(error.message.contains("stop the session"), "{error}");
+    assert_eq!(between.environments().len(), 1);
     let _ = session.stop();
 }
 

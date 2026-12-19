@@ -17,10 +17,10 @@
 //! After each turn eevee saves the session to the archive while the agent runs (a checkpoint),
 //! so an environment lost mid-turn (the provider's error ends the turn), or between turns, or an
 //! agent that exited, costs only that turn: the next turn resumes from the checkpoint, in a new
-//! environment, saying which turn it holds. After an agent exits, that turn first saves the
-//! session, unless the checkpoint after the last turn was tried already; when the archive then
-//! lacks a turn before the one the agent exited in, the environment, which holds the only copy
-//! of it, stays and the turn fails, saying to stop the session, whose save can still keep it. Until a save reaches the carry's archive, a resume
+//! environment, saying which turn it holds. After an agent exits, the next turn resumes when the
+//! archive holds every turn that ended well in that environment; otherwise it saves the session
+//! first, and when that fails the environment, which alone holds those turns, stays and the turn
+//! fails, saying to stop the session, whose save can still keep them. Until a save reaches the carry's archive, a resume
 //! restores the archive the session started from. A session lost before its first checkpoint,
 //! with no archive it started from, can't resume, and says so. An idle pause saves first, while the agent runs, unless the checkpoint after the last
 //! turn holds the session already, and stays unpaused when that fails
@@ -83,6 +83,9 @@ struct Carried {
     /// The archive that holds it: the one the session started from (`SessionCarry::restore`)
     /// until a save reaches `SessionCarry::save`.
     archive: Option<PathBuf>,
+    /// The newest turn that ended without an error in this environment, which a resume would
+    /// lose unless the archive holds it; `None` before any, as in an environment just resumed.
+    done: Option<u32>,
     /// The last turn after which a checkpoint was tried.
     tried: u32,
     /// When the session last did something: opened, resumed, or ran a turn.
@@ -120,6 +123,7 @@ pub(super) fn open(spec: &RunSpec) -> Result<Session, Error> {
             turns: 0,
             saved: carry.restore.as_ref().map(|_| 0),
             archive: carry.restore.clone(),
+            done: None,
             tried: 0,
             active: Instant::now(),
         }),
@@ -275,18 +279,18 @@ impl Pausable {
         // the archive holds every turn but the one it exited in.
         let (link, ended, exited) = {
             let state = self.lock();
-            let exited = state.link.as_ref().is_some_and(Link::exited);
+            let exited = (state.link.as_ref()).is_some_and(|link| link.exited() && !link.busy());
             (state.link.clone(), lost(&state), exited)
         };
-        let gone = ended || exited && self.saved_after_exit();
+        let gone = ended || exited && self.resumable_after_exit();
         // What a send to an agent that exited, in the environment that holds the only copy of its
         // latest turns, fails with.
         let kept = |error: Error| match exited && !gone {
             true => Error::new(
                 error.kind,
                 format!(
-                    "{}; the archive doesn't hold the session's latest turns, so its environment \
-                     stays: stop the session to save it",
+                    "{}; its environment holds what no archive does, so it stays: stop the \
+                     session to save it",
                     error.message
                 ),
             ),
@@ -310,6 +314,7 @@ impl Pausable {
             }
         };
         let mut state = self.lock();
+        state.note_done();
         state.turns += 1;
         state.last = Some(Arc::clone(&done));
         state.active = Instant::now();
@@ -335,37 +340,35 @@ impl Pausable {
     }
 
     /// Whether a session whose agent exited, in an environment that is still there, can resume
-    /// without losing a turn but the one the agent exited in: it saves the session first, unless
-    /// a checkpoint after the last turn was tried already, as one is once the turn ends. When the
-    /// archive then lacks a turn before that one, the environment stays, the turn fails, and
-    /// `stop` can still save it.
-    fn saved_after_exit(&self) -> bool {
-        let (turns, tried, remote, link) = {
-            let state = self.lock();
-            (
-                state.turns,
-                state.tried,
-                state.remote.clone(),
-                state.link.clone(),
-            )
+    /// losing nothing but the turn the agent exited in: when the archive lacks a turn that ended
+    /// well in this environment, or there is no archive, it saves the session first, and when that
+    /// fails the environment stays, the turn fails, and `stop` can still save it.
+    fn resumable_after_exit(&self) -> bool {
+        let holds = |state: &Carried| {
+            state.archive.is_some() && state.done.is_none_or(|done| state.saved >= Some(done))
         };
-        if tried < turns
-            && let Some(remote) = remote
-        {
+        let (turns, remote, link) = {
+            let mut state = self.lock();
+            state.note_done();
+            if holds(&state) {
+                return true;
+            }
+            (state.turns, state.remote.clone(), state.link.clone())
+        };
+        if let Some(remote) = remote {
             match remote.save() {
                 Ok(_) => self.saved(turns),
                 Err(error) => {
                     if let Some(link) = &link {
                         note(
                             link,
-                            format!("couldn't save the session after turn {turns}: {error}"),
+                            format!("couldn't save the session after its agent exited: {error}"),
                         );
                     }
                 }
             }
-            self.lock().tried = turns;
         }
-        self.lock().saved.is_some_and(|saved| saved + 1 >= turns)
+        holds(&self.lock())
     }
 
     /// Resumes the session, letting go of what is left of `stale`, a lost environment's link,
@@ -411,6 +414,7 @@ impl Pausable {
         state.remote = link.remote();
         state.link = Some(link.clone());
         state.last = None;
+        state.done = None;
         state.active = Instant::now();
         Ok(link)
     }
@@ -471,6 +475,19 @@ fn release(link: &Link, remote: Arc<Remote>) {
     drop(remote);
     for text in notes.take() {
         note(link, text);
+    }
+}
+
+impl Carried {
+    /// Notes the last turn as done in this environment once it ended without an error.
+    fn note_done(&mut self) {
+        let well = (self.last.as_ref()).is_some_and(|last| {
+            let result = last.result.lock().unwrap_or_else(|e| e.into_inner());
+            matches!(&*result, Some(Ok(_)))
+        });
+        if well {
+            self.done = Some(self.turns);
+        }
     }
 }
 
