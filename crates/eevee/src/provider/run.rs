@@ -1179,13 +1179,15 @@ fn check_saved_outputs(
         let file = file.to_string_lossy();
         if let Some(earlier) = names.insert(file.to_lowercase(), file.clone()) {
             let named = if earlier == file {
-                file.into_owned()
+                format!("{file}, and each comes back under its file name")
             } else {
-                format!("{earlier} and {file}")
+                format!(
+                    "{earlier} and {file}, and each comes back under its file name, which a \
+                     folder that ignores case holds as one"
+                )
             };
             return Err(refused(format!(
-                "{name}: two of the session's outputs are named {named}, and each comes back \
-                 under its file name, which a folder that ignores case holds as one"
+                "{name}: two of the session's outputs are named {named}"
             )));
         }
     }

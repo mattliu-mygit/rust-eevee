@@ -17,7 +17,9 @@
 //! After each turn eevee saves the session to the archive while the agent runs (a checkpoint),
 //! so an environment lost mid-turn (the provider's error ends the turn), or between turns, or an
 //! agent that exited, costs only that turn: the next turn resumes from the checkpoint, in a new
-//! environment, saying which turn it holds. Until a save reaches the carry's archive, a resume
+//! environment, saying which turn it holds. After an agent exits, that turn first saves the
+//! session, unless the checkpoint after the last turn holds it; with nothing saved anywhere, the
+//! environment stays and the turn fails as the exit says, so `stop` can still save it. Until a save reaches the carry's archive, a resume
 //! restores the archive the session started from. A session lost before its first checkpoint,
 //! with no archive it started from, can't resume, and says so. An idle pause saves first, while the agent runs, unless the checkpoint after the last
 //! turn holds the session already, and stays unpaused when that fails
@@ -268,12 +270,14 @@ impl Pausable {
         if self.stopped.load(Ordering::SeqCst) {
             return Err(refused("the session has stopped".into()));
         }
-        // An environment the provider ended, or one whose agent has exited, takes no turn.
-        let (link, gone) = {
+        // An environment the provider ended takes no turn, nor one whose agent has exited, once
+        // something holds the session to resume from.
+        let (link, ended, exited) = {
             let state = self.lock();
-            let gone = lost(&state) || state.link.as_ref().is_some_and(Link::exited);
-            (state.link.clone(), gone)
+            let exited = state.link.as_ref().is_some_and(Link::exited);
+            (state.link.clone(), lost(&state), exited)
         };
+        let gone = ended || exited && self.saved_after_exit();
         let mut said = Vec::new();
         let (link, (events, done)) = match link {
             Some(link) if !gone || link.busy() => match link.turn(input) {
@@ -314,6 +318,24 @@ impl Pausable {
             }
         });
         Ok((ahead, done))
+    }
+
+    /// Whether a session whose agent exited, in an environment that is still there, has an
+    /// archive to resume from: it saves the session first, unless the checkpoint after the last
+    /// turn holds it. With none, the environment stays, the turn fails as the agent's exit says,
+    /// and `stop` can still save it.
+    fn saved_after_exit(&self) -> bool {
+        let (turns, saved, remote) = {
+            let state = self.lock();
+            (state.turns, state.saved, state.remote.clone())
+        };
+        if saved != Some(turns)
+            && let Some(remote) = remote
+            && remote.save().is_ok()
+        {
+            self.saved(turns);
+        }
+        self.lock().archive.is_some()
     }
 
     /// Resumes the session, letting go of what is left of `stale`, a lost environment's link,

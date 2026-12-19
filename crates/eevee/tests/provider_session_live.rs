@@ -1115,6 +1115,58 @@ fn after_the_agent_exits_the_next_send_resumes_from_the_checkpoint() {
 }
 
 #[test]
+fn after_the_agent_exits_with_nothing_saved_the_next_send_saves_first_or_keeps_the_environment() {
+    // The checkpoint after the first turn fails, as its after command does once: the send after
+    // the agent exits saves the session, then resumes from it.
+    let world = world("session-live-agent-exit-unsaved");
+    let provider = world.provider();
+    let once = "[ -e \"$FAKE_PROVIDER_ROOT/failed-once\" ] || { touch \"$FAKE_PROVIDER_ROOT/failed-once\"; exit 3; }";
+    let session = Session::start(&saving_spec(
+        &world,
+        &provider,
+        Duration::from_secs(3600),
+        &[once],
+    ))
+    .unwrap();
+    run_turn(&session, "remember kiwi");
+    until("the failed checkpoint", || {
+        file_statuses(&session)
+            .iter()
+            .any(|s| s.contains("couldn't save the session after turn 1"))
+    });
+    let turn = session.turn("crash").unwrap();
+    let _ = events(&turn);
+    assert!(turn.wait().is_err());
+    let resumed = run_turn(&session, "recall");
+    assert!(
+        said(&resumed).contains("you said: remember kiwi"),
+        "{resumed:?}"
+    );
+    // The new environment's after command fails once too.
+    let _ = session.stop();
+
+    // Every save fails: the environment, the only copy, stays, and the send fails as the
+    // agent's exit says.
+    let never = self::world("session-live-agent-exit-never-saved");
+    let provider = never.provider();
+    let session = Session::start(&saving_spec(
+        &never,
+        &provider,
+        Duration::from_secs(3600),
+        &["exit 3"],
+    ))
+    .unwrap();
+    run_turn(&session, "remember kiwi");
+    let turn = session.turn("crash").unwrap();
+    let _ = events(&turn);
+    assert!(turn.wait().is_err());
+    let error = session.turn("recall").map(|_| ()).unwrap_err();
+    assert!(error.message.contains("devin exited"), "{error}");
+    assert_eq!(never.environments().len(), 1);
+    let _ = session.stop();
+}
+
+#[test]
 fn an_environment_lost_between_turns_resumes_at_the_next_turn() {
     let world = world("session-live-lost-between");
     let provider = world.provider();

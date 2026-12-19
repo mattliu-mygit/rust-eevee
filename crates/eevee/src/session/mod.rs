@@ -236,7 +236,8 @@ impl Session {
 
     /// Sends `input` as the next turn's prompt. A new session's first prompt opens with the
     /// spec's system prompt. Refused while another turn runs or after the session stopped;
-    /// `Failed` once an ACP agent or Codex has exited. A Claude turn starts its own Claude,
+    /// `Failed` once an ACP agent or Codex has exited, but in a carried session that has
+    /// something to resume from, which resumes in a new environment. A Claude turn starts its own Claude,
     /// resuming the session once a message was sent to it (`--resume`), as its source does;
     /// `Failed` when Claude can't start or open the session. A Codex turn returns once Codex has
     /// named it (`turn/start`'s result), as its source waits; a turn Codex refuses ends failed.
