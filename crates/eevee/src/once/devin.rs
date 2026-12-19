@@ -27,7 +27,9 @@
 //!   [`crate::spec::RunSpec::allow_full_locally`], the user's own opt-in. On a provider it is
 //!   the command line tool-using calls already run there with (`-p --permission-mode dangerous
 //!   --respect-workspace-trust false`), plus eevee's own `--config`, `--prompt-file`, and
-//!   `--export`.
+//!   `--export`. There, with `settings: none`, a workdir's own `.devin/` loads (its rules,
+//!   skills, allow and deny rules, hooks, and MCP servers), as it would loosen nothing: the run's
+//!   deny rules still win over a project's allow rules.
 //! - `ask` needs someone to answer approvals, which a one-shot run hasn't, and is refused.
 //!
 //! With `settings: user` the config is the user's own `~/.config/devin/config.json` (under the

@@ -395,13 +395,17 @@ exit 0
 /// The project config a CLI at `level` would load from the folder it starts in or a folder
 /// above it, and that would loosen a run with `settings: none`, as the local checks name it:
 /// Claude's project settings, which its safe mode at `none` doesn't load; Codex's project
-/// config; Devin's own folder, and at `none` the other tools' files it imports, which its
-/// config at the levels with tools turns off; and Cursor's.
+/// config; Devin's own folder below `full`, and at `none` the other tools' files it imports,
+/// which its config at the levels with tools turns off; and Cursor's. Devin at `full` already
+/// runs every call but those the run's deny rules name, which a project's allow rules don't
+/// override, so its `.devin/` loads there: its hooks and MCP servers start, as the
+/// repository's own code would.
 fn project_names(cli: Cli, level: Level) -> Vec<&'static str> {
     match cli {
         Cli::Claude if level == Level::None => Vec::new(),
         Cli::Claude => vec![".claude/settings.json", ".claude/settings.local.json"],
         Cli::Codex => vec![".codex/config.toml"],
+        Cli::Devin if level == Level::Full => Vec::new(),
         Cli::Devin if level == Level::None => std::iter::once(".devin")
             .chain(
                 (crate::spec::DEVIN_PROJECT_FILES.iter().copied())
@@ -3381,6 +3385,30 @@ mod tests {
     use super::*;
     use crate::once::Transcript;
     use crate::streams::claude::ClaudeStream;
+
+    #[test]
+    fn the_start_check_looks_for_devins_own_config_only_below_full() {
+        // At full Devin runs every call but those the deny rules name, which nothing in
+        // `.devin/` overrides, and its config turns the other tools' imports off.
+        assert!(project_names(Cli::Devin, Level::Full).is_empty());
+        for level in [Level::ReadOnly, Level::Auto, Level::Ask] {
+            assert_eq!(project_names(Cli::Devin, level), [".devin"], "{level:?}");
+        }
+        let none = project_names(Cli::Devin, Level::None);
+        assert!(
+            none.contains(&".devin") && none.contains(&".mcp.json"),
+            "{none:?}"
+        );
+        // The other CLIs' lists don't change at full.
+        assert_eq!(
+            project_names(Cli::Codex, Level::Full),
+            [".codex/config.toml"]
+        );
+        assert_eq!(
+            project_names(Cli::Claude, Level::Full),
+            [".claude/settings.json", ".claude/settings.local.json"]
+        );
+    }
 
     #[test]
     fn an_exit_code_outside_0_to_255_isnt_success() {

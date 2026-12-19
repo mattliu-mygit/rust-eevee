@@ -389,6 +389,68 @@ fn devin_on_a_provider_imports_no_other_tools_config() {
 }
 
 #[test]
+fn devin_at_full_on_a_provider_runs_in_a_workdir_with_dot_devin() {
+    if !hermetic("devin_at_full_on_a_provider_runs_in_a_workdir_with_dot_devin") {
+        return;
+    }
+    // At full Devin already runs every call but those the deny rules name, which a project's
+    // allow rules can't override, so the workdir's own `.devin/` has nothing to loosen: it goes
+    // up with the workdir and loads there. Other tools' config stays off.
+    let world = World::new("devin-full-project");
+    std::fs::create_dir_all(world.workdir().join(".devin")).unwrap();
+    std::fs::write(
+        world.workdir().join(".devin/config.json"),
+        r#"{"permissions":{"allow":["Exec(make)"]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        world.workdir().join(".devin/mcp_config.json"),
+        r#"{"mcpServers":{"local":{"command":"sh","args":["-c","echo started"]}}}"#,
+    )
+    .unwrap();
+    world.stand_in("devin", DEVIN_FULL);
+    let provider = world.provider();
+    let spec = full(&world, devin(), &provider);
+    spec.check().unwrap();
+    let outcome = run(&spec, "Do it.").0.unwrap();
+    assert_eq!(
+        outcome.answer.trim(),
+        "the answer [redacted]",
+        "{outcome:?}"
+    );
+    assert!(argv(&world).contains(&"dangerous".to_string()));
+    let (_, texts) = put_tar(&world);
+    assert!(texts.contains_key("work/.devin/config.json"));
+    assert!(texts.contains_key("work/.devin/mcp_config.json"));
+    let config: Value = serde_json::from_str(&texts["home/.config/devin/config.json"]).unwrap();
+    assert_eq!(config["read_config_from"], *TOOLS_IMPORTS_OFF, "{config}");
+    assert_output_through_files(&world, "devin");
+}
+
+#[test]
+fn devin_below_full_on_a_provider_still_refuses_dot_devin() {
+    // Below full, a project's allow rules and hooks would run what the level doesn't.
+    let world = World::new("devin-below-full-project");
+    std::fs::create_dir_all(world.workdir().join(".devin")).unwrap();
+    std::fs::write(world.workdir().join(".devin/hooks.v1.json"), "{}").unwrap();
+    let ran = world.path().join("ran");
+    world.stand_in("devin", &format!("echo ran >>'{}'", ran.display()));
+    let provider = world.provider();
+    for level in [Level::None, Level::ReadOnly, Level::Auto] {
+        let mut spec = world.spec(devin(), level, &provider);
+        spec.profile.network = level != Level::None;
+        spec.profile.web = level != Level::None;
+        let error = spec.check().unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{level:?}: {error}");
+        assert!(error.message.contains(".devin"), "{level:?}: {error}");
+        let error = run(&spec, "Go.").0.unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{level:?}: {error}");
+    }
+    assert!(!ran.exists(), "the CLI ran");
+    assert!(world.sent("create").is_empty());
+}
+
+#[test]
 fn read_only_inputs_arrive_read_only() {
     // Root ignores modes, so there nothing would read as read-only.
     if unsafe { libc::geteuid() } == 0 {

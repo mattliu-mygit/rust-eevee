@@ -28,8 +28,11 @@
 //! - Devin's `settings: none` at `read_only`, `auto`, and `full`: its home is the environment's
 //!   own, holding only the login written from the secret and a config of the run's rules. The
 //!   workdir it starts in is what eevee puts, so it may hold project config: its own `.devin`
-//!   config is still refused, and at `read_only` it must still be empty, as here. Other tools'
-//!   config there, which Devin imports by default and could start MCP servers or hooks from
+//!   config is still refused at `read_only` and `auto`, and at `read_only` the workdir must
+//!   still be empty, as here. At `full` that `.devin` config loads, since dangerous mode
+//!   already runs every call but those the run's deny rules name, which a project's allow rules
+//!   don't override; its hooks and MCP servers start as the repository's scripts would. Other
+//!   tools' config there, which Devin imports by default and could start MCP servers or hooks from
 //!   (`.mcp.json`, `.claude/settings.json`, `.cursor/mcp.json`, `opencode.json`,
 //!   `.zed/settings.json`), is turned off in that config (`read_config_from`), with those tools'
 //!   rules and skills; `AGENTS.md` and plain skill folders still load.

@@ -636,9 +636,10 @@ folder in the environment, reading only the check's exit code, and refuses the r
 - the start folder or a folder above it, up to `/workspace`, holds project config the CLI loads
   at the run's level that would loosen the run, or a link on the way to it: Claude's
   `.claude/settings.json` and `.claude/settings.local.json` at the levels with tools (its safe
-  mode at `none` loads neither), Codex's `.codex/config.toml`, and Devin's `.devin/` (at the
-  levels with tools its config imports no other tool's files, so a checkout's `.mcp.json` or
-  `.claude/` doesn't stop it);
+  mode at `none` loads neither), Codex's `.codex/config.toml`, and Devin's `.devin/` below
+  `full` (at the levels with tools its config imports no other tool's files, so a checkout's
+  `.mcp.json` or `.claude/` doesn't stop it; at `full` its own `.devin/` loads, as "Levels on a
+  provider" says);
 - Devin's answer file, relative to the start folder or absolute under `/workspace`, is there
   already.
 
@@ -1206,9 +1207,29 @@ A provider's environment holds only what eevee puts, so it is where the levels w
   user's files: Devin's `settings: none` above level `none`, and Claude's `auto` with
   `settings: none`, which loads no MCP server (`--strict-mcp-config`).
 - The workdir checks read the local workdir, whose contents are what eevee puts: Devin's own
-  `.devin/` config and Claude's `.claude/settings.json` and `.claude/settings.local.json` are
-  still refused where they would load, and Devin's `none` and `read_only` still need an empty
-  workdir.
+  `.devin/` config below `full` and Claude's `.claude/settings.json` and
+  `.claude/settings.local.json` are still refused where they would load, and Devin's `none` and
+  `read_only` still need an empty workdir.
+- Devin at `full`, a `run_once` or a session, runs in a workdir or start folder holding the
+  repository's own `.devin/`, which
+  then loads: the refusal is there because a project's config could loosen a run, and at `full`
+  Devin already runs every call but those the run's deny rules name, which a project's allow
+  rules don't override. What loads is `.devin/config.json` and `config.local.json` (allow, ask,
+  and deny rules, and hooks), `hooks.v1.json`, the MCP servers of `mcp_config.json` and
+  `mcp_config.local.json`, and its rules and skills. Its hooks and stdio MCP servers start as
+  commands in the environment, which the deny rules don't bind, as the repository's own scripts
+  run at `full`. Other tools' files stay off even when the project's config turns their import on,
+  since the run's `--config` turns it off. An MCP server that needs a host the allowlist
+  ("Hosts") doesn't name can't connect: in an environment that reaches only the CLI's hosts,
+  such as a review's, the repository's network MCP servers fail. Checked by hand on Devin
+  3000.11.234 in dangerous mode with eevee's `--config` in an isolated home: a project hook ran,
+  a project stdio MCP server that failed its start didn't stop the run, a project allow left a
+  command the `--config` file denies denied, and `.mcp.json` didn't load even with the
+  project's `read_config_from` turning Claude's import on; a network server that can't connect
+  wasn't tried. A hook that never returns holds the run to its `timeout`. `config.local.json`
+  and `mcp_config.local.json` are usually a person's own, untracked, and may hold an MCP
+  server's token: a product that puts a person's checkout, rather than a clean clone, leaves
+  them out.
 - Devin imports other tools' config from its workdir by default (`.mcp.json`,
   `.claude/settings.json`, `.cursor/mcp.json`, `opencode.json`, `.zed/settings.json`), which could
   start MCP servers or hooks. On a provider its config turns those imports off

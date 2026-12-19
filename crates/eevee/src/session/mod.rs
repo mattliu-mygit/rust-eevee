@@ -30,7 +30,10 @@
 //! Devin's and Cursor's still run reads and edits in the workspace without asking. `auto` is
 //! Devin's smart mode, where a fast model runs the calls it judges safe; Cursor has no such
 //! mode. `full` (only with [`RunSpec::allow_full_locally`] on this machine) is Devin's bypass
-//! mode, which approves every call its organization's policy doesn't make it ask about. Levels
+//! mode, which approves every call its organization's policy doesn't make it ask about; on a
+//! provider it opens in a workdir holding the repository's own `.devin/`, which loads, as a
+//! `run_once` at `full` does ([`crate::spec::Settings::None`]), and below `full` that workdir is
+//! refused. Levels
 //! `none` and `read_only` have no session yet. eevee can't know a custom command's modes, so it
 //! runs in its own default mode whatever the level, nor its settings, so it runs only when the
 //! spec asks for none it would have to turn off ([`Agent::Acp`]). An agent that doesn't offer the mode a

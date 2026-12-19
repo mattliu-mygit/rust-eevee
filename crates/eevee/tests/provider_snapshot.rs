@@ -673,11 +673,21 @@ echo "the answer"
 
 #[test]
 fn only_the_config_the_cli_loads_at_its_level_is_refused_where_it_starts() {
-    // Devin at a level with tools imports no other tool's config there, and Claude's safe mode
-    // at `none` loads no project settings: a checkout holding them runs.
-    for (name, agent, level) in [
-        ("devin-auto", devin(), Level::Auto),
-        ("claude-none", claude(), Level::None),
+    // Devin at a level with tools imports no other tool's config there, Claude's safe mode at
+    // `none` loads no project settings, and Devin at `full`, which already runs every call but
+    // those the deny rules name, has nothing its own `.devin/` could loosen: a checkout holding
+    // them runs.
+    let others = "mkdir -p repo/.claude repo/.cursor && echo {} >repo/.claude/settings.json && \
+                  echo {} >repo/.claude/settings.local.json && echo {} >repo/.mcp.json && \
+                  echo {} >repo/.cursor/mcp.json && echo {} >repo/opencode.json";
+    let with_devin = format!(
+        "{others} && mkdir -p repo/.devin && echo {{}} >repo/.devin/config.json && \
+         echo {{}} >repo/.devin/hooks.v1.json && echo {{}} >repo/.devin/mcp_config.json"
+    );
+    for (name, agent, level, install) in [
+        ("devin-auto", devin(), Level::Auto, others),
+        ("claude-none", claude(), Level::None, others),
+        ("devin-full", devin(), Level::Full, with_devin.as_str()),
     ] {
         let world = World::new(&format!("start-in-loads-{name}"));
         world.stand_in("devin", DEVIN_RAN);
@@ -689,12 +699,7 @@ fn only_the_config_the_cli_loads_at_its_level_is_refused_where_it_starts() {
             )),
         );
         let provider = world.provider();
-        let snapshot = snapshot_of(
-            &provider,
-            "mkdir -p repo/.claude repo/.cursor && echo {} >repo/.claude/settings.json && \
-             echo {} >repo/.claude/settings.local.json && echo {} >repo/.mcp.json && \
-             echo {} >repo/.cursor/mcp.json && echo {} >repo/opencode.json",
-        );
+        let snapshot = snapshot_of(&provider, install);
         let mut spec = world.spec(agent, level, &provider);
         spec.profile.network = true;
         spec.profile.web = true;

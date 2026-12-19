@@ -134,8 +134,13 @@ Some rules look odd until you see what they close:
   write its answer file), so it too needs an empty one. A project's own config would load
   regardless of the run's settings, so a workdir holding one is refused where it would loosen the
   run: Claude's `.claude/settings*.json` for `run_once` forms that load project settings, Codex's
-  `.codex/config.toml` with `settings: none`, Devin's `.devin/`, and Cursor's and Claude's
-  project config between the workdir and its repository's root. A folder on the way to such
+  `.codex/config.toml` with `settings: none`, Devin's `.devin/` below `full`, and Cursor's and
+  Claude's project config between the workdir and its repository's root. Devin at `full` on a
+  provider runs with the repository's `.devin/`: dangerous mode already runs every call but those
+  the run's deny rules name, which a project's allow rules don't override, so there is nothing to
+  loosen. Its hooks and MCP servers start there like the repository's own scripts, and a network
+  MCP server fails where the environment reaches only the CLI's hosts (a review's); README's
+  "Levels on a provider" says what loads. A folder on the way to such
   config that isn't a plain folder, such as a link, is refused too, since the check can't follow
   it where the CLI would (`spec::project_config`). Devin's prompt file and Cursor's
   run folder must not sit inside the workdir, and an answer file that already exists is refused,

@@ -1292,6 +1292,12 @@ pub(crate) const DEVIN_PROJECT_FILES: [&str; 11] = [
     ".zed/settings.json",
 ];
 
+/// Refuses what Devin can't keep of `spec`: among them a workdir holding Devin's own `.devin`
+/// config with `settings: none` below `full`, where its allow rules and hooks would loosen the
+/// run. At `full`, which runs `settings: none` only on a provider, it loads: Devin already runs
+/// every call but those the deny rules name, and a project's allow rules don't override them.
+/// The repository's hooks and MCP servers then start in the environment, and a server that
+/// needs a host the environment doesn't reach fails while the run goes on.
 fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
     check_rules("devin", "options.allow", &options.allow)?;
     check_rules("devin", "options.deny", &options.deny)?;
@@ -1309,7 +1315,7 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
             ));
         }
         // A provider's environment is fresh: it holds none of the user's files, only the
-        // workdir eevee puts, whose own config is refused below as here.
+        // workdir eevee puts, whose own config is refused below as here, but at full.
         (Level::ReadOnly | Level::Auto | Level::Full, Settings::None)
             if matches!(spec.placement, Placement::Provider(_)) => {}
         (Level::ReadOnly | Level::Auto | Level::Ask | Level::Full, Settings::None) => {
@@ -1335,8 +1341,14 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
         }
     }
     // Settings off load no config but the run's; a workdir's own would load whatever
-    // `--config` says.
-    if settings_none && let Some(found) = project_config(&spec.workdir, DEVIN_PROJECT_CONFIG) {
+    // `--config` says: its allow rules, hooks, and MCP servers. At full, which runs settings:
+    // none only on a provider, Devin already runs every call but those the run's deny rules
+    // name, and a project's allow rules don't override them, so the workdir's own loads there
+    // (its hooks and MCP servers start, as the repository's code would).
+    if settings_none
+        && profile.level != Level::Full
+        && let Some(found) = project_config(&spec.workdir, DEVIN_PROJECT_CONFIG)
+    {
         return Err(refused(format!(
             "devin can't keep settings: none in a workdir with a config of its own: {found}, \
              with its allow rules and hooks"
@@ -1900,8 +1912,14 @@ pub enum Settings {
     /// workdir holding `.codex/config.toml`, which would still load. Devin runs
     /// `settings: none` on this machine only at level `none`, which needs an empty workdir; on a
     /// provider, whose home holds nothing of the user's, at every level `run_once` runs, with
-    /// no other tool's config imported. It refuses a workdir holding its own `.devin` config,
-    /// which would load, and `keep_session`, `resume`, or a `sessions_dir`. Cursor runs level
+    /// no other tool's config imported. Below `full` it refuses a workdir holding its own
+    /// `.devin` config, which would load whatever `--config` says. At `full` that config loads:
+    /// Devin already runs every call but those the run's deny rules name, which a project's
+    /// allow rules don't override, so it has nothing to loosen; its rules, skills, hooks, and
+    /// MCP servers load, the hooks and stdio servers running as commands the deny rules don't
+    /// bind, and a server that needs a host the environment doesn't reach fails to connect
+    /// while the run goes on (README's "Levels on a provider"). It refuses `keep_session`,
+    /// `resume`, or a `sessions_dir`. Cursor runs level
     /// `none` only with `settings: none`, in an empty workdir with no project config of
     /// Cursor's or Claude's between it and its repository's root, and refuses it with `keep_session` or `resume`; its other level, `ask`
     /// (a session), runs only with the user's settings and `keep_session`, since its chat stays
@@ -2115,8 +2133,13 @@ pub struct ProviderPlacement {
     /// [`SNAPSHOT_FOLDER`] is a link, when project config the CLI loads at the run's level and
     /// that would loosen the run is in any of them (Claude's `.claude/settings.json` and
     /// `.claude/settings.local.json` at the levels with tools, Codex's `.codex/config.toml`,
-    /// Devin's `.devin/`, which at the levels with tools imports no other tool's config), or
-    /// when Devin's answer file is there already. That check reads only the step's exit
+    /// Devin's `.devin/` below `full`, which at the levels with tools imports no other tool's
+    /// config), or when Devin's answer file is there already. Devin at `full` starts in a
+    /// checkout holding its own `.devin/`, which loads: it already runs every call but those the
+    /// run's deny rules name, which a project's allow rules don't override, so the repository's
+    /// hooks and MCP servers start as its scripts would, and one that needs a host the
+    /// environment doesn't reach, as in a review's environment without network, fails while the
+    /// run goes on ([`Settings::None`]). That check reads only the step's exit
     /// code. What it doesn't cover stays the product's: instructions the CLI reads from the
     /// snapshot (`CLAUDE.md`, `AGENTS.md`) and anything a folder of `profile.folders` holds.
     pub start_in: Option<PathBuf>,

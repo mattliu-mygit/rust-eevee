@@ -302,6 +302,32 @@ fn stop_deletes_the_environment() {
 }
 
 #[test]
+fn a_devin_session_at_full_on_a_provider_opens_with_dot_devin() {
+    // As a run_once at full: bypass mode already runs every call but those the deny rules name,
+    // which a project's allow rules don't override, so the workdir's own `.devin/` loads.
+    let world = world("session-live-dot-devin");
+    std::fs::create_dir_all(world.workdir().join(".devin")).unwrap();
+    std::fs::write(world.workdir().join(".devin/hooks.v1.json"), "{}").unwrap();
+    let provider = world.provider();
+    let session = Session::start(&provider_spec(&world, &provider)).unwrap();
+    run_turn(&session, "Look around.");
+    session.stop().unwrap();
+    assert!(world.environments().is_empty());
+
+    // Below full the session is still refused, before anything is created.
+    let below = self::world("session-live-dot-devin-auto");
+    std::fs::create_dir_all(below.workdir().join(".devin")).unwrap();
+    std::fs::write(below.workdir().join(".devin/hooks.v1.json"), "{}").unwrap();
+    let provider = below.provider();
+    let mut spec = provider_spec(&below, &provider);
+    spec.profile.level = Level::Auto;
+    let error = Session::start(&spec).err().expect("refused");
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains(".devin"), "{error}");
+    assert!(below.sent("create").is_empty());
+}
+
+#[test]
 fn the_agent_never_sees_the_secret_variable() {
     let world = world("session-live-unset");
     let provider = world.provider();
