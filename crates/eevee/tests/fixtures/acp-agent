@@ -16,6 +16,9 @@ its last block's text:
   (`$FAKE_PROVIDER_ROOT$HOME/.local/share/devin/credentials.toml`), in a text chunk, and the
   value of the variable `DEVIN_CREDS` (or "unset"), then ends the turn.
 - "flood": sends a text chunk of 16 MiB and one byte, in one line, then ends the turn.
+- "remember ...": appends the prompt to its session store (`$FAKE_PROVIDER_ROOT$HOME/.local/
+  share/devin/cli/sessions.db`, Devin's), answers "noted", and ends the turn; "recall" answers
+  "you said: " and what the store holds, its lines joined by " | ".
 - "children": starts a child that sleeps, writes its own and the child's ids to pids.json, and
   holds its turn, reading nothing more; the agent ignores SIGTERM and its stdin closing, so only
   SIGKILL stops it.
@@ -166,6 +169,25 @@ for line in sys.stdin:
                 if line.startswith("devin_api_key"):
                     chunk(" the key is " + line.split('"')[1] + ".")
             chunk("variable: " + os.environ.get("DEVIN_CREDS", "unset"))
+            send({"id": prompt_id, "result": {"stopReason": "end_turn"}})
+            prompt_id = None
+            continue
+        if text.startswith("remember") or text.startswith("recall"):
+            # Its session store, where a run on the fake provider put its home.
+            store = os.environ.get("FAKE_PROVIDER_ROOT", "") + os.environ.get("HOME", "") + \
+                "/.local/share/devin/cli/sessions.db"
+            if text.startswith("remember"):
+                os.makedirs(os.path.dirname(store), exist_ok=True)
+                with open(store, "a") as out:
+                    out.write(text + "\n")
+                chunk("noted")
+            else:
+                try:
+                    with open(store) as kept:
+                        said = kept.read().strip().replace("\n", " | ")
+                except FileNotFoundError:
+                    said = ""
+                chunk("you said: " + said)
             send({"id": prompt_id, "result": {"stopReason": "end_turn"}})
             prompt_id = None
             continue

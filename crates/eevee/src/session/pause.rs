@@ -1,0 +1,418 @@
+//! A session on a provider that carries its session (`ProviderPlacement::session`): it pauses
+//! when idle and resumes at its next turn ([`Pausable`]).
+//!
+//! Between turns, once the session has sat `ProviderPlacement::idle` (15 minutes by default),
+//! or once less than a turn's timeout and [`LIFETIME_MARGIN`] (5 minutes) of its environment's
+//! lifetime is left, eevee pauses
+//! it: it writes `paused: the environment is deleted until the next message` to the session's
+//! events, stops the agent, saves the session to the carry's archive
+//! (`SessionEnvironment::save_session`), and deletes the environment. The next
+//! [`super::Session::turn`] resumes it before the turn starts: a new environment with the
+//! archive restored, the agent opening the session again (`session/load`, `thread/resume`, or
+//! Claude's `--resume`), its transcript going on in the same files. That turn's events start
+//! with `resuming: starting the environment` and `resumed from the checkpoint after turn <n>`;
+//! `turn` returns once the agent is back, which takes as long as a session's start.
+//!
+//! After each turn eevee saves the session to the archive while the agent runs (a checkpoint),
+//! so an environment lost mid-turn (the provider's error ends the turn), or between turns, costs
+//! only that turn: the next turn resumes from the checkpoint, saying which turn it holds. A
+//! session lost before its first checkpoint, with no archive it started from, can't resume, and
+//! says so. An idle pause saves first, while the agent runs, and stays unpaused when that fails
+//! or there is nothing to resume yet (no turn, no archive), so it never deletes the only copy;
+//! a pause near the environment's end goes ahead regardless.
+//!
+//! One lock (`gate`) orders a turn's start, a pause, a resume, a checkpoint, and the stop, so
+//! two turns started at once resume the session once, the second refused as any turn is while
+//! another runs, and nothing writes to an environment a pause deleted. A paused session has no
+//! turn to answer or interrupt: [`super::Turn::respond`] says it is paused. `stop` saves the
+//! session one last time and deletes the environment; while paused there is none to delete.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc};
+use std::time::{Duration, Instant};
+
+use super::remote::Remote;
+use super::{Done, Link, Session, failed, refused};
+use crate::error::{Error, Kind};
+use crate::events::Event;
+use crate::once::Transcript;
+use crate::spec::{DEFAULT_IDLE, Placement, RunSpec};
+
+/// How much of its environment's lifetime a session keeps in hand beyond a turn's timeout: less
+/// left, and it pauses between turns, so a turn it starts can finish.
+const LIFETIME_MARGIN: Duration = Duration::from_secs(5 * 60);
+/// How often the session looks whether to checkpoint or pause.
+const LOOK: Duration = Duration::from_millis(200);
+
+pub(crate) const PAUSED: &str = "paused: the environment is deleted until the next message";
+pub(crate) const RESUMING: &str = "resuming: starting the environment";
+
+/// A carried session: what it runs on now, and what pausing and resuming it need.
+pub(crate) struct Pausable {
+    spec: RunSpec,
+    id: String,
+    transcript: Transcript,
+    idle: Duration,
+    /// Held while a turn starts, and while the session pauses, resumes, saves, or stops.
+    gate: Mutex<()>,
+    state: Mutex<Carried>,
+    stopped: AtomicBool,
+}
+
+struct Carried {
+    /// What the session runs on; `None` while paused, and once stopped.
+    link: Option<Link>,
+    /// Its environment, held so a pause can save the session once the agent has stopped.
+    remote: Option<Arc<Remote>>,
+    /// How the last turn ends.
+    last: Option<Arc<Done>>,
+    /// The turns started.
+    turns: u32,
+    /// The turn after which the archive holds the session: `Some(0)` for the archive the
+    /// session started from; `None` before any.
+    saved: Option<u32>,
+    /// The last turn after which a checkpoint was tried.
+    tried: u32,
+    /// When the session last did something: opened, resumed, or ran a turn.
+    active: Instant,
+}
+
+/// Opens the carried session `spec` and starts looking after it.
+pub(super) fn open(spec: &RunSpec) -> Result<Session, Error> {
+    let Placement::Provider(placement) = &spec.placement else {
+        unreachable!("a provider placement");
+    };
+    let carry = placement.session.as_ref().expect("session carry");
+    // Every pause saves there: a folder that isn't there would lose the session at the first.
+    if !(carry.save.parent()).is_some_and(|folder| folder.as_os_str().is_empty() || folder.is_dir())
+    {
+        return Err(refused(format!(
+            "the session's archive {} can't be saved: its folder isn't there",
+            carry.save.display()
+        )));
+    }
+    let session = Session::open_in(spec, None)?;
+    let transcript = session.transcript.clone();
+    let (link, id) = session.into_link();
+    let pausable = Arc::new(Pausable {
+        spec: spec.clone(),
+        id: id.clone(),
+        transcript: transcript.clone(),
+        idle: placement.idle.unwrap_or(DEFAULT_IDLE),
+        gate: Mutex::new(()),
+        state: Mutex::new(Carried {
+            remote: link.remote(),
+            link: Some(link),
+            last: None,
+            turns: 0,
+            saved: carry.restore.as_ref().map(|_| 0),
+            tried: 0,
+            active: Instant::now(),
+        }),
+        stopped: AtomicBool::new(false),
+    });
+    let watched = Arc::downgrade(&pausable);
+    std::thread::spawn(move || watch(watched));
+    let mut session = Session::new(Link::Carried(pausable), transcript);
+    session.id = id;
+    Ok(session)
+}
+
+/// Looks after a carried session until it is stopped or gone: after each turn, a checkpoint;
+/// when idle, or near its environment's end, a pause.
+fn watch(pausable: Weak<Pausable>) {
+    loop {
+        std::thread::sleep(LOOK);
+        let Some(pausable) = pausable.upgrade() else {
+            return;
+        };
+        if pausable.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        pausable.look();
+    }
+}
+
+impl Pausable {
+    fn lock(&self) -> MutexGuard<'_, Carried> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn gate(&self) -> MutexGuard<'_, ()> {
+        self.gate.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What the session runs on now; `None` while paused.
+    pub(super) fn current(&self) -> Option<Link> {
+        self.lock().link.clone()
+    }
+
+    /// One look: a checkpoint after a turn that ended, then a pause when idle or near the
+    /// environment's end. Nothing while a turn starts or runs, or another look's work does.
+    fn look(&self) {
+        let Ok(_gate) = self.gate.try_lock() else {
+            return;
+        };
+        let (link, remote, checkpoint) = {
+            let mut state = self.lock();
+            let (Some(link), Some(remote)) = (state.link.clone(), state.remote.clone()) else {
+                return;
+            };
+            let running = state.last.as_ref().is_some_and(|done| !done.is_set());
+            if running || link.busy() {
+                state.active = Instant::now();
+                return;
+            }
+            // A turn the provider ended left no environment to save from.
+            let checkpoint = state.turns > state.tried && !lost(&state);
+            (link, remote, checkpoint.then_some(state.turns))
+        };
+        if let Some(turn) = checkpoint {
+            match remote.save() {
+                Ok(_) => self.lock().saved = Some(turn),
+                Err(error) => note(
+                    &link,
+                    format!("couldn't save the session after turn {turn}: {error}"),
+                ),
+            }
+            // Tried once per turn.
+            self.lock().tried = turn;
+        }
+        let idle = self.lock().active.elapsed() >= self.idle;
+        // A turn started now could run its whole timeout.
+        let margin = self.spec.timeout.saturating_add(LIFETIME_MARGIN);
+        let ending = (remote.ends())
+            .is_some_and(|ends| ends.saturating_duration_since(Instant::now()) < margin);
+        if !(idle || ending) {
+            return;
+        }
+        let (turns, nothing) = {
+            let state = self.lock();
+            (state.turns, state.turns == 0 && state.saved.is_none())
+        };
+        // Idle with nothing a resume could open (no turn yet, no archive it started from): it
+        // stays, until its environment nears its end.
+        if nothing && !ending {
+            self.lock().active = Instant::now();
+            return;
+        }
+        // A checkpoint first, while the agent runs: an idle session whose session can't be
+        // saved stays, rather than lose it with its environment, and tries again when next idle.
+        if !nothing {
+            match remote.save() {
+                Ok(_) => self.lock().saved = Some(turns),
+                Err(error) if !ending => {
+                    note(
+                        &link,
+                        format!("couldn't save the session, so it stays unpaused: {error}"),
+                    );
+                    self.lock().active = Instant::now();
+                    return;
+                }
+                Err(error) => note(&link, format!("couldn't save the session: {error}")),
+            }
+        }
+        self.pause(&link, remote);
+    }
+
+    /// Pauses the session (holding the gate): stops the agent, saves the session, and deletes
+    /// the environment. A save that fails here leaves the checkpoint taken just before.
+    fn pause(&self, link: &Link, remote: Arc<Remote>) {
+        note(link, PAUSED.into());
+        link.halt();
+        let turns = self.lock().turns;
+        match remote.save() {
+            Ok(_) => {
+                let mut state = self.lock();
+                state.saved = Some(turns);
+                state.tried = turns;
+            }
+            Err(error) => note(
+                link,
+                format!(
+                    "couldn't save the session as it paused: {error}; it resumes from {}",
+                    self.checkpoint_text()
+                ),
+            ),
+        }
+        let mut state = self.lock();
+        state.link = None;
+        state.remote = None;
+        drop(state);
+        release(link, remote);
+    }
+
+    /// Starts a turn of `input`, resuming the session first when it is paused or its
+    /// environment was lost.
+    pub(super) fn turn(&self, input: &str) -> Result<(mpsc::Receiver<Event>, Arc<Done>), Error> {
+        let _gate = self.gate();
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(refused("the session has stopped".into()));
+        }
+        let (link, gone) = {
+            let state = self.lock();
+            (state.link.clone(), lost(&state))
+        };
+        let mut said = Vec::new();
+        let (link, (events, done)) = match link {
+            Some(link) if !gone || link.busy() => match link.turn(input) {
+                // The environment went between turns: the turn resumes, as after a lost turn.
+                Err(error) if matches!(error.kind, Kind::Sandbox(_)) => {
+                    let link = self.resume_from(Some(link), &mut said)?;
+                    let started = link.turn(input)?;
+                    (link, started)
+                }
+                started => (link, started?),
+            },
+            stale => {
+                let link = self.resume_from(stale, &mut said)?;
+                let started = link.turn(input)?;
+                (link, started)
+            }
+        };
+        let mut state = self.lock();
+        state.turns += 1;
+        state.last = Some(Arc::clone(&done));
+        state.active = Instant::now();
+        drop(state);
+        if said.is_empty() {
+            return Ok((events, done));
+        }
+        // The statuses come first, then the turn's own events.
+        let (sender, ahead) = mpsc::channel();
+        for text in said {
+            let status = Event::Status { text };
+            note_event(&link, &status);
+            let _ = sender.send(status);
+        }
+        std::thread::spawn(move || {
+            for event in events {
+                if sender.send(event).is_err() {
+                    return;
+                }
+            }
+        });
+        Ok((ahead, done))
+    }
+
+    /// Resumes the session, letting go of what is left of `stale`, a lost environment's link,
+    /// and adds the statuses to `said`.
+    fn resume_from(&self, stale: Option<Link>, said: &mut Vec<String>) -> Result<Link, Error> {
+        if let Some(stale) = stale {
+            // What is left of a lost environment goes, as a pause would take it.
+            stale.halt();
+            let mut state = self.lock();
+            state.link = None;
+            let remote = state.remote.take();
+            drop(state);
+            if let Some(remote) = remote {
+                release(&stale, remote);
+            }
+        }
+        said.push(RESUMING.to_string());
+        let link = self.resume()?;
+        said.push(format!("resumed from {}", self.checkpoint_text()));
+        Ok(link)
+    }
+
+    /// Opens the session again in a new environment, from the archive, its transcript going on
+    /// in the same files.
+    fn resume(&self) -> Result<Link, Error> {
+        if self.lock().saved.is_none() {
+            return Err(failed(
+                "the session's environment was lost before its first checkpoint, so it can't \
+                 resume; start a new session"
+                    .into(),
+            ));
+        }
+        let mut spec = self.spec.clone();
+        spec.resume = Some(self.id.clone());
+        if let Placement::Provider(placement) = &mut spec.placement
+            && let Some(carry) = &mut placement.session
+        {
+            carry.restore = Some(carry.save.clone());
+        }
+        let session = Session::open_in(&spec, Some(&self.transcript))?;
+        let (link, _) = session.into_link();
+        let mut state = self.lock();
+        state.remote = link.remote();
+        state.link = Some(link.clone());
+        state.last = None;
+        state.active = Instant::now();
+        Ok(link)
+    }
+
+    /// Which checkpoint the archive holds, as a status says it.
+    fn checkpoint_text(&self) -> String {
+        match self.lock().saved {
+            Some(0) => "the archive the session started from".into(),
+            None => "no checkpoint, so it can't resume".into(),
+            Some(turn) => format!("the checkpoint after turn {turn}"),
+        }
+    }
+
+    /// Stops the session: the agent, then a last save, then the environment's delete. The
+    /// save's error, when it fails, is written to the session's events and returned, as the
+    /// archive then holds only the last checkpoint.
+    pub(super) fn stop(&self) -> Result<(), Error> {
+        if self.stopped.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let _gate = self.gate();
+        let (link, remote, gone) = {
+            let mut state = self.lock();
+            let gone = lost(&state);
+            (state.link.take(), state.remote.take(), gone)
+        };
+        if let Some(link) = &link {
+            link.halt();
+        }
+        let mut saved = Ok(());
+        if let Some(remote) = remote {
+            if !gone && let Err(error) = remote.save() {
+                let why = format!(
+                    "couldn't save the session as it stopped: {error}; the archive holds {}",
+                    self.checkpoint_text()
+                );
+                if let Some(link) = &link {
+                    note(link, why.clone());
+                }
+                saved = Err(Error::new(error.kind, why));
+            }
+            if let Some(link) = &link {
+                release(link, remote);
+            }
+        }
+        saved
+    }
+}
+
+/// Lets `remote` go, so its last holder deletes the environment, waiting for the delete, and
+/// writes what the delete noted to the session's events through `link`.
+fn release(link: &Link, remote: Arc<Remote>) {
+    let notes = remote.notes();
+    drop(remote);
+    for text in notes.take() {
+        note(link, text);
+    }
+}
+
+/// Whether the last turn ended with the provider's error, which leaves no environment.
+fn lost(state: &Carried) -> bool {
+    let Some(done) = &state.last else {
+        return false;
+    };
+    let result = done.result.lock().unwrap_or_else(|e| e.into_inner());
+    matches!(&*result, Some(Err(error)) if matches!(error.kind, Kind::Sandbox(_)))
+}
+
+/// Writes a status to the session's events, through the process it runs on.
+fn note(link: &Link, text: String) {
+    note_event(link, &Event::Status { text });
+}
+
+fn note_event(link: &Link, event: &Event) {
+    if let Some(conn) = link.conn() {
+        conn.lock().write(event);
+    }
+}

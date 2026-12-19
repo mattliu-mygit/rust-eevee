@@ -118,7 +118,11 @@ pub(super) enum Opening {
 
 /// Opens a Claude session on `spec`, new or resuming `resume`. No Claude runs until a turn:
 /// each turn starts its own ([`Host::turn`]).
-pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Error> {
+pub(super) fn open(
+    spec: &RunSpec,
+    resume: Option<&str>,
+    resumed: Option<&Transcript>,
+) -> Result<Session, Error> {
     if spec.placement == Placement::Local {
         // Claude must be there, as a turn would find out.
         let parent = parent_of(spec);
@@ -141,11 +145,19 @@ pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Erro
         Some(id) => id.to_string(),
         None => new_session_id()?,
     };
-    let folder = run_folder(spec, Cli::Claude.binary())?;
-    let transcript = transcript_in(&folder);
-    for path in [&transcript.raw, &transcript.events, &transcript.stderr] {
-        File::create(path).map_err(|e| failed(format!("can't write {}: {e}", path.display())))?;
-    }
+    // A session resumed in place goes on in its transcript.
+    let (folder, transcript) = match resumed.and_then(|t| Some((t.raw.parent()?, t))) {
+        Some((folder, transcript)) => (folder.to_path_buf(), transcript.clone()),
+        None => {
+            let folder = run_folder(spec, Cli::Claude.binary())?;
+            let transcript = transcript_in(&folder);
+            for path in [&transcript.raw, &transcript.events, &transcript.stderr] {
+                File::create(path)
+                    .map_err(|e| failed(format!("can't write {}: {e}", path.display())))?;
+            }
+            (folder, transcript)
+        }
+    };
     // On a provider, the session's environment, where each turn's Claude starts.
     let remote = match &spec.placement {
         Placement::Provider(placement) => Some(
@@ -172,12 +184,9 @@ pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Erro
         interrupted: AtomicBool::new(false),
         state: Mutex::new(HostState::default()),
     });
-    Ok(Session {
-        link: Link::Claude(host),
-        id,
-        transcript,
-        last_turn: Mutex::default(),
-    })
+    let mut session = Session::new(Link::Claude(host), transcript);
+    session.id = id;
+    Ok(session)
 }
 
 /// A Claude session: its spec, its transcript, and the process of its latest turn. Each turn
@@ -222,6 +231,22 @@ struct Carry {
 impl Host {
     fn lock(&self) -> MutexGuard<'_, HostState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a turn runs, or its process is starting.
+    pub(super) fn busy(&self) -> bool {
+        let host = self.lock();
+        host.starting
+            || self.steering.load(Ordering::SeqCst)
+            || host.conn.as_ref().is_some_and(|c| c.lock().turn.is_some())
+    }
+
+    /// On a provider, the session's environment, until the session stops.
+    pub(super) fn remote(&self) -> Option<Arc<Remote>> {
+        self.remote
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// The latest turn's process.

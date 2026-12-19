@@ -210,6 +210,7 @@ impl World {
                 setup_timeout: eevee::spec::DEFAULT_SETUP_TIMEOUT,
                 start_in: None,
                 session: None,
+                idle: None,
             }),
             login: Login::Secret,
             additions: Additions::default(),

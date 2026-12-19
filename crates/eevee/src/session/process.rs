@@ -44,6 +44,10 @@ pub(crate) trait AgentProcess: Send + Sync {
     fn notes(&self) -> Vec<String> {
         Vec::new()
     }
+    /// The environment it runs in, on a provider, until it is stopped.
+    fn remote(&self) -> Option<std::sync::Arc<super::remote::Remote>> {
+        None
+    }
 }
 
 /// An agent on this machine: a child process in a process group of its own, which it leads,

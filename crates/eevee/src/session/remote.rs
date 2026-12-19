@@ -77,6 +77,17 @@ impl Remote {
         &self.start
     }
 
+    /// Saves the session to the placement's carry archive
+    /// ([`SessionEnvironment::save_session`]); `None` without carry.
+    pub(crate) fn save(&self) -> Result<Option<PathBuf>, Error> {
+        self.environment().save_session()
+    }
+
+    /// When the environment's lifetime ends; `None` when it doesn't.
+    pub(crate) fn ends(&self) -> Option<Instant> {
+        self.environment().ends()
+    }
+
     fn environment(&self) -> std::sync::MutexGuard<'_, SessionEnvironment> {
         self.environment.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -467,6 +478,13 @@ impl AgentProcess for ProviderProcess {
 
     fn lost(&self) -> Option<Error> {
         self.lost.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn remote(&self) -> Option<Arc<Remote>> {
+        self.remote
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn notes(&self) -> Vec<String> {

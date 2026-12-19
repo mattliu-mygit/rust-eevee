@@ -174,7 +174,7 @@ use crate::once::{
 };
 use crate::process::{run_folder, tail};
 use crate::registry::{Cli, SessionPath};
-use crate::spec::{Agent, Level, ProviderPlacement, RunSpec, SNAPSHOT_FOLDER, Settings};
+use crate::spec::{Agent, Level, Placement, ProviderPlacement, RunSpec, SNAPSHOT_FOLDER, Settings};
 
 /// Where each run's files go in its environment, followed by a random name.
 pub(crate) const ROOT_PREFIX: &str = "/tmp/eevee-run-";
@@ -692,6 +692,14 @@ pub(crate) struct SessionEnvironment {
     start: PathBuf,
     /// How long the environment, and each agent command, may live, in seconds.
     lifetime: u64,
+    /// When its lifetime ends, give or take the create's time; `None` past what an `Instant`
+    /// holds, as for a provider whose lifetimes don't end.
+    ends: Option<Instant>,
+    /// What saving the session ([`SessionEnvironment::save_session`]) needs: the spec, the
+    /// session's transcript folder, which errors name, and where notes go.
+    spec: RunSpec,
+    folder: PathBuf,
+    notes: Notes,
     environment: OpenEnvironment<'static>,
 }
 
@@ -707,10 +715,12 @@ impl SessionEnvironment {
     /// and the transcript folder named in errors is `folder`.
     ///
     /// The environment lives the provider's longest lifetime, since a session has no end eevee
-    /// knows. Refused besides what a run refuses: a provider without stdin, session carry,
-    /// outputs, and after commands, which a session doesn't have yet; `keep_session` is
-    /// Claude's alone, whose turns resume the session the turn before saved there, which ends
-    /// with the environment.
+    /// knows. With session carry, the run's folder is a carried run's
+    /// (`/tmp/eevee-run-session`) and the carry's `restore` goes in its home, as for a run.
+    /// Refused besides what a run refuses: a provider without stdin, outputs, and after
+    /// commands, which a session doesn't have yet, and session carry without `keep_session`;
+    /// without carry, `keep_session` is Claude's alone, whose turns resume the session the turn
+    /// before saved there, which ends with the environment.
     pub(crate) fn open(
         spec: &RunSpec,
         placement: &ProviderPlacement,
@@ -735,10 +745,10 @@ impl SessionEnvironment {
                  messages"
             )));
         }
-        if placement.session.is_some() {
+        if placement.session.is_some() && !spec.profile.keep_session {
             return Err(refused(format!(
-                "{name}: a session on a provider doesn't carry its session \
-                 (ProviderPlacement::session) yet"
+                "{name}: a session that carries its session (ProviderPlacement::session) must \
+                 keep it (keep_session: true), or there is nothing to resume"
             )));
         }
         if !placement.outputs.is_empty() {
@@ -753,10 +763,15 @@ impl SessionEnvironment {
                  run's CLI has exited"
             )));
         }
-        let layout = Layout::new(false)?;
+        // The archive to restore, read and checked before anything is created.
+        let restored = match (placement.session.as_ref()).and_then(|s| s.restore.as_deref()) {
+            Some(archive) => session::restore(cli, archive)?,
+            None => Vec::new(),
+        };
+        let layout = Layout::new(placement.session.is_some())?;
         let start = (placement.start_in.clone()).unwrap_or_else(|| layout.workdir());
         let line = line(&layout.home(cli))?;
-        let tar = layout.pack(spec, placement, cli, &line, &[])?;
+        let tar = layout.pack(spec, placement, cli, &line, &restored)?;
         let mounts = pack_mounts(placement)?;
         let lifetime = capabilities.max_lifetime_seconds;
         let mut request = create_request(spec, placement, cli, &layout, lifetime)?;
@@ -782,6 +797,7 @@ impl SessionEnvironment {
             notes: Arc::clone(&notes),
             lifetime,
         };
+        let created_at = Instant::now();
         let mut attempt = 0;
         // As a run's: the setup timeout from now, moved on by each wait between attempts.
         let mut deadline = Instant::now().checked_add(placement.setup_timeout);
@@ -833,6 +849,10 @@ impl SessionEnvironment {
             layout,
             start,
             lifetime,
+            ends: created_at.checked_add(Duration::from_secs(lifetime)),
+            spec: spec.clone(),
+            folder: folder.to_path_buf(),
+            notes,
             environment,
         };
         Ok((opened, line))
@@ -879,6 +899,60 @@ impl SessionEnvironment {
                     provider_message(cli, "start the session's agent", &error),
                 )
             })
+    }
+
+    /// When the environment's lifetime ends; `None` when it doesn't.
+    pub(crate) fn ends(&self) -> Option<Instant> {
+        self.ends
+    }
+
+    /// Saves the session to the placement's carry archive (`SessionCarry::save`), as a run does
+    /// once its CLI has exited, without ending anything: the redaction reads the CLI's session
+    /// paths there whole, failing when they hold a value it would replace, and the archive is
+    /// replaced whole. Taken while the agent runs, between its turns, it is a checkpoint, as
+    /// consistent as the CLI's store is then. Returns where it went; `None` without carry.
+    pub(crate) fn save_session(&self) -> Result<Option<PathBuf>, Error> {
+        let Placement::Provider(placement) = &self.spec.placement else {
+            return Ok(None);
+        };
+        let Some(carry) = &placement.session else {
+            return Ok(None);
+        };
+        let line = CommandLine::default();
+        let stage = Cell::new(None);
+        let job = Job {
+            spec: &self.spec,
+            provider: &self.provider,
+            cli: self.cli,
+            layout: &self.layout,
+            env: self.env.clone(),
+            line: &line,
+            tar: Vec::new(),
+            mounts: None,
+            outputs: Vec::new(),
+            folder: &self.folder,
+            cancel: &NO_CANCEL,
+            setup_timeout: Duration::ZERO,
+            start: self.start.clone(),
+            check_start: false,
+            carry: true,
+            stage: &stage,
+            notes: Arc::clone(&self.notes),
+            lifetime: self.lifetime,
+        };
+        let failed = |failure: Failure| match failure {
+            Failure::Final(error) => error,
+            Failure::Provider { doing, error, .. } => Error::new(
+                Kind::Sandbox(error.kind),
+                provider_message(self.cli, &doing, &error),
+            ),
+        };
+        let id = &self.environment.environment.id;
+        let trees = self.layout.session_paths(self.cli);
+        let (_, read) = job.redact(id, &[], &trees).map_err(failed)?;
+        let files = job.session_files(read).map_err(failed)?;
+        session::save(&carry.save, &files, now_seconds())?;
+        Ok(Some(carry.save.clone()))
     }
 
     /// Stops every process of the agent's user there ([`user::STOP_AGENT`]), such as what a

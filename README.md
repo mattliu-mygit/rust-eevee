@@ -461,6 +461,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             setup_timeout: DEFAULT_SETUP_TIMEOUT,
             start_in: None,
             session: None,
+            idle: None,
         }),
         login: Login::Secret,
         additions: Additions {
@@ -1052,9 +1053,39 @@ A provider that ends the agent's command itself, such as one that refuses it wit
 whose process dies, fails the session with its own error (`Kind::Sandbox`), not as the agent's
 exit; it isn't retried, as the agent may have started.
 
-Refused there for now: Cursor (whose session needs `settings: user`), custom ACP agents, session
-carry (`ProviderPlacement::session`), `outputs`, and after commands; and, as for a run,
-`settings: user`, `resume`, and `keep_session` but Claude's.
+#### Pausing and resuming
+
+A session with session carry (`ProviderPlacement::session`, with `keep_session: true`) doesn't
+hold its environment while nobody talks to it. Between turns, once it has sat
+`ProviderPlacement::idle` (15 minutes by default), or once less than its turn `timeout` plus 5
+minutes of its environment's lifetime is left, it pauses: eevee writes `paused: the environment
+is deleted until the next message` to its `events.jsonl`, stops the agent, saves its session to
+the carry's archive, as a run does, and deletes the environment. The next `Session::turn`
+resumes it before the turn starts, which takes as long as a session's start: a new environment
+with the archive restored, the agent opening the same session again (Devin's `session/load`,
+Codex's `thread/resume`, Claude's `--resume`), the transcript going on in the same files. That
+turn's events start with `resuming: starting the environment` and `resumed from the checkpoint
+after turn <n>`.
+
+After each turn eevee also saves the session while the agent runs (a checkpoint), so an
+environment lost mid-turn, such as one whose provider died, fails only that turn, with the
+provider's error; the next turn resumes from the last checkpoint, saying which, as does a turn
+that finds its environment gone between turns. A session lost before its first checkpoint, and
+not resumed from an archive, can't resume, and says so. An idle pause first saves the session
+while the agent runs: when that fails, the session stays unpaused, saying why, and tries again
+when next idle; a session with nothing to resume yet (no turn, no archive it started from) stays
+too. Only an environment near its end pauses regardless. The carry's `save` must be in a folder
+that exists when the session starts. `Session::stop` saves the session one last time, returning
+the error (and writing it to the events) when that fails, and deletes the environment, so
+`Session::resume` with the archive as the carry's `restore` goes on after a product restarts. A
+turn's approvals and interrupts reach only a running agent: while the session is paused,
+`Turn::respond` is refused, saying so. Two turns started at once resume the session once; the
+second is refused as any turn is while another runs.
+
+Refused there for now: Cursor (whose session needs `settings: user`), custom ACP agents,
+`outputs`, and after commands; a carried session that doesn't keep its session; and, as for a
+run, `settings: user`, `resume` without session carry, and `keep_session` without it but
+Claude's.
 
 ### Retries
 

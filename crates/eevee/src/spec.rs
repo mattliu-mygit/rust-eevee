@@ -2120,7 +2120,17 @@ pub struct ProviderPlacement {
     /// nothing, and `resume` and `keep_session` are refused on a provider. See
     /// [`SessionCarry`].
     pub session: Option<SessionCarry>,
+    /// How long a [`crate::session::Session`] with session carry (`session`) may sit between
+    /// turns before it pauses: eevee stops its agent, saves its session to the carry's
+    /// archive, and deletes its environment, and the next turn starts a new one from that
+    /// archive. `None` is [`DEFAULT_IDLE`]. A session pauses too, between turns, when less than
+    /// its turn `timeout` and 5 minutes of its environment's lifetime is left. Unused without
+    /// `session`, and by `run_once`.
+    pub idle: Option<Duration>,
 }
+
+/// The usual [`ProviderPlacement::idle`]: 15 minutes.
+pub const DEFAULT_IDLE: Duration = Duration::from_secs(15 * 60);
 
 /// A CLI's session carried across provider runs as an archive on this machine, so a
 /// conversation can go on one message per environment, with nothing left on the provider in
@@ -2186,7 +2196,7 @@ pub struct Mount {
 
 /// Two placements are equal when they name the same started provider (the same `Arc`) and the
 /// same image, labels, resources, read-only inputs, mounts, outputs, snapshot, setup timeout,
-/// start folder, and session carry.
+/// start folder, session carry, and idle time.
 impl PartialEq for ProviderPlacement {
     fn eq(&self, other: &ProviderPlacement) -> bool {
         Arc::ptr_eq(&self.provider, &other.provider)
@@ -2201,6 +2211,7 @@ impl PartialEq for ProviderPlacement {
             && self.setup_timeout == other.setup_timeout
             && self.start_in == other.start_in
             && self.session == other.session
+            && self.idle == other.idle
     }
 }
 
@@ -2222,6 +2233,7 @@ impl fmt::Debug for ProviderPlacement {
             .field("setup_timeout", &self.setup_timeout)
             .field("start_in", &self.start_in)
             .field("session", &self.session)
+            .field("idle", &self.idle)
             .finish()
     }
 }

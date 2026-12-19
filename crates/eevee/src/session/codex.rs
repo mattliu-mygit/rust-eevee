@@ -101,7 +101,7 @@
 //! turn ended.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -116,6 +116,7 @@ use crate::events::{
     AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, FileChange, FileChangeKind,
     Question, StepStatus, ToolCall, ToolKind, labelled,
 };
+use crate::once::Transcript;
 use crate::process::GRACE;
 use crate::registry::Cli;
 use crate::spec::{Agent, CodexOptions, Effort, Level, RunSpec, Settings};
@@ -270,15 +271,14 @@ fn call(conn: &Conn, method: &str, params: Value) -> Result<Value, Error> {
 }
 
 /// Starts Codex's app-server for `spec` and opens its thread: a new one, or `resume`.
-pub(super) fn open(spec: &RunSpec, resume: Option<&str>) -> Result<Session, Error> {
-    let (conn, transcript) = Conn::spawn(spec, Some(Cli::Codex), None, None, None)?;
+pub(super) fn open(
+    spec: &RunSpec,
+    resume: Option<&str>,
+    resumed: Option<&Transcript>,
+) -> Result<Session, Error> {
+    let (conn, transcript) = Conn::spawn(spec, Some(Cli::Codex), None, None, resumed)?;
     // From here on, dropping the session stops Codex.
-    let mut session = Session {
-        link: Link::Agent(Arc::clone(&conn)),
-        id: String::new(),
-        transcript,
-        last_turn: Mutex::default(),
-    };
+    let mut session = Session::new(Link::Agent(Arc::clone(&conn)), transcript);
     match open_thread(&mut session, spec, resume, &conn) {
         Ok(()) => Ok(session),
         Err(error) => Err(error.with_transcript(&session.transcript)),

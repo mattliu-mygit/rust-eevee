@@ -60,6 +60,9 @@
 //! start a `claude` in that one environment. Cursor's and custom ACP agents' sessions run only
 //! on this machine for now.
 //!
+//! A session there that carries its session (`ProviderPlacement::session`) pauses when idle,
+//! deleting its environment, and resumes at its next turn (`session/pause.rs`).
+//!
 //! With `settings: user` the agent runs in the user's home with the user's own config. Devin's
 //! [`crate::spec::DevinOptions::allow`] and `deny` rules, when given, go in a copy of the user's
 //! config (`--config`), as in `run_once`, and its `sessions_dir` moves its session store. A
@@ -69,6 +72,7 @@
 mod acp;
 mod claude;
 mod codex;
+mod pause;
 mod process;
 mod remote;
 
@@ -123,6 +127,8 @@ pub struct Session {
     transcript: Transcript,
     /// How the last turn handed out ends, so the next turn can wait for a dropped one.
     last_turn: Mutex<Option<Arc<Done>>>,
+    /// Set once its link was taken ([`Session::into_link`]): dropping it then stops nothing.
+    detached: bool,
 }
 
 /// One turn of a session, from [`Session::turn`] until the agent ends it, through any turns
@@ -138,20 +144,57 @@ pub struct Turn {
 }
 
 /// What a session's turns run on: one process for the session (an ACP agent's, or Codex's
-/// app-server), or Claude's process per turn.
+/// app-server), Claude's process per turn, or, for a session on a provider that carries its
+/// session, whichever of those runs it now, none while it is paused (`session/pause.rs`).
 #[derive(Clone)]
 enum Link {
     Agent(Arc<Conn>),
     Claude(Arc<claude::Host>),
+    Carried(Arc<pause::Pausable>),
 }
 
 impl Link {
     /// The process the session's turn runs on now (for Claude, the last turn's, which has
-    /// stopped once that turn ended); `None` before a Claude session's first turn.
+    /// stopped once that turn ended); `None` before a Claude session's first turn, and while a
+    /// carried session is paused.
     fn conn(&self) -> Option<Arc<Conn>> {
         match self {
             Link::Agent(conn) => Some(Arc::clone(conn)),
             Link::Claude(host) => host.current(),
+            Link::Carried(carried) => carried.current()?.conn(),
+        }
+    }
+
+    /// The link the session runs on now: itself, or a carried session's, `None` while paused.
+    fn current(&self) -> Option<Link> {
+        match self {
+            Link::Carried(carried) => carried.current(),
+            _ => Some(self.clone()),
+        }
+    }
+
+    /// Whether it is a carried session's, paused now.
+    fn paused(&self) -> bool {
+        matches!(self, Link::Carried(carried) if carried.current().is_none())
+    }
+
+    /// The environment it runs in, on a provider.
+    fn remote(&self) -> Option<Arc<Remote>> {
+        match self {
+            Link::Agent(conn) => conn.process.remote(),
+            Link::Claude(host) => host.remote(),
+            Link::Carried(carried) => carried.current()?.remote(),
+        }
+    }
+
+    /// Stops what it runs on.
+    fn halt(&self) {
+        match self {
+            Link::Agent(conn) => conn.shutdown(),
+            Link::Claude(host) => host.stop(),
+            Link::Carried(carried) => {
+                let _ = carried.stop();
+            }
         }
     }
 }
@@ -216,26 +259,47 @@ impl Session {
     }
 
     fn start_turn(&self, input: &str) -> Result<Turn, Error> {
-        let conn = match &self.link {
+        let (events, done) = match &self.link {
+            Link::Carried(carried) => carried.turn(input)?,
+            link => link.turn(input)?,
+        };
+        Ok(Turn {
+            link: self.link.clone(),
+            events,
+            done,
+            transcript: self.transcript.clone(),
+        })
+    }
+
+    /// A session on `link`, its transcript `transcript`, its id not yet known.
+    fn new(link: Link, transcript: Transcript) -> Session {
+        Session {
+            link,
+            id: String::new(),
+            transcript,
+            last_turn: Mutex::default(),
+            detached: false,
+        }
+    }
+
+    /// Its link and id, which go on after it: dropping it then stops nothing.
+    fn into_link(mut self) -> (Link, String) {
+        self.detached = true;
+        (self.link.clone(), std::mem::take(&mut self.id))
+    }
+}
+
+impl Link {
+    /// Starts a turn of `input` on the agent or Claude session it runs: its events and how it
+    /// ends.
+    fn turn(&self, input: &str) -> Result<(mpsc::Receiver<Event>, Arc<Done>), Error> {
+        let conn = match self {
             Link::Agent(conn) => conn,
-            Link::Claude(host) => {
-                let (events, done) = host.turn(input)?;
-                return Ok(Turn {
-                    link: self.link.clone(),
-                    events,
-                    done,
-                    transcript: self.transcript.clone(),
-                });
-            }
+            Link::Claude(host) => return host.turn(input),
+            Link::Carried(carried) => return carried.turn(input),
         };
         if conn.wire == Wire::Codex {
-            let (events, done) = codex::turn(conn, input)?;
-            return Ok(Turn {
-                link: self.link.clone(),
-                events,
-                done,
-                transcript: self.transcript.clone(),
-            });
+            return codex::turn(conn, input);
         }
         let mut state = conn.lock();
         if state.stopped {
@@ -255,31 +319,52 @@ impl Session {
         blocks.push(text_block(input));
         conn.prompt(&mut state, blocks, sender, Arc::clone(&done));
         drop(state);
-        Ok(Turn {
-            link: self.link.clone(),
-            events,
-            done,
-            transcript: self.transcript.clone(),
-        })
+        Ok((events, done))
     }
 
+    /// Whether a turn runs on it, or a Claude turn's process is starting.
+    fn busy(&self) -> bool {
+        match self {
+            Link::Claude(host) => host.busy(),
+            link => link.conn().is_some_and(|conn| conn.lock().turn.is_some()),
+        }
+    }
+}
+
+impl Session {
     /// Stops the agent and everything it started, ending a running turn interrupted. A request
     /// still waiting for the agent, such as a steer's, fails at once as `Cancelled`, as does
     /// one made after the stop, which is never sent; a steered turn still starting ends
     /// interrupted.
     pub fn stop(self) -> Result<(), Error> {
-        self.halt();
-        Ok(())
+        match &self.link {
+            Link::Carried(carried) => carried.stop(),
+            link => {
+                link.halt();
+                Ok(())
+            }
+        }
     }
 
     fn halt(&self) {
-        match &self.link {
-            Link::Agent(conn) => conn.shutdown(),
-            Link::Claude(host) => host.stop(),
+        if !self.detached {
+            self.link.halt();
         }
     }
 
     fn open(spec: &RunSpec) -> Result<Session, Error> {
+        if let Placement::Provider(placement) = &spec.placement
+            && placement.session.is_some()
+        {
+            spec.check()?;
+            refuse(spec)?;
+            return pause::open(spec);
+        }
+        Session::open_in(spec, None)
+    }
+
+    /// Opens `spec`'s session, its transcript going on in `resumed` when given.
+    fn open_in(spec: &RunSpec, resumed: Option<&Transcript>) -> Result<Session, Error> {
         spec.check()?;
         let preset = refuse(spec)?;
         if let Placement::Provider(_) = &spec.placement
@@ -292,19 +377,14 @@ impl Session {
             )));
         }
         if preset == Some(Cli::Claude) {
-            return claude::open(spec, spec.resume.as_deref());
+            return claude::open(spec, spec.resume.as_deref(), resumed);
         }
         if preset == Some(Cli::Codex) {
-            return codex::open(spec, spec.resume.as_deref());
+            return codex::open(spec, spec.resume.as_deref(), resumed);
         }
-        let (conn, transcript) = Conn::spawn(spec, preset, None, None, None)?;
+        let (conn, transcript) = Conn::spawn(spec, preset, None, None, resumed)?;
         // From here on, dropping the session stops the agent.
-        let mut session = Session {
-            link: Link::Agent(Arc::clone(&conn)),
-            id: String::new(),
-            transcript,
-            last_turn: Mutex::default(),
-        };
+        let mut session = Session::new(Link::Agent(Arc::clone(&conn)), transcript);
         match session.open_acp(spec, preset, &conn) {
             Ok(()) => Ok(session),
             Err(error) => Err(error.with_transcript(&session.transcript)),
@@ -461,6 +541,12 @@ impl Turn {
     /// [`Event::QuestionAsked`]'s). Refused for a request that isn't waiting, or an answer that
     /// doesn't fit it.
     pub fn respond(&self, request_id: &str, answer: Answer) -> Result<(), Error> {
+        if self.link.paused() {
+            return Err(refused(format!(
+                "no request {request_id} is waiting: the session is paused, its environment \
+                 deleted until the next turn"
+            )));
+        }
         let conn = self
             .link
             .conn()
@@ -503,19 +589,21 @@ impl Turn {
                 }
             }
         };
-        match &self.link {
+        match self.link.current() {
             // A steered Claude turn passes from the old process, whose reader ends the turn and
             // then marks the steered start while holding that process's lock, to a new process.
             // Checked once before the old process's turn, the start could be marked only after;
             // checked again after it, the mark is seen. A turn its start already sent is then
             // running in the latest process, where the second cancel finds it.
-            Link::Claude(host) => {
+            Some(Link::Claude(host)) => {
                 host.interrupt_starting();
                 cancel_running();
                 host.interrupt_starting();
                 cancel_running();
             }
-            _ => cancel_running(),
+            Some(_) => cancel_running(),
+            // Paused: no turn runs.
+            None => {}
         }
         Ok(())
     }

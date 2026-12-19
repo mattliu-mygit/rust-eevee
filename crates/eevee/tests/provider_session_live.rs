@@ -16,7 +16,9 @@ use std::time::Duration;
 use eevee::error::Kind;
 use eevee::events::{EndReason, Event};
 use eevee::session::{Answer, Session, Turn};
-use eevee::spec::{Agent, CursorOptions, Level, Login, Mount, Placement, RunSpec, Settings};
+use eevee::spec::{
+    Agent, CursorOptions, Level, Login, Mount, Placement, RunSpec, SessionCarry, Settings,
+};
 use eevee_sandbox::error::ErrorKind;
 use provider::*;
 use serde_json::{Value, json};
@@ -691,6 +693,386 @@ fn a_claude_turn_never_starts_beside_what_the_last_left_running() {
         "{error}"
     );
     assert_eq!(agent_argvs(&world).len(), 1);
+    session.stop().unwrap();
+    assert!(world.environments().is_empty());
+}
+
+/// Devin at `full` on the world's provider, carrying its session to `session.tar.gz` in the
+/// world's folder, pausing after `idle`.
+fn carried_spec(
+    world: &World,
+    provider: &std::sync::Arc<eevee_sandbox::client::Provider>,
+    idle: Duration,
+) -> RunSpec {
+    let mut spec = provider_spec(world, provider);
+    spec.profile.keep_session = true;
+    let placement = placement(&mut spec);
+    placement.session = Some(SessionCarry {
+        restore: None,
+        save: world.path().join("session.tar.gz"),
+    });
+    placement.idle = Some(idle);
+    spec
+}
+
+/// Waits until `ready` holds, for at most 20 s.
+fn until(what: &str, ready: impl Fn() -> bool) {
+    let since = std::time::Instant::now();
+    while !ready() {
+        assert!(
+            since.elapsed() < Duration::from_secs(20),
+            "{what} never came"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The texts of `events`' messages, joined.
+fn said(events: &[Event]) -> String {
+    (events.iter())
+        .filter_map(|event| match event {
+            Event::Message { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The texts of `events`' statuses.
+fn statuses(events: &[Event]) -> Vec<String> {
+    (events.iter())
+        .filter_map(|event| match event {
+            Event::Status { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The statuses the session's events file holds.
+fn file_statuses(session: &Session) -> Vec<String> {
+    let text = std::fs::read_to_string(&session.transcript().events).unwrap();
+    let events: Vec<Event> = (text.lines())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    statuses(&events)
+}
+
+#[test]
+fn an_idle_session_pauses_and_the_next_send_resumes_it() {
+    let world = world("session-live-pause");
+    let provider = world.provider();
+    let spec = carried_spec(&world, &provider, Duration::from_secs(1));
+    let session = Session::start(&spec).unwrap();
+    let id = session.id().to_string();
+    assert!(said(&run_turn(&session, "remember periwinkle")).contains("noted"));
+    until("the pause", || world.environments().is_empty());
+    assert!(world.path().join("session.tar.gz").exists());
+    assert!(
+        file_statuses(&session)
+            .contains(&"paused: the environment is deleted until the next message".to_string())
+    );
+
+    let resumed = run_turn(&session, "recall");
+    assert_eq!(
+        statuses(&resumed)[..2],
+        [
+            "resuming: starting the environment",
+            "resumed from the checkpoint after turn 1"
+        ]
+    );
+    assert!(
+        said(&resumed).contains("you said: remember periwinkle"),
+        "{resumed:?}"
+    );
+    // A new environment, where Devin loaded the session.
+    assert_eq!(world.sent("create").len(), 2);
+    let loaded = logged(&world, "load");
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0]["params"]["sessionId"], id.as_str());
+    session.stop().unwrap();
+    assert!(world.environments().is_empty());
+    world.assert_no_secret();
+}
+
+#[test]
+fn a_session_pauses_before_its_lifetime_ends() {
+    let world = world("session-live-lifetime");
+    // Lifetime enough for its setup, a turn's timeout, and 5 minutes: it pauses once less
+    // than a turn's timeout and 5 minutes is left, about 5 s in, idle or not.
+    let provider = world.provider_with(json!([]), json!({"max_lifetime_seconds": 5 + 30 + 300}));
+    let mut spec = carried_spec(&world, &provider, Duration::from_secs(3600));
+    placement(&mut spec).setup_timeout = Duration::from_secs(5);
+    let session = Session::start(&spec).unwrap();
+    run_turn(&session, "remember lime");
+    until("the pause", || world.environments().is_empty());
+    let resumed = run_turn(&session, "recall");
+    assert!(said(&resumed).contains("remember lime"), "{resumed:?}");
+    session.stop().unwrap();
+    assert!(world.environments().is_empty());
+}
+
+#[test]
+fn a_killed_environment_mid_turn_fails_the_turn_and_resumes_from_the_checkpoint() {
+    let world = world("session-live-killed");
+    let provider = world.provider();
+    let spec = carried_spec(&world, &provider, Duration::from_secs(3600));
+    let session = Session::start(&spec).unwrap();
+    run_turn(&session, "remember fig");
+    let archive = world.path().join("session.tar.gz");
+    until("the checkpoint", || archive.exists());
+    let turn = session.turn("slow").unwrap();
+    // The environment goes mid-turn, as one the provider lost.
+    for id in world.environments() {
+        provider
+            .delete(&eevee_sandbox::types::EnvironmentId(id))
+            .unwrap();
+    }
+    let ended = events(&turn);
+    let error = turn.wait().unwrap_err();
+    assert!(matches!(error.kind, Kind::Sandbox(_)), "{error}");
+    assert!(
+        matches!(
+            ended.last(),
+            Some(Event::TurnEnded {
+                reason: EndReason::Failed,
+                ..
+            })
+        ),
+        "{ended:?}"
+    );
+    let resumed = run_turn(&session, "recall");
+    assert_eq!(
+        statuses(&resumed)[..2],
+        [
+            "resuming: starting the environment",
+            "resumed from the checkpoint after turn 1"
+        ]
+    );
+    assert!(
+        said(&resumed).contains("you said: remember fig"),
+        "{resumed:?}"
+    );
+    session.stop().unwrap();
+    assert!(world.environments().is_empty());
+}
+
+#[test]
+fn stop_while_paused_leaves_nothing() {
+    let world = world("session-live-stop-paused");
+    let provider = world.provider();
+    let session = Session::start(&carried_spec(&world, &provider, Duration::from_secs(1))).unwrap();
+    run_turn(&session, "remember plum");
+    until("the pause", || world.environments().is_empty());
+    let creates = world.sent("create").len();
+    session.stop().unwrap();
+    assert_eq!(world.sent("create").len(), creates);
+    assert!(world.environments().is_empty());
+}
+
+#[test]
+fn approve_or_interrupt_while_paused_is_refused() {
+    let world = world("session-live-answer-paused");
+    let provider = world.provider();
+    let session = Session::start(&carried_spec(&world, &provider, Duration::from_secs(1))).unwrap();
+    let turn = session.turn("remember pear").unwrap();
+    events(&turn);
+    until("the pause", || world.environments().is_empty());
+    let sent = world.requests().len();
+    let error = turn
+        .respond("101", Answer::Option("allow".into()))
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("the session is paused"), "{error}");
+    // The turn has ended: its interrupt does nothing, and nothing goes to the provider.
+    turn.interrupt().unwrap();
+    assert_eq!(world.requests().len(), sent);
+    session.stop().unwrap();
+}
+
+#[test]
+fn two_sends_racing_a_pause_resume_once() {
+    let world = world("session-live-race");
+    let provider = world.provider();
+    let session = Session::start(&carried_spec(&world, &provider, Duration::from_secs(1))).unwrap();
+    run_turn(&session, "remember cherry");
+    until("the pause", || world.environments().is_empty());
+    let results: Vec<Result<Vec<Event>, Kind>> = std::thread::scope(|scope| {
+        let sends: Vec<_> = (0..2)
+            .map(|_| {
+                scope.spawn(|| match session.turn("recall") {
+                    Ok(turn) => Ok(events(&turn)),
+                    Err(error) => Err(error.kind),
+                })
+            })
+            .collect();
+        sends.into_iter().map(|send| send.join().unwrap()).collect()
+    });
+    let started: Vec<&Vec<Event>> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+    assert_eq!(started.len(), 1, "{results:?}");
+    assert!(said(started[0]).contains("remember cherry"));
+    assert!(results.contains(&Err(Kind::Refused)), "{results:?}");
+    // One resume: the first environment and one more.
+    assert_eq!(world.sent("create").len(), 2);
+    session.stop().unwrap();
+    assert!(world.environments().is_empty());
+}
+
+#[test]
+fn resume_after_a_product_restart_uses_the_archive() {
+    let world = world("session-live-restart");
+    let provider = world.provider();
+    let spec = carried_spec(&world, &provider, Duration::from_secs(3600));
+    let session = Session::start(&spec).unwrap();
+    let id = session.id().to_string();
+    run_turn(&session, "remember kiwi");
+    // Stopping saves the session last.
+    session.stop().unwrap();
+    let archive = world.path().join("session.tar.gz");
+    assert!(archive.exists());
+
+    // A product started again resumes it from its archive.
+    let mut again = spec.clone();
+    placement(&mut again).session = Some(SessionCarry {
+        restore: Some(archive.clone()),
+        save: archive,
+    });
+    let session = Session::resume(&again, &id).unwrap();
+    let recalled = run_turn(&session, "recall");
+    assert!(
+        said(&recalled).contains("you said: remember kiwi"),
+        "{recalled:?}"
+    );
+    assert_eq!(
+        logged(&world, "load")[0]["params"]["sessionId"],
+        id.as_str()
+    );
+    session.stop().unwrap();
+    assert!(world.environments().is_empty());
+}
+
+#[test]
+fn a_carried_claude_session_pauses_once_it_has_something_to_resume() {
+    let world = cli_world("session-live-claude-pause");
+    let provider = world.provider();
+    let mut spec = carried_spec(&world, &provider, Duration::from_secs(1));
+    spec.agent = claude();
+    let session = Session::start(&spec).unwrap();
+    let id = session.id().to_string();
+    // No message has reached Claude, so nothing could resume it: it stays.
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(world.environments().len(), 1);
+    run_turn(&session, "Hello?");
+    until("the pause", || world.environments().is_empty());
+    let resumed = run_turn(&session, "Again?");
+    assert_eq!(
+        statuses(&resumed)[..2],
+        [
+            "resuming: starting the environment",
+            "resumed from the checkpoint after turn 1"
+        ]
+    );
+    session.stop().unwrap();
+    let argvs = agent_argvs(&world);
+    assert_eq!(argvs.len(), 2, "{argvs:?}");
+    assert!(
+        argvs[0].contains(&format!("--session-id={id}")),
+        "{argvs:?}"
+    );
+    assert!(argvs[1].contains(&format!("--resume={id}")), "{argvs:?}");
+    assert_eq!(world.sent("create").len(), 2);
+    assert!(world.environments().is_empty());
+}
+
+#[test]
+fn an_idle_session_whose_save_fails_stays_unpaused() {
+    let world = world("session-live-save-fails");
+    // The checkpoint after the turn and the save before the pause fail; later ones work.
+    let provider = world.provider_with(
+        json!([{"method": "exec", "argv": "perl", "kind": "no_response", "times": 2}]),
+        json!({}),
+    );
+    let session = Session::start(&carried_spec(&world, &provider, Duration::from_secs(1))).unwrap();
+    run_turn(&session, "remember quince");
+    until("the failed save", || {
+        file_statuses(&session)
+            .iter()
+            .any(|s| s.contains("so it stays unpaused"))
+    });
+    assert_eq!(world.environments().len(), 1);
+    // Idle again, it saves and pauses, and nothing is lost.
+    until("the pause", || world.environments().is_empty());
+    let resumed = run_turn(&session, "recall");
+    assert!(said(&resumed).contains("remember quince"), "{resumed:?}");
+    session.stop().unwrap();
+}
+
+#[test]
+fn an_environment_lost_between_turns_resumes_at_the_next_turn() {
+    let world = world("session-live-lost-between");
+    let provider = world.provider();
+    let session =
+        Session::start(&carried_spec(&world, &provider, Duration::from_secs(3600))).unwrap();
+    run_turn(&session, "remember fig");
+    until("the checkpoint", || {
+        world.path().join("session.tar.gz").exists()
+    });
+    for id in world.environments() {
+        provider
+            .delete(&eevee_sandbox::types::EnvironmentId(id))
+            .unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let resumed = run_turn(&session, "recall");
+    assert_eq!(statuses(&resumed)[0], "resuming: starting the environment");
+    assert!(
+        said(&resumed).contains("you said: remember fig"),
+        "{resumed:?}"
+    );
+    session.stop().unwrap();
+    assert!(world.environments().is_empty());
+}
+
+#[test]
+fn stop_says_when_its_last_save_failed() {
+    let world = world("session-live-stop-unsaved");
+    let provider = world.provider_with(
+        json!([{"method": "exec", "argv": "perl", "kind": "no_response", "times": 2}]),
+        json!({}),
+    );
+    let session =
+        Session::start(&carried_spec(&world, &provider, Duration::from_secs(3600))).unwrap();
+    run_turn(&session, "remember date");
+    let events = session.transcript().events.clone();
+    let error = session.stop().unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("couldn't save the session as it stopped"),
+        "{error}"
+    );
+    let written = std::fs::read_to_string(events).unwrap();
+    assert!(written.contains("couldn't save the session as it stopped"));
+    assert!(world.environments().is_empty());
+}
+
+#[test]
+fn a_carried_session_whose_archive_has_no_folder_is_refused() {
+    let world = world("session-live-no-folder");
+    let provider = world.provider();
+    let mut spec = carried_spec(&world, &provider, Duration::from_secs(3600));
+    placement(&mut spec).session.as_mut().unwrap().save =
+        world.path().join("missing/session.tar.gz");
+    let error = Session::start(&spec).map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(world.sent("create").is_empty());
+}
+
+#[test]
+fn a_session_on_a_provider_whose_lifetimes_dont_end_opens() {
+    let world = world("session-live-unbounded");
+    let provider = world.provider_with(json!([]), json!({"max_lifetime_seconds": u64::MAX}));
+    let session =
+        Session::start(&carried_spec(&world, &provider, Duration::from_secs(3600))).unwrap();
+    run_turn(&session, "remember lemon");
     session.stop().unwrap();
     assert!(world.environments().is_empty());
 }
