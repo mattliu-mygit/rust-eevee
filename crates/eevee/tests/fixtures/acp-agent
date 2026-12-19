@@ -10,7 +10,8 @@ its last block's text:
 - "approve": asks permission (request 101) to run a command; an answer selecting an option adds
   a chunk naming it and ends the turn; a cancelled answer ends it cancelled.
 - "slow": holds its turn until session/cancel; with "stop slowly", ends it 1 s after the cancel;
-  with "deaf", never ends it.
+  with "deaf", never ends it; "remember ... slow" first appends the prompt to its session store,
+  as "remember ..." does.
 - "crash": writes "crashed on purpose" to stderr and exits 3 mid-turn.
 - "leak": answers with Devin's login file, read where a run on the fake provider put it
   (`$FAKE_PROVIDER_ROOT$HOME/.local/share/devin/credentials.toml`), in a text chunk, and the
@@ -158,6 +159,12 @@ for line in sys.stdin:
             sys.stderr.flush()
             sys.exit(3)
         if "slow" in text:
+            if text.startswith("remember"):
+                store = os.environ.get("FAKE_PROVIDER_ROOT", "") + os.environ.get("HOME", "") + \
+                    "/.local/share/devin/cli/sessions.db"
+                os.makedirs(os.path.dirname(store), exist_ok=True)
+                with open(store, "a") as out:
+                    out.write(text + "\n")
             continue
         if "leak" in text:
             login = os.environ.get("FAKE_PROVIDER_ROOT", "") + os.environ.get("HOME", "") + \

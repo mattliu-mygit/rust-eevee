@@ -1201,12 +1201,81 @@ fn after_the_agent_exits_an_environment_holding_unsaved_turns_stays_and_the_send
     until("the failed checkpoint after turn 3", || failed(3));
     assert_eq!(saves(), 3);
     // The archive holds turn 1 only: resuming would lose turn 2, so the send saves again, and
-    // when that fails too, the environment stays.
+    // when that fails too, the environment stays; the next send fails at once, saving nothing.
     let error = session.turn("recall").map(|_| ()).unwrap_err();
     assert!(error.message.contains("devin exited"), "{error}");
     assert!(error.message.contains("stop the session"), "{error}");
     assert_eq!(saves(), 4);
+    let again = session.turn("recall").map(|_| ()).unwrap_err();
+    assert!(again.message.contains("stop the session"), "{again}");
+    assert_eq!(saves(), 4);
     assert_eq!(world.environments().len(), 1);
+    let _ = session.stop();
+}
+
+#[test]
+fn a_turn_that_timed_out_counts_and_one_eevee_stopped_its_agent_in_doesnt() {
+    // A turn that timed out, its agent running on, and whose checkpoint failed: when the agent
+    // exits in the next turn, the environment, which alone holds it, stays.
+    let world = world("session-live-agent-exit-timed-out");
+    let provider = world.provider();
+    let count = world.path().join("saves");
+    let after = format!(
+        "echo x >>'{0}'; [ \"$(wc -l <'{0}')\" -le 1 ]",
+        count.display()
+    );
+    let mut spec = saving_spec(
+        &world,
+        &provider,
+        Duration::from_secs(3600),
+        &[after.as_str()],
+    );
+    spec.timeout = Duration::from_secs(3);
+    let session = Session::start(&spec).unwrap();
+    run_turn(&session, "remember kiwi");
+    until("the checkpoint", || {
+        world.path().join("session.tar.gz").exists()
+    });
+    let turn = session.turn("remember mango slow").unwrap();
+    let _ = events(&turn);
+    assert_eq!(turn.wait().unwrap_err().kind, Kind::Timeout);
+    until("the failed checkpoint after turn 2", || {
+        failed_save(&session, 2)
+    });
+    let turn = session.turn("crash").unwrap();
+    let _ = events(&turn);
+    assert!(turn.wait().is_err());
+    let error = session.turn("recall").map(|_| ()).unwrap_err();
+    assert!(error.message.contains("stop the session"), "{error}");
+    assert_eq!(world.environments().len(), 1);
+    let _ = session.stop();
+
+    // A turn eevee stopped its agent in, as it does 30 s after an interrupt the agent ignores:
+    // the send resumes from the turn before.
+    let stopped = self::world("session-live-agent-exit-interrupt");
+    let provider = stopped.provider();
+    let (session, _) = counting_saves(&stopped, &provider, "[ $n -gt 1 ]");
+    run_turn(&session, "remember kiwi");
+    until("the checkpoint", || {
+        stopped.path().join("session.tar.gz").exists()
+    });
+    let turn = session.turn("slow deaf").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    turn.interrupt().unwrap();
+    // Past the interrupt's 30 s grace.
+    let events = turn.events();
+    while !matches!(
+        events
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the turn's end"),
+        Event::TurnEnded { .. }
+    ) {}
+    let _ = turn.wait();
+    let resumed = run_turn(&session, "recall");
+    assert!(
+        said(&resumed).contains("you said: remember kiwi"),
+        "{resumed:?}"
+    );
     let _ = session.stop();
 }
 

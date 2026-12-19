@@ -1072,10 +1072,10 @@ after turn <n>`.
 After each turn eevee also saves the session while the agent runs (a checkpoint), so an
 environment lost mid-turn, such as one whose provider died, fails only that turn, with the
 provider's error; the next turn resumes from the last checkpoint, saying which, as does a turn
-that finds its environment gone between turns or its agent exited. After an exit it saves the
-session first when the archive lacks a turn that ended well in that environment, and when that
-save fails the environment stays and the turn fails, saying to stop the session, so
-`Session::stop` can still save it. Until a save reaches the
+that finds its environment gone between turns or its agent exited. After an exit, the first turn
+saves the session when the archive lacks a turn that ended in that environment with the agent
+running on (a timed-out one included), and when that save fails the environment stays and each
+turn fails at once, saying to stop the session, so `Session::stop` can still save it. Until a save reaches the
 carry's `save`, a resume restores the archive the session started from (`restore`). A session
 lost before its first checkpoint, and not resumed from an archive, can't resume, and says so. An idle pause first saves the session
 while the agent runs, unless the checkpoint after its last turn holds it already: when that fails, the session stays unpaused, saying why, and tries again
