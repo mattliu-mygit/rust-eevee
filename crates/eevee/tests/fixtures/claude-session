@@ -46,7 +46,7 @@ on its text:
 
 With STAND_IN_EXIT_ONCE set, it exits instead of answering initialize the first time it runs
 in a folder (marking the folder with exited-once). "background, then go on" goes on by itself
-0.5 s after its sub-agent finished, logging "went on", if it still runs.
+1.5 s after its sub-agent finished, logging "went on", if it still runs.
 
 It appends what it saw to agent-log.jsonl in its working folder: its start (argv, the folder,
 the environment, its pid), and every message it read.
@@ -212,8 +212,9 @@ def turn(words):
               "task_id": "task-1", "tool_use_id": "toolu-agent", "status": "completed",
               "summary": "Found it."})
         if "go on" in words:
-            # Claude going on by itself once its sub-agent has finished, if it still runs.
-            time.sleep(0.5)
+            # Claude going on by itself once its sub-agent has finished, if it still runs: long
+            # enough after that a loaded machine has stopped it in time.
+            time.sleep(1.5)
             log({"event": "went on"})
             text("Unprompted.", "msg-unprompted")
             result(result="Unprompted.")

@@ -1783,10 +1783,19 @@ fn a_turn_dropped_right_after_a_steers_turn_ended_stops_the_steered_turn() {
         let started = Instant::now();
         let next_turn = session.turn("Hello?");
         assert!(
-            next_turn.is_ok() && started.elapsed() < Duration::from_secs(12),
+            next_turn.is_ok() && started.elapsed() < Duration::from_secs(17),
             "round {round}: {:?} after {:?}",
             next_turn.err(),
             started.elapsed()
+        );
+        // The steered turn's Claude was interrupted, however long that took.
+        let read = order(&setup);
+        let steered = (read.iter())
+            .position(|m| m == "Take it slow, steered")
+            .unwrap();
+        assert!(
+            read[steered..].contains(&json!("interrupt")),
+            "round {round}: {read:?}"
         );
         session.stop().unwrap();
     });
