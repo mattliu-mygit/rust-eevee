@@ -270,7 +270,10 @@
         "title",
         "detail",
         "options",
-        "plan"
+        "plan",
+        "operation",
+        "scope",
+        "details"
       ],
       "properties": {
         "type": {
@@ -299,6 +302,23 @@
             "string",
             "null"
           ]
+        },
+        "operation": {
+          "description": "What the agent asks to do, as the CLI names it: Claude's tool, Codex's request (command execution, input to a running command, network access, file change, permission request), an ACP agent's permission rule, else its tool call's title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "description": "Where the request applies, when the CLI says: the file Claude's call names, Codex's reason, the file an ACP agent's call touches.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "details": {
+          "description": "The request's particulars, kind naming their shape (commandExecution, networkAccess, fileChange, permissionProfile); null when it has none of these."
         }
       },
       "additionalProperties": false
@@ -667,11 +687,16 @@
       "description": "A question for the user: pick from options (several when multiple).",
       "type": "object",
       "required": [
+        "id",
         "question",
         "options",
         "multiple"
       ],
       "properties": {
+        "id": {
+          "description": "The id an answer by question names it by: Codex's question id, Claude's question text, or Cursor's question id, else its place in the list from 0.",
+          "type": "string"
+        },
         "question": {
           "type": "string"
         },

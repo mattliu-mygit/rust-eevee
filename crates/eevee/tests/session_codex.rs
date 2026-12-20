@@ -300,6 +300,9 @@ fn command_approval(request_id: &str, command: &str, cwd: &str, reason: Option<&
         detail: pretty(detail),
         options: options(),
         plan: None,
+        operation: Some("command execution".into()),
+        scope: reason.map(str::to_string),
+        details: json!({"kind": "commandExecution", "command": command, "cwd": cwd}),
     }
 }
 
@@ -569,6 +572,13 @@ fn the_recorded_session_replays() {
             })),
             options: options(),
             plan: None,
+            operation: Some("file change".into()),
+            scope: Some("Move the invented file.".into()),
+            details: json!({"kind": "fileChange",
+                "changes": [{"path": "/invented/project/old.txt",
+                             "change": {"kind": "update",
+                                        "move_path": "/invented/project/new.txt"}}],
+                "grant_root": "/invented/project", "reason": "Move the invented file."}),
         }
     );
     assert_eq!(
@@ -580,6 +590,10 @@ fn the_recorded_session_replays() {
                                   "cwd": "/invented/project"})),
             options: options(),
             plan: None,
+            operation: Some("permission request".into()),
+            scope: Some("Allow invented network access.".into()),
+            details: json!({"kind": "permissionProfile", "cwd": "/invented/project",
+                            "profile": {"network": {"enabled": true}}}),
         }
     );
     assert_eq!(
@@ -588,11 +602,13 @@ fn the_recorded_session_replays() {
             request_id: "string:input-invented-1".into(),
             questions: vec![
                 Question {
+                    id: "question-a".into(),
                     question: "Which invented option?".into(),
                     options: vec![qo("Alpha")],
                     multiple: false,
                 },
                 Question {
+                    id: "question-b".into(),
                     question: "Supply invented text?".into(),
                     options: Vec::new(),
                     multiple: false,
@@ -767,6 +783,13 @@ fn an_approval_waits_for_respond() {
             })),
             options: options(),
             plan: None,
+            operation: Some("file change".into()),
+            scope: Some("Move it.".into()),
+            details: json!({"kind": "fileChange",
+                "changes": [{"path": "old.txt",
+                             "change": {"kind": "update", "move_path": "new.txt"}},
+                            {"path": "gone.txt", "change": {"kind": "delete"}}],
+                "grant_root": cwd, "reason": "Move it."}),
         }
     );
     turn.respond("string:file-4", Answer::Option("decline".into()))
@@ -810,11 +833,13 @@ fn a_question_waits_for_respond_text() {
                 request_id: "string:question-1".into(),
                 questions: vec![
                     Question {
+                        id: "colour".into(),
                         question: "Which colour?".into(),
                         options: vec![qo("Blue"), qo("Red")],
                         multiple: false,
                     },
                     Question {
+                        id: "name".into(),
                         question: "What name?".into(),
                         options: Vec::new(),
                         multiple: false,
@@ -1861,4 +1886,61 @@ fn a_codex_turn_takes_only_its_threads_own_context_budget() {
         .filter(|m| m["method"] == "turn/start")
         .count();
     assert_eq!(starts, 1);
+}
+
+#[test]
+fn a_codex_question_takes_several_answers_by_question_id() {
+    let setup = Setup::new("codex-session-answers");
+    let session = Session::start(&setup.spec()).unwrap();
+    let turn = session.turn("A question").unwrap();
+    until(&turn, asked);
+    let answers = |pairs: &[(&str, &[&str])]| {
+        Answer::Answers(
+            pairs
+                .iter()
+                .map(|(id, texts)| {
+                    (
+                        id.to_string(),
+                        texts.iter().map(|t| t.to_string()).collect(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>(),
+        )
+    };
+    // Every question's, by its id, as the source answers them; nothing else.
+    for refused in [
+        answers(&[("colour", &["Blue"])]),
+        answers(&[("colour", &["Blue"]), ("size", &["Big"])]),
+        answers(&[
+            ("colour", &["Blue"]),
+            ("name", &["Ada"]),
+            ("size", &["Big"]),
+        ]),
+    ] {
+        let error = turn.respond("string:question-1", refused).unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+    }
+    turn.respond(
+        "string:question-1",
+        answers(&[("colour", &["Blue", "Red"]), ("name", &["Ada"])]),
+    )
+    .unwrap();
+    until(&turn, ended);
+    assert_eq!(
+        setup.answers_to(json!("question-1")),
+        [json!({"id": "question-1", "result": {"answers": {
+            "colour": {"answers": ["Blue", "Red"]}, "name": {"answers": ["Ada"]}}}})]
+    );
+    // An approval takes one of its options, not answers.
+    let turn = session.turn("Please approve").unwrap();
+    let events = until(&turn, asked);
+    let Some(Event::ApprovalRequested { request_id, .. }) = events.last() else {
+        panic!("{events:?}");
+    };
+    let error = turn
+        .respond(request_id, answers(&[("colour", &["Blue"])]))
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    turn.respond(request_id, Answer::Cancel).unwrap();
+    until(&turn, ended);
 }

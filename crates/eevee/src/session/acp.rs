@@ -28,6 +28,12 @@
 //! terminals. Requests are told apart by their id's JSON type as well as its value
 //! ([`request_key`]), so `7` and `"7"` are two requests; one reusing the id of a request still
 //! waiting gets JSON-RPC's "invalid request", and the earlier one keeps waiting.
+//!
+//! A permission request's operation is Devin's permission rule (`_meta`'s
+//! `cognition.ai/permissionRule`), else the title of the call an earlier update told; its scope
+//! is the file that call touches, and its particulars a command's (Devin's `editableCommand`,
+//! else the call's) or an edit's or deletion's, as the source reads them. Cursor's questions
+//! take text answers, one per question, not [`Answer::Answers`].
 
 use std::collections::HashMap;
 
@@ -676,6 +682,43 @@ impl Updates {
             .get("rawInput")
             .and_then(detail_of)
             .or_else(|| told.and_then(Tool::detail));
+        // The operation, scope, and particulars, as the source reads them from Devin's
+        // permission rule and editable command, and the call an earlier update told.
+        let meta = &call["_meta"];
+        let input = told.and_then(|tool| tool.input.as_ref());
+        let command = meta["cognition.ai/editableCommand"]
+            .as_str()
+            .or_else(|| input.and_then(|input| input["command"].as_str()))
+            .map(str::to_string);
+        let path = told.and_then(|tool| {
+            tool.locations.first().cloned().or_else(|| {
+                tool.input.as_ref()?["file_path"]
+                    .as_str()
+                    .map(str::to_string)
+            })
+        });
+        let kind = told
+            .and_then(|tool| tool.kind.as_deref())
+            .unwrap_or("other");
+        let details = match (kind, &command, &path) {
+            ("execute", Some(command), _) => {
+                json!({"kind": "commandExecution", "command": command, "cwd": null})
+            }
+            // A move's destination isn't kept, so it gets no file change rather than an update.
+            (kind @ ("edit" | "delete"), _, Some(path)) => json!({"kind": "fileChange",
+                "changes": [{"path": path, "change": if kind == "delete" {
+                    json!({"kind": "delete"})
+                } else {
+                    json!({"kind": "update", "move_path": null})
+                }}],
+                "grant_root": null, "reason": null}),
+            _ => Value::Null,
+        };
+        let operation = meta["cognition.ai/permissionRule"]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| told.and_then(|tool| tool.title.clone()))
+            .filter(|operation| !operation.is_empty());
         let ids = options.iter().map(|o| o.option_id.clone()).collect();
         (
             Event::ApprovalRequested {
@@ -684,6 +727,9 @@ impl Updates {
                 detail,
                 options,
                 plan: None,
+                operation,
+                scope: path,
+                details,
             },
             Asked::Permission(ids),
         )
@@ -729,6 +775,7 @@ fn question(request_id: String, params: &Value) -> Option<(Event, Asked)> {
             text = text.or_else(|| first_text(params, &["title"]));
         }
         questions.push(Question {
+            id: first_text(item, &["id"]).unwrap_or_else(|| index.to_string()),
             question: text.unwrap_or_default(),
             options: options
                 .iter()
@@ -796,6 +843,9 @@ fn plan(request_id: String, params: &Value) -> (Event, Asked) {
                 option(REJECT, "Reject", ApprovalKind::RejectOnce),
             ],
             plan: Some(parts.join("\n\n")),
+            operation: None,
+            scope: None,
+            details: Value::Null,
         },
         Asked::Plan,
     )

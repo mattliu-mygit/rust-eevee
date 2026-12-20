@@ -369,6 +369,10 @@ fn an_approval_waits_for_respond() {
                 option("reject", "Reject", ApprovalKind::RejectOnce),
             ],
             plan: None,
+            // As the source reads them: the call's title, and its command.
+            operation: Some("Run make build".into()),
+            scope: None,
+            details: json!({"kind": "commandExecution", "command": "make build", "cwd": null}),
         })
     );
     // The turn waits for the answer.
@@ -449,6 +453,7 @@ fn a_question_waits_for_respond_text() {
             Event::QuestionAsked {
                 request_id: "number:201".into(),
                 questions: vec![Question {
+                    id: "q1".into(),
                     question: "Which target?".into(),
                     options: vec![qo("dev", "Dev"), qo("prod", "Prod")],
                     multiple: false,
@@ -485,6 +490,9 @@ fn a_question_waits_for_respond_text() {
                 option("reject", "Reject", ApprovalKind::RejectOnce),
             ],
             plan: Some("Two steps.\n\n1. Build\n2. Ship".into()),
+            operation: None,
+            scope: None,
+            details: Value::Null,
         }]
     );
     turn.respond("number:202", Answer::Option("approve".into()))

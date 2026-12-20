@@ -456,6 +456,12 @@ fn an_approval_waits_for_respond() {
             },
         ],
         plan: None,
+        // As the source reads them: the tool, the file it names, and the change.
+        operation: Some("Write".into()),
+        scope: Some("notes.txt".into()),
+        details: json!({"kind": "fileChange",
+            "changes": [{"path": "notes.txt", "change": {"kind": "update", "move_path": null}}],
+            "grant_root": null, "reason": null}),
     };
 
     let turn = session.turn("Please approve the write").unwrap();
@@ -549,6 +555,7 @@ fn a_question_waits_for_respond_text() {
             Event::QuestionAsked {
                 request_id: "request-2".into(),
                 questions: vec![Question {
+                    id: "Which color?".into(),
                     question: "Which color?".into(),
                     options: vec![qo("BLUE"), qo("GREEN")],
                     multiple: false,
@@ -1879,4 +1886,35 @@ fn context_budget_per_turn_where_supported() {
     let error = session.turn_with("Hello?", &odd).map(|_| ()).unwrap_err();
     assert_eq!(error.kind, Kind::Refused, "{error}");
     assert_eq!(setup.argvs().len(), 2);
+}
+
+#[test]
+fn a_claude_question_takes_answers_by_its_text() {
+    let setup = Setup::new("claude-session-answers");
+    let session = Session::start(&setup.spec()).unwrap();
+    let turn = session.turn("Ask a question").unwrap();
+    until(&turn, |e| matches!(e, Event::QuestionAsked { .. }));
+    let answers = |id: &str, texts: &[&str]| {
+        Answer::Answers(BTreeMap::from([(
+            id.to_string(),
+            texts.iter().map(|t| t.to_string()).collect(),
+        )]))
+    };
+    // One non-empty answer to each question, named by its text, as the source takes them.
+    for refused in [
+        answers("Which colour?", &["GREEN"]),
+        answers("Which color?", &["GREEN", "BLUE"]),
+        answers("Which color?", &[]),
+        answers("Which color?", &[" "]),
+    ] {
+        let error = turn.respond("request-2", refused).unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+    }
+    turn.respond("request-2", answers("Which color?", &["GREEN"]))
+        .unwrap();
+    until(&turn, ended);
+    assert_eq!(
+        answers_to(&setup, "request-2")[0]["response"]["response"]["updatedInput"]["answers"],
+        json!({"Which color?": "GREEN"})
+    );
 }

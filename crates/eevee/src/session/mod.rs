@@ -120,6 +120,10 @@ pub enum Answer {
     /// answer names one of them, by its `option_id` or its label; an `option_id` wins over
     /// another option's label that reads the same.
     Text(Vec<String>),
+    /// A question request's answers by question id ([`crate::events::Question::id`]): every
+    /// question's, as the source answers them. Codex takes several per question; Claude, one
+    /// non-empty answer per question.
+    Answers(BTreeMap<String, Vec<String>>),
     /// No answer: the request is cancelled.
     Cancel,
 }

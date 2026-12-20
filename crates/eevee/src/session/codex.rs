@@ -86,8 +86,10 @@
 //! shared 30 s grace.
 //!
 //! Each request of Codex's becomes an [`Event::ApprovalRequested`] (request id `string:<id>` or
-//! `number:<id>`, as the source keeps the two apart) offering `accept` and `decline`, or, for
-//! user input, an [`Event::QuestionAsked`] whose text answers go by question id. Only an
+//! `number:<id>`, as the source keeps the two apart) offering `accept` and `decline`, with the
+//! operation, scope (Codex's reason), and particulars the source gives it, or, for user input,
+//! an [`Event::QuestionAsked`] whose answers go by question id: text in order, or
+//! [`Answer::Answers`], several per question, every question's. Only an
 //! `accept` approves: a permissions request is granted exactly the profile it asked for (read
 //! as the source reads it, so a field it doesn't know makes the request invalid), for the turn.
 //! `decline`, and an explicit cancel, decline; a cancelled question is answered with an error.
@@ -654,8 +656,25 @@ impl Pending {
             (Asked::Input(_), Answer::Cancel) => {
                 return Ok(self.rejected("The user cancelled the request"));
             }
+            (Asked::Approval | Asked::Permissions(_), Answer::Answers(_)) => {
+                return Err("an approval takes one of its options, not answers".into());
+            }
             (Asked::Input(_), Answer::Option(_)) => {
                 return Err("questions take text answers, one per question".into());
+            }
+            // As the source answers them: every question's, by its id.
+            (Asked::Input(ids), Answer::Answers(given)) => {
+                if given.len() != ids.len() || ids.iter().any(|id| !given.contains_key(id)) {
+                    return Err(format!(
+                        "the request asks the questions {}; the answers name others",
+                        ids.join(", ")
+                    ));
+                }
+                let answers: Map<String, Value> = given
+                    .iter()
+                    .map(|(id, texts)| (id.clone(), json!({"answers": texts})))
+                    .collect();
+                json!({"answers": answers})
             }
             (Asked::Input(ids), Answer::Text(texts)) => {
                 if texts.is_empty() || texts.len() > ids.len() {
@@ -1695,6 +1714,18 @@ fn step(item: &Value, id: &str, kind: &str, completed: bool) -> Event {
     }
 }
 
+/// A file change of Codex's as the source keeps it in an approval's particulars: its path, and
+/// `add`, `delete`, or `update` with the path it moves to.
+fn change_detail(change: &Value) -> Value {
+    let kind = &change["kind"];
+    let detail = match kind["type"].as_str() {
+        Some("add") => json!({"kind": "add"}),
+        Some("delete") => json!({"kind": "delete"}),
+        _ => json!({"kind": "update", "move_path": kind["move_path"].as_str()}),
+    };
+    json!({"path": change["path"], "change": detail})
+}
+
 fn change_kind(change: &Value) -> FileChangeKind {
     match change["kind"]["type"].as_str() {
         Some("add") => FileChangeKind::Added,
@@ -1751,7 +1782,14 @@ fn asked(
         option(ACCEPT, "Allow", ApprovalKind::AllowOnce),
         option(DECLINE, "Deny", ApprovalKind::RejectOnce),
     ];
-    let approval = |title: String, detail: Map<String, Value>, kind: Asked| {
+    let reason = optional(params, "reason")?;
+    // The request's operation and particulars as the source names them; its scope is the
+    // reason Codex gives.
+    let approval = |title: String,
+                    detail: Map<String, Value>,
+                    operation: &str,
+                    details: Value,
+                    kind: Asked| {
         (
             Event::ApprovalRequested {
                 request_id: key.to_string(),
@@ -1759,11 +1797,13 @@ fn asked(
                 detail: serde_json::to_string_pretty(&Value::Object(detail)).ok(),
                 options: options.clone(),
                 plan: None,
+                operation: Some(operation.to_string()),
+                scope: reason.clone(),
+                details,
             },
             kind,
         )
     };
-    let reason = optional(params, "reason")?;
     match method {
         "item/commandExecution/requestApproval" => {
             string(params, "itemId")?;
@@ -1795,10 +1835,26 @@ fn asked(
                     detail.insert(name.into(), json!(value));
                 }
             }
+            let (operation, details) = match context {
+                Some(context) => (
+                    "network access",
+                    json!({"kind": "networkAccess", "host": string(context, "host")?,
+                           "protocol": string(context, "protocol")?, "command": command,
+                           "cwd": cwd}),
+                ),
+                None if params["kind"] == "writeStdin" => (
+                    "input to a running command",
+                    json!({"kind": "commandExecution", "command": command, "cwd": cwd}),
+                ),
+                None => (
+                    "command execution",
+                    json!({"kind": "commandExecution", "command": command, "cwd": cwd}),
+                ),
+            };
             if let Some(context) = context {
                 detail.insert("networkApprovalContext".into(), context.clone());
             }
-            Ok(approval(title, detail, Asked::Approval))
+            Ok(approval(title, detail, operation, details, Asked::Approval))
         }
         "item/fileChange/requestApproval" => {
             let item = string(params, "itemId")?;
@@ -1815,15 +1871,25 @@ fn asked(
                 ),
                 _ => "Change files".into(),
             };
+            let grant_root = optional(params, "grantRoot")?;
+            let details = json!({"kind": "fileChange",
+                "changes": changes.iter().map(change_detail).collect::<Vec<_>>(),
+                "grant_root": grant_root, "reason": reason});
             let mut detail = Map::new();
             detail.insert("changes".into(), json!(changes));
-            if let Some(root) = optional(params, "grantRoot")? {
+            if let Some(root) = grant_root {
                 detail.insert("grantRoot".into(), json!(root));
             }
             if let Some(reason) = &reason {
                 detail.insert("reason".into(), json!(reason));
             }
-            Ok(approval(title, detail, Asked::Approval))
+            Ok(approval(
+                title,
+                detail,
+                "file change",
+                details,
+                Asked::Approval,
+            ))
         }
         "item/permissions/requestApproval" => {
             string(params, "itemId")?;
@@ -1845,10 +1911,18 @@ fn asked(
                 Some(reason) => format!("Grant permissions: {reason}"),
                 None => "Grant permissions".into(),
             };
+            let details =
+                json!({"kind": "permissionProfile", "cwd": cwd, "profile": requested.clone()});
             let mut detail = Map::new();
             detail.insert("permissions".into(), requested.clone());
             detail.insert("cwd".into(), json!(cwd));
-            Ok(approval(title, detail, Asked::Permissions(requested)))
+            Ok(approval(
+                title,
+                detail,
+                "permission request",
+                details,
+                Asked::Permissions(requested),
+            ))
         }
         "item/tool/requestUserInput" => {
             string(params, "itemId")?;
@@ -1896,8 +1970,9 @@ fn user_input(params: &Value) -> Result<(Vec<Question>, Vec<String>), String> {
                 return Err(format!("{flag} that isn't true or false"));
             }
         }
-        ids.push(id);
+        ids.push(id.clone());
         questions.push(Question {
+            id,
             question,
             options: labelled(options),
             multiple: false,

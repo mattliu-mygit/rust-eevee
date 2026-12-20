@@ -62,6 +62,22 @@ pub enum Event {
         /// Set when the agent asks to approve a plan (Cursor's `cursor/create_plan`) rather than
         /// a tool call: the plan's text, empty when it sent none. `null` otherwise.
         plan: Option<String>,
+        /// What the agent asks to do, as the CLI names it: Claude's tool (`Bash`); Codex's
+        /// request (`command execution`, `input to a running command`, `network access`, `file
+        /// change`, `permission request`); an ACP agent's permission rule (Devin's
+        /// `cognition.ai/permissionRule`), else its tool call's title. `null` when it names none.
+        operation: Option<String>,
+        /// Where the request applies, when the CLI says: the file Claude's call names, Codex's
+        /// reason, the file an ACP agent's call touches.
+        scope: Option<String>,
+        /// The request's particulars, as the source keeps them, `kind` naming their shape:
+        /// `{"kind": "commandExecution", "command", "cwd"}`, `{"kind": "networkAccess", "host",
+        /// "protocol", "command", "cwd"}`, `{"kind": "fileChange", "changes": [{"path",
+        /// "change": {"kind": "add" | "delete" | "update", "move_path"}}], "grant_root",
+        /// "reason"}`, or `{"kind": "permissionProfile", "cwd", "profile"}`; `null` when it has
+        /// none of these.
+        #[ts(type = "unknown")]
+        details: serde_json::Value,
     },
     /// The agent waits until the user answers `questions`.
     QuestionAsked {
@@ -207,6 +223,10 @@ pub enum ApprovalKind {
 /// A question for the user: pick from `options` (several when `multiple`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct Question {
+    /// The id [`crate::session::Answer::Answers`] names it by: Codex's question id, Claude's
+    /// question text (which Claude keys its answers by), or Cursor's question id, else its
+    /// place in the list from 0.
+    pub id: String,
     pub question: String,
     pub options: Vec<QuestionOption>,
     pub multiple: bool,

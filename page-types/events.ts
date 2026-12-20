@@ -18,7 +18,28 @@ message_id: string | null, } | { "type": "message_info", message_id: string, mod
  * Set when the agent asks to approve a plan (Cursor's `cursor/create_plan`) rather than
  * a tool call: the plan's text, empty when it sent none. `null` otherwise.
  */
-plan: string | null, } | { "type": "question_asked", request_id: string, questions: Array<Question>, } | { "type": "status", text: string, } | { "type": "usage", 
+plan: string | null, 
+/**
+ * What the agent asks to do, as the CLI names it: Claude's tool (`Bash`); Codex's
+ * request (`command execution`, `input to a running command`, `network access`, `file
+ * change`, `permission request`); an ACP agent's permission rule (Devin's
+ * `cognition.ai/permissionRule`), else its tool call's title. `null` when it names none.
+ */
+operation: string | null, 
+/**
+ * Where the request applies, when the CLI says: the file Claude's call names, Codex's
+ * reason, the file an ACP agent's call touches.
+ */
+scope: string | null, 
+/**
+ * The request's particulars, as the source keeps them, `kind` naming their shape:
+ * `{"kind": "commandExecution", "command", "cwd"}`, `{"kind": "networkAccess", "host",
+ * "protocol", "command", "cwd"}`, `{"kind": "fileChange", "changes": [{"path",
+ * "change": {"kind": "add" | "delete" | "update", "move_path"}}], "grant_root",
+ * "reason"}`, or `{"kind": "permissionProfile", "cwd", "profile"}`; `null` when it has
+ * none of these.
+ */
+details: unknown, } | { "type": "question_asked", request_id: string, questions: Array<Question>, } | { "type": "status", text: string, } | { "type": "usage", 
 /**
  * Input tokens, not counting those read from the cache (`cache_read_tokens`), on every
  * CLI.
@@ -63,7 +84,13 @@ export type ApprovalOption = { option_id: string, label: string, kind: ApprovalK
 
 export type ApprovalKind = "allow_once" | "allow_always" | "reject_once" | "reject_always";
 
-export type Question = { question: string, options: Array<QuestionOption>, multiple: boolean, };
+export type Question = { 
+/**
+ * The id [`crate::session::Answer::Answers`] names it by: Codex's question id, Claude's
+ * question text (which Claude keys its answers by), or Cursor's question id, else its
+ * place in the list from 0.
+ */
+id: string, question: string, options: Array<QuestionOption>, multiple: boolean, };
 
 export type QuestionOption = { option_id: string, label: string, };
 

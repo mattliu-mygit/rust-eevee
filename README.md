@@ -1262,8 +1262,9 @@ A running agent reports what it does as `events-v1` events, the same for every C
 `run_once` and sessions: turn started; messages the agent was given during the run, such as a
 sub-agent's task (`user_message`; the run's own prompt isn't repeated); message chunks and final
 messages; thinking; model and token information per message; tool steps (kind, title, status,
-details, files changed, and the call as the CLI made it); approval requests and questions for the
-user; status; usage and cost; compaction; sub-agents and their events; and turn ended (completed,
+details, files changed, and the call as the CLI made it); approval requests (with the
+operation, scope, and structured particulars the CLI gives) and questions for the user, each
+question with the id an answer by question names; status; usage and cost; compaction; sub-agents and their events; and turn ended (completed,
 interrupted, or failed, with the error). Approvals and questions are always top-level events, a
 sub-agent's included, so a page that ignores sub-agents can still answer them. Anything an adapter
 doesn't recognize is kept as a `raw` event rather than dropped.

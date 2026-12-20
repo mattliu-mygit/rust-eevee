@@ -40,9 +40,11 @@
 //! [`ClaudeOptions`] map as in `run_once`.
 //!
 //! Each `can_use_tool` prompt becomes an [`Event::ApprovalRequested`] offering `allow` (allowing
-//! the call's input as it was) and `deny`; `AskUserQuestion`'s becomes an
-//! [`Event::QuestionAsked`], whose text answers go in the tool's input (`answers`, by question)
-//! as an allowing answer. Questions eevee can't read, or a multi-select one, which one answer
+//! the call's input as it was) and `deny`, its operation the tool, its scope the file the input
+//! names, and its particulars a command's (`Bash`) or a file change's (`Write`, `Edit`), as the
+//! source reads them; `AskUserQuestion`'s becomes an [`Event::QuestionAsked`], each question's
+//! id its text, whose answers (text in order, or [`Answer::Answers`] by question, one each) go
+//! in the tool's input (`answers`, by question) as an allowing answer. Questions eevee can't read, or a multi-select one, which one answer
 //! per question can't answer, are denied at once, as the source refuses them. Anything that
 //! isn't an allowing answer, a cancel, a turn's end, or an interrupt included, denies. Other
 //! control requests get an error. As in the source, Claude withdrawing a prompt that still
@@ -847,8 +849,39 @@ impl Pending {
             (None, Answer::Text(_)) => {
                 Err("an approval is answered with one of its options".into())
             }
+            (None, Answer::Answers(_)) => {
+                Err("an approval is answered with one of its options".into())
+            }
             (Some(_), Answer::Option(_)) => {
                 Err("a question is answered with text, one per question".into())
+            }
+            // As the source takes them: every question's, one non-empty answer each.
+            (Some(questions), Answer::Answers(given)) => {
+                if given.len() != questions.len()
+                    || questions.iter().any(|q| !given.contains_key(q))
+                {
+                    return Err(format!(
+                        "the request asks {} questions, by their texts; the answers name others",
+                        questions.len()
+                    ));
+                }
+                let mut answers = Map::new();
+                for question in questions {
+                    match given[question].as_slice() {
+                        [text] if !text.trim().is_empty() => {
+                            answers.insert(question.clone(), Value::String(text.clone()));
+                        }
+                        _ => {
+                            return Err(format!(
+                                "claude takes one non-empty answer to each question; {question:?} \
+                                 has another"
+                            ));
+                        }
+                    }
+                }
+                let mut input = self.input.clone();
+                input["answers"] = Value::Object(answers);
+                Ok(self.allowed(input))
             }
             (Some(questions), Answer::Text(texts)) => {
                 if texts.is_empty() || texts.len() > questions.len() {
@@ -936,6 +969,16 @@ fn asked(request_id: &str, request: &Value) -> Result<(Event, Pending), Value> {
         label: label.into(),
         kind,
     };
+    // The particulars the source reads from Bash's, Write's, and Edit's input.
+    let text = |key: &str| input[key].as_str().filter(|t| !t.trim().is_empty());
+    let details = match (tool, text("command"), text("file_path")) {
+        ("Bash", Some(command), _) => json!({"kind": "commandExecution", "command": command,
+                                            "cwd": input["cwd"].as_str()}),
+        ("Write" | "Edit", _, Some(path)) => json!({"kind": "fileChange",
+            "changes": [{"path": path, "change": {"kind": "update", "move_path": null}}],
+            "grant_root": null, "reason": null}),
+        _ => Value::Null,
+    };
     Ok((
         Event::ApprovalRequested {
             request_id: request_id.to_string(),
@@ -946,6 +989,9 @@ fn asked(request_id: &str, request: &Value) -> Result<(Event, Pending), Value> {
                 option(DENY, "Deny", ApprovalKind::RejectOnce),
             ],
             plan: None,
+            operation: Some(tool.to_string()).filter(|tool| !tool.is_empty()),
+            scope: input["file_path"].as_str().map(str::to_string),
+            details,
         },
         Pending {
             request_id: request_id.to_string(),
@@ -986,6 +1032,7 @@ fn questions(input: &Value) -> Option<Vec<Question>> {
                 }
             };
             Some(Question {
+                id: question.to_string(),
                 question: question.to_string(),
                 options: labelled(options),
                 multiple,

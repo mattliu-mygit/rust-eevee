@@ -142,6 +142,9 @@ fn examples() -> Vec<Event> {
                 },
             ],
             plan: None,
+            operation: Some("command execution".into()),
+            scope: Some("Run the tests".into()),
+            details: json!({"kind": "commandExecution", "command": "cargo test", "cwd": null}),
         },
         Event::ApprovalRequested {
             request_id: "req-3".into(),
@@ -153,10 +156,14 @@ fn examples() -> Vec<Event> {
                 kind: ApprovalKind::AllowOnce,
             }],
             plan: Some("1. Build\n2. Ship".into()),
+            operation: None,
+            scope: None,
+            details: Value::Null,
         },
         Event::QuestionAsked {
             request_id: "req-2".into(),
             questions: vec![Question {
+                id: "branch".into(),
                 question: "Which branch?".into(),
                 options: vec![
                     QuestionOption {
