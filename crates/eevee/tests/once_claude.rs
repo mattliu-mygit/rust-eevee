@@ -1490,21 +1490,37 @@ fn the_events_file_ends_with_the_runs_real_end() {
 }
 
 #[test]
-fn a_context_budget_is_refused() {
-    // Only a session's auto-compaction takes one; no print-mode run does.
-    let setup = Setup::replaying("claude-context-budget", "resumed.jsonl");
-    let mut spec = setup.spec();
-    spec.agent = Agent::Claude {
-        model: None,
-        options: ClaudeOptions {
-            context_budget: Some(200_000),
-            ..ClaudeOptions::default()
-        },
-    };
-    let error = run(&spec, "Go.").unwrap_err();
-    assert_eq!(error.kind, Kind::Refused, "{error}");
-    assert!(error.message.contains("context_budget"), "{error}");
-    assert!(!setup.ran(), "a refused run started claude");
+fn a_context_budget_or_settings_report_is_refused() {
+    // Only a session's auto-compaction takes a context budget, and only a session's turns read
+    // Claude's settings; no print-mode run does either.
+    let session_only = [
+        (
+            "context_budget",
+            ClaudeOptions {
+                context_budget: Some(200_000),
+                ..ClaudeOptions::default()
+            },
+        ),
+        (
+            "report_settings",
+            ClaudeOptions {
+                report_settings: true,
+                ..ClaudeOptions::default()
+            },
+        ),
+    ];
+    for (name, options) in session_only {
+        let setup = Setup::replaying(&format!("claude-{name}"), "resumed.jsonl");
+        let mut spec = setup.spec();
+        spec.agent = Agent::Claude {
+            model: None,
+            options,
+        };
+        let error = run(&spec, "Go.").unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+        assert!(error.message.contains(name), "{error}");
+        assert!(!setup.ran(), "a refused run started claude");
+    }
 }
 
 #[test]

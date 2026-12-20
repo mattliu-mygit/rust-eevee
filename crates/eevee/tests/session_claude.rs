@@ -315,14 +315,14 @@ fn a_turn_streams_messages_and_tool_steps() {
     let env = log[0]["env"].as_object().unwrap();
     assert!(!env.contains_key("CARGO_MANIFEST_DIR"), "{env:?}");
     let read = setup.read();
-    assert_eq!(read.len(), 3, "{read:?}");
+    assert_eq!(read.len(), 2, "{read:?}");
     assert_eq!(read[0]["type"], "control_request");
     assert_eq!(
         read[0]["request"],
         json!({"subtype": "initialize", "hooks": null, "forwardSubagentText": true})
     );
-    // Then its settings, as the source asks them before its message.
-    assert_eq!(read[1]["request"], json!({"subtype": "get_settings"}));
+    // Its settings aren't read: the spec doesn't ask, and the turn has no options of its own.
+    assert_eq!(read[1]["type"], "user");
     let read_call = |status, output: Option<&str>| Event::ToolStep {
         step_id: "toolu_1".into(),
         kind: ToolKind::Read,
@@ -369,7 +369,7 @@ fn a_turn_streams_messages_and_tool_steps() {
     );
     // The prompt went as a user message naming the session.
     assert_eq!(
-        setup.read()[2],
+        setup.read()[1],
         json!({"type": "user", "message": {"role": "user", "content": "replay partial-messages"},
                "parent_tool_use_id": null, "session_id": id})
     );
@@ -667,23 +667,14 @@ fn steer_cancels_and_sends_next() {
     assert_eq!(turn.wait(), Ok(EndReason::Completed));
     // The interrupt went first; the steered message started the next turn's Claude, which
     // resumes the session, once the interrupted turn's had stopped.
-    let order: Vec<Value> = setup
-        .read()
-        .into_iter()
-        .map(|m| match m["type"].as_str().unwrap() {
-            "user" => m["message"]["content"].clone(),
-            _ => m["request"]["subtype"].clone(),
-        })
-        .collect();
+    let order = order(&setup);
     assert_eq!(
         order,
         [
             json!("initialize"),
-            json!("get_settings"),
             json!("Take it slow"),
             json!("interrupt"),
             json!("initialize"),
-            json!("get_settings"),
             json!("Hello again"),
         ]
     );
@@ -787,7 +778,7 @@ fn resume_loads_the_session() {
     let mut argv = source_argv("--resume=old-session");
     argv.push("--model=sonnet".into());
     assert_eq!(setup.argvs(), [argv]);
-    assert_eq!(setup.read()[2]["session_id"], "old-session");
+    assert_eq!(setup.read()[1]["session_id"], "old-session");
 
     // The spec's own resume does the same.
     spec.resume = Some("older-session".into());
@@ -1071,6 +1062,7 @@ fn each_level_and_setting_maps_to_claudes_command_line() {
                 disable_project_instructions: true,
                 partial_messages: false,
                 context_budget: Some(300_000),
+                report_settings: true,
                 extra_args_unchecked: vec!["--extra".into()],
             },
         };
@@ -1514,19 +1506,11 @@ fn an_interrupt_during_a_steered_start_holds() {
     assert_eq!(events.last(), Some(&end(EndReason::Interrupted, None)));
     assert_eq!(turn.wait(), Ok(EndReason::Interrupted));
     // The steered message went out, then the interrupt.
-    let read: Vec<Value> = setup
-        .read()
-        .into_iter()
-        .map(|m| match m["type"].as_str().unwrap() {
-            "user" => m["message"]["content"].clone(),
-            _ => m["request"]["subtype"].clone(),
-        })
-        .collect();
+    let read = order(&setup);
     assert_eq!(
-        read[read.len() - 4..],
+        read[read.len() - 3..],
         [
             json!("initialize"),
-            json!("get_settings"),
             json!("Take it slow again"),
             json!("interrupt"),
         ]
@@ -1948,9 +1932,19 @@ fn a_claude_question_takes_answers_by_its_text() {
     );
 }
 
-/// A setup whose stand-in answers `get_settings` and lists its models as `settings` says.
-fn with_settings(setup: &Setup, settings: Value) -> RunSpec {
+/// The setup's spec, asking for Claude's settings at each turn.
+fn reporting(setup: &Setup) -> RunSpec {
     let mut spec = setup.spec();
+    if let Agent::Claude { options, .. } = &mut spec.agent {
+        options.report_settings = true;
+    }
+    spec
+}
+
+/// A setup whose stand-in answers `get_settings` and lists its models as `settings` says, its
+/// spec asking for them at each turn.
+fn with_settings(setup: &Setup, settings: Value) -> RunSpec {
+    let mut spec = reporting(setup);
     spec.additions
         .env
         .insert("STAND_IN_CLAUDE_SETTINGS".into(), settings.to_string());
@@ -1969,7 +1963,7 @@ fn prompts(setup: &Setup) -> Vec<Value> {
 #[test]
 fn claudes_applied_settings_are_reported() {
     let setup = Setup::new("claude-applied");
-    let session = Session::start(&setup.spec()).unwrap();
+    let session = Session::start(&reporting(&setup)).unwrap();
     assert_eq!(session.claude_settings(), None);
     let low = TurnOptions {
         effort: Some(Effort::Low),
@@ -1998,6 +1992,70 @@ fn claudes_applied_settings_are_reported() {
     let error = session.turn_with("Hello?", &low).map(|_| ()).unwrap_err();
     assert_eq!(error.kind, Kind::Refused, "{error}");
     assert_eq!(prompts(&setup).len(), 1);
+}
+
+/// The control requests the stand-in read, by subtype, and its user messages, by content.
+fn order(setup: &Setup) -> Vec<Value> {
+    setup
+        .read()
+        .into_iter()
+        .map(|m| match m["type"].as_str().unwrap() {
+            "user" => m["message"]["content"].clone(),
+            _ => m["request"]["subtype"].clone(),
+        })
+        .collect()
+}
+
+#[test]
+fn claudes_settings_are_read_only_when_asked() {
+    // Without `report_settings`, a turn with no options of its own goes straight from
+    // `initialize` to its message, and nothing is reported.
+    let setup = Setup::new("claude-settings-unasked");
+    let session = Session::start(&setup.spec()).unwrap();
+    until(&session.turn("Hello?").unwrap(), ended);
+    assert_eq!(order(&setup), [json!("initialize"), json!("Hello?")]);
+    assert_eq!(session.claude_settings(), None);
+    // A turn with its own effort still reads them, to refuse one Claude doesn't apply, but
+    // reports nothing.
+    let low = TurnOptions {
+        effort: Some(Effort::Low),
+        ..TurnOptions::default()
+    };
+    until(&session.turn_with("Again?", &low).unwrap(), ended);
+    assert_eq!(
+        order(&setup)[2..],
+        [json!("initialize"), json!("get_settings"), json!("Again?")]
+    );
+    assert_eq!(session.claude_settings(), None);
+    let high = TurnOptions {
+        effort: Some(Effort::High),
+        ..TurnOptions::default()
+    };
+    let setup = Setup::new("claude-settings-unasked-capped");
+    let mut spec = with_settings(
+        &setup,
+        json!({"applied": {"model": "claude-stand-in", "effort": "medium"}}),
+    );
+    if let Agent::Claude { options, .. } = &mut spec.agent {
+        options.report_settings = false;
+    }
+    let session = Session::start(&spec).unwrap();
+    let error = session.turn_with("Hello?", &high).map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("applies effort medium"), "{error}");
+    assert_eq!(session.claude_settings(), None);
+    // With it, every turn reads them, one with no options included, and reports them.
+    let setup = Setup::new("claude-settings-asked");
+    let session = Session::start(&reporting(&setup)).unwrap();
+    until(&session.turn("Hello?").unwrap(), ended);
+    assert_eq!(
+        order(&setup),
+        [json!("initialize"), json!("get_settings"), json!("Hello?")]
+    );
+    assert_eq!(
+        session.claude_settings().map(|applied| applied.model),
+        Some("claude-stand-in".into())
+    );
 }
 
 #[test]

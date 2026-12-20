@@ -6,7 +6,7 @@
 //! → {type: "control_request", request_id, request: {subtype: "initialize", hooks: null,
 //!    forwardSubagentText: true}}                       ← {type: "control_response",
 //!                                                         response: {subtype: "success", request_id, response}}
-//! → {type: "control_request", request_id, request: {subtype: "get_settings"}}
+//! → {type: "control_request", request_id, request: {subtype: "get_settings"}}  (when asked)
 //!                                                       ← {..., response: {applied: {model, effort},
 //!                                                          effective, errors, ...}}
 //! → {type: "user", message: {role: "user", content}, parent_tool_use_id: null, session_id}
@@ -60,8 +60,12 @@
 //! (`task_notification`), since a sub-agent running in the background can finish after the
 //! result. A message an interrupt cut off gets its final [`Event::Message`] at the turn's end.
 //!
-//! Before the turn's message, Claude's settings are read (`get_settings`), as the source reads
-//! them: the model and effort it applied, with the efforts that model supports from
+//! Before the turn's message, when [`ClaudeOptions::report_settings`] asks or the turn has its
+//! own options ([`super::TurnOptions`]), Claude's settings are read (`get_settings`). The source
+//! reads them before every message; eevee reads them only then, on purpose, since a session
+//! that neither reports them nor sets a turn's options (Golem's, Whooper's) has no use for
+//! them and would wait for one more answer from Claude each turn. They give the model and effort
+//! it applied, with the efforts that model supports from
 //! `initialize`'s `models` ([`super::Session::claude_settings`]), and whether its effective
 //! settings apply the turn's context budget. A turn whose own options ([`super::TurnOptions`])
 //! ask for an effort Claude doesn't apply, or its model doesn't support, or a context budget its
@@ -451,13 +455,21 @@ impl Host {
             host.conn = Some(Arc::clone(&conn));
         }
         let options = *self.options.lock().unwrap_or_else(|e| e.into_inner());
+        let report = self.reports_settings();
         let checked = initialize(&conn, &opening).and_then(|models| {
+            // Claude's settings are read only when the product asked for them or the turn's own
+            // options need checking against them.
+            if !report && options == TurnOptions::default() {
+                return Ok(());
+            }
             let answer = settings(&conn);
             let applied = match &answer {
                 Ok(answer) => applied(&models, &answer["applied"]),
                 Err(error) => Err(error.message.clone()),
             };
-            *self.applied.lock().unwrap_or_else(|e| e.into_inner()) = applied.clone().ok();
+            if report {
+                *self.applied.lock().unwrap_or_else(|e| e.into_inner()) = applied.clone().ok();
+            }
             check_applied(&options, &answer, &applied)
         });
         if let Err(error) = checked {
@@ -481,6 +493,14 @@ impl Host {
             conn.cancel(&mut state);
         }
         Ok(())
+    }
+
+    /// Whether the spec asked for Claude's settings at each turn ([`ClaudeOptions::report_settings`]).
+    fn reports_settings(&self) -> bool {
+        matches!(
+            &self.spec.agent,
+            Agent::Claude { options, .. } if options.report_settings
+        )
     }
 
     /// The model and effort Claude applied at the latest turn's start, when it said.

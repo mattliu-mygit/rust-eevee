@@ -265,8 +265,9 @@ impl Session {
 
     /// On Claude, the model and effort Claude applied at the latest turn's start, and the
     /// efforts that model supports, as its settings said (`get_settings`, asked once Claude is
-    /// initialized, before the turn's message); `None` before the first turn, when Claude's
-    /// settings couldn't be read, while a carried session is paused, and on the other CLIs. A turn that asked for an effort Claude
+    /// initialized, before the turn's message); `None` when the spec's
+    /// [`crate::spec::ClaudeOptions::report_settings`] is off, before the first turn, when
+    /// Claude's settings couldn't be read, while a carried session is paused, and on the other CLIs. A turn that asked for an effort Claude
     /// doesn't apply was refused before its message, and this says what Claude applies instead.
     pub fn claude_settings(&self) -> Option<ClaudeApplied> {
         match self.link.current()? {

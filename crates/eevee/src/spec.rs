@@ -1967,6 +1967,11 @@ pub struct ClaudeOptions {
     /// that window, and the variables that would turn it off cleared). Sessions only; `run_once`
     /// refuses it, since no print-mode run uses it.
     pub context_budget: Option<u32>,
+    /// Reads Claude's settings (`get_settings`) before each turn's message, so
+    /// [`crate::session::Session::claude_settings`] reports the model and effort Claude applied.
+    /// Off, a turn asks only when its own [`crate::session::TurnOptions`] need checking, and
+    /// `claude_settings` stays `None`. Sessions only; `run_once` refuses it.
+    pub report_settings: bool,
     /// Appended to the command line as given, for a flag eevee doesn't support yet. On a
     /// provider, a run with any never streams its output back, even at level `none`, where
     /// streaming assumes eevee's own flags are the only ones given: since these could turn the

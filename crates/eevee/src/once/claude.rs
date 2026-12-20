@@ -52,6 +52,12 @@ pub(crate) fn command_line(
              needs a session",
         ));
     }
+    if options.report_settings {
+        return Err(refused(
+            "claude: run_once takes no report_settings; only a session's turns read Claude's \
+             settings",
+        ));
+    }
     let mut args: Vec<String> = ["-p", "--output-format", "stream-json", "--verbose"]
         .map(String::from)
         .to_vec();
