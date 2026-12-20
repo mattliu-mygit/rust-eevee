@@ -455,7 +455,7 @@ impl Host {
             let answer = settings(&conn);
             let applied = match &answer {
                 Ok(answer) => applied(&models, &answer["applied"]),
-                Err(why) => Err(why.clone()),
+                Err(error) => Err(error.message.clone()),
             };
             *self.applied.lock().unwrap_or_else(|e| e.into_inner()) = applied.clone().ok();
             check_applied(&options, &answer, &applied)
@@ -588,45 +588,65 @@ pub struct ClaudeApplied {
 /// Claude's settings once initialized (`get_settings`, as the source asks before its message):
 /// its answer, or why it gave none. Only what [`applied`] and [`budget_applied`] read of it is
 /// used; its other settings, such as the account's, aren't kept.
-fn settings(conn: &Conn) -> Result<Value, String> {
+fn settings(conn: &Conn) -> Result<Value, Error> {
     conn.request("get_settings", |id| {
         control_request(
             format!("get_settings-{id}"),
             json!({"subtype": "get_settings"}),
         )
     })
-    .map_err(|e| e.message)
+    // An error Claude answered with leaves its options unchecked, so a turn asking for them is
+    // refused; Claude exiting, a timeout, or a stop keeps its own kind.
+    .map_err(|error| {
+        let state = conn.lock();
+        match error.kind {
+            Kind::Failed if state.closed.is_none() && !state.stopped => {
+                Error::new(Kind::Refused, error.message)
+            }
+            _ => error,
+        }
+    })
 }
 
 /// Refuses a turn whose own options ([`TurnOptions`]) Claude doesn't apply, as the source
 /// refuses them before its message: a context budget its effective settings (`answer`) don't
 /// have, or an effort it doesn't apply (`applied`, which holds only an effort its model
-/// supports); or either when it didn't say. A turn asking for neither runs whatever Claude
+/// supports); or either when it didn't say, with the kind of the request's own error when it
+/// gave none (Claude exiting fails the turn, as it would at its message). A turn asking for neither runs whatever Claude
 /// says, the spec's own effort and budget included, as before the source's check came.
 fn check_applied(
     options: &TurnOptions,
-    answer: &Result<Value, String>,
+    answer: &Result<Value, Error>,
     applied: &Result<ClaudeApplied, String>,
 ) -> Result<(), Error> {
+    let unanswered = |what: String| match answer {
+        Err(error) => Some(Error::new(
+            error.kind,
+            format!("claude: can't tell whether {what}: {}", error.message),
+        )),
+        Ok(_) => None,
+    };
     if let Some(tokens) = options.context_budget {
+        if let Some(error) = unanswered(format!(
+            "its settings apply the context budget of {tokens} tokens"
+        )) {
+            return Err(error);
+        }
         match answer {
-            Err(why) => {
-                return Err(refused(format!(
-                    "claude: can't tell whether its settings apply the context budget of \
-                     {tokens} tokens: {why}"
-                )));
-            }
             Ok(answer) if !budget_applied(answer, tokens) => {
                 return Err(refused(format!(
                     "claude's settings don't apply the context budget of {tokens} tokens"
                 )));
             }
-            Ok(_) => {}
+            _ => {}
         }
     }
     let Some(effort) = options.effort.map(effort_value).transpose()? else {
         return Ok(());
     };
+    if let Some(error) = unanswered(format!("it applies effort {effort}")) {
+        return Err(error);
+    }
     match applied {
         Err(why) => Err(refused(format!(
             "claude: can't tell whether it applies effort {effort}: {why}"

@@ -332,10 +332,17 @@ while True:
             emit({"type": "control_response", "response": {
                 "subtype": "success", "request_id": message["request_id"], "response": {
                     "commands": [], "models": OVERRIDE.get("models", MODELS)}}})
+        elif subtype == "get_settings" and "error" in OVERRIDE:
+            emit({"type": "control_response", "response": {
+                "subtype": "error", "request_id": message["request_id"],
+                "error": OVERRIDE["error"]}})
+        elif subtype == "get_settings" and OVERRIDE.get("exit"):
+            sys.exit(3)
         elif subtype == "get_settings":
             # As Claude answers it: what it applied (the effort its variable names, else
             # "high"), and its effective settings (the --settings it was given); with
-            # STAND_IN_CLAUDE_SETTINGS, that JSON's "applied", "effective", and "errors" instead.
+            # STAND_IN_CLAUDE_SETTINGS, that JSON's "applied", "effective", and "errors" instead;
+            # its "error" answers with that error, and "exit" exits instead.
             given = json.loads(flag("--settings") or "{}")
             applied = {"model": "claude-stand-in",
                        "effort": os.environ.get("CLAUDE_CODE_EFFORT_LEVEL", "high")}

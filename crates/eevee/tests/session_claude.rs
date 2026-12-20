@@ -2102,3 +2102,38 @@ fn a_context_budget_claudes_settings_dont_apply_is_refused() {
     until(&session.turn("Hello?").unwrap(), ended);
     assert_eq!(prompts(&setup).len(), 1);
 }
+
+#[test]
+fn settings_claude_doesnt_answer_say_why_a_turns_options_cant_be_checked() {
+    let budget = TurnOptions {
+        context_budget: Some(300_000),
+        ..TurnOptions::default()
+    };
+    let low = TurnOptions {
+        effort: Some(Effort::Low),
+        ..TurnOptions::default()
+    };
+    // An error answer: refused, saying Claude's error.
+    let setup = Setup::new("claude-settings-error");
+    let spec = with_settings(&setup, json!({"error": "settings read blew up"}));
+    let session = Session::start(&spec).unwrap();
+    for options in [budget, low] {
+        let error = session
+            .turn_with("Hello?", &options)
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+        assert!(error.message.contains("settings read blew up"), "{error}");
+    }
+    assert!(prompts(&setup).is_empty());
+    // Claude exiting instead fails the turn, as it would at its message.
+    let setup = Setup::new("claude-settings-exit");
+    let spec = with_settings(&setup, json!({"exit": true}));
+    let session = Session::start(&spec).unwrap();
+    let error = session
+        .turn_with("Hello?", &budget)
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+    assert!(prompts(&setup).is_empty());
+}

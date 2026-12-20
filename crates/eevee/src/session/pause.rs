@@ -297,6 +297,13 @@ impl Pausable {
         {
             return Err(refused(super::codex::KEPT_EFFORT.into()));
         }
+        // And its thread's own context budget only, before a resume for a turn it refuses.
+        if let (Some(tokens), crate::spec::Agent::Codex { options: codex, .. }) =
+            (options.context_budget, &self.spec.agent)
+            && codex.context_budget != Some(tokens)
+        {
+            return Err(refused(super::codex::other_budget(codex.context_budget)));
+        }
         let _gate = self.gate();
         if self.stopped.load(Ordering::SeqCst) {
             return Err(refused("the session has stopped".into()));

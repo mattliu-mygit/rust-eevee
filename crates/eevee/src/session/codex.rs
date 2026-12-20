@@ -147,6 +147,15 @@ const BUDGET_FROM: &str = "0.153.4";
 pub(super) const KEPT_EFFORT: &str = "codex may keep an earlier turn's effort for the turns after \
                                       it, and the spec names none to send instead: name the \
                                       turn's effort";
+/// Why a turn asking for a context budget other than its thread's, `budget`, is refused.
+pub(super) fn other_budget(budget: Option<u32>) -> String {
+    format!(
+        "codex: a turn's context_budget can only be the thread's own ({}); another needs Codex \
+         to reload the thread",
+        budget.map_or_else(|| "none".to_string(), |b| b.to_string())
+    )
+}
+
 /// How long Codex has to confirm an interrupt eevee sends on its own (a failed turn's, a
 /// sub-agent's once its turn has ended) before the app-server is stopped, as the source stops it.
 const CONFIRM: Duration = Duration::from_secs(1);
@@ -417,13 +426,7 @@ pub(super) fn turn(
         if let Some(tokens) = options.context_budget
             && thread.budget != Some(tokens)
         {
-            return Err(refused(format!(
-                "codex: a turn's context_budget can only be the thread's own ({}); another \
-                 needs Codex to reload the thread",
-                thread
-                    .budget
-                    .map_or_else(|| "none".to_string(), |b| b.to_string())
-            )));
+            return Err(refused(other_budget(thread.budget)));
         }
         let effort = effort.or(thread.effort);
         if effort.is_none() && thread.sent_effort {
@@ -1518,7 +1521,9 @@ fn item(
         "contextCompaction" if completed => vec![Event::Compacted {
             summary: None,
             native_id: Some(thread.to_string()),
-            boundary_id: Some(json!([params["turnId"], id]).to_string()),
+            boundary_id: params["turnId"]
+                .as_str()
+                .map(|turn| json!([turn, id]).to_string()),
         }],
         "contextCompaction" => vec![Event::Status {
             text: "compacting".into(),
