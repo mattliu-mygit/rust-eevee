@@ -570,9 +570,19 @@ fn a_relay_that_breaks_the_protocol_ends_the_bridges() {
             false,
         ),
     ];
+    // Each case's stand-ins are written before any case starts a process (see
+    // `support::side_by_side`).
+    let worlds: Vec<World> = (cases.iter())
+        .map(|(name, frames, ..)| {
+            let world = World::new(&format!("bridge-forged-{name}"));
+            forging_relay(&world, "tmp/forged.sock", frames);
+            claude_waiting(&world, RELAY_ENDED);
+            world
+        })
+        .collect();
     support::side_by_side(cases.len(), |case| {
-        let (name, frames, why, decoy) = &cases[case];
-        let world = World::new(&format!("bridge-forged-{name}"));
+        let (name, _, why, decoy) = &cases[case];
+        let world = &worlds[case];
         // The bridges' socket here accepts and never reads, so what the relay sends piles up.
         let local = world.socket("s.sock");
         let listener = UnixListener::bind(&local).unwrap();
@@ -589,8 +599,6 @@ fn a_relay_that_breaks_the_protocol_ends_the_bridges() {
         let decoy_path = world.socket("decoy.sock");
         let decoy_listener = UnixListener::bind(&decoy_path).unwrap();
         decoy_listener.set_nonblocking(true).unwrap();
-        forging_relay(&world, "tmp/forged.sock", frames);
-        claude_waiting(&world, RELAY_ENDED);
         let provider = world.provider();
         let mut spec = world.spec(claude(), Level::None, &provider);
         spec.additions.sockets = vec![

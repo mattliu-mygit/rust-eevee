@@ -10,14 +10,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The waits these tests run eevee with (`eevee::timing`): the production ones, but a provider
-/// run's step timeout of 10 s (a minute), a provider run's cancel grace of 5 s and a session's of
+/// run's step timeout of 30 s (a minute; the redaction of a 64 MiB archive takes several seconds
+/// on a loaded machine), a provider run's cancel grace of 5 s and a session's of
 /// 15 s (30 s each), and a delete wait of 2 s (5 s), so a test of a provider or an agent that stops answering waits seconds, not a minute;
 /// and a carried session's lifetime margin 55 s past the 5 minutes eevee adds to an environment's
 /// lifetime, so a session on a provider whose longest lifetime is just what it needs pauses 55 s
 /// before its setup timeout would have run out. `--version` keeps its 10 s.
 pub fn test_timing() -> eevee::timing::Timing {
     let mut timing = eevee::timing::Timing::PRODUCTION;
-    timing.step_timeout = std::time::Duration::from_secs(10);
+    timing.step_timeout = std::time::Duration::from_secs(30);
     timing.run_cancel_grace = std::time::Duration::from_secs(5);
     timing.delete_wait = std::time::Duration::from_secs(2);
     timing.session_cancel_grace = std::time::Duration::from_secs(15);
@@ -399,7 +400,9 @@ pub fn warm_version(spec: &eevee::spec::RunSpec) {
 /// Runs `round` for rounds `0..rounds` side by side, each on a thread of its own, and returns
 /// what each gave, in order; a round that panics fails the test with its message. A race test's
 /// rounds are independent sessions, so running them at once costs one round's time, and the
-/// load of the others varies each round's timing as a long serial loop did.
+/// load of the others varies each round's timing as a long serial loop did. Write every round's
+/// stand-ins before calling it: on Linux, a script one round writes while another forks can't
+/// be run until that child execs (`Text file busy`).
 pub fn side_by_side<T: Send>(rounds: usize, round: impl Fn(usize) -> T + Sync) -> Vec<T> {
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..rounds)

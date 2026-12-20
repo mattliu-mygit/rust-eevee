@@ -1638,8 +1638,13 @@ fn assert_none_run(setup: &Setup) {
 #[test]
 fn a_turn_racing_a_steer_is_refused() {
     use std::sync::atomic::{AtomicBool, Ordering};
+    // Each round's stand-ins are written before any round starts a process (see
+    // `support::side_by_side`).
+    let setups: Vec<_> = (0..8)
+        .map(|round| Setup::new(&format!("claude-session-steer-race-{round}")))
+        .collect();
     let raced = support::side_by_side(8, |round| {
-        let setup = Setup::new(&format!("claude-session-steer-race-{round}"));
+        let setup = &setups[round];
         let session = Session::start(&setup.spec()).unwrap();
         let turn = session.turn("Take it slow").unwrap();
         next(&turn);
@@ -1665,7 +1670,7 @@ fn a_turn_racing_a_steer_is_refused() {
         drop(won);
         drop(turn);
         session.stop().unwrap();
-        assert_none_run(&setup);
+        assert_none_run(setup);
         raced
     });
     assert!(
@@ -1678,8 +1683,13 @@ fn a_turn_racing_a_steer_is_refused() {
 /// `TurnEnded` is refused, and once the session stops, no Claude it started runs.
 #[test]
 fn a_turn_right_after_a_steered_turn_ended_is_refused() {
+    // Each round's stand-ins are written before any round starts a process (see
+    // `support::side_by_side`).
+    let setups: Vec<_> = (0..6)
+        .map(|round| Setup::new(&format!("claude-session-steer-next-{round}")))
+        .collect();
     let raced = support::side_by_side(6, |round| {
-        let setup = Setup::new(&format!("claude-session-steer-next-{round}"));
+        let setup = &setups[round];
         let session = Session::start(&setup.spec()).unwrap();
         let turn = session.turn("Take it slow").unwrap();
         next(&turn);
@@ -1694,7 +1704,7 @@ fn a_turn_right_after_a_steered_turn_ended_is_refused() {
         drop(second);
         drop(turn);
         session.stop().unwrap();
-        assert_none_run(&setup);
+        assert_none_run(setup);
         raced
     });
     assert!(
@@ -1730,8 +1740,13 @@ fn an_interrupt_while_a_steer_lands_drops_the_steer() {
 fn an_interrupt_right_after_a_steers_turn_ended_stops_the_steered_turn() {
     // The product reads the steered-from turn's end and interrupts at once: the steered turn,
     // whose Claude may not have started yet, still ends interrupted.
+    // Each round's stand-ins are written before any round starts a process (see
+    // `support::side_by_side`).
+    let setups: Vec<_> = (0..8)
+        .map(|round| Setup::new(&format!("claude-session-steer-end-interrupt-{round}")))
+        .collect();
     let ends = support::side_by_side(8, |round| {
-        let setup = Setup::new(&format!("claude-session-steer-end-interrupt-{round}"));
+        let setup = &setups[round];
         let session = Session::start(&setup.spec()).unwrap();
         let turn = session.turn("Take it slow").unwrap();
         next(&turn);
@@ -1769,8 +1784,13 @@ fn an_interrupt_right_after_a_steers_turn_ended_stops_the_steered_turn() {
 
 #[test]
 fn a_turn_dropped_right_after_a_steers_turn_ended_stops_the_steered_turn() {
+    // Each round's stand-ins are written before any round starts a process (see
+    // `support::side_by_side`).
+    let setups: Vec<_> = (0..3)
+        .map(|round| Setup::new(&format!("claude-session-steer-end-drop-{round}")))
+        .collect();
     support::side_by_side(3, |round| {
-        let setup = Setup::new(&format!("claude-session-steer-end-drop-{round}"));
+        let setup = &setups[round];
         let session = Session::start(&setup.spec()).unwrap();
         let turn = session.turn("Take it slow").unwrap();
         next(&turn);
@@ -1789,7 +1809,7 @@ fn a_turn_dropped_right_after_a_steers_turn_ended_stops_the_steered_turn() {
             started.elapsed()
         );
         // The steered turn's Claude was interrupted, however long that took.
-        let read = order(&setup);
+        let read = order(setup);
         let steered = (read.iter())
             .position(|m| m == "Take it slow, steered")
             .unwrap();
@@ -1846,13 +1866,18 @@ fn a_turns_claude_has_ended_when_the_turn_has() {
         let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
         !stat.is_empty() && !stat.starts_with('Z')
     };
+    // Each round's stand-ins are written before any round starts a process (see
+    // `support::side_by_side`).
+    let setups: Vec<_> = (0..6)
+        .map(|round| Setup::new(&format!("claude-session-ended-{round}")))
+        .collect();
     let still_running: Vec<usize> = support::side_by_side(6, |round| {
-        let setup = Setup::new(&format!("claude-session-ended-{round}"));
+        let setup = &setups[round];
         let session = Session::start(&setup.spec()).unwrap();
         let turn = session.turn("Hello?").unwrap();
         until(&turn, ended);
         assert_eq!(turn.wait().unwrap(), EndReason::Completed);
-        let ran_on = running(pid(&setup, 0));
+        let ran_on = running(pid(setup, 0));
         drop(turn);
         session.stop().unwrap();
         ran_on.then_some(round)

@@ -1145,8 +1145,13 @@ fn an_interrupt_while_a_steer_lands_drops_the_steer() {
 fn an_interrupt_right_after_a_steers_turn_ended_stops_the_steered_turn() {
     // The steered prompt goes out under the lock that ends the first turn, so an interrupt
     // from the first turn's end on finds the steered turn running.
+    // Each round's stand-ins are written before any round starts a process (see
+    // `support::side_by_side`).
+    let setups: Vec<_> = (0..8)
+        .map(|round| Setup::new(&format!("session-steer-end-interrupt-{round}")))
+        .collect();
     let ends = support::side_by_side(8, |round| {
-        let setup = Setup::new(&format!("session-steer-end-interrupt-{round}"));
+        let setup = &setups[round];
         let session = Session::start(&setup.devin()).unwrap();
         let turn = session.turn("Take it slow").unwrap();
         next(&turn);
