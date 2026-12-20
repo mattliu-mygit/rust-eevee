@@ -42,9 +42,9 @@ function outer(stdin: boolean, environ: string | null): string {
 
 /**
  * The environment of the sandbox's first process: the image's `Env`, then what CoreWeave adds,
- * such as the definition's secrets. CoreWeave starts every command through a login shell
- * (`/bin/sh -lc "cd <cwd> && exec ..."`), whose `/etc/profile` resets PATH on Debian and Alpine
- * images, so a command would lose the image's PATH, such as `rust:1`'s `/usr/local/cargo/bin`.
+ * such as the definition's secrets. The SDK starts every command given a `cwd` through a login
+ * shell (`/bin/sh -lc "cd <cwd> && exec ..."`), whose `/etc/profile` resets PATH on Debian and
+ * Alpine images, so a command would lose the image's PATH, such as `rust:1`'s `/usr/local/cargo/bin`.
  * Every other variable of the image reaches the command as it is.
  */
 export const IMAGE_ENVIRON = "/proc/1/environ";
@@ -114,27 +114,21 @@ const KILL =
   'if [ -n "$p" ] && { kill -KILL -"$p" 2>/dev/null || kill -KILL -- -"$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null; }; ' +
   'then rm -f "$1" "$1.stop"; fi; exit 0';
 
-/**
- * Unpacks the tar whose parts, in order, are `$2` onward into `$1`, creating it and keeping file
- * modes, then removes the parts.
- */
-const EXTRACT = 'd=$1; shift; mkdir -p "$d" && cat "$@" | tar -x -p -o -f - -C "$d"; s=$?; rm -f "$@"; exit $s';
+/** Unpacks the tar `$2` into `$1`, creating it and keeping file modes, then removes the tar. */
+const EXTRACT = 'mkdir -p "$1" && tar -x -p -o -f "$2" -C "$1"; s=$?; rm -f "$2"; exit $s';
 
 /**
  * Packs `$1` into the tar `$2`, a folder's contents relative to it or one file by its name, and
- * prints the tar's size; exits 4 when nothing is at `$1`. A tar of at most `$4` bytes is split
- * into the parts `$2.0`, `$2.1`, ... of `$3` bytes each, the last shorter; a larger one is
- * removed. Either way `$2` itself is removed.
+ * prints the tar's size; exits 4 when nothing is at `$1`. A tar over `$3` bytes is removed here,
+ * so it never outlives a cleanup that fails.
  */
 const PACK = [
-  'p=$1; t=$2; b=$3',
+  'p=$1; t=$2',
   'if [ -d "$p" ]; then tar -c -f "$t" -C "$p" . || exit 5',
   'elif [ -e "$p" ] || [ -L "$p" ]; then tar -c -f "$t" -C "$(dirname "$p")" -- "$(basename "$p")" || exit 5',
   "else exit 4; fi",
   's=$(wc -c <"$t") || exit 5; s=$((s))',
-  'if [ "$s" -le "$4" ]; then k=0; while [ $((k * b)) -lt "$s" ]; do',
-  '  dd if="$t" of="$t.$k" bs="$b" skip="$k" count=1 2>/dev/null || exit 5; k=$((k + 1)); done; fi',
-  'rm -f "$t"; echo "$s"',
+  'if [ "$s" -gt "$3" ]; then rm -f "$t"; fi; echo "$s"',
 ].join("\n");
 
 /** The exit code of `packArgv` when nothing is at the path. */
@@ -165,20 +159,17 @@ export function killArgv(pidfile: string): string[] {
   return ["sh", "-c", KILL, "sh", pidfile];
 }
 
-/** The argv that unpacks the tar whose parts are `parts` into the folder `path`, removing them. */
-export function extractArgv(path: string, parts: string[]): string[] {
-  return ["sh", "-c", EXTRACT, "sh", path, ...parts];
+/** The argv that unpacks the tar file `tar` into the folder `path`, removing the tar. */
+export function extractArgv(path: string, tar: string): string[] {
+  return ["sh", "-c", EXTRACT, "sh", path, tar];
 }
 
-/**
- * The argv that packs `path` into the tar file `tar` and prints its size, leaving the tar in parts
- * `<tar>.0`, `<tar>.1`, ... of `partBytes` each when it is at most `maxBytes`.
- */
-export function packArgv(path: string, tar: string, partBytes: number, maxBytes: number): string[] {
-  return ["sh", "-c", PACK, "sh", path, tar, String(partBytes), String(maxBytes)];
+/** The argv that packs `path` into the tar file `tar` and prints its size, removing it past `maxBytes`. */
+export function packArgv(path: string, tar: string, maxBytes: number): string[] {
+  return ["sh", "-c", PACK, "sh", path, tar, String(maxBytes)];
 }
 
-/** The argv that removes the tar `tar` and any parts of it. */
+/** The argv that removes the tar `tar` and anything named after it, such as the SDK's temporary copy. */
 export function removeTarArgv(tar: string): string[] {
   return ["sh", "-c", 'rm -f "$1" "$1".*', "sh", tar];
 }

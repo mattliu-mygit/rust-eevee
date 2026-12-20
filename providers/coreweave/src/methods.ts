@@ -312,7 +312,7 @@ export class Methods {
     if (running.cancelled) throw cancelled();
 
     const pidfile = `/tmp/.eevee-${randomBytes(8).toString("hex")}.pid`;
-    // The command gets the image's PATH, which CoreWeave's login shell resets (see IMAGE_ENVIRON),
+    // The command gets the image's PATH, which the SDK's login shell resets (see IMAGE_ENVIRON),
     // unless the request's env sets PATH, or a secret is named PATH, whose value the image's
     // mustn't replace.
     const environ = known.secrets?.includes("PATH") === true ? null : IMAGE_ENVIRON;

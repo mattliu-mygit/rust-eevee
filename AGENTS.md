@@ -47,9 +47,8 @@ the document, the schema, and the types together.
   optional `retry_after_seconds`.
 - Secret values never appear in a command's arguments, in a provider message, in a log, or in a file
   the environment's commands can read. A job names secrets; the provider resolves them at `create`.
-- `@coreweave/cwsandbox` is pinned to an exact version at least 7 days old when installed: `1.3.0`
-  from 2026-12-18 on, else `1.2.0`. The lockfile is committed. The CoreWeave provider has no other
-  runtime dependency.
+- `@coreweave/cwsandbox` is pinned to an exact version at least 7 days old when installed, now
+  `1.3.0`. The lockfile is committed. The CoreWeave provider has no other runtime dependency.
 - The CoreWeave provider reads the Forge API key from `WANDB_API_KEY` when set, else from the macOS
   Keychain item with service `eevee.coreweave` and account `forge-api-key`. Never from the config
   file. A key left under the old service, `execution-providers.coreweave`, is never read: its

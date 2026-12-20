@@ -72,21 +72,22 @@ readings differ `security` stores an empty password and still exits 0.
 
 ## SDK version
 
-The SDK is pinned to `1.2.0`. `1.3.0` can be pinned from 2026-12-18T19:25Z, once it is 7 days old.
-Move to it then, because 1.2.0 has a known server bug: when `commands.start()` has no stdin, 1.2.0
-sends `stdin: false`, which the 1.3.0 changelog says "loses later output and can stall large file
-reads". 1.3.0 also keeps multi-byte characters intact when they are split across output frames.
+The SDK is pinned to `1.3.0`. Tried live with it:
 
-Until then, the provider works around the stdin bug by starting every command with `stdin: true`
-and never closing it, which is also what 1.3.0 does. Closing it is no use either: once a command's
-stdin is closed, CoreWeave fails a command that neither exits nor writes within 5 seconds
-(`STDIN_CLOSE_GRACE_EXPIRED`), so any quiet command, such as a fetch waiting on a blocked host,
-fails. A command without the contract's `stdin` reads `/dev/null`; one with it reads a decoder that
-ends its input at an end frame (see Commands). `readStream` and `writeStream`, and `read` and
-`write` above their unary cap, move files over a command started with `stdin: false` under 1.2.0,
-which lost output in 2 of 15 small reads when tried, so `put` and `get` move tars in 16 MiB
-parts with unary `files.write` and `files.read`. The code uses only API that 1.3.0 keeps, and one
-internal hook that 1.3.0 has too (see Commands): `src/sdk.ts` typechecks against both versions.
+- A command's stdin is still never closed: once it is, CoreWeave fails a command that neither exits
+  nor writes within 5 seconds (`STDIN_CLOSE_GRACE_EXPIRED`), so any quiet command, such as a fetch
+  waiting on a blocked host, would fail. A command without the contract's `stdin` reads
+  `/dev/null`; one with it reads a decoder that ends its input at an end frame (see Commands).
+  Every command starts with `stdin: true`. 1.3.0 keeps stdin open without it too, but its
+  changelog says it does so "currently"; 1.2.0 sent `stdin: false` instead, which hit a server bug
+  that lost later output.
+- Files move whole: `put` and `get` use one `files.write` or `files.read` of the tar, which the SDK
+  streams above CoreWeave's 32 MiB cap for one call. Under 1.2.0 the streamed path lost output (2
+  of 15 small reads), so the provider moved tars in 16 MiB parts. Under 1.3.0, all 40 small
+  `readStream`s and all 6 `readStream`s of 40 MiB and 64 MiB files came back intact, as did `write`
+  and `read` of 40 MiB and 64 MiB files.
+- Output is still decoded as text by the SDK's public API, so the provider still takes the raw
+  bytes through an internal hook (see Commands).
 
 To update the SDK:
 
@@ -126,8 +127,8 @@ To update the SDK:
 | `services` | `unsupported`, and `initialize` reports `services: false` |
 | `exec` | `sandbox.commands.start(argv, {cwd, stdin: true})`, its output frames' bytes, then `wait()`; stdin is never closed |
 | `cancel`, timeout | kill the command's process group (see below), then `process.cancel()` |
-| `put` | `files.write` of the tar in 16 MiB parts under `/tmp`, then `cat` of the parts into `tar -x -p -o` in `path` |
-| `get` | `tar -c` of `path` under `/tmp` (size checked against 64 MiB), split into 16 MiB parts with `dd`, then `files.read` of each |
+| `put` | `files.write` of the tar under `/tmp`, then `tar -x -p -o` of it in `path` |
+| `get` | `tar -c` of `path` under `/tmp` (size checked against 64 MiB), then `files.read` of it |
 | `snapshot` | `sandbox.snapshot()` → `snapshotId`; a failed one's record is deleted (see Other limits) |
 | `delete_snapshot` | `client.deleteSnapshot(id, {missingOk: true})` |
 | `delete` | `client.delete(id, {missingOk: true})` |
@@ -135,7 +136,7 @@ To update the SDK:
 
 ### Idempotency
 
-SDK 1.2.0's `create` takes no `requestId`. A display name does the same job: it is unique among
+A display name makes `create` idempotent: it is unique among
 active sandboxes in the organization and becomes free once the sandbox has ended. `create` first
 looks up an active sandbox with the key's name and answers it if one exists, before checking the
 new definition. If another create takes the name first, CoreWeave refuses this one with
@@ -165,19 +166,19 @@ ends.
 sh -c '<outer>' sh '<inner>' /tmp/.eevee-<random>.pid [env K=V ...] argv...
 ```
 
-- CoreWeave runs every command as `/bin/sh -lc "cd <cwd> && exec <argv>"`. That login shell reads
-  `/etc/profile`, which on Debian and Alpine images sets `PATH` to the system default, so a
-  command loses the image's `PATH`, such as `rust:1`'s `/usr/local/cargo/bin` or `golang:1`'s
-  `/usr/local/go/bin`. Tried live, every other variable of the image's `Env` reached the command
-  unchanged. The sandbox's first process, CoreWeave's keep-alive, starts with the image's `Env`
-  and the definition's secrets, so the outer script first sets `PATH` to the `PATH=` entry of
-  `/proc/1/environ`. It leaves `PATH` alone when that file can't be read or has no such entry, and
-  when a secret is named `PATH`, whose value the image's must not replace. A `PATH` in the
-  request's `env` comes later, through `env`, so it wins. SDK 1.2.0 has no option to give a command
-  the image's environment: `environmentVariables` on `create` sets the container's, which the
-  login shell would reset just the same. Reading the image's config from its registry would also
-  work, but needs registry logins for private images and the provider's own network, where the
-  sandbox already holds the answer.
+- The SDK runs a command given a `cwd`, as every `exec` is, as `/bin/sh -lc "cd <cwd> && exec
+  <argv>"`. That login shell reads `/etc/profile`, which on Debian and Alpine images sets `PATH` to
+  the system default, so a command loses the image's `PATH`, such as `rust:1`'s
+  `/usr/local/cargo/bin` or `golang:1`'s `/usr/local/go/bin`. Tried live, every other variable of
+  the image's `Env` reached the command unchanged. The sandbox's first process, CoreWeave's
+  keep-alive, starts with the image's `Env` and the definition's secrets, so the outer script first
+  sets `PATH` to the `PATH=` entry of `/proc/1/environ`. It leaves `PATH` alone when that file can't
+  be read or has no such entry, and when a secret is named `PATH`, whose value the image's must not
+  replace. A `PATH` in the request's `env` comes later, through `env`, so it wins. SDK 1.3.0 has no
+  option to give a command the image's environment: `environmentVariables` on `create` sets the
+  container's, which the login shell would reset just the same. Reading the image's config from its
+  registry would also work, but needs registry logins for private images and the provider's own
+  network, where the sandbox already holds the answer.
 
 - The outer script runs the inner one under `setsid -w`, giving the command a session and process
   group of its own, with stdin from `/dev/null` unless the request set `stdin: true`.
@@ -223,8 +224,8 @@ The SDK's command process decodes each output frame as UTF-8 text, turning every
 UTF-8 into U+FFFD, and its public API offers no bytes until the command ends. So the provider takes
 the frames first: the SDK's transport looks up `dispatch` on the process for every frame, and the
 provider replaces it as `commands.start` returns, before the first frame can arrive over the
-network, passing output frames' bytes to `exec/output` and every other frame on. SDK 1.2.0 and
-1.3.0 both work this way. Should a later SDK not have `dispatch`, the provider falls back to the
+network, passing output frames' bytes to `exec/output` and every other frame on. SDK 1.3.0 works
+this way. Should a later SDK not have `dispatch`, the provider falls back to the
 text, and the conformance suite's `stdin_round_trips` fails, which the SDK update steps above
 catch.
 

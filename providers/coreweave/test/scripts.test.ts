@@ -287,71 +287,50 @@ describe("packArgv and extractArgv", () => {
       .filter((name) => name !== "" && name !== "." && !name.endsWith("/"))
       .sort();
 
-  /** The parts `packArgv` left for `tar`, joined, after checking each is at most `part` bytes. */
-  function joined(tar: string, size: number, part: number): Buffer {
-    const parts: Buffer[] = [];
-    for (let k = 0; k * part < size; k++) {
-      const bytes = readFileSync(`${tar}.${k}`);
-      expect(bytes.length).toBe(Math.min(part, size - k * part));
-      parts.push(bytes);
-    }
-    expect(existsSync(`${tar}.${parts.length}`)).toBe(false);
-    return Buffer.concat(parts);
-  }
-
   it("nothing at the path exits 4", async () => {
-    const ran = await run(packArgv(fresh("missing"), fresh("tar"), 4096, 1 << 20), { path: noSessionPath }).done;
+    const ran = await run(packArgv(fresh("missing"), fresh("tar"), 1 << 20), { path: noSessionPath }).done;
     expect(ran.code).toBe(4);
   });
 
-  it("packs a folder's contents relative to it in parts, and prints the tar's size", async () => {
+  it("packs a folder's contents relative to it, and prints the tar's size", async () => {
     const tar = fresh("tar");
-    const ran = await run(packArgv(tree(), tar, 4096, 1 << 20), { path: noSessionPath }).done;
+    const ran = await run(packArgv(tree(), tar, 1 << 20), { path: noSessionPath }).done;
     expect(ran.code).toBe(0);
-    const size = Number(ran.stdout.trim());
-    expect(size).toBeGreaterThan(4096);
-    expect(existsSync(tar)).toBe(false);
-    const whole = fresh("whole.tar");
-    writeFileSync(whole, joined(tar, size, 4096));
-    expect(entries(whole)).toEqual(["data.txt", "run.sh", "sub/private.txt"]);
+    expect(Number(ran.stdout.trim())).toBe(statSync(tar).size);
+    expect(entries(tar)).toEqual(["data.txt", "run.sh", "sub/private.txt"]);
   });
 
   it("packs a single file as one entry named by the file's name", async () => {
     const tar = fresh("tar");
-    const ran = await run(packArgv(join(tree(), "data.txt"), tar, 1 << 20, 1 << 20), { path: noSessionPath }).done;
+    const ran = await run(packArgv(join(tree(), "data.txt"), tar, 1 << 20), { path: noSessionPath }).done;
     expect(ran.code).toBe(0);
-    const whole = fresh("whole.tar");
-    writeFileSync(whole, joined(tar, Number(ran.stdout.trim()), 1 << 20));
-    expect(entries(whole)).toEqual(["data.txt"]);
+    expect(entries(tar)).toEqual(["data.txt"]);
   });
 
-  it("a tar over the limit prints its size and leaves no parts", async () => {
+  it("a tar over the limit prints its size and is removed", async () => {
     const tar = fresh("tar");
-    const ran = await run(packArgv(tree(), tar, 4096, 100), { path: noSessionPath }).done;
+    const ran = await run(packArgv(tree(), tar, 100), { path: noSessionPath }).done;
     expect(ran.code).toBe(0);
     expect(Number(ran.stdout.trim())).toBeGreaterThan(100);
     expect(existsSync(tar)).toBe(false);
-    expect(existsSync(`${tar}.0`)).toBe(false);
   });
 
-  it("extracts parts into a folder it creates, keeping file modes, and removes the parts", async () => {
+  it("extracts a tar into a folder it creates, keeping file modes, and removes the tar", async () => {
     const tar = fresh("tar");
-    const packed = await run(packArgv(tree(), tar, 4096, 1 << 20), { path: noSessionPath }).done;
-    const count = Math.ceil(Number(packed.stdout.trim()) / 4096);
-    const parts = Array.from({ length: count }, (_, k) => `${tar}.${k}`);
+    await run(packArgv(tree(), tar, 1 << 20), { path: noSessionPath }).done;
     const into = join(fresh("out"), "nested", "in");
-    const ran = await run(extractArgv(into, parts), { path: noSessionPath }).done;
+    const ran = await run(extractArgv(into, tar), { path: noSessionPath }).done;
     expect([ran.code, ran.stderr]).toEqual([0, ""]);
     const mode = (name: string) => statSync(join(into, name)).mode & 0o777;
     expect([mode("run.sh"), mode("data.txt"), mode("sub/private.txt")]).toEqual([0o755, 0o644, 0o600]);
     expect(readFileSync(join(into, "sub", "private.txt"), "utf8")).toBe("private\n");
-    expect(parts.some((part) => existsSync(part))).toBe(false);
+    expect(existsSync(tar)).toBe(false);
   });
 
   it("a tar that won't unpack fails and is still removed", async () => {
     const tar = fresh("tar");
     writeFileSync(tar, "not a tar");
-    const ran = await run(extractArgv(fresh("out"), [tar]), { path: noSessionPath }).done;
+    const ran = await run(extractArgv(fresh("out"), tar), { path: noSessionPath }).done;
     expect(ran.code).not.toBe(0);
     expect(existsSync(tar)).toBe(false);
   });

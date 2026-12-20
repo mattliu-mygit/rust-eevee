@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { toKind } from "../src/errors.js";
 import { MAX_TAR_BYTES } from "../src/errors.js";
-import { PART_BYTES, START_WAIT_MS, sandboxesOver } from "../src/sdk.js";
+import { START_WAIT_MS, sandboxesOver } from "../src/sdk.js";
 import { sdkError } from "./double.js";
 
 type Frame =
@@ -141,7 +141,7 @@ class Fake {
           this.files.set(path, data);
         },
         readStream: () => {
-          throw new Error("readStream loses output under SDK 1.2.0");
+          throw new Error("readStream isn't used");
         },
         writeStream: async () => {
           throw new Error("writeStream isn't used");
@@ -237,15 +237,12 @@ describe("exec", () => {
 });
 
 describe("files", () => {
-  it("get packs the path in parts and reads each with files.read, never readStream", async () => {
+  it("get packs the path into one tar, reads it with files.read, and removes it", async () => {
     const fake = new Fake();
-    const tar = Buffer.alloc(PART_BYTES * 2 + 5, 7);
+    const tar = Buffer.alloc(40 * 1024 * 1024 + 5, 7);
     fake.answer = (argv) => {
       if (argv[2]?.includes("tar -c")) {
-        const at = argv[5]!;
-        for (let k = 0; k * PART_BYTES < tar.length; k++) {
-          fake.files.set(`${at}.${k}`, tar.subarray(k * PART_BYTES, (k + 1) * PART_BYTES));
-        }
+        fake.files.set(argv[5]!, tar);
         return { stdout: [Buffer.from(`${tar.length}\n`)], exit: 0 };
       }
       return { exit: 0 };
@@ -253,10 +250,25 @@ describe("files", () => {
     const got = await sandboxesOver(fake.client()).readFiles(ID, "/workspace");
     expect(Buffer.compare(Buffer.from(got), tar)).toBe(0);
     const [pack] = fake.started;
-    expect(pack!.argv.slice(6)).toEqual([String(PART_BYTES), String(MAX_TAR_BYTES)]);
-    expect(fake.fileCalls).toEqual([0, 1, 2].map((k) => `read ${pack!.argv[5]}.${k}`));
+    expect(pack!.argv.slice(4)).toEqual(["/workspace", pack!.argv[5], String(MAX_TAR_BYTES)]);
+    expect(fake.fileCalls).toEqual([`read ${pack!.argv[5]}`]);
     const remove = fake.started.at(-1)!;
     expect(remove.argv).toEqual(["sh", "-c", 'rm -f "$1" "$1".*', "sh", pack!.argv[5]]);
+  });
+
+  it("get of a tar that comes back short is provider", async () => {
+    const fake = new Fake();
+    fake.answer = (argv) => {
+      if (argv[2]?.includes("tar -c")) {
+        fake.files.set(argv[5]!, Buffer.alloc(10));
+        return { stdout: [Buffer.from("11\n")], exit: 0 };
+      }
+      return { exit: 0 };
+    };
+    await expect(sandboxesOver(fake.client()).readFiles(ID, "/x")).rejects.toMatchObject({
+      kind: "provider",
+      message: expect.stringContaining("came back 10 bytes long"),
+    });
   });
 
   it("get of nothing is not_found, and of a tar over 64 MiB is invalid", async () => {
@@ -269,19 +281,13 @@ describe("files", () => {
     expect(toKind(await sandboxes.readFiles(ID, "/x").catch((error) => error)).kind).toBe("invalid");
   });
 
-  it("put writes the tar in parts with files.write, never writeStream, then unpacks them in order", async () => {
+  it("put writes the tar with one files.write, then unpacks it", async () => {
     const fake = new Fake();
-    const tar = Buffer.alloc(PART_BYTES * 2 + 5, 9);
+    const tar = Buffer.alloc(40 * 1024 * 1024 + 5, 9);
     await sandboxesOver(fake.client()).writeFiles(ID, "/workspace/in", tar);
     const [extract] = fake.started;
-    const parts = extract!.argv.slice(5);
-    expect(extract!.argv[4]).toBe("/workspace/in");
-    expect(parts).toHaveLength(3);
-    expect(fake.fileCalls).toEqual([
-      `write ${parts[0]} ${PART_BYTES}`,
-      `write ${parts[1]} ${PART_BYTES}`,
-      `write ${parts[2]} 5`,
-    ]);
+    expect(extract!.argv.slice(4)).toEqual(["/workspace/in", extract!.argv[5]]);
+    expect(fake.fileCalls).toEqual([`write ${extract!.argv[5]} ${tar.length}`]);
   });
 });
 

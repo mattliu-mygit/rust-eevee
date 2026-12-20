@@ -1,6 +1,6 @@
 // The only file that imports CoreWeave's SDK. `Sandboxes` is what `methods.ts` needs from
 // CoreWeave, each method a thin call into `@coreweave/cwsandbox`; tests replace it with an
-// in-memory double. Keep to API that SDK 1.2.0 and 1.3.0 both have.
+// in-memory double.
 
 import { randomBytes } from "node:crypto";
 
@@ -9,14 +9,6 @@ import { createSandboxClient } from "@coreweave/cwsandbox/wandb";
 
 import { ContractError, MAX_TAR_BYTES, toKind } from "./errors.js";
 import { NOTHING_AT_PATH, extractArgv, packArgv, removeTarArgv } from "./scripts.js";
-
-/**
- * The size of each part `put` and `get` move with one unary `files.write` or `files.read`, under
- * CoreWeave's 32 MiB cap for those calls. Above the cap, and in `readStream` and `writeStream`
- * always, SDK 1.2.0 moves files over a streamed command started with `stdin: false`, which hits the
- * server bug that loses output.
- */
-export const PART_BYTES = 16 * 1024 * 1024;
 
 /**
  * How long a sandbox has to reach `running`, counted from its creation, across every `create` that
@@ -139,10 +131,11 @@ interface Frame {
 /**
  * Takes the command's output frames before the SDK's command process decodes them as UTF-8 text,
  * which turns every byte that isn't UTF-8 into U+FFFD, and hands their bytes to `onOutput`. Other
- * frames go on to the process. The SDK (1.2.0 and 1.3.0) has no public way to read the bytes as
- * they come, but its transport looks up `dispatch` on the process for every frame, starting after
- * a network round trip, so replacing it as `commands.start` returns sees every frame. Returns false,
- * leaving the process as it was, when it has no `dispatch`.
+ * frames go on to the process. SDK 1.3.0 has no public way to read the bytes as they come (its
+ * result's `stdoutBytes` arrive only at the end, capped), but its transport looks up `dispatch` on
+ * the process for every frame, starting after a network round trip, so replacing it as
+ * `commands.start` returns sees every frame. Returns false, leaving the process as it was, when it
+ * has no `dispatch`.
  */
 function takeOutput(command: object, onOutput: ExecOptions["onOutput"]): boolean {
   const target = command as { dispatch?: unknown };
@@ -246,9 +239,10 @@ class CoreWeave implements Sandboxes {
     const sandbox = await this.sandbox(id);
     if (options.signal.aborted) throw new ContractError("provider", "cancelled");
     options.onStart?.();
-    // Always open stdin and never close it. SDK 1.2.0 asks the server for no stdin otherwise,
-    // which hits a server bug that loses later output; and once stdin is closed, CoreWeave fails a
-    // command that neither exits nor writes within 5 seconds (STDIN_CLOSE_GRACE_EXPIRED).
+    // Always open stdin and never close it: once stdin is closed, CoreWeave fails a command that
+    // neither exits nor writes within 5 seconds (STDIN_CLOSE_GRACE_EXPIRED). SDK 1.3.0 also keeps
+    // stdin open without `stdin: true`, but its changelog says only "currently", and 1.2.0's
+    // `stdin: false` hit a server bug that lost later output.
     const command = await sandbox.commands.start(argv, {
       ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
       stdin: true,
@@ -298,18 +292,14 @@ class CoreWeave implements Sandboxes {
   async writeFiles(id: string, path: string, tar: Uint8Array): Promise<void> {
     const sandbox = await this.sandbox(id);
     const temporary = `/tmp/.eevee-${randomBytes(8).toString("hex")}.tar`;
-    const parts: string[] = [];
     try {
-      for (let at = 0; at === 0 || at < tar.length; at += PART_BYTES) {
-        const part = `${temporary}.${parts.length}`;
-        parts.push(part);
-        await sandbox.files.write(part, tar.subarray(at, at + PART_BYTES));
-      }
+      // Above CoreWeave's 32 MiB cap for one call, the SDK streams the file instead.
+      await sandbox.files.write(temporary, tar);
     } catch (error) {
       await this.run(id, removeTarArgv(temporary)).catch(() => {});
       throw error;
     }
-    const ran = await this.run(id, extractArgv(path, parts));
+    const ran = await this.run(id, extractArgv(path, temporary));
     if (ran.exitCode !== 0) {
       throw new ContractError("provider", `can't unpack the tar into ${path}: ${ran.stderr.trim()}`);
     }
@@ -319,7 +309,7 @@ class CoreWeave implements Sandboxes {
     const sandbox = await this.sandbox(id);
     const temporary = `/tmp/.eevee-${randomBytes(8).toString("hex")}.tar`;
     try {
-      const ran = await this.run(id, packArgv(path, temporary, PART_BYTES, MAX_TAR_BYTES));
+      const ran = await this.run(id, packArgv(path, temporary, MAX_TAR_BYTES));
       if (ran.exitCode === NOTHING_AT_PATH) throw new ContractError("not_found", `nothing at ${path}`);
       const size = Number(ran.stdout.trim());
       if (ran.exitCode !== 0 || ran.stdout.trim() === "" || !Number.isInteger(size)) {
@@ -331,9 +321,8 @@ class CoreWeave implements Sandboxes {
           `the tar of ${path} is ${size} bytes, over the limit of 64 MiB (${MAX_TAR_BYTES} bytes)`,
         );
       }
-      const parts: Uint8Array[] = [];
-      for (let k = 0; k * PART_BYTES < size; k++) parts.push(await sandbox.files.read(`${temporary}.${k}`));
-      const tar = Buffer.concat(parts);
+      // Above CoreWeave's 32 MiB cap for one call, the SDK streams the file instead.
+      const tar = await sandbox.files.read(temporary);
       if (tar.length !== size) {
         throw new ContractError("provider", `the tar of ${path} came back ${tar.length} bytes long; it is ${size}`);
       }
