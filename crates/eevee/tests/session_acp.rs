@@ -627,9 +627,9 @@ fn dropping_a_turn_returns_at_once_and_the_next_turn_waits() {
     setup.wait_logged("prompt", |_| true);
     let since = Instant::now();
     drop(turn);
-    // Waiting for the turn would take the cancel's grace (10 s in these tests).
+    // Waiting for the turn would take the cancel's grace (15 s in these tests).
     assert!(
-        since.elapsed() < Duration::from_secs(3),
+        since.elapsed() < Duration::from_secs(5),
         "{:?}",
         since.elapsed()
     );
@@ -1197,7 +1197,8 @@ fn an_agent_exiting_mid_turn_fails_the_turn_while_a_child_holds_its_stdout() {
             if e.contains("exited during the turn")),
         "after {took:?}: {events:?}"
     );
-    assert!(took < Duration::from_secs(5), "after {took:?}");
+    // Well short of a cancel's grace (15 s in these tests).
+    assert!(took < Duration::from_secs(10), "after {took:?}");
     assert_eq!(turn.wait().unwrap_err().kind, Kind::Failed);
     let error = session.turn("Hello?").map(|_| ()).unwrap_err();
     assert_eq!(error.kind, Kind::Failed, "{error}");

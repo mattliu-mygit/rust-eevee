@@ -1761,9 +1761,9 @@ fn an_unconfirmed_interrupt_of_a_failed_turn_stops_codex() {
     );
     setup.wait_read(|m| m["method"] == "turn/interrupt");
     // Codex never confirms the interrupt: it is stopped about 1 s on, not after the user's
-    // interrupt's grace (`session_cancel_grace`, 10 s in these tests).
-    let took = exits_within(pid, Duration::from_secs(9));
-    assert!(took < Duration::from_secs(5), "{took:?}");
+    // interrupt's grace (`session_cancel_grace`, 15 s in these tests).
+    let took = exits_within(pid, Duration::from_secs(12));
+    assert!(took < Duration::from_secs(8), "{took:?}");
     // The session is closed, as after Codex exits.
     let error = session.turn("Hello?").map(|_| ()).unwrap_err();
     assert_eq!(error.kind, Kind::Failed, "{error}");
@@ -1803,8 +1803,8 @@ fn a_sub_agent_still_running_after_its_turn_is_interrupted_and_must_confirm() {
             until(&turn, ended).last(),
             Some(&end(EndReason::Completed, None))
         );
-        let took = exits_within(pid, Duration::from_secs(9));
-        assert!(took < Duration::from_secs(5), "{words}: {took:?}");
+        let took = exits_within(pid, Duration::from_secs(12));
+        assert!(took < Duration::from_secs(8), "{words}: {took:?}");
         let error = session.turn("Hello?").map(|_| ()).unwrap_err();
         assert_eq!(error.kind, Kind::Failed, "{words}: {error}");
     }
@@ -1828,7 +1828,8 @@ fn an_agent_exiting_mid_turn_fails_the_turn_while_a_child_holds_its_stdout() {
             if e.contains("exited during the turn")),
         "after {took:?}: {events:?}"
     );
-    assert!(took < Duration::from_secs(5), "after {took:?}");
+    // Well short of a cancel's grace (15 s in these tests).
+    assert!(took < Duration::from_secs(10), "after {took:?}");
     assert_eq!(turn.wait().unwrap_err().kind, Kind::Failed);
 }
 

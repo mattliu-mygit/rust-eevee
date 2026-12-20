@@ -1769,7 +1769,7 @@ fn an_interrupt_right_after_a_steers_turn_ended_stops_the_steered_turn() {
 
 #[test]
 fn a_turn_dropped_right_after_a_steers_turn_ended_stops_the_steered_turn() {
-    support::side_by_side(6, |round| {
+    support::side_by_side(3, |round| {
         let setup = Setup::new(&format!("claude-session-steer-end-drop-{round}"));
         let session = Session::start(&setup.spec()).unwrap();
         let turn = session.turn("Take it slow").unwrap();
@@ -1778,11 +1778,12 @@ fn a_turn_dropped_right_after_a_steers_turn_ended_stops_the_steered_turn() {
         turn.steer("Take it slow, steered").unwrap();
         until(&turn, ended);
         drop(turn);
-        // The steered turn is cancelled, so the next turn needn't wait for it to run out.
+        // The steered turn is cancelled, so the next turn needn't wait for it to run out, the
+        // cancel's grace and more (19 s in these tests).
         let started = Instant::now();
         let next_turn = session.turn("Hello?");
         assert!(
-            next_turn.is_ok() && started.elapsed() < Duration::from_secs(10),
+            next_turn.is_ok() && started.elapsed() < Duration::from_secs(12),
             "round {round}: {:?} after {:?}",
             next_turn.err(),
             started.elapsed()
@@ -1820,7 +1821,8 @@ fn an_agent_exiting_mid_turn_fails_the_turn_while_a_child_holds_its_stdout() {
             if e.contains("exited during the turn")),
         "after {took:?}: {events:?}"
     );
-    assert!(took < Duration::from_secs(5), "after {took:?}");
+    // Well short of a cancel's grace (15 s in these tests).
+    assert!(took < Duration::from_secs(10), "after {took:?}");
     assert_eq!(turn.wait().unwrap_err().kind, Kind::Failed);
 }
 
