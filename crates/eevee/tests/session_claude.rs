@@ -18,7 +18,7 @@ use eevee::events::{
     AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, FileChange, FileChangeKind,
     Question, QuestionOption, StepStatus, ToolCall, ToolKind,
 };
-use eevee::session::{Answer, Session, Turn, TurnOptions};
+use eevee::session::{Answer, ClaudeApplied, Session, Turn, TurnOptions};
 use eevee::spec::{
     Additions, Agent, ClaudeOptions, Effort, Level, Login, McpServer, Placement, Profile, RunSpec,
     Settings,
@@ -315,12 +315,14 @@ fn a_turn_streams_messages_and_tool_steps() {
     let env = log[0]["env"].as_object().unwrap();
     assert!(!env.contains_key("CARGO_MANIFEST_DIR"), "{env:?}");
     let read = setup.read();
-    assert_eq!(read.len(), 2, "{read:?}");
+    assert_eq!(read.len(), 3, "{read:?}");
     assert_eq!(read[0]["type"], "control_request");
     assert_eq!(
         read[0]["request"],
         json!({"subtype": "initialize", "hooks": null, "forwardSubagentText": true})
     );
+    // Then its settings, as the source asks them before its message.
+    assert_eq!(read[1]["request"], json!({"subtype": "get_settings"}));
     let read_call = |status, output: Option<&str>| Event::ToolStep {
         step_id: "toolu_1".into(),
         kind: ToolKind::Read,
@@ -367,7 +369,7 @@ fn a_turn_streams_messages_and_tool_steps() {
     );
     // The prompt went as a user message naming the session.
     assert_eq!(
-        setup.read()[1],
+        setup.read()[2],
         json!({"type": "user", "message": {"role": "user", "content": "replay partial-messages"},
                "parent_tool_use_id": null, "session_id": id})
     );
@@ -677,9 +679,11 @@ fn steer_cancels_and_sends_next() {
         order,
         [
             json!("initialize"),
+            json!("get_settings"),
             json!("Take it slow"),
             json!("interrupt"),
             json!("initialize"),
+            json!("get_settings"),
             json!("Hello again"),
         ]
     );
@@ -783,7 +787,7 @@ fn resume_loads_the_session() {
     let mut argv = source_argv("--resume=old-session");
     argv.push("--model=sonnet".into());
     assert_eq!(setup.argvs(), [argv]);
-    assert_eq!(setup.read()[1]["session_id"], "old-session");
+    assert_eq!(setup.read()[2]["session_id"], "old-session");
 
     // The spec's own resume does the same.
     spec.resume = Some("older-session".into());
@@ -1519,9 +1523,10 @@ fn an_interrupt_during_a_steered_start_holds() {
         })
         .collect();
     assert_eq!(
-        read[read.len() - 3..],
+        read[read.len() - 4..],
         [
             json!("initialize"),
+            json!("get_settings"),
             json!("Take it slow again"),
             json!("interrupt"),
         ]
@@ -1941,4 +1946,149 @@ fn a_claude_question_takes_answers_by_its_text() {
         answers_to(&setup, "request-2")[0]["response"]["response"]["updatedInput"]["answers"],
         json!({"Which color?": "GREEN"})
     );
+}
+
+/// A setup whose stand-in answers `get_settings` and lists its models as `settings` says.
+fn with_settings(setup: &Setup, settings: Value) -> RunSpec {
+    let mut spec = setup.spec();
+    spec.additions
+        .env
+        .insert("STAND_IN_CLAUDE_SETTINGS".into(), settings.to_string());
+    spec
+}
+
+/// The user messages the stand-in read.
+fn prompts(setup: &Setup) -> Vec<Value> {
+    setup
+        .read()
+        .into_iter()
+        .filter(|m| m["type"] == "user")
+        .collect()
+}
+
+#[test]
+fn claudes_applied_settings_are_reported() {
+    let setup = Setup::new("claude-applied");
+    let session = Session::start(&setup.spec()).unwrap();
+    assert_eq!(session.claude_settings(), None);
+    let low = TurnOptions {
+        effort: Some(Effort::Low),
+        ..TurnOptions::default()
+    };
+    until(&session.turn_with("Hello?", &low).unwrap(), ended);
+    assert_eq!(
+        session.claude_settings(),
+        Some(ClaudeApplied {
+            model: "claude-stand-in".into(),
+            effort: Some("low".into()),
+            supported_efforts: ["low", "medium", "high", "xhigh", "max"]
+                .map(String::from)
+                .to_vec(),
+        })
+    );
+    // Settings Claude doesn't say in a form eevee reads don't stop a turn that asks for no
+    // effort: it runs, and nothing is reported.
+    let setup = Setup::new("claude-applied-unread");
+    let spec = with_settings(&setup, json!({"models": null}));
+    let session = Session::start(&spec).unwrap();
+    let events = until(&session.turn("Hello?").unwrap(), ended);
+    assert_eq!(events.last(), Some(&end(EndReason::Completed, None)));
+    assert_eq!(session.claude_settings(), None);
+    // But one that asks for an effort is refused before its message.
+    let error = session.turn_with("Hello?", &low).map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert_eq!(prompts(&setup).len(), 1);
+}
+
+#[test]
+fn an_effort_claude_doesnt_apply_is_refused_and_the_applied_one_reported() {
+    // Claude caps the effort at medium, as a model or an organization can: a turn asking for
+    // high is refused before its message, saying what Claude applies, which the session then
+    // reports; a turn asking for what Claude applies runs, still opening the session.
+    let setup = Setup::new("claude-capped");
+    let spec = with_settings(
+        &setup,
+        json!({"applied": {"model": "claude-stand-in", "effort": "medium"}}),
+    );
+    let session = Session::start(&spec).unwrap();
+    let id = session.id().to_string();
+    let high = TurnOptions {
+        effort: Some(Effort::High),
+        ..TurnOptions::default()
+    };
+    let error = session.turn_with("Hello?", &high).map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("applies effort medium"), "{error}");
+    assert!(prompts(&setup).is_empty());
+    let applied = session.claude_settings().unwrap();
+    assert_eq!(applied.effort.as_deref(), Some("medium"));
+    let medium = TurnOptions {
+        effort: Some(Effort::Medium),
+        ..TurnOptions::default()
+    };
+    let events = until(&session.turn_with("Hello?", &medium).unwrap(), ended);
+    assert_eq!(events.last(), Some(&end(EndReason::Completed, None)));
+    assert_eq!(prompts(&setup).len(), 1);
+    // The refused turn sent no message, so the session was still new.
+    assert!(
+        setup
+            .argvs()
+            .iter()
+            .all(|argv| argv.contains(&format!("--session-id={id}"))),
+        "{:?}",
+        setup.argvs()
+    );
+    // A model that supports no effort takes none.
+    let setup = Setup::new("claude-no-effort");
+    let spec = with_settings(
+        &setup,
+        json!({"models": [{"value": "default", "resolvedModel": "claude-stand-in",
+                           "supportsEffort": false}],
+               "applied": {"model": "claude-stand-in", "effort": null}}),
+    );
+    let session = Session::start(&spec).unwrap();
+    let error = session.turn_with("Hello?", &high).map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    until(&session.turn("Hello?").unwrap(), ended);
+    assert_eq!(
+        session.claude_settings(),
+        Some(ClaudeApplied {
+            model: "claude-stand-in".into(),
+            effort: None,
+            supported_efforts: Vec::new(),
+        })
+    );
+}
+
+#[test]
+fn a_context_budget_claudes_settings_dont_apply_is_refused() {
+    let setup = Setup::new("claude-budget-unapplied");
+    let spec = with_settings(
+        &setup,
+        json!({"effective": {"autoCompactEnabled": false, "autoCompactWindow": 300000}}),
+    );
+    let session = Session::start(&spec).unwrap();
+    let budget = TurnOptions {
+        context_budget: Some(300_000),
+        ..TurnOptions::default()
+    };
+    let error = session
+        .turn_with("Hello?", &budget)
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("context budget"), "{error}");
+    // A settings error refuses it too, as the source refuses it.
+    let setup = Setup::new("claude-budget-errors");
+    let spec = with_settings(&setup, json!({"errors": [{"message": "a policy"}]}));
+    let session = Session::start(&spec).unwrap();
+    let error = session
+        .turn_with("Hello?", &budget)
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(prompts(&setup).is_empty());
+    // Applied, it runs.
+    until(&session.turn("Hello?").unwrap(), ended);
+    assert_eq!(prompts(&setup).len(), 1);
 }

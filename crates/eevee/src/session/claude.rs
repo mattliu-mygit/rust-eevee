@@ -6,6 +6,9 @@
 //! → {type: "control_request", request_id, request: {subtype: "initialize", hooks: null,
 //!    forwardSubagentText: true}}                       ← {type: "control_response",
 //!                                                         response: {subtype: "success", request_id, response}}
+//! → {type: "control_request", request_id, request: {subtype: "get_settings"}}
+//!                                                       ← {..., response: {applied: {model, effort},
+//!                                                          effective, errors, ...}}
 //! → {type: "user", message: {role: "user", content}, parent_tool_use_id: null, session_id}
 //! ← the turn's stream-json lines (system, stream_event, assistant, user, ...), then its result
 //! ← {type: "control_request", request_id, request: {subtype: "can_use_tool", tool_name, input,
@@ -56,6 +59,14 @@
 //! does, for every sub-agent the turn started (`task_started`) to finish
 //! (`task_notification`), since a sub-agent running in the background can finish after the
 //! result. A message an interrupt cut off gets its final [`Event::Message`] at the turn's end.
+//!
+//! Before the turn's message, Claude's settings are read (`get_settings`), as the source reads
+//! them: the model and effort it applied, with the efforts that model supports from
+//! `initialize`'s `models` ([`super::Session::claude_settings`]), and whether its effective
+//! settings apply the turn's context budget. A turn asking for an effort Claude doesn't apply,
+//! or its model doesn't support, or a context budget its effective settings don't have (or that
+//! they hold errors beside), is refused before its message, Claude stopped; a turn asking for
+//! neither runs whatever the settings say, or when they can't be read.
 //!
 //! One Claude process runs each turn, as the source runs it: the turn starts it, initializes
 //! it, and sends its message; once the turn is over (after its sub-agents) it is stopped, its
@@ -187,6 +198,7 @@ pub(super) fn open(
         steering: AtomicBool::new(false),
         interrupted: AtomicBool::new(false),
         options: Mutex::new(TurnOptions::default()),
+        applied: Mutex::new(None),
         state: Mutex::new(HostState::default()),
     });
     let mut session = Session::new(Link::Claude(host), transcript);
@@ -214,6 +226,8 @@ pub(crate) struct Host {
     interrupted: AtomicBool,
     /// The running turn's options, which a turn it steers to starts with too.
     options: Mutex<TurnOptions>,
+    /// The model and effort Claude applied at the latest turn's start, when it said.
+    applied: Mutex<Option<ClaudeApplied>>,
     state: Mutex<HostState>,
 }
 
@@ -434,7 +448,12 @@ impl Host {
             }
             host.conn = Some(Arc::clone(&conn));
         }
-        if let Err(error) = initialize(&conn, &opening) {
+        let checked = initialize(&conn, &opening).and_then(|models| {
+            let applied = settings(&conn, &spec, &models);
+            *self.applied.lock().unwrap_or_else(|e| e.into_inner()) = applied.clone().ok();
+            check_applied(&spec, applied)
+        });
+        if let Err(error) = checked {
             conn.shutdown();
             return Err(error);
         }
@@ -455,6 +474,14 @@ impl Host {
             conn.cancel(&mut state);
         }
         Ok(())
+    }
+
+    /// The model and effort Claude applied at the latest turn's start, when it said.
+    pub(super) fn applied(&self) -> Option<ClaudeApplied> {
+        self.applied
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// The spec the running turn's Claude starts with: the session's, with the turn's options
@@ -521,21 +548,206 @@ impl Conn {
     }
 }
 
-/// Initializes Claude, as the source does before its first message.
-fn initialize(conn: &Conn, opening: &Opening) -> Result<(), Error> {
+/// Initializes Claude, as the source does before its first message: its answer's `models`.
+fn initialize(conn: &Conn, opening: &Opening) -> Result<Value, Error> {
     conn.request("initialize", |id| {
         control_request(
             format!("initialize-{id}"),
             json!({"subtype": "initialize", "hooks": null, "forwardSubagentText": true}),
         )
     })
-    .map(|_| ())
+    .map(|answer| answer["models"].clone())
     .map_err(|e| match opening {
         Opening::Resume(id) => Error::new(
             e.kind,
             format!("claude couldn't resume the session {id}: {}", e.message),
         ),
         Opening::New(_) => e,
+    })
+}
+
+/// The model and effort Claude applied to a turn, and the efforts its model supports, as its
+/// settings (`get_settings`) and its models (`initialize`) say ([`super::Session::claude_settings`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaudeApplied {
+    /// The model the turn runs, as Claude resolved it.
+    pub model: String,
+    /// The effort Claude applied, in its own words (such as `high`); `None` when it applies none.
+    pub effort: Option<String>,
+    /// The efforts the model supports, in Claude's order; empty when it supports none.
+    pub supported_efforts: Vec<String>,
+}
+
+/// Claude's settings once initialized (`get_settings`, as the source asks before its message),
+/// read with the `models` its `initialize` answered: what it applied, or why it can't be read,
+/// as the source reads it. The answer's other settings, such as the account's, aren't kept. Its
+/// `effective` settings and `errors` say whether a context budget applies (`check_applied`).
+fn settings(conn: &Conn, spec: &RunSpec, models: &Value) -> Result<ClaudeApplied, Unread> {
+    let budget = match &spec.agent {
+        Agent::Claude { options, .. } => options.context_budget,
+        _ => None,
+    };
+    let answer = conn
+        .request("get_settings", |id| {
+            control_request(
+                format!("get_settings-{id}"),
+                json!({"subtype": "get_settings"}),
+            )
+        })
+        .map_err(|e| match budget {
+            Some(tokens) => Unread::Budget(tokens),
+            None => Unread::Settings(e.message),
+        })?;
+    if let Some(tokens) = budget
+        && !budget_applied(&answer, tokens)
+    {
+        return Err(Unread::Budget(tokens));
+    }
+    applied(models, &answer["applied"]).map_err(Unread::Settings)
+}
+
+/// Why a turn's settings weren't what it asks, or couldn't be read.
+#[derive(Clone)]
+enum Unread {
+    Settings(String),
+    Budget(u32),
+}
+
+/// Refuses a turn whose settings Claude doesn't apply as it asks: an effort its model doesn't
+/// support or it doesn't apply, or a context budget its effective settings don't have, as the
+/// source refuses them before its message. A turn asking for neither runs whatever Claude says.
+fn check_applied(spec: &RunSpec, applied: Result<ClaudeApplied, Unread>) -> Result<(), Error> {
+    let effort = spec.profile.effort.map(effort_value).transpose()?;
+    match (applied, effort) {
+        (Err(Unread::Budget(tokens)), _) => Err(refused(format!(
+            "claude's settings don't apply the context budget of {tokens} tokens"
+        ))),
+        (Err(Unread::Settings(why)), Some(effort)) => Err(refused(format!(
+            "claude: can't tell whether it applies effort {effort}: {why}"
+        ))),
+        (Ok(applied), Some(effort))
+            if applied.effort.as_deref() != Some(effort)
+                || !applied.supported_efforts.iter().any(|e| e == effort) =>
+        {
+            Err(refused(format!(
+                "claude applies effort {} to {}, which supports {}, not the effort {effort} asked",
+                applied.effort.as_deref().unwrap_or("none"),
+                applied.model,
+                match applied.supported_efforts.as_slice() {
+                    [] => "none".to_string(),
+                    efforts => efforts.join(", "),
+                }
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether Claude's effective settings apply a context budget of `tokens`, with no settings
+/// errors, as the source checks them.
+fn budget_applied(answer: &Value, tokens: u32) -> bool {
+    let effective = &answer["effective"];
+    let env = &effective["env"];
+    let no_errors = match answer.get("errors") {
+        None => true,
+        Some(Value::Array(errors)) => errors.is_empty(),
+        _ => false,
+    };
+    effective["autoCompactEnabled"].as_bool() == Some(true)
+        && effective["autoCompactWindow"].as_u64() == Some(u64::from(tokens))
+        && env["DISABLE_COMPACT"].as_str() == Some("0")
+        && env["DISABLE_AUTO_COMPACT"].as_str() == Some("0")
+        && env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"].as_str() == Some("")
+        && no_errors
+}
+
+/// What Claude applied (`applied`: `model`, `effort`), with the efforts its model supports from
+/// `models`, read as the source reads them: 1 to 256 models, names of 1 to 256 bytes, levels of
+/// letters, digits, `_`, and `-`, at most 32 per model and none twice; every model resolving to
+/// the applied one agreeing on its levels; and an applied effort the model supports.
+fn applied(models: &Value, applied: &Value) -> Result<ClaudeApplied, String> {
+    let level = |level: &str| {
+        !level.is_empty()
+            && level.len() <= 64
+            && level
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    };
+    let levels_ok = |levels: &[String]| {
+        levels.len() <= 32
+            && levels.iter().all(|l| level(l))
+            && levels.iter().collect::<BTreeSet<_>>().len() == levels.len()
+    };
+    let name = |name: &str| !name.is_empty() && name.len() <= 256;
+    let models = models
+        .as_array()
+        .filter(|models| (1..=256).contains(&models.len()))
+        .ok_or("claude listed no models eevee can read")?;
+    let model = applied["model"]
+        .as_str()
+        .filter(|model| name(model))
+        .ok_or("claude's settings name no model")?;
+    let effort = match applied.get("effort") {
+        Some(Value::Null) => None,
+        Some(Value::String(effort)) if level(effort) => Some(effort.clone()),
+        _ => return Err("claude's settings name no effort eevee can read".into()),
+    };
+    let mut supported: Option<Vec<String>> = None;
+    for entry in models {
+        let text = |key: &str| match entry.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) if name(text) => Ok(Some(text.as_str())),
+            _ => Err(format!("a model whose {key} eevee can't read")),
+        };
+        let (value, resolved) = (text("value")?, text("resolvedModel")?);
+        let levels = match entry.get("supportedEffortLevels") {
+            None | Some(Value::Null) => None,
+            Some(levels) => Some(
+                serde_json::from_value::<Vec<String>>(levels.clone())
+                    .ok()
+                    .filter(|levels| levels_ok(levels))
+                    .ok_or("a model whose effort levels eevee can't read")?,
+            ),
+        };
+        let supports = match entry.get("supportsEffort") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(supports)) => Some(*supports),
+            _ => return Err("a model whose supportsEffort isn't true or false".into()),
+        };
+        if resolved.or(value) != Some(model) {
+            continue;
+        }
+        let mut levels = match (supports, levels) {
+            (Some(true), Some(levels)) if !levels.is_empty() => levels,
+            (Some(false), None) => Vec::new(),
+            (Some(false), Some(levels)) if levels.is_empty() => levels,
+            _ => return Err(format!("claude doesn't say which efforts {model} supports")),
+        };
+        // Several names can resolve to the model: they must agree, in any order.
+        match &supported {
+            Some(earlier) => {
+                let mut earlier = earlier.clone();
+                earlier.sort();
+                levels.sort();
+                if levels != earlier {
+                    return Err(format!("claude's models disagree on {model}'s efforts"));
+                }
+            }
+            None => supported = Some(levels),
+        }
+    }
+    let supported_efforts =
+        supported.ok_or_else(|| format!("claude lists no model {model} resolves to"))?;
+    if effort
+        .as_ref()
+        .is_some_and(|effort| !supported_efforts.contains(effort))
+    {
+        return Err(format!("claude applies an effort {model} doesn't support"));
+    }
+    Ok(ClaudeApplied {
+        model: model.to_string(),
+        effort,
+        supported_efforts,
     })
 }
 

@@ -4,7 +4,9 @@
 
 It speaks what `claude --print --input-format stream-json --output-format stream-json` does,
 one JSON object per line, as the recorded protocol of the session it is ported from has it:
-the client's `control_request` initialize (answered `control_response` success with the models), user
+the client's `control_request` initialize (answered `control_response` success with the models)
+and get_settings (answered with what it applied and its effective settings, as the source's
+stand-in answers it), user
 messages `{"type": "user", "message": {"role": "user", "content": ...}, "session_id": ...}`,
 `control_request` interrupt (answered success, then the turn's `result` with
 `terminal_reason` `aborted_streaming`, or `aborted_tools` while a permission prompt waits), and
@@ -314,6 +316,10 @@ def turn(words):
                   "cache_creation_input_tokens": 10, "output_tokens": 5})
 
 
+MODELS = [{"value": "default", "resolvedModel": "claude-stand-in", "supportsEffort": True,
+           "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]}]
+OVERRIDE = json.loads(os.environ.get("STAND_IN_CLAUDE_SETTINGS", "{}"))
+
 while True:
     message = receive()
     kind = message.get("type")
@@ -325,8 +331,20 @@ while True:
                 sys.exit(0)
             emit({"type": "control_response", "response": {
                 "subtype": "success", "request_id": message["request_id"], "response": {
-                    "commands": [], "models": [{"value": "default",
-                                                "resolvedModel": "claude-stand-in"}]}}})
+                    "commands": [], "models": OVERRIDE.get("models", MODELS)}}})
+        elif subtype == "get_settings":
+            # As Claude answers it: what it applied (the effort its variable names, else
+            # "high"), and its effective settings (the --settings it was given); with
+            # STAND_IN_CLAUDE_SETTINGS, that JSON's "applied", "effective", and "errors" instead.
+            given = json.loads(flag("--settings") or "{}")
+            applied = {"model": "claude-stand-in",
+                       "effort": os.environ.get("CLAUDE_CODE_EFFORT_LEVEL", "high")}
+            emit({"type": "control_response", "response": {
+                "subtype": "success", "request_id": message["request_id"], "response": {
+                    "applied": OVERRIDE.get("applied", applied),
+                    "effective": OVERRIDE.get("effective", given),
+                    "errors": OVERRIDE.get("errors", []),
+                    "settings": {"account": "not for eevee"}}}})
         elif subtype == "interrupt":
             acknowledge(message)
         else:

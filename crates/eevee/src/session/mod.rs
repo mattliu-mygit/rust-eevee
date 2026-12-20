@@ -75,6 +75,8 @@
 
 mod acp;
 mod claude;
+
+pub use claude::ClaudeApplied;
 mod codex;
 mod pause;
 mod process;
@@ -259,6 +261,18 @@ impl Session {
     /// The session's transcript files, written as it goes.
     pub fn transcript(&self) -> &Transcript {
         &self.transcript
+    }
+
+    /// On Claude, the model and effort Claude applied at the latest turn's start, and the
+    /// efforts that model supports, as its settings said (`get_settings`, asked once Claude is
+    /// initialized, before the turn's message); `None` before the first turn, when Claude's
+    /// settings couldn't be read, while a carried session is paused, and on the other CLIs. A turn that asked for an effort Claude
+    /// doesn't apply was refused before its message, and this says what Claude applies instead.
+    pub fn claude_settings(&self) -> Option<ClaudeApplied> {
+        match self.link.current()? {
+            Link::Claude(host) => host.applied(),
+            _ => None,
+        }
     }
 
     /// Sends `input` as the next turn's prompt. A new session's first prompt opens with the

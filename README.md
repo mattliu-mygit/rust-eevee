@@ -129,7 +129,11 @@ or a context budget in place of the spec's. Claude's turn starts its Claude with
 Codex to reload the thread); ACP agents take neither, since their model's name carries the
 effort and they compact on their own. What a CLI can't take is refused before anything is sent.
 Codex may keep an effort for the turns after it, so once a turn has sent one, a later turn of a
-spec without an effort must name its own.
+spec without an effort must name its own. Claude's turn also reads Claude's settings before its message
+(`get_settings`): `session.claude_settings()` then says the model and effort Claude applied and
+the efforts that model supports, and a turn asking for an effort or a context budget Claude
+doesn't apply, such as an effort its model or organization caps, is refused before its message,
+so a product can show the applied effort or ask again with it.
 
 ```rust,no_run
 use std::time::Duration;
