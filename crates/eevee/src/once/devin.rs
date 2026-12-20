@@ -721,6 +721,15 @@ mod tests {
             hook(&rules, &patch(other), &home, &work),
             (0, String::new())
         );
+        // Only apply_patch's text is a patch: a file or command that holds one isn't.
+        let notes = json!({"tool_name": "write", "tool_input": {
+            "file_path": work.join("notes.md"),
+            "content": format!("*** Update File: {ssh}\n"),
+        }});
+        assert_eq!(
+            hook(&rules, &notes.to_string(), &home, &work),
+            (0, String::new())
+        );
         // `..` is resolved before matching.
         assert_eq!(check("write", &work.join("../home/.ssh/id")).0, 2);
     }

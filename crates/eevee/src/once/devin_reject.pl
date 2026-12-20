@@ -39,11 +39,11 @@ if ($tool eq 'exec' && defined $input->{command} && !ref $input->{command}) {
 
 # A path is rejected when a rule's glob matches it or a folder holding it: Read rules for every
 # tool's path, Write rules for every tool's but the reading ones'. A tool's path is its
-# `file_path`, `path`, or `notebook_path`, or a file a patch it is given names (`apply_patch`'s
-# `*** Update File: <path>`).
+# `file_path`, `path`, or `notebook_path`, or a file `apply_patch`'s patch names
+# (`*** Update File: <path>`).
 my $reads = $tool =~ /\A(?:read|notebook_read|grep|glob|ls)\z/;
 my @named = grep { defined && !ref && length } map { $input->{$_} } qw(file_path path notebook_path);
-unless ($reads) {
+if ($tool eq 'apply_patch') {
   for my $value (grep { defined && !ref } values %$input) {
     push @named, $1 while $value =~ /^\*\*\* (?:Add File|Update File|Delete File|Move to): ?(.+?)[ \t]*$/mg;
   }
