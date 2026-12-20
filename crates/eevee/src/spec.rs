@@ -470,6 +470,18 @@ fn check_rules(cli: &str, field: &str, rules: &[String]) -> Result<(), Error> {
     }
 }
 
+/// Refuses [`DevinOptions::reject`] rules its hook can't evaluate, or that are empty or padded.
+pub(crate) fn check_reject(rules: &[String]) -> Result<(), Error> {
+    check_rules("devin", "options.reject", rules)?;
+    match rules.iter().find(|rule| !rejectable(rule)) {
+        Some(rule) => Err(refused(format!(
+            "devin: options.reject holds the rule {rule:?}; its hook takes only Exec(prefix), \
+             Write(glob), Edit(glob), and Read(glob), so give any other rule as options.deny"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Whether a [`DevinOptions::reject`] rule is one its hook evaluates: `Exec`, `Write`, `Edit`, or
 /// `Read`, with something inside its parentheses.
 fn rejectable(rule: &str) -> bool {
@@ -1313,13 +1325,7 @@ pub(crate) const DEVIN_PROJECT_FILES: [&str; 11] = [
 fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
     check_rules("devin", "options.allow", &options.allow)?;
     check_rules("devin", "options.deny", &options.deny)?;
-    check_rules("devin", "options.reject", &options.reject)?;
-    if let Some(rule) = options.reject.iter().find(|rule| !rejectable(rule)) {
-        return Err(refused(format!(
-            "devin: options.reject holds the rule {rule:?}; its hook takes only Exec(prefix), \
-             Write(glob), Edit(glob), and Read(glob), so give any other rule as options.deny"
-        )));
-    }
+    check_reject(&options.reject)?;
     let profile = &spec.profile;
     let level = profile.level.name();
     let settings_none = profile.settings == Settings::None;

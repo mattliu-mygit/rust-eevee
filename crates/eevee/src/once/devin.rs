@@ -313,29 +313,54 @@ fn with_rules(
     }
     let mut deny = rules("deny")?;
     deny.extend(options.deny.iter().map(|rule| json!(rule)));
-    // Devin runs hooks first, so the hook rejects these and the turn goes on; as deny rules they
-    // still stop a call the hook lets through, such as every call when perl can't run it.
-    deny.extend(options.reject.iter().map(|rule| json!(rule)));
     permissions["allow"] = Value::Array(allow);
     permissions["deny"] = Value::Array(deny);
-    if options.reject.is_empty() {
-        return Ok(config);
+    add_reject(&mut config, &options.reject, unusable)?;
+    Ok(config)
+}
+
+/// Adds [`DevinOptions::reject`]'s `rules` to the JSON object `config`: to its deny rules, and
+/// their hook to its `PreToolUse` hooks. Devin runs hooks first, so the hook rejects their calls
+/// and the turn goes on; as deny rules they still stop a call the hook lets through, such as
+/// every call when `perl` can't run it. `unusable` says why a config can't take them.
+pub(crate) fn add_reject(
+    config: &mut Value,
+    rules: &[String],
+    unusable: &dyn Fn(String) -> Error,
+) -> Result<(), Error> {
+    if rules.is_empty() {
+        return Ok(());
     }
-    let hooks = (config.as_object_mut().expect("an object"))
-        .entry("hooks")
-        .or_insert_with(|| json!({}));
-    let Some(hooks) = hooks.as_object_mut() else {
+    let Some(object) = config.as_object_mut() else {
+        return Err(unusable("isn't a JSON object".into()));
+    };
+    let Some(permissions) = (object.entry("permissions"))
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+    else {
+        return Err(unusable("has permissions that aren't an object".into()));
+    };
+    let Some(deny) = (permissions.entry("deny"))
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+    else {
+        return Err(unusable("has permissions.deny that isn't a list".into()));
+    };
+    deny.extend(rules.iter().map(|rule| json!(rule)));
+    let Some(hooks) = (object.entry("hooks"))
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+    else {
         return Err(unusable("has hooks that aren't an object".into()));
     };
-    let Some(pre) = hooks
-        .entry("PreToolUse")
+    let Some(pre) = (hooks.entry("PreToolUse"))
         .or_insert_with(|| json!([]))
         .as_array_mut()
     else {
         return Err(unusable("has hooks.PreToolUse that isn't a list".into()));
     };
-    pre.push(reject_hook(&options.reject));
-    Ok(config)
+    pre.push(reject_hook(rules));
+    Ok(())
 }
 
 /// The `PreToolUse` hook that rejects the calls [`DevinOptions::reject`]'s `rules` name: Perl's

@@ -1769,3 +1769,54 @@ fn a_rejected_rule_the_hook_cant_evaluate_is_refused() {
         assert!(error.message.contains("hooks"), "{error}");
     }
 }
+
+#[test]
+fn a_products_own_config_takes_rejected_rules_as_a_run_does() {
+    let mut config = json!({"permissions": {"deny": ["Exec(sudo)"]}, "hooks": {"Stop": []}});
+    eevee::once::add_devin_reject(&mut config, &strings(&["Exec(pkill)"])).unwrap();
+    assert_eq!(
+        config["permissions"]["deny"],
+        json!(["Exec(sudo)", "Exec(pkill)"])
+    );
+    assert_eq!(config["hooks"]["Stop"], json!([]));
+    let command = config["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert!(command.starts_with("exec perl -e '"), "{command}");
+    assert!(command.ends_with(" -- 'Exec(pkill)'"), "{command}");
+    // No rules change nothing.
+    let mut config = json!({"permissions": []});
+    eevee::once::add_devin_reject(&mut config, &[]).unwrap();
+    assert_eq!(config, json!({"permissions": []}));
+
+    for (mut config, rule, words) in [
+        (
+            json!({}),
+            "mcp__chat__*",
+            vec!["options.reject", "\"mcp__chat__*\""],
+        ),
+        (json!([]), "Exec(pkill)", vec!["isn't a JSON object"]),
+        (
+            json!({"permissions": []}),
+            "Exec(pkill)",
+            vec!["permissions"],
+        ),
+        (
+            json!({"permissions": {"deny": {}}}),
+            "Exec(pkill)",
+            vec!["permissions.deny"],
+        ),
+        (json!({"hooks": []}), "Exec(pkill)", vec!["hooks"]),
+        (
+            json!({"hooks": {"PreToolUse": {}}}),
+            "Exec(pkill)",
+            vec!["hooks.PreToolUse"],
+        ),
+    ] {
+        let error = eevee::once::add_devin_reject(&mut config, &[rule.into()]).unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+        for word in words {
+            assert!(error.message.contains(word), "{word:?} in {error}");
+        }
+    }
+}

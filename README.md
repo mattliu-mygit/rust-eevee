@@ -342,7 +342,8 @@ call the hook lets through, such as every call where `perl` can't run it, still 
 rather than running. The hook checks each command of a compound command (`a && pkill x`, `a; b`,
 `a | b`, `$(...)`, `sh -c '...'`, and after `sudo`, `env`, or `NAME=value`), and the path a file
 tool is given, with `~` expanded and links resolved, never a shell command's paths. It is a
-`perl` script using only Perl's base modules; Claude Code needs none, since a call its deny rules
+`perl` script using only Perl's base modules. A product that starts Devin with a config it writes
+itself adds the same with `eevee::once::add_devin_reject`. Claude Code needs none, since a call its deny rules
 refuse comes back to Claude as an error and the turn goes on.
 
 Every CLI's options also hold `extra_args_unchecked`, appended to the command line as given: an

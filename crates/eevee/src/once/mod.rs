@@ -115,6 +115,22 @@ pub fn write_none_home(cli: Cli, home: &RunHome, user_home: &Path) -> Result<(),
     write_files(&files)
 }
 
+/// Adds [`crate::spec::DevinOptions::reject`]'s `rules` to the Devin config `config` as eevee does
+/// to a run's: to its deny rules, and their hook to its `PreToolUse` hooks. For a product that
+/// starts Devin with a config it writes itself, such as an ACP client of its own. Rules `reject`
+/// refuses are refused, and so is a config that isn't a JSON object, or whose `permissions`,
+/// `permissions.deny`, `hooks`, or `hooks.PreToolUse` isn't the kind Devin reads; `config` may
+/// then hold some of the rules.
+pub fn add_devin_reject(config: &mut serde_json::Value, rules: &[String]) -> Result<(), Error> {
+    crate::spec::check_reject(rules)?;
+    devin::add_reject(config, rules, &|why| {
+        Error::new(
+            Kind::Refused,
+            format!("devin: the config can't take options.reject: it {why}"),
+        )
+    })
+}
+
 /// The home and environment a product's sign-in check for `cli` runs the CLI's own status
 /// command with: those its level `none` runs with `settings: none` get, from the parent
 /// environment `parent_env` (such as [`crate::env::process_env`]), whose `HOME` is the user's.
