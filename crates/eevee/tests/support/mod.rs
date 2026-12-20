@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The waits these tests run eevee with (`eevee::timing`): the production ones, but a provider
-/// run's step timeout of 10 s (a minute), cancel graces of 5 s (30 s), and a delete wait of 2 s
-/// (5 s), so a test of a provider or an agent that stops answering waits seconds, not a minute;
+/// run's step timeout of 10 s (a minute), a provider run's cancel grace of 5 s and a session's of
+/// 10 s (30 s each), and a delete wait of 2 s (5 s), so a test of a provider or an agent that stops answering waits seconds, not a minute;
 /// and a carried session's lifetime margin 55 s past the 5 minutes eevee adds to an environment's
 /// lifetime, so a session on a provider whose longest lifetime is just what it needs pauses 55 s
 /// before its setup timeout would have run out. `--version` keeps its 10 s.
@@ -20,7 +20,7 @@ pub fn test_timing() -> eevee::timing::Timing {
     timing.step_timeout = std::time::Duration::from_secs(10);
     timing.run_cancel_grace = std::time::Duration::from_secs(5);
     timing.delete_wait = std::time::Duration::from_secs(2);
-    timing.session_cancel_grace = std::time::Duration::from_secs(5);
+    timing.session_cancel_grace = std::time::Duration::from_secs(10);
     timing.lifetime_margin = std::time::Duration::from_secs(5 * 60 + 55);
     timing
 }

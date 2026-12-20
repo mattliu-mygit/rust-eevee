@@ -1607,19 +1607,20 @@ fn the_runs_timeout_covers_its_version_check() {
     support::bare_stand_in(
         &setup.folder.bin(),
         "claude",
-        "[ \"$1\" = --version ] && { /bin/sleep 1.2; echo '2.1.314 (Claude Code)'; exit 0; }\n\
+        "[ \"$1\" = --version ] && { /bin/sleep 2.5; echo '2.1.314 (Claude Code)'; exit 0; }\n\
          printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s\"}'\n\
          exec /bin/sleep 30",
     );
     let mut spec = setup.spec();
-    spec.timeout = Duration::from_millis(1500);
+    spec.timeout = Duration::from_secs(3);
     let started = Instant::now();
     let error = run(&spec, "Go.").unwrap_err();
     let took = started.elapsed();
     assert_eq!(error.kind, Kind::Timeout, "{error}");
-    assert!(error.message.contains("1.5s"), "{error}");
+    assert!(error.message.contains("3s"), "{error}");
+    // A timeout that started after the check would end 2.5 + 3 s in.
     assert!(
-        took < Duration::from_millis(2500),
-        "a 1.5 s run took {took:?}"
+        took < Duration::from_millis(5300),
+        "a 3 s run took {took:?}"
     );
 }

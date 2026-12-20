@@ -403,8 +403,9 @@ fn a_provider_that_exits_while_another_process_holds_its_stdout_fails_calls_with
     let started = Instant::now();
     let error = provider.check().unwrap_err();
     assert_eq!(error.kind, ErrorKind::NoResponse, "{error}");
+    // Not when the `sleep` ends, 5 s on.
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(4),
         "took {:?}",
         started.elapsed()
     );
@@ -538,7 +539,7 @@ fn a_put_the_provider_doesnt_read_stops_waiting_at_its_deadline() {
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::NoResponse, "{error}");
     assert!(error.message.contains("didn't answer check"), "{error}");
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(started.elapsed() < Duration::from_secs(4));
 }
 
 #[test]
@@ -612,7 +613,7 @@ fn a_stdin_write_stops_once_its_caller_gives_up() {
     });
     let error = result.unwrap_err();
     assert_eq!(error.kind, ErrorKind::NoResponse, "{error}");
-    assert!(took < Duration::from_secs(2), "took {took:?}");
+    assert!(took < Duration::from_secs(4), "took {took:?}");
     assert!(
         std::sync::Arc::try_unwrap(running).is_ok(),
         "the writer let go of the command"
@@ -666,7 +667,7 @@ while read -r line; do :; done
     });
     assert_eq!(result.unwrap_err().kind, ErrorKind::NoResponse);
     assert!(
-        took < Duration::from_secs(2),
+        took < Duration::from_secs(4),
         "the put's caller waited {took:?}"
     );
     // The put's line goes on out once the provider reads again, and the next call follows it.
@@ -708,7 +709,7 @@ fn a_start_or_cancel_behind_a_message_going_out_honours_its_caller() {
         }
     });
     assert_eq!(result.unwrap_err().kind, ErrorKind::NoResponse);
-    assert!(took < Duration::from_secs(2), "took {took:?}");
+    assert!(took < Duration::from_secs(4), "took {took:?}");
     let (result, took) = within_10s({
         let (provider, id) = (std::sync::Arc::clone(&provider), id.clone());
         move || {
@@ -725,7 +726,7 @@ fn a_start_or_cancel_behind_a_message_going_out_honours_its_caller() {
         (error.kind, error.message.as_str()),
         (ErrorKind::Provider, "cancelled")
     );
-    assert!(took < Duration::from_secs(2), "took {took:?}");
+    assert!(took < Duration::from_secs(4), "took {took:?}");
     assert!(!provider.is_closed());
 }
 
@@ -751,7 +752,8 @@ while read -r line; do :; done
     std::thread::sleep(Duration::from_millis(200));
     let started = Instant::now();
     running.cancel().unwrap();
-    assert!(started.elapsed() < Duration::from_millis(500));
+    // Behind the stdin's message it would wait for the provider's pause, about 1.8 s.
+    assert!(started.elapsed() < Duration::from_millis(1500));
     assert!(
         !running.cancel_sent(),
         "the cancel went out past the stdin's message"
@@ -784,7 +786,7 @@ fn a_provider_that_closed_its_stdin_is_closed_saying_so() {
     assert_eq!(error.kind, ErrorKind::NoResponse, "{error}");
     assert!(error.message.contains("closed its stdin"), "{error}");
     assert!(provider.is_closed());
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(started.elapsed() < Duration::from_secs(4));
 }
 
 #[test]

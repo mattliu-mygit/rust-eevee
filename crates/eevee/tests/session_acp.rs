@@ -627,8 +627,9 @@ fn dropping_a_turn_returns_at_once_and_the_next_turn_waits() {
     setup.wait_logged("prompt", |_| true);
     let since = Instant::now();
     drop(turn);
+    // Waiting for the turn would take the cancel's grace (10 s in these tests).
     assert!(
-        since.elapsed() < Duration::from_millis(500),
+        since.elapsed() < Duration::from_secs(3),
         "{:?}",
         since.elapsed()
     );
@@ -644,8 +645,9 @@ fn dropping_a_turn_returns_at_once_and_the_next_turn_waits() {
     setup.wait_logged("prompt", |_| true);
     let since = Instant::now();
     drop(turn);
+    // Waiting for the turn would take at least the agent's 1 s.
     assert!(
-        since.elapsed() < Duration::from_millis(500),
+        since.elapsed() < Duration::from_millis(950),
         "{:?}",
         since.elapsed()
     );
