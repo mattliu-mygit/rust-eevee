@@ -410,13 +410,29 @@
       "type": "object",
       "required": [
         "type",
-        "summary"
+        "summary",
+        "native_id",
+        "boundary_id"
       ],
       "properties": {
         "type": {
           "const": "compacted"
         },
         "summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "native_id": {
+          "description": "The CLI's id of the session or thread that compacted.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "boundary_id": {
+          "description": "The compaction's id as the source keys it: Claude's compact boundary's uuid; Codex's [turn id, item id] as JSON.",
           "type": [
             "string",
             "null"
@@ -433,7 +449,9 @@
         "agent_id",
         "title",
         "status",
-        "call"
+        "call",
+        "native_item_id",
+        "native_status"
       ],
       "properties": {
         "type": {
@@ -456,6 +474,20 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "native_item_id": {
+          "description": "The CLI's id of the item that reported the subagent: Claude's tool call, Codex's collabAgentToolCall or subAgentActivity item.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "native_status": {
+          "description": "The subagent's status as the CLI names it (Codex's pendingInit, running, interrupted, completed, errored, shutdown, notFound), when it names one.",
+          "type": [
+            "string",
+            "null"
           ]
         }
       },

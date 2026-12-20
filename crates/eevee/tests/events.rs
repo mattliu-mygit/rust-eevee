@@ -197,13 +197,21 @@ fn examples() -> Vec<Event> {
         },
         Event::Compacted {
             summary: Some("Earlier turns edited src/lib.rs.".into()),
+            native_id: Some("thread-1".into()),
+            boundary_id: Some(r#"["turn-1","item-2"]"#.into()),
         },
-        Event::Compacted { summary: None },
+        Event::Compacted {
+            summary: None,
+            native_id: None,
+            boundary_id: None,
+        },
         Event::SubAgent {
             agent_id: "agent-1".into(),
             title: "Search the tests".into(),
             status: StepStatus::Pending,
             call: None,
+            native_item_id: None,
+            native_status: Some("pendingInit".into()),
         },
         Event::SubAgent {
             agent_id: "agent-2".into(),
@@ -216,6 +224,8 @@ fn examples() -> Vec<Event> {
                 output: Some("Hi".into()),
                 outcome: None,
             }),
+            native_item_id: Some("agent-2".into()),
+            native_status: None,
         },
         Event::SubAgentEvent {
             agent_id: "agent-2".into(),

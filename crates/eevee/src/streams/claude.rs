@@ -2,12 +2,16 @@
 //! read into events.
 //!
 //! - `system`/`init` starts a turn and names the session and Claude Code's version;
-//!   `system`/`compact_boundary` is a compaction.
+//!   `system`/`status` `compacting` is a status, and `system`/`compact_boundary` a compaction,
+//!   naming the session and the boundary's `uuid`, as the source keys it.
 //! - `assistant` lines hold one content block each once it ends: text (a [`Event::Message`],
 //!   whose text is every text block of that message so far, a blank line between blocks),
 //!   thinking, or a tool call. A `Task` or `Agent` call is a subagent. The message's model and
 //!   usage, which each line repeats, are an [`Event::MessageInfo`].
-//! - `user` lines hold tool results, which complete or fail the call's step with its output.
+//! - `user` lines hold tool results, which complete or fail the call's step with its output. A
+//!   `Write`, `Edit`, or `NotebookEdit` whose result says it isn't an error (`is_error: false`)
+//!   changed its file, as the source reads it: a modification, since Claude doesn't say whether
+//!   `Write` created the file.
 //! - `stream_event` lines, with partial messages, carry a message's text as it is written, a
 //!   blank line before each text block after the first, as the finished message has.
 //! - `result` is the run's answer, structured answer, usage, and end.
@@ -22,7 +26,10 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use super::{Finished, Stream, result_text};
-use crate::events::{AgentInfo, EndReason, Event, StepStatus, TokenCounts, ToolCall, ToolKind};
+use crate::events::{
+    AgentInfo, EndReason, Event, FileChange, FileChangeKind, StepStatus, TokenCounts, ToolCall,
+    ToolKind,
+};
 use crate::once::Usage;
 
 const SOURCE: &str = "claude";
@@ -140,7 +147,23 @@ impl ClaudeStream {
                         StepStatus::Completed
                     };
                     call.call.output = Some(result_text(&block["content"]));
-                    events.push(step_event(id.unwrap_or_default(), call, status));
+                    let path = match call.call.name.as_str() {
+                        "Write" | "Edit" => call.call.input["file_path"].as_str(),
+                        "NotebookEdit" => call.call.input["notebook_path"].as_str(),
+                        _ => None,
+                    };
+                    let changed = match path {
+                        Some(path) if block["is_error"] == Value::Bool(false) => vec![FileChange {
+                            path: path.to_string(),
+                            kind: FileChangeKind::Modified,
+                        }],
+                        _ => Vec::new(),
+                    };
+                    let mut event = step_event(id.unwrap_or_default(), call, status);
+                    if let Event::ToolStep { files_changed, .. } = &mut event {
+                        *files_changed = changed;
+                    }
+                    events.push(event);
                 }
                 (Some("text"), _) if subagent => events.push(Event::UserMessage {
                     text: block["text"].as_str().unwrap_or_default().to_string(),
@@ -286,7 +309,16 @@ impl Stream for ClaudeStream {
                     }),
                 }]
             }
-            (Some("system"), Some("compact_boundary")) => vec![Event::Compacted { summary: None }],
+            (Some("system"), Some("status")) if line["status"] == "compacting" => {
+                vec![Event::Status {
+                    text: "compacting".into(),
+                }]
+            }
+            (Some("system"), Some("compact_boundary")) => vec![Event::Compacted {
+                summary: None,
+                native_id: line["session_id"].as_str().map(str::to_string),
+                boundary_id: line["uuid"].as_str().map(str::to_string),
+            }],
             (Some("assistant"), _) => self.assistant(&line, false),
             (Some("user"), _) => self.user(&line, false),
             (Some("stream_event"), _) => self.stream_event(&line),
@@ -319,6 +351,8 @@ fn step_event(id: &str, call: &Call, status: StepStatus) -> Event {
             title: call.title.clone(),
             status,
             call: Some(call.call.clone()),
+            native_item_id: Some(id.to_string()),
+            native_status: None,
         }
     } else {
         Event::ToolStep {

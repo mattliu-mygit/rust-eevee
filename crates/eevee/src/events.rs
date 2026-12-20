@@ -101,7 +101,14 @@ pub enum Event {
         cost_usd: Option<f64>,
     },
     /// The CLI compacted its context, with the summary it kept when it reports one.
-    Compacted { summary: Option<String> },
+    Compacted {
+        summary: Option<String>,
+        /// The CLI's id of the session or thread that compacted.
+        native_id: Option<String>,
+        /// The compaction's id, as the source keys it: Claude's compact boundary's `uuid`;
+        /// Codex's `[turn id, item id]` as JSON, such as `["turn-1","item-2"]`.
+        boundary_id: Option<String>,
+    },
     /// A subagent, launched by a tool call; `call` is that call as the CLI made it. The same
     /// `agent_id` repeats as its status changes; the latest event wins.
     SubAgent {
@@ -109,6 +116,12 @@ pub enum Event {
         title: String,
         status: StepStatus,
         call: Option<ToolCall>,
+        /// The CLI's id of the item that reported it: Claude's tool call, Codex's
+        /// `collabAgentToolCall` or `subAgentActivity` item; `null` for a thread Codex started.
+        native_item_id: Option<String>,
+        /// Its status as the CLI names it, when it names one: Codex's `pendingInit`, `running`,
+        /// `interrupted`, `completed`, `errored`, `shutdown`, or `notFound`.
+        native_status: Option<String>,
     },
     /// An event from inside the subagent `agent_id`.
     SubAgentEvent {

@@ -61,7 +61,8 @@
 //! `turn/start`'s result, which [`super::Session::turn`] waits for) become events; those of other
 //! threads and turns are left in the transcript. Messages stream (`item/agentMessage/delta`) and
 //! end with their item; a completed reasoning item is [`Event::Thinking`]; a context compaction
-//! item is a status, then [`Event::Compacted`]; commands, file changes, MCP and dynamic tool
+//! item is a status, then [`Event::Compacted`], naming its thread and keyed as the source keys
+//! it (`[turnId, itemId]` as JSON); commands, file changes, MCP and dynamic tool
 //! calls, web searches, and other items are tool steps, titled as the source titles them;
 //! `thread/tokenUsage/updated`'s per-call counts add up to the turn's [`Event::Usage`]; an
 //! `error` notification is a status. Deltas their items repeat (reasoning, command output,
@@ -73,7 +74,8 @@
 //! thread or one of its sub-agents (`thread/started` with `parentThreadId`), each receiver of a
 //! `spawnAgent` call (`collabAgentToolCall`), and the agent a `subAgentActivity` item names, is
 //! a sub-agent of the turn: the calls and activity are [`Event::SubAgent`]s, keyed by the
-//! sub-agent's thread, and everything on a sub-agent's thread, its turns included, comes as an
+//! sub-agent's thread, naming the item that reported them and, for a call, the sub-agent's
+//! status as Codex names it (`agentsStates`), and everything on a sub-agent's thread, its turns included, comes as an
 //! [`Event::SubAgentEvent`] of that thread; but its approval requests and questions, which the
 //! turn's user answers, come top-level, like the session thread's own. A turn's sub-agents are forgotten when the
 //! next turn starts, as the source forgets them. When a turn is interrupted, its sub-agents'
@@ -1201,6 +1203,8 @@ impl Conn {
             title: "sub-agent".into(),
             status: StepStatus::Running,
             call: None,
+            native_item_id: None,
+            native_status: None,
         };
         let event = if parent == reader.thread {
             event
@@ -1507,7 +1511,12 @@ fn item(
                 Vec::new()
             }
         }
-        "contextCompaction" if completed => vec![Event::Compacted { summary: None }],
+        // Keyed as the source keys it: the thread, and the turn and item as JSON.
+        "contextCompaction" if completed => vec![Event::Compacted {
+            summary: None,
+            native_id: Some(thread.to_string()),
+            boundary_id: Some(json!([params["turnId"], id]).to_string()),
+        }],
         "contextCompaction" => vec![Event::Status {
             text: "compacting".into(),
         }],
@@ -1525,7 +1534,7 @@ fn item(
                 return Err("a sub-agent activity names the session's own thread".into());
             }
             reader.adopt(&agent);
-            if !reader.activities.insert(id) {
+            if !reader.activities.insert(id.clone()) {
                 return Ok(Vec::new());
             }
             vec![Event::SubAgent {
@@ -1533,6 +1542,8 @@ fn item(
                 title: path,
                 status,
                 call: None,
+                native_item_id: Some(id),
+                native_status: None,
             }]
         }
         _ => {
@@ -1550,6 +1561,7 @@ fn item(
 /// A `collabAgentToolCall` on `thread`: one [`Event::SubAgent`] for each agent it names, which a
 /// `spawnAgent` call makes sub-agents of the turn.
 fn collab(reader: &mut Reader, thread: &str, item: &Value) -> Result<Vec<Event>, String> {
+    let id = string(item, "id")?;
     let sender = string(item, "senderThreadId")?;
     if sender != thread {
         return Err(format!(
@@ -1583,7 +1595,8 @@ fn collab(reader: &mut Reader, thread: &str, item: &Value) -> Result<Vec<Event>,
         if tool == "spawnAgent" {
             reader.adopt(&receiver);
         }
-        let status = match item["agentsStates"][&receiver]["status"].as_str() {
+        let native_status = item["agentsStates"][&receiver]["status"].as_str();
+        let status = match native_status {
             Some("pendingInit" | "running") => StepStatus::Running,
             Some("completed" | "shutdown") => StepStatus::Completed,
             Some("interrupted" | "errored" | "notFound") => StepStatus::Failed,
@@ -1604,6 +1617,8 @@ fn collab(reader: &mut Reader, thread: &str, item: &Value) -> Result<Vec<Event>,
                 output: None,
                 outcome: None,
             }),
+            native_item_id: Some(id.clone()),
+            native_status: native_status.map(str::to_string),
         });
     }
     Ok(events)

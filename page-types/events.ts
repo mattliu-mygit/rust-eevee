@@ -44,7 +44,26 @@ details: unknown, } | { "type": "question_asked", request_id: string, questions:
  * Input tokens, not counting those read from the cache (`cache_read_tokens`), on every
  * CLI.
  */
-input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_write_tokens: number, cost_usd: number | null, } | { "type": "compacted", summary: string | null, } | { "type": "sub_agent", agent_id: string, title: string, status: StepStatus, call: ToolCall | null, } | { "type": "sub_agent_event", agent_id: string, event: Event, } | { "type": "turn_ended", reason: EndReason, error: string | null, } | { "type": "raw", source: string, value: unknown, };
+input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_write_tokens: number, cost_usd: number | null, } | { "type": "compacted", summary: string | null, 
+/**
+ * The CLI's id of the session or thread that compacted.
+ */
+native_id: string | null, 
+/**
+ * The compaction's id, as the source keys it: Claude's compact boundary's `uuid`;
+ * Codex's `[turn id, item id]` as JSON, such as `["turn-1","item-2"]`.
+ */
+boundary_id: string | null, } | { "type": "sub_agent", agent_id: string, title: string, status: StepStatus, call: ToolCall | null, 
+/**
+ * The CLI's id of the item that reported it: Claude's tool call, Codex's
+ * `collabAgentToolCall` or `subAgentActivity` item; `null` for a thread Codex started.
+ */
+native_item_id: string | null, 
+/**
+ * Its status as the CLI names it, when it names one: Codex's `pendingInit`, `running`,
+ * `interrupted`, `completed`, `errored`, `shutdown`, or `notFound`.
+ */
+native_status: string | null, } | { "type": "sub_agent_event", agent_id: string, event: Event, } | { "type": "turn_ended", reason: EndReason, error: string | null, } | { "type": "raw", source: string, value: unknown, };
 
 export type AgentInfo = { name: string, version: string | null, };
 

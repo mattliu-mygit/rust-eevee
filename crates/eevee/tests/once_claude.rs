@@ -1157,6 +1157,8 @@ fn the_stream_becomes_events() {
                 title: "Say hi".into(),
                 status: StepStatus::Running,
                 call: Some(call("msg_2", "Task", task.clone(), None)),
+                native_item_id: Some("toolu_task".into()),
+                native_status: None,
             },
             // The subagent's own lines.
             in_subagent(Event::UserMessage {
@@ -1172,6 +1174,8 @@ fn the_stream_becomes_events() {
                 title: "Say hi".into(),
                 status: StepStatus::Completed,
                 call: Some(call("msg_2", "Task", task, Some("Hi"))),
+                native_item_id: Some("toolu_task".into()),
+                native_status: None,
             },
             info("msg_3", "claude-sonnet-5-5", 200, 9, 0),
             Event::Message {
@@ -1239,7 +1243,12 @@ fn the_stream_becomes_events() {
                 message_id: "message-1".into(),
                 text: "Nothing broke.".into()
             },
-            Event::Compacted { summary: None },
+            // The recording's boundary has no uuid.
+            Event::Compacted {
+                summary: None,
+                native_id: Some("s1".into()),
+                boundary_id: None,
+            },
             raw("not json"),
             Event::TurnEnded {
                 reason: EndReason::Completed,

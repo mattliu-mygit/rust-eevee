@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use eevee::error::Kind;
 use eevee::events::{
-    AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, Question, QuestionOption,
-    StepStatus, ToolCall, ToolKind,
+    AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, FileChange, FileChangeKind,
+    Question, QuestionOption, StepStatus, ToolCall, ToolKind,
 };
 use eevee::session::{Answer, Session, Turn, TurnOptions};
 use eevee::spec::{
@@ -356,7 +356,11 @@ fn a_turn_streams_messages_and_tool_steps() {
             delta("message-1", "Nothing "),
             delta("message-1", "broke."),
             message("message-1", "Nothing broke."),
-            Event::Compacted { summary: None },
+            Event::Compacted {
+                summary: None,
+                native_id: Some(id.clone()),
+                boundary_id: None,
+            },
             raw(Value::String("not json".into())),
             end(EndReason::Completed, None),
         ]
@@ -491,10 +495,18 @@ fn an_approval_waits_for_respond() {
     }
     turn.respond("request-1", Answer::Option("allow".into()))
         .unwrap();
+    // A Write whose result isn't an error changed its file, as the source reads it.
+    let mut written = write(StepStatus::Completed, Some("File created"));
+    if let Event::ToolStep { files_changed, .. } = &mut written {
+        *files_changed = vec![FileChange {
+            path: "notes.txt".into(),
+            kind: FileChangeKind::Modified,
+        }];
+    }
     assert_eq!(
         until(&turn, ended),
         [
-            write(StepStatus::Completed, Some("File created")),
+            written,
             info("msg-approved"),
             message("msg-approved", "Wrote it."),
             end(EndReason::Completed, None),
@@ -519,9 +531,12 @@ fn an_approval_waits_for_respond() {
     until(&turn, |e| matches!(e, Event::ApprovalRequested { .. }));
     turn.respond("request-1", Answer::Option("deny".into()))
         .unwrap();
-    assert_eq!(
-        until(&turn, ended).last(),
-        Some(&end(EndReason::Completed, None))
+    let events = until(&turn, ended);
+    assert_eq!(events.last(), Some(&end(EndReason::Completed, None)));
+    // A failed Write changed nothing.
+    assert!(
+        events.contains(&write(StepStatus::Failed, Some(DENIED))),
+        "{events:?}"
     );
     assert_eq!(
         answers_to(&setup, "request-1")[1],
@@ -805,8 +820,15 @@ fn claude_compaction_becomes_compacted() {
         until(&turn, ended),
         [
             started("turn-1", &id, Some(READ)),
-            system(json!({"subtype": "status", "status": "compacting", "uuid": "status-1"})),
-            Event::Compacted { summary: None },
+            // As the source reads them: compacting, then the boundary, keyed by its uuid.
+            Event::Status {
+                text: "compacting".into(),
+            },
+            Event::Compacted {
+                summary: None,
+                native_id: Some(id.clone()),
+                boundary_id: Some("boundary-1".into()),
+            },
             system(
                 json!({"subtype": "status", "status": null, "compact_result": "success",
                           "uuid": "status-2"})
@@ -1193,6 +1215,8 @@ fn a_result_waits_for_the_sub_agents_the_turn_started() {
             output: output.map(str::to_string),
             outcome: None,
         }),
+        native_item_id: Some("toolu-agent".into()),
+        native_status: None,
     };
     let task = |fields: Value| {
         let mut line = json!({"type": "system", "session_id": id, "task_id": "task-1",

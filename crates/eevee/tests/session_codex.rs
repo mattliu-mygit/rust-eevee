@@ -641,6 +641,8 @@ fn the_recorded_session_replays() {
                 output: None,
                 outcome: None,
             }),
+            native_item_id: Some("child-invented-1".into()),
+            native_status: Some("running".into()),
         }
     );
     assert_eq!(
@@ -651,6 +653,8 @@ fn the_recorded_session_replays() {
                 title: "researcher".into(),
                 status: StepStatus::Running,
                 call: None,
+                native_item_id: Some("activity-invented-1".into()),
+                native_status: None,
             },
             message("message-invented-1", "READY"),
             end(EndReason::Completed, None),
@@ -1154,7 +1158,7 @@ fn codex_child_agents_become_sub_agent_events() {
     let session = Session::start(&setup.spec()).unwrap();
     let cwd = setup.real();
     let turn = session.turn("Ask the children").unwrap();
-    let spawn = |status| Event::SubAgent {
+    let spawn = |status, native: &str| Event::SubAgent {
         agent_id: "thread-child".into(),
         title: "Look around.".into(),
         status,
@@ -1166,6 +1170,8 @@ fn codex_child_agents_become_sub_agent_events() {
             output: None,
             outcome: None,
         }),
+        native_item_id: Some("spawn-1".into()),
+        native_status: Some(native.into()),
     };
     let child_started = sub(
         "thread-child",
@@ -1181,9 +1187,9 @@ fn codex_child_agents_become_sub_agent_events() {
         until(&turn, asked),
         [
             started("turn-1", "thread-1"),
-            spawn(StepStatus::Running),
+            spawn(StepStatus::Running, "pendingInit"),
             child_started,
-            spawn(StepStatus::Running),
+            spawn(StepStatus::Running, "running"),
             sub(
                 "thread-child",
                 Event::UserMessage {
@@ -1216,6 +1222,8 @@ fn codex_child_agents_become_sub_agent_events() {
                         output: None,
                         outcome: None,
                     }),
+                    native_item_id: Some("spawn-2".into()),
+                    native_status: Some("running".into()),
                 }
             ),
             sub(
@@ -1234,6 +1242,8 @@ fn codex_child_agents_become_sub_agent_events() {
                 title: "researcher".into(),
                 status: StepStatus::Completed,
                 call: None,
+                native_item_id: Some("activity-1".into()),
+                native_status: None,
             },
             message("msg-root", "All done."),
             end(EndReason::Completed, None),
@@ -1258,6 +1268,8 @@ fn interrupting_a_turn_rejects_its_childrens_requests_and_interrupts_them() {
             title: "sub-agent".into(),
             status: StepStatus::Running,
             call: None,
+            native_item_id: None,
+            native_status: None,
         }
     );
     turn.interrupt().unwrap();
@@ -1301,12 +1313,19 @@ fn codex_compaction_becomes_compacted() {
         [
             started("turn-1", "thread-1"),
             compacting(),
-            Event::Compacted { summary: None },
+            // Keyed as the source keys it.
+            Event::Compacted {
+                summary: None,
+                native_id: Some("thread-1".into()),
+                boundary_id: Some(r#"["turn-1","boundary"]"#.into()),
+            },
             Event::SubAgent {
                 agent_id: "child".into(),
                 title: "sub-agent".into(),
                 status: StepStatus::Running,
                 call: None,
+                native_item_id: None,
+                native_status: None,
             },
             sub(
                 "child",
@@ -1317,7 +1336,14 @@ fn codex_compaction_becomes_compacted() {
                 }
             ),
             sub("child", compacting()),
-            sub("child", Event::Compacted { summary: None }),
+            sub(
+                "child",
+                Event::Compacted {
+                    summary: None,
+                    native_id: Some("child".into()),
+                    boundary_id: Some(r#"["child-turn","child-boundary"]"#.into()),
+                },
+            ),
             sub("child", end(EndReason::Completed, None)),
             end(EndReason::Completed, None),
         ]
