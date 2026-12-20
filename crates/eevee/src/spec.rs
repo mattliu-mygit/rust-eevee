@@ -223,6 +223,7 @@ fn check_nul(spec: &RunSpec) -> Result<(), Error> {
             texts.extend(model.iter().map(|model| ("model", model.as_bytes())));
             texts.extend(strings("options.allow", &options.allow));
             texts.extend(strings("options.deny", &options.deny));
+            texts.extend(strings("options.reject", &options.reject));
             texts.extend(paths("options.answer_file", options.answer_file.as_slice()));
             texts.extend(paths(
                 "options.sessions_dir",
@@ -467,6 +468,17 @@ fn check_rules(cli: &str, field: &str, rules: &[String]) -> Result<(), Error> {
         ))),
         None => Ok(()),
     }
+}
+
+/// Whether a [`DevinOptions::reject`] rule is one its hook evaluates: `Exec`, `Write`, `Edit`, or
+/// `Read`, with something inside its parentheses.
+fn rejectable(rule: &str) -> bool {
+    ["Exec", "Write", "Edit", "Read"].iter().any(|kind| {
+        (rule.strip_prefix(kind))
+            .and_then(|rest| rest.strip_prefix('('))
+            .and_then(|rest| rest.strip_suffix(')'))
+            .is_some_and(|inside| !inside.trim().is_empty())
+    })
 }
 
 /// A login fits its placement: a secret exists only in a provider's environment, which can't
@@ -1301,6 +1313,13 @@ pub(crate) const DEVIN_PROJECT_FILES: [&str; 11] = [
 fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
     check_rules("devin", "options.allow", &options.allow)?;
     check_rules("devin", "options.deny", &options.deny)?;
+    check_rules("devin", "options.reject", &options.reject)?;
+    if let Some(rule) = options.reject.iter().find(|rule| !rejectable(rule)) {
+        return Err(refused(format!(
+            "devin: options.reject holds the rule {rule:?}; its hook takes only Exec(prefix), \
+             Write(glob), Edit(glob), and Read(glob), so give any other rule as options.deny"
+        )));
+    }
     let profile = &spec.profile;
     let level = profile.level.name();
     let settings_none = profile.settings == Settings::None;
@@ -2018,8 +2037,25 @@ pub struct DevinOptions {
     /// refused.
     pub allow: Vec<String>,
     /// Permission rules denied, in Devin's syntax, such as `mcp__chat__*`, added to the user's;
-    /// an empty rule, or one with whitespace around it, is refused.
+    /// an empty rule, or one with whitespace around it, is refused. A call a deny rule names
+    /// ends the agent's whole turn, with no answer; use [`DevinOptions::reject`] for the rules
+    /// it can take.
     pub deny: Vec<String>,
+    /// Rules whose calls are rejected while the turn goes on: `Exec(prefix)`, `Write(glob)`,
+    /// `Edit(glob)` (the same as `Write`), and `Read(glob)`, matched as Devin matches its deny
+    /// rules. eevee writes them as a `PreToolUse` hook (`perl`, with its base modules) in the
+    /// run's config, which tells the agent the call isn't allowed, naming the rule, so it skips
+    /// the call and goes on, where a deny rule would end the turn. Devin runs hooks before its
+    /// deny rules; the rules are added to [`DevinOptions::deny`] too, which stops what the hook
+    /// lets through, such as every call when the hook can't run, by ending the turn. A command
+    /// is rejected when any command in it starts with the rule's words: each of a list or
+    /// pipeline (`a && pkill x`), of a substitution (`$(pkill x)`), and of `sh -c '...'`, with
+    /// or without the words that run another command before it (`sudo`, `env`, `NAME=value`).
+    /// A path is a tool's own path argument (a shell command's paths are not checked), matched
+    /// with `~` expanded, relative to the workdir, and with links resolved. Any other form, or
+    /// one empty inside its parentheses, is refused, as is an empty rule or one with whitespace
+    /// around it.
+    pub reject: Vec<String>,
     /// The file the prompt asks Devin to write its answer to, relative to the workdir or
     /// absolute: its text is the run's answer, and the run has none without it. `None`: what
     /// Devin prints is the answer. Devin has no flag for an answer file, so the prompt must name

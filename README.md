@@ -330,8 +330,20 @@ a shared "allow" list would be enforced on some CLIs and ignored on others.
 | --- | --- |
 | Claude (`ClaudeOptions`) | `tools` (the built-in tools, replacing the level's list), `allowed_tools` and `disallowed_tools` (rules such as `Bash(gh pr view *)` or `mcp__chat__*`), `budget_usd`, `disable_auto_memory`, `disable_project_instructions` (`CLAUDE.md`), `partial_messages`, and, for sessions, `context_budget` |
 | Codex (`CodexOptions`) | `disabled_mcp_servers` (by name, with `settings: user`), `skip_git_repo_check` (`run_once`), and, for sessions, `context_budget` |
-| Devin (`DevinOptions`) | `allow` and `deny` permission rules (such as `Exec(gh pr view)`), `answer_file` (the file the prompt asks Devin to write its answer to), `sessions_dir` (where it keeps its sessions) |
+| Devin (`DevinOptions`) | `allow` and `deny` permission rules (such as `Exec(gh pr view)`), `reject` rules (`Exec`, `Write`, `Edit`, and `Read`, below), `answer_file` (the file the prompt asks Devin to write its answer to), `sessions_dir` (where it keeps its sessions) |
 | Cursor (`CursorOptions`) | none yet |
+
+A call a Devin deny rule names ends the agent's whole turn with no answer, and a session's turn
+with no message. `DevinOptions::reject` takes the rules Devin's deny rules match by command or
+path, `Exec(prefix)`, `Write(glob)`, `Edit(glob)`, and `Read(glob)`, and eevee writes them as a
+`PreToolUse` hook in the run's config: the agent is told the call isn't allowed, naming the rule,
+and goes on. Devin runs hooks before its deny rules, and eevee adds the rules to `deny` too, so a
+call the hook lets through, such as every call where `perl` can't run it, still ends the turn
+rather than running. The hook checks each command of a compound command (`a && pkill x`, `a; b`,
+`a | b`, `$(...)`, `sh -c '...'`, and after `sudo`, `env`, or `NAME=value`), and the path a file
+tool is given, with `~` expanded and links resolved, never a shell command's paths. It is a
+`perl` script using only Perl's base modules; Claude Code needs none, since a call its deny rules
+refuse comes back to Claude as an error and the turn goes on.
 
 Every CLI's options also hold `extra_args_unchecked`, appended to the command line as given: an
 escape hatch for a flag a CLI added before eevee supports it. eevee checks nothing about it, and a
@@ -870,7 +882,7 @@ holds:
 - a POSIX `sh` whose `printf` is a builtin, and `mkdir`: the login step writes Codex's and Devin's
   login with them, so the secret never appears in a process's arguments;
 - `perl` with its core modules `Fcntl` and `Errno`: the redaction step is a Perl script, and a run
-  whose redaction can't run fails;
+  whose redaction can't run fails; Devin's `reject` hook runs the same `perl`, with `Cwd`;
 - a writable `/tmp`, and whatever the provider itself needs (the CoreWeave provider unpacks puts
   with `tar` and stops commands through `setsid -w`; its README says more).
 

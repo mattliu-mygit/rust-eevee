@@ -1313,3 +1313,43 @@ fn a_per_turn_option_a_cli_cant_take_is_refused() {
     until(&session.turn("Hello").unwrap(), ended);
     assert_eq!(setup.logged("prompt").len(), 1);
 }
+
+#[test]
+fn devin_rejected_rules_go_in_the_config_the_session_starts_with() {
+    // A session with only rejected rules still gets a config of its own: the user's with the
+    // rules as deny rules and their hook (`tests/once_devin.rs` runs the hook itself).
+    let setup = Setup::new("session-devin-reject");
+    let home = setup.folder.path().join("home");
+    std::fs::create_dir_all(home.join(".config/devin")).unwrap();
+    std::fs::write(
+        home.join(".config/devin/config.json"),
+        r#"{"permissions": {"deny": ["Exec(sudo)"]}}"#,
+    )
+    .unwrap();
+    let mut spec = setup.devin();
+    spec.additions
+        .env
+        .insert("HOME".into(), home.display().to_string());
+    if let Agent::Devin { options, .. } = &mut spec.agent {
+        options.reject = vec!["Exec(pkill)".into()];
+    }
+    let session = Session::start(&spec).unwrap();
+    let turn = session.turn("Hello?").unwrap();
+    until(&turn, ended);
+    let argv: Vec<String> =
+        serde_json::from_value(setup.logged("started")[0]["argv"].clone()).unwrap();
+    let at = argv.iter().position(|a| a == "--config").expect("--config");
+    assert_eq!(argv[at + 2], "acp", "{argv:?}");
+    let config: Value =
+        serde_json::from_str(&std::fs::read_to_string(&argv[at + 1]).unwrap()).unwrap();
+    assert_eq!(
+        config["permissions"]["deny"],
+        json!(["Exec(sudo)", "Exec(pkill)"])
+    );
+    let command = config["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert!(command.starts_with("exec perl -e '"), "{command}");
+    assert!(command.ends_with(" -- 'Exec(pkill)'"), "{command}");
+    session.stop().unwrap();
+}

@@ -1636,3 +1636,136 @@ fn an_empty_transcript_dir_needs_a_plain_absolute_workdir_below_the_root() {
         );
     }
 }
+
+#[test]
+fn rejected_rules_become_a_hook_and_deny_rules() {
+    let setup = Setup::new("devin-reject");
+    setup.prints("The answer.\n");
+    let mut spec = setup.user_spec(Level::Auto);
+    spec.profile.network = true;
+    spec.profile.web = true;
+    options(&mut spec).deny = strings(&CHAT);
+    options(&mut spec).reject = strings(&["Exec(pkill)", "Write(~/it's/**)"]);
+    // The user's own hooks stay, ahead of the run's.
+    let mut user: Value = serde_json::from_str(USER_CONFIG).unwrap();
+    let own = json!({"matcher": "exec", "hooks": [{"type": "command", "command": "true"}]});
+    user["hooks"] = json!({"PreToolUse": [own], "PostToolUse": []});
+    std::fs::write(
+        setup.home().join(".config/devin/config.json"),
+        user.to_string(),
+    )
+    .unwrap();
+    run(&spec, "Fix it.").unwrap();
+    let mut config: Value = serde_json::from_str(&setup.read("config").unwrap()).unwrap();
+
+    // The rules are deny rules too, after the run's own.
+    assert_eq!(
+        config["permissions"]["deny"],
+        user_deny(&[CHAT[0], CHAT[1], "Exec(pkill)", "Write(~/it's/**)"])
+    );
+    let pre = config["hooks"]["PreToolUse"].as_array().unwrap().clone();
+    assert_eq!(pre.len(), 2, "{pre:?}");
+    assert_eq!(pre[0], own);
+    assert_eq!(pre[1]["matcher"], "");
+    let command = pre[1]["hooks"][0]["command"].as_str().unwrap().to_string();
+    assert_eq!(pre[1]["hooks"][0]["type"], "command");
+    assert!(command.starts_with("exec perl -e '"), "{command}");
+    assert!(
+        command.ends_with(" -- 'Exec(pkill)' 'Write(~/it'\\''s/**)'"),
+        "{command}"
+    );
+    config["hooks"]["PreToolUse"] = json!([own]);
+    config["permissions"]["deny"] = user_deny(&[]);
+    user["permissions"]["deny"] = user_deny(&[]);
+    assert_eq!(config, user);
+
+    // The command, run as Devin runs a hook, rejects the calls the rules name and no others.
+    let hook = |call: Value| {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", &command])
+            .env("HOME", setup.home())
+            .current_dir(setup.workdir())
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        (child.stdin.take().unwrap())
+            .write_all(call.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.code().unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let exec = |command: &str| json!({"tool_name": "exec", "tool_input": {"command": command}});
+    assert_eq!(
+        hook(exec("make && pkill -f server")),
+        (
+            2,
+            "The command `make && pkill -f server` is not allowed in this run: Exec(pkill). \
+             Skip it and continue.\n"
+                .into()
+        )
+    );
+    let quoted = setup.home().join("it's/key");
+    let write = json!({"tool_name": "write", "tool_input": {"file_path": quoted}});
+    assert_eq!(hook(write).0, 2);
+    assert_eq!(hook(exec("make test")), (0, String::new()));
+}
+
+#[test]
+fn a_rejected_rule_the_hook_cant_evaluate_is_refused() {
+    let setup = Setup::new("devin-reject-forms");
+    for rule in [
+        "exec",
+        "mcp__chat__*",
+        "Fetch(https://example.com/*)",
+        "Exec()",
+        "Exec( )",
+        "Exec(pkill",
+        " Exec(pkill)",
+        "",
+    ] {
+        let mut spec = setup.user_spec(Level::Auto);
+        spec.profile.network = true;
+        spec.profile.web = true;
+        options(&mut spec).reject = vec![rule.into()];
+        let error = spec.check().unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{rule:?}: {error}");
+        for word in ["options.reject".to_string(), format!("{rule:?}")] {
+            assert!(error.message.contains(&word), "{word:?} in {error}");
+        }
+    }
+    for rule in [
+        "Exec(pkill)",
+        "Write(/x/**)",
+        "Edit(~/.gitconfig)",
+        "Read(.env)",
+    ] {
+        let mut spec = setup.user_spec(Level::Auto);
+        spec.profile.network = true;
+        spec.profile.web = true;
+        options(&mut spec).reject = vec![rule.into()];
+        assert!(spec.check().is_ok(), "{rule}");
+    }
+
+    // A user's config whose hooks eevee can't add to is refused, not dropped.
+    for hooks in [json!([]), json!({"PreToolUse": {}})] {
+        let mut user: Value = serde_json::from_str(USER_CONFIG).unwrap();
+        user["hooks"] = hooks;
+        std::fs::write(
+            setup.home().join(".config/devin/config.json"),
+            user.to_string(),
+        )
+        .unwrap();
+        let mut spec = setup.user_spec(Level::Auto);
+        spec.profile.network = true;
+        spec.profile.web = true;
+        options(&mut spec).reject = strings(&["Exec(pkill)"]);
+        let error = run(&spec, "Fix it.").unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+        assert!(error.message.contains("hooks"), "{error}");
+    }
+}

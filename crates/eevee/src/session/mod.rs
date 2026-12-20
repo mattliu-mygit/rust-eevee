@@ -1247,7 +1247,7 @@ fn local_start(
                 args.push(format!("--model={model}"));
             }
             // The run's rules go in a copy of the user's config, which Devin may rewrite.
-            if !options.allow.is_empty() || !options.deny.is_empty() {
+            if !options.allow.is_empty() || !options.deny.is_empty() || !options.reject.is_empty() {
                 let user_home = PathBuf::from(env.get("HOME").cloned().unwrap_or_default());
                 let config =
                     devin::user_config(&user_home.join(devin::USER_CONFIG), spec, options)?;

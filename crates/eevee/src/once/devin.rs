@@ -34,7 +34,8 @@
 //! - `ask` needs someone to answer approvals, which a one-shot run hasn't, and is refused.
 //!
 //! With `settings: user` the config is the user's own `~/.config/devin/config.json` (under the
-//! run's `HOME`) with [`DevinOptions::deny`] added to its deny rules, written to the run's
+//! run's `HOME`) with [`DevinOptions::deny`] and [`DevinOptions::reject`] added to its deny rules,
+//! and with `reject`'s hook ([`REJECT_SCRIPT`]) added to its `PreToolUse` hooks, written to the run's
 //! folder, since Devin rewrites the file it is given; a user's config that isn't a JSON object
 //! is refused rather than dropped. `settings: none` runs in an isolated home holding only
 //! Devin's login; above level `none` (only on a provider, whose home is fresh) its config is in
@@ -76,6 +77,10 @@ const NONE_CONFIG: &str = ".config/devin/config.json";
 pub(crate) const USER_CONFIG: &str = ".config/devin/config.json";
 /// The variable that moves Devin's session store.
 pub(crate) const SESSIONS_DIR: &str = "DEVIN_SESSIONS_DIR";
+
+/// The hook script of [`DevinOptions::reject`]: the tool call's JSON on stdin and the rules as
+/// arguments; it exits 2, naming the rule, for a call a rule names, and 0 for any other.
+pub(crate) const REJECT_SCRIPT: &str = include_str!("devin_reject.pl");
 
 /// How long `devin rm` and `devin list` may take.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -246,7 +251,8 @@ fn prompt_text(spec: &RunSpec, prompt: &str) -> String {
 
 /// The user's config at `path` (none when it doesn't exist) with the run's rules: at
 /// `read_only` only [`DevinOptions::allow`] allowed (and fetches with `web`), at `auto` and
-/// `full` those added to the user's; [`DevinOptions::deny`] added to the user's deny rules.
+/// `full` those added to the user's; [`DevinOptions::deny`] and [`DevinOptions::reject`] added to
+/// the user's deny rules, and `reject`'s hook to its hooks.
 pub(crate) fn user_config(
     path: &Path,
     spec: &RunSpec,
@@ -273,7 +279,8 @@ pub(crate) fn user_config(
 
 /// `config` with the run's rules: at `read_only` only [`DevinOptions::allow`] allowed (and
 /// fetches with `web`), at `auto` and `full` those added to the config's own;
-/// [`DevinOptions::deny`] added to its deny rules. `unusable` says why a config can't take them.
+/// [`DevinOptions::deny`] and [`DevinOptions::reject`] added to its deny rules, and `reject`'s
+/// hook to its `PreToolUse` hooks. `unusable` says why a config can't take them.
 fn with_rules(
     mut config: Value,
     spec: &RunSpec,
@@ -306,9 +313,47 @@ fn with_rules(
     }
     let mut deny = rules("deny")?;
     deny.extend(options.deny.iter().map(|rule| json!(rule)));
+    // Devin runs hooks first, so the hook rejects these and the turn goes on; as deny rules they
+    // still stop a call the hook lets through, such as every call when perl can't run it.
+    deny.extend(options.reject.iter().map(|rule| json!(rule)));
     permissions["allow"] = Value::Array(allow);
     permissions["deny"] = Value::Array(deny);
+    if options.reject.is_empty() {
+        return Ok(config);
+    }
+    let hooks = (config.as_object_mut().expect("an object"))
+        .entry("hooks")
+        .or_insert_with(|| json!({}));
+    let Some(hooks) = hooks.as_object_mut() else {
+        return Err(unusable("has hooks that aren't an object".into()));
+    };
+    let Some(pre) = hooks
+        .entry("PreToolUse")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+    else {
+        return Err(unusable("has hooks.PreToolUse that isn't a list".into()));
+    };
+    pre.push(reject_hook(&options.reject));
     Ok(config)
+}
+
+/// The `PreToolUse` hook that rejects the calls [`DevinOptions::reject`]'s `rules` name: Perl's
+/// [`REJECT_SCRIPT`] with the rules as its arguments, all in the command, so the hook goes
+/// wherever the config goes, a provider's environment included. Devin shows the command's start
+/// on stderr when it rejects a call.
+fn reject_hook(rules: &[String]) -> Value {
+    let mut command = format!("exec perl -e {} --", sh_quote(REJECT_SCRIPT));
+    for rule in rules {
+        command.push(' ');
+        command.push_str(&sh_quote(rule));
+    }
+    json!({"matcher": "", "hooks": [{"type": "command", "command": command}]})
+}
+
+/// `text` as one word of `sh`.
+fn sh_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 /// Deletes the run's session: the one its export names, or, when it exported none (a run
@@ -409,4 +454,254 @@ fn refused(message: String) -> Error {
 
 fn failed(message: String) -> Error {
     Error::new(Kind::Failed, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    use serde_json::json;
+
+    use super::REJECT_SCRIPT;
+
+    /// A folder of this test's own, removed when it is dropped.
+    struct Temp(std::path::PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Temp {
+            let path =
+                std::env::temp_dir().join(format!("eevee-reject-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Temp(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The hook's exit code and stderr for the tool call `call` under `rules`, run in `cwd` with
+    /// `home` as `HOME`.
+    fn hook(rules: &[&str], call: &str, home: &Path, cwd: &Path) -> (i32, String) {
+        let mut child = Command::new("perl")
+            .args(["-e", REJECT_SCRIPT, "--"])
+            .args(rules)
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(call.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.stdout.is_empty(), "{out:?}");
+        (
+            out.status.code().unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    }
+
+    fn exec(command: &str) -> String {
+        json!({"hook_event_name": "PreToolUse", "tool_name": "exec",
+               "tool_input": {"command": command}, "session_id": "s", "prompt_id": "p"})
+        .to_string()
+    }
+
+    fn file(tool: &str, path: &Path) -> String {
+        json!({"hook_event_name": "PreToolUse", "tool_name": tool,
+               "tool_input": {"file_path": path, "content": "hi"}})
+        .to_string()
+    }
+
+    const COMMANDS: [&str; 5] = [
+        "Exec(pkill)",
+        "Exec(git push)",
+        "Exec(rm -rf /)",
+        "Exec(rm -rf $HOME)",
+        "Exec(sudo)",
+    ];
+
+    #[test]
+    fn a_command_a_rule_starts_is_rejected_naming_the_rule() {
+        let folder = Temp::new("1");
+        let (code, stderr) = hook(&COMMANDS, &exec("pkill -f x"), folder.path(), folder.path());
+        assert_eq!(code, 2);
+        assert_eq!(
+            stderr,
+            "The command `pkill -f x` is not allowed in this run: Exec(pkill). Skip it and \
+             continue.\n"
+        );
+    }
+
+    #[test]
+    fn each_command_of_a_compound_command_is_checked() {
+        let folder = Temp::new("2");
+        for (command, rule) in [
+            ("echo a && pkill x", "Exec(pkill)"),
+            ("echo a || pkill x", "Exec(pkill)"),
+            ("echo a; pkill x", "Exec(pkill)"),
+            ("echo a\npkill x", "Exec(pkill)"),
+            ("ps aux | pkill x", "Exec(pkill)"),
+            ("sleep 1 & pkill x", "Exec(pkill)"),
+            ("(cd /tmp && pkill x)", "Exec(pkill)"),
+            ("echo $(pkill x)", "Exec(pkill)"),
+            ("echo \"before $(echo a; pkill x) after\"", "Exec(pkill)"),
+            ("echo `pkill x`", "Exec(pkill)"),
+            ("cat <(pkill x)", "Exec(pkill)"),
+            ("ls 2>/dev/null; pkill x", "Exec(pkill)"),
+            ("ls >&2 && pkill x", "Exec(pkill)"),
+            ("doas pkill x", "Exec(pkill)"),
+            ("sudo pkill x", "Exec(sudo)"),
+            ("doas -n env FOO=1 nohup pkill x", "Exec(pkill)"),
+            ("FOO=1 BAR=2 pkill x", "Exec(pkill)"),
+            ("/usr/bin/pkill x", "Exec(pkill)"),
+            ("'pkill' x", "Exec(pkill)"),
+            ("p\"kill\" x", "Exec(pkill)"),
+            ("bash -c 'echo a; pkill x'", "Exec(pkill)"),
+            ("sh -lc \"pkill x\"", "Exec(pkill)"),
+            ("if true; then pkill x; fi", "Exec(pkill)"),
+            ("cd repo && git push origin main", "Exec(git push)"),
+            ("git   push", "Exec(git push)"),
+            ("rm -rf /", "Exec(rm -rf /)"),
+            ("rm -rf $HOME", "Exec(rm -rf $HOME)"),
+        ] {
+            let (code, stderr) = hook(&COMMANDS, &exec(command), folder.path(), folder.path());
+            assert_eq!(code, 2, "{command:?}");
+            assert!(
+                stderr.contains(&format!(": {rule}. Skip")),
+                "{command:?}: {stderr}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_command_no_rule_starts_is_left_to_devin() {
+        let folder = Temp::new("3");
+        for command in [
+            "echo hi",
+            "pkillall x",
+            "echo pkill x",
+            "echo 'a && pkill x'",
+            "echo \"a; pkill x\"",
+            "grep -r pkill .",
+            "git pull",
+            "git push-notes",
+            "rm -rf /tmp/x",
+            "rm -rf build",
+            "cat file # && pkill x",
+            "ls > pkill",
+        ] {
+            let (code, stderr) = hook(&COMMANDS, &exec(command), folder.path(), folder.path());
+            assert_eq!((code, stderr.as_str()), (0, ""), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn a_path_a_rule_names_is_rejected_to_the_tools_the_rule_binds() {
+        let folder = Temp::new("4");
+        let home = folder.path().join("home");
+        let work = folder.path().join("work");
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let rules = [
+            "Write(~/.ssh/**)",
+            "Edit(~/.gitconfig)",
+            "Read(~/.secrets)",
+            "Write(build/*.lock)",
+        ];
+        let check = |tool: &str, path: &Path| hook(&rules, &file(tool, path), &home, &work);
+        // Write and Edit rules bind the tools that write, not those that read.
+        assert_eq!(check("write", &home.join(".ssh/id")).0, 2);
+        assert_eq!(check("edit", &home.join(".ssh/new/key")).0, 2);
+        assert_eq!(check("read", &home.join(".ssh/id")), (0, String::new()));
+        let (code, stderr) = check("write", &home.join(".gitconfig"));
+        assert_eq!(code, 2);
+        assert_eq!(
+            stderr,
+            format!(
+                "Writing {} is not allowed in this run: Edit(~/.gitconfig). Skip it and \
+                 continue.\n",
+                home.join(".gitconfig").display()
+            )
+        );
+        assert_eq!(check("write", &home.join(".gitconfig.bak")).0, 0);
+        // A rule naming a file or folder covers what is in it.
+        assert_eq!(check("write", &home.join(".gitconfig/x")).0, 2);
+        // Read rules bind every tool's path.
+        assert_eq!(check("read", &home.join(".secrets")).0, 2);
+        assert_eq!(check("write", &home.join(".secrets")).0, 2);
+        // A relative rule is in the hook's folder, the workdir; `*` stays in one folder.
+        assert_eq!(check("write", &work.join("build/Cargo.lock")).0, 2);
+        assert_eq!(check("write", Path::new("build/Cargo.lock")).0, 2);
+        assert_eq!(check("write", &work.join("build/x/Cargo.lock")).0, 0);
+        // `..` is resolved before matching.
+        assert_eq!(check("write", &work.join("../home/.ssh/id")).0, 2);
+    }
+
+    #[test]
+    fn a_path_matches_through_links() {
+        // Devin gives its tools' paths with links resolved, such as macOS's /private/tmp for
+        // /tmp; the rule may name either.
+        let folder = Temp::new("5");
+        let real = folder.path().join("real");
+        std::fs::create_dir_all(real.join(".ssh")).unwrap();
+        let link = folder.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let real = real.canonicalize().unwrap();
+        let rule = format!("Write({}/.ssh/**)", link.display());
+        let (code, _) = hook(
+            &[&rule],
+            &file("write", &real.join(".ssh/id")),
+            &real,
+            &real,
+        );
+        assert_eq!(code, 2);
+        let rule = format!("Write({}/.ssh/**)", real.display());
+        let (code, _) = hook(
+            &[&rule],
+            &file("write", &link.join(".ssh/id")),
+            &real,
+            &real,
+        );
+        assert_eq!(code, 2);
+    }
+
+    #[test]
+    fn other_calls_are_left_to_devin_and_unreadable_input_is_rejected() {
+        let folder = Temp::new("6");
+        let rules = ["Exec(pkill)", "Write(/etc/**)"];
+        for call in [
+            json!({"tool_name": "ask_user_question", "tool_input": {"question": "pkill?"}}),
+            json!({"tool_name": "exec", "tool_input": {"command": ["pkill"]}}),
+            json!({"tool_name": "write", "tool_input": {"file_path": "/tmp/etc/x"}}),
+            json!({"tool_name": "exec"}),
+        ] {
+            let (code, stderr) = hook(&rules, &call.to_string(), folder.path(), folder.path());
+            assert_eq!((code, stderr.as_str()), (0, ""), "{call}");
+        }
+        // JSON escapes are read: \u006b is k.
+        let escaped =
+            r#"{"tool_name":"exec","tool_input":{"command":"echo \"\u00e9\" && p\u006bill x"}}"#;
+        assert_eq!(hook(&rules, escaped, folder.path(), folder.path()).0, 2);
+        let (code, stderr) = hook(&rules, "not json", folder.path(), folder.path());
+        assert_eq!(code, 2);
+        assert!(stderr.contains("is not allowed in this run"), "{stderr}");
+    }
 }
