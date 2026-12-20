@@ -27,7 +27,7 @@ for my $rule (@rules) {
 # A command is rejected when any command in it starts with a rule's words: each command of a
 # list or pipeline (`a && pkill x`, `a; b`, `a | b`), of a substitution (`$(pkill x)`, backquotes,
 # `<(...)`), and of `sh -c '...'`, with or without the words before it that run another command
-# (`sudo`, `env`, `command`, `exec`, `nohup`, `nice`, `time`, and `NAME=value`).
+# and their options (`sudo -u root`, `env`, `nice -n 10`, `timeout 5`, `xargs`, `NAME=value`).
 if ($tool eq 'exec' && defined $input->{command} && !ref $input->{command}) {
   my $command = $input->{command};
   for my $words (commands($command, 0)) {
@@ -295,32 +295,33 @@ sub backquoted {
   return (substr($text, $start), $n);
 }
 
-# A command's words, and the forms left after each word that runs another command, and the
-# commands of `sh -c '...'`.
+# A command's words, and the forms that start at each word a command may start at: after a
+# `NAME=value`, and every word after one that runs another command (`sudo -u root pkill x` holds
+# `root pkill x` and `pkill x`), since which words are its options' values isn't known; and the
+# commands of `sh -c '...'`. A form that starts at a value, such as `root pkill x`, only costs a
+# rule naming that word a false match.
 sub forms {
   my ($words, $depth) = @_;
   my @w = @$words;
   shift @w while @w && $w[0] =~ /\A(?:!|\{|\}|if|then|else|elif|fi|do|done|while|until)\z/;
-  my @out;
-  while (@w) {
-    push @out, [@w];
-    my $name = $w[0] =~ s{.*/}{}r;
-    if ($w[0] =~ /\A[A-Za-z_][A-Za-z0-9_]*=/) {
-      shift @w;
-      next;
-    }
-    if ($name =~ /\A(?:sh|bash|zsh|dash|ksh)\z/) {
-      for my $j (1 .. $#w - 1) {
+  my (@out, %starts);
+  $starts{0} = 1 if @w;
+  for my $i (0 .. $#w) {
+    next unless $starts{$i};
+    push @out, [@w[$i .. $#w]];
+    my $name = $w[$i] =~ s{.*/}{}r;
+    if ($w[$i] =~ /\A[A-Za-z_][A-Za-z0-9_]*=/) {
+      $starts{$i + 1} = 1;
+    } elsif ($name =~ /\A(?:sudo|doas|env|command|exec|nohup|nice|time|timeout|builtin|xargs)\z/) {
+      $starts{$_} = 1 for $i + 1 .. $#w;
+    } elsif ($name =~ /\A(?:sh|bash|zsh|dash|ksh)\z/) {
+      for my $j ($i + 1 .. $#w - 1) {
         if ($w[$j] =~ /\A-[A-Za-z]*c[A-Za-z]*\z/) {
           push @out, commands($w[$j + 1], $depth + 1);
           last;
         }
       }
-      last;
     }
-    last unless $name =~ /\A(?:sudo|doas|env|command|exec|nohup|nice|time|builtin)\z/;
-    shift @w;
-    shift @w while @w && ($w[0] =~ /\A-/ || ($name eq 'env' && $w[0] =~ /\A[A-Za-z_][A-Za-z0-9_]*=/));
   }
   return @out;
 }

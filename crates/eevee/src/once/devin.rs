@@ -595,6 +595,12 @@ mod tests {
             ("doas pkill x", "Exec(pkill)"),
             ("sudo pkill x", "Exec(sudo)"),
             ("doas -n env FOO=1 nohup pkill x", "Exec(pkill)"),
+            // An option's value, which the hook can't tell from the command.
+            ("doas -u root pkill x", "Exec(pkill)"),
+            ("nice -n 10 pkill x", "Exec(pkill)"),
+            ("env -u FOO pkill x", "Exec(pkill)"),
+            ("timeout 5 pkill x", "Exec(pkill)"),
+            ("ps | xargs pkill", "Exec(pkill)"),
             ("FOO=1 BAR=2 pkill x", "Exec(pkill)"),
             ("/usr/bin/pkill x", "Exec(pkill)"),
             ("'pkill' x", "Exec(pkill)"),
@@ -646,6 +652,8 @@ mod tests {
             "cat <<-EOF\n\tpkill x\n\tEOF\necho done",
             "cat <<\\EOF\n$(pkill x)\nEOF",
             "cat <<< 'pkill x'",
+            "echo sudo pkill x",
+            "git log --author pkill",
         ] {
             let (code, stderr) = hook(&COMMANDS, &exec(command), folder.path(), folder.path());
             assert_eq!((code, stderr.as_str()), (0, ""), "{command:?}");
