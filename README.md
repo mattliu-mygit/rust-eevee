@@ -720,11 +720,13 @@ its runs still succeed, without the server, and say so in the `Event::Status` ab
 `RunSpec::services` holds shell commands that start what the agent needs for the whole run, such
 as the database a repository's tests use:
 
-```rust,ignore
+```rust,no_run
+# fn example(spec: &mut eevee::spec::RunSpec) {
 spec.services = vec![
     r#"(postgres -D "$PGDATA" >/tmp/postgres.log 2>&1 &) && until pg_isready -q; do sleep 0.2; done"#
         .into(),
 ];
+# }
 ```
 
 Each runs after the before commands, in order, as `sh -c <command>` in the run's `work/` (or
@@ -753,9 +755,12 @@ provider's delete ends everything in the environment.
 `RunSpec::after` holds shell commands a run on a provider runs once its CLI has exited, such as
 one packing what the agent changed into a file the product reads back:
 
-```rust,ignore
+```rust,no_run
+# use eevee::spec::{ProviderPlacement, RunSpec};
+# fn example(spec: &mut RunSpec, placement: &mut ProviderPlacement) {
 spec.after = vec!["git diff --binary >/tmp/changes.patch".into()];
 placement.outputs = vec!["/tmp/changes.patch".into()];
+# }
 ```
 
 Each runs as a before command does: `sh -c <command>` in the folder the CLI started in (`work/`
@@ -777,7 +782,15 @@ and the run isn't retried, since the CLI has acted. On this machine, `RunSpec::c
 left on the provider between messages: each run saves the CLI's session to an archive on this
 machine, and the next restores it and resumes.
 
-```rust,ignore
+```rust,no_run
+# use std::path::PathBuf;
+# use eevee::spec::{ProviderPlacement, RunSpec, SessionCarry};
+# fn example(
+#     spec: &mut RunSpec,
+#     placement: &mut ProviderPlacement,
+#     state: PathBuf,
+#     session_id: String,
+# ) {
 placement.session = Some(SessionCarry {
     restore: Some(state.clone()), // None for the first message
     save: state.clone(),
@@ -785,6 +798,7 @@ placement.session = Some(SessionCarry {
 });
 spec.profile.keep_session = true;
 spec.resume = Some(session_id); // the id the first run's Outcome::session_id gave
+# }
 ```
 
 Before the CLI starts, eevee reads `restore` here and puts its files in the run's home with the
@@ -1130,7 +1144,15 @@ checkout: an after command packs them into an output, and a before command of th
 environment applies them from a mount of that folder, as each environment a session starts or
 resumes in is given its mounts from this machine as they are then.
 
-```rust,ignore
+```rust,no_run
+# use std::path::PathBuf;
+# use eevee::spec::{Mount, ProviderPlacement, RunSpec, SessionCarry};
+# fn example(
+#     spec: &mut RunSpec,
+#     placement: &mut ProviderPlacement,
+#     state: PathBuf,
+#     carried: PathBuf,
+# ) {
 spec.after = vec!["mkdir -p /tmp/changes && git diff --binary >/tmp/changes/edits.patch".into()];
 placement.outputs = vec!["/tmp/changes/edits.patch".into()];
 placement.session = Some(SessionCarry {
@@ -1140,6 +1162,7 @@ placement.session = Some(SessionCarry {
 });
 placement.mounts.push(Mount { local: carried.clone(), at: "/carried".into(), read_only: true });
 spec.before = vec!["[ ! -s /carried/edits.patch ] || git apply /carried/edits.patch".into()];
+# }
 ```
 
 An after command that exits non-zero, or runs out of time, fails that save, which then writes
