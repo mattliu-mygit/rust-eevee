@@ -231,15 +231,15 @@ fn a_failing_before_command_is_named_when_its_output_cant_be_read_back() {
 
 #[test]
 fn a_slow_setup_takes_its_own_budget_not_the_clis() {
-    // The provider holds the create back 2 s and a before command takes 1 s; then the CLI takes
-    // 1.5 s of its 2 s timeout, which setup didn't eat into.
+    // The provider holds the create back 2 s and a before command takes 2 s; then the CLI takes
+    // 1.5 s of its 3 s timeout, which setup didn't eat into, even the before command alone.
     let world = World::new("setup-budget");
     world.stand_in("claude", &claude_then("sleep 1.5"));
     let provider = world.provider_with(json!([{"method": "create", "delay": 2}]), json!({}));
     let mut spec = world.spec(claude(), Level::None, &provider);
-    spec.timeout = Duration::from_secs(2);
+    spec.timeout = Duration::from_secs(3);
     placement(&mut spec).setup_timeout = Duration::from_secs(10);
-    spec.before = vec!["sleep 1".into()];
+    spec.before = vec!["sleep 2".into()];
     let (result, _) = run(&spec, "Go.");
     let outcome = result.unwrap();
     assert_eq!(outcome.answer, "First part.\n\nSecond part.");
@@ -251,9 +251,9 @@ fn a_slow_setup_takes_its_own_budget_not_the_clis() {
         .filter(|exec| exec["argv"].as_array().unwrap().contains(&json!("claude")))
         .map(|exec| exec["timeout_seconds"].as_u64().unwrap())
         .collect();
-    assert_eq!(timeouts, [2]);
+    assert_eq!(timeouts, [3]);
     let created = world.sent("create");
-    assert_eq!(created[0]["definition"]["lifetime_seconds"], 10 + 2 + 300);
+    assert_eq!(created[0]["definition"]["lifetime_seconds"], 10 + 3 + 300);
     assert!(world.environments().is_empty());
 }
 

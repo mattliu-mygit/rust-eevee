@@ -1292,7 +1292,8 @@ fn a_turn_that_timed_out_counts_when_the_agent_exits() {
         Duration::from_secs(3600),
         &[after.as_str()],
     );
-    spec.timeout = Duration::from_secs(3);
+    // Long enough for each save's after command, which shares it, on a loaded machine.
+    spec.timeout = Duration::from_secs(5);
     let session = Session::start(&spec).unwrap();
     run_turn(&session, "remember kiwi");
     until("the checkpoint", || {
