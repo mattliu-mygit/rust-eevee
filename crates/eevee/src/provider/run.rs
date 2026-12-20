@@ -129,7 +129,7 @@
 //! saying `couldn't delete environment <id>: <kind>`, and products sweep such environments by
 //! their labels with `list` and `delete`. A delete answered with `no_response` or `quota` is
 //! retried as the steps before the CLI are ([`delete`]). A run that its cancel or its timeout
-//! ends, before or during the delete, waits at most [`DELETE_WAIT`] from then for it, and the
+//! ends, before or during the delete, waits at most [`delete_wait`] (5 s) from then for it, and the
 //! delete goes on after the run. A `create` the provider answered with `no_response` may
 //! still have made an environment, whose id eevee never learns; a retry, which sends the same
 //! idempotency key, gets it back and deletes it, but when no retry follows, only its lifetime and
@@ -184,18 +184,27 @@ const LIFETIME_GRACE_SECONDS: u64 = 5 * 60;
 /// How long past a command's timeout the provider may take to stop it before eevee cancels it
 /// itself: the contract's 20 seconds, with room to spare.
 const STOP_GRACE: Duration = Duration::from_secs(60);
-/// How long a cancelled command's answer may take before eevee stops waiting for it.
-const CANCEL_GRACE: Duration = Duration::from_secs(30);
+/// How long a cancelled command's answer may take before eevee stops waiting for it: 30 s
+/// (`Timing::run_cancel_grace`, which a test process may shorten).
+fn cancel_grace() -> Duration {
+    crate::timing::get().run_cancel_grace
+}
 /// How long a cancel may wait to go out, behind a message the provider paused reading, before
 /// eevee stops waiting for the command: the provider can't hear it then.
 const UNSENT_CANCEL_GRACE: Duration = Duration::from_secs(1);
 /// How often a running command checks for a cancel.
 const POLL: Duration = Duration::from_millis(50);
 /// How long a run its cancel or its timeout ended, before or during the delete, waits for its
-/// environment's delete from then, which then goes on after it.
-const DELETE_WAIT: Duration = Duration::from_secs(5);
-/// How long the login step and the redaction may each run.
-const STEP_TIMEOUT_SECONDS: u64 = 60;
+/// environment's delete from then, which then goes on after it: 5 s (`Timing::delete_wait`,
+/// which a test process may shorten).
+fn delete_wait() -> Duration {
+    crate::timing::get().delete_wait
+}
+/// How long the login step and the redaction may each run, in whole seconds: 60
+/// (`Timing::step_timeout`, which a test process may shorten).
+fn step_seconds() -> u64 {
+    whole_seconds(crate::timing::get().step_timeout).max(1)
+}
 /// How many times a provider's passing error is retried.
 const RETRIES: u32 = 3;
 /// The first retry's wait; each later one doubles it.
@@ -906,7 +915,7 @@ impl SessionEnvironment {
             timeout_seconds: self.lifetime,
             stdin: true,
         };
-        let wait = Duration::from_secs(STEP_TIMEOUT_SECONDS);
+        let wait = Duration::from_secs(step_seconds());
         (self.provider)
             .start_within(&self.environment.environment.id, &command, wait, &|| false)
             .map_err(|error| {
@@ -1024,12 +1033,12 @@ impl SessionEnvironment {
                 .collect(),
             cwd: Some("/".into()),
             env: BTreeMap::new(),
-            timeout_seconds: STEP_TIMEOUT_SECONDS,
+            timeout_seconds: step_seconds(),
             stdin: false,
         };
         let id = &self.environment.environment.id;
         // Bounded as eevee's own steps are: a provider that never answers fails it.
-        let until = Instant::now() + Duration::from_secs(STEP_TIMEOUT_SECONDS);
+        let until = Instant::now() + Duration::from_secs(step_seconds());
         let ran = run_command(
             &self.provider,
             id,
@@ -1050,7 +1059,8 @@ impl SessionEnvironment {
             Ok(Command::Exited(0)) => Ok(()),
             Ok(Command::Exited(code)) => failed(format!("the step exited {code}")),
             Ok(Command::TimedOut | Command::Cancelled) => failed(format!(
-                "the step didn't end within {STEP_TIMEOUT_SECONDS} seconds"
+                "the step didn't end within {} seconds",
+                step_seconds()
             )),
             Err((step, error)) => Err(Error::new(
                 Kind::Sandbox(error.kind),
@@ -1656,9 +1666,9 @@ pub(crate) struct OpenEnvironment<'a> {
 /// delete it, such as one that died, leaves it until its lifetime ends; the run says so in an
 /// [`Event::Status`], and its labels let a product find it with `list`. A run that its cancel
 /// or its timeout ended, or whose prompt the provider stopped reading (`hurry`), waits at most
-/// [`DELETE_WAIT`] for the delete, which then goes on after the run, as when the provider's
+/// [`delete_wait`] for the delete, which then goes on after the run, as when the provider's
 /// stdin is still taking a message it paused reading; a cancel or a timeout that comes while
-/// the drop waits for the delete does the same, [`DELETE_WAIT`] from when it came, as does a
+/// the drop waits for the delete does the same, [`delete_wait`] from when it came, as does a
 /// delete the provider answers with a passing error, whose retries go on after the run.
 struct Environment<'a> {
     provider: Arc<Provider>,
@@ -1695,12 +1705,12 @@ impl Drop for Environment<'_> {
         };
         // Until the run is stopped, the client's deadline for the delete bounds the wait; once
         // its cancel or its timeout comes, even mid-delete, or the provider asks for the delete
-        // to be tried again, which may be minutes off, it waits at most DELETE_WAIT more.
+        // to be tried again, which may be minutes off, it waits at most delete_wait() more.
         let mut limit: Option<Instant> = None;
         let deleted = loop {
             let now = Instant::now();
             if limit.is_none() && stopped() {
-                limit = Some(now + DELETE_WAIT);
+                limit = Some(now + delete_wait());
             }
             let wait = limit.map_or(POLL, |limit| limit.saturating_duration_since(now).min(POLL));
             match deleted.recv_timeout(wait) {
@@ -1719,7 +1729,7 @@ impl Drop for Environment<'_> {
             Ok(Err(error)) => format!("couldn't delete environment {id}: {}", error.kind),
             Err(mpsc::RecvTimeoutError::Timeout) => format!(
                 "still deleting environment {id} after {}s; the delete goes on after the run",
-                DELETE_WAIT.as_secs()
+                delete_wait().as_secs_f64()
             ),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 format!("couldn't delete environment {id}: {}", ErrorKind::Provider)
@@ -2127,7 +2137,8 @@ impl<'c> Job<'_, 'c> {
                 }
                 Ok(Command::TimedOut) => {
                     return Err(Err(Failure::Final(self.login_failed(&format!(
-                        "the login step ran past {STEP_TIMEOUT_SECONDS} seconds"
+                        "the login step ran past {} seconds",
+                        step_seconds()
                     )))));
                 }
                 Ok(Command::Cancelled) => return Err(Ok(Ended::Cancelled)),
@@ -2283,7 +2294,7 @@ impl<'c> Job<'_, 'c> {
             // whole timeout.
             whole_seconds(left.saturating_add(self.spec.timeout)).clamp(1, self.lifetime()),
             deadline,
-            Instant::now() + Duration::from_secs(STEP_TIMEOUT_SECONDS),
+            Instant::now() + Duration::from_secs(step_seconds()),
             &|| self.cancelled(),
         );
         let failed = |why: String| {
@@ -2300,7 +2311,8 @@ impl<'c> Job<'_, 'c> {
             Err(Unstarted::Cancelled) => Err(Ok(Ended::Cancelled)),
             Err(Unstarted::TimedOut) => Err(Ok(Ended::TimedOut)),
             Err(Unstarted::Slow) => failed(format!(
-                "the relay didn't listen within {STEP_TIMEOUT_SECONDS} seconds"
+                "the relay didn't listen within {} seconds",
+                step_seconds()
             )),
             Err(Unstarted::Ended(Some(code)))
                 if code >= 10 && ((code - 10) as usize) < sockets.len() =>
@@ -2688,8 +2700,8 @@ impl<'c> Job<'_, 'c> {
             Ok(Command::TimedOut) => Err(Err(Failure::Final(Error::new(
                 Kind::Failed,
                 format!(
-                    "{name}'s start folder couldn't be checked: the check ran past \
-                     {STEP_TIMEOUT_SECONDS} seconds"
+                    "{name}'s start folder couldn't be checked: the check ran past {} seconds",
+                    step_seconds()
                 ),
             )))),
             Ok(Command::Cancelled) => Err(Ok(Ended::Cancelled)),
@@ -2725,7 +2737,7 @@ impl<'c> Job<'_, 'c> {
                 .map(|socket| socket.env_path.trim_start_matches('/').to_string()),
         );
         let until =
-            deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(STEP_TIMEOUT_SECONDS));
+            deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(step_seconds()));
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(Ok(Ended::TimedOut));
@@ -2905,7 +2917,8 @@ impl<'c> Job<'_, 'c> {
             }
             Ok(Command::TimedOut) => {
                 return Err(unread(format!(
-                    "the redaction ran past {STEP_TIMEOUT_SECONDS} seconds"
+                    "the redaction ran past {} seconds",
+                    step_seconds()
                 )));
             }
             Ok(Command::Cancelled) => return Err(unread("the run was cancelled".into())),
@@ -3096,14 +3109,14 @@ impl<'c> Job<'_, 'c> {
         deadline: Option<Instant>,
         output: impl FnMut(Stream, Vec<u8>) + Send + 'static,
     ) -> Result<Command, (&'static str, SandboxError)> {
-        let minute = Instant::now() + Duration::from_secs(STEP_TIMEOUT_SECONDS);
+        let minute = Instant::now() + Duration::from_secs(step_seconds());
         let until = deadline.map_or(minute, |deadline| deadline.min(minute));
         let left = until.saturating_duration_since(Instant::now());
         let step = ExecRequest {
             argv,
             cwd: Some("/".into()),
             env,
-            timeout_seconds: (left.as_secs_f64().ceil() as u64).clamp(1, STEP_TIMEOUT_SECONDS),
+            timeout_seconds: (left.as_secs_f64().ceil() as u64).clamp(1, step_seconds()),
             stdin: false,
         };
         self.command(id, &step, Vec::new(), Some(until), &mut None, output)
@@ -3259,7 +3272,7 @@ fn run_command(
             // The provider doesn't answer, or, with the cancel not out after a second, isn't
             // reading its stdin; its reader ends when the provider does.
             Some((at, by_cancel))
-                if at.elapsed() > CANCEL_GRACE
+                if at.elapsed() > cancel_grace()
                     || (at.elapsed() > UNSENT_CANCEL_GRACE && !running.cancel_sent()) =>
             {
                 return Ok(match by_cancel {

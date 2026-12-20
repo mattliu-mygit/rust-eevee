@@ -56,7 +56,7 @@ pub struct Checked {
 /// read, when the CLI is older than [`Cli::minimum_version`], when its version can't be read, or
 /// when `--version` fails or runs past [`TIMEOUT`].
 pub fn check(cli: Cli, binary: &Path, env: &BTreeMap<String, String>) -> Result<Checked, Error> {
-    check_run(cli, binary, env, TIMEOUT, &AtomicBool::new(false))
+    check_run(cli, binary, env, Duration::MAX, &AtomicBool::new(false))
 }
 
 /// Reads `cli`'s version from its binary `binary`, run with `env` for at most `timeout` (capped
@@ -219,7 +219,9 @@ fn run(
         let _ = stderr.take(OUTPUT_LIMIT).read_to_end(&mut bytes);
         let _ = err_tx.send(bytes);
     });
-    let limit = timeout.min(TIMEOUT);
+    // `TIMEOUT`, unless a test process shortened it (`crate::timing`).
+    let most = crate::timing::get().version_check;
+    let limit = timeout.min(most);
     let deadline = Instant::now() + limit;
     let stopped = loop {
         if exited(pid) {
@@ -229,7 +231,7 @@ fn run(
             break Some(Kind::Cancelled);
         }
         if Instant::now() >= deadline {
-            break Some(if limit < TIMEOUT {
+            break Some(if limit < most {
                 Kind::Timeout
             } else {
                 Kind::CliVersion
@@ -257,7 +259,9 @@ fn run(
                 ),
             ));
         }
-        Some(_) => return Err(refused(format!("ran past {} seconds", TIMEOUT.as_secs()))),
+        Some(_) => {
+            return Err(refused(format!("ran past {} seconds", most.as_secs_f64())));
+        }
     }
     let grace = Duration::from_secs(1);
     let stdout = out_rx.recv_timeout(grace).unwrap_or_default();

@@ -2,7 +2,7 @@
 //! when idle and resumes at its next turn ([`Pausable`]).
 //!
 //! Between turns, once the session has sat `ProviderPlacement::idle` (15 minutes by default),
-//! or once less than a turn's timeout and [`LIFETIME_MARGIN`] (5 minutes) of its environment's
+//! or once less than a turn's timeout and [`lifetime_margin`] (5 minutes) of its environment's
 //! lifetime is left, eevee pauses
 //! it: it writes `paused: the environment is deleted until the next message` to the session's
 //! events, stops the agent, saves the session to the carry's archive
@@ -47,8 +47,11 @@ use crate::once::Transcript;
 use crate::spec::{Agent, DEFAULT_IDLE, Placement, RunSpec, SessionCarry};
 
 /// How much of its environment's lifetime a session keeps in hand beyond a turn's timeout: less
-/// left, and it pauses between turns, so a turn it starts can finish.
-const LIFETIME_MARGIN: Duration = Duration::from_secs(5 * 60);
+/// left, and it pauses between turns, so a turn it starts can finish. 5 minutes
+/// (`Timing::lifetime_margin`, which a test process may change).
+fn lifetime_margin() -> Duration {
+    crate::timing::get().lifetime_margin
+}
 /// How often the session looks whether to checkpoint or pause.
 const LOOK: Duration = Duration::from_millis(200);
 
@@ -215,7 +218,7 @@ impl Pausable {
         }
         let idle = self.lock().active.elapsed() >= self.idle;
         // A turn started now could run its whole timeout.
-        let margin = self.spec.timeout.saturating_add(LIFETIME_MARGIN);
+        let margin = self.spec.timeout.saturating_add(lifetime_margin());
         let ending = (remote.ends())
             .is_some_and(|ends| ends.saturating_duration_since(Instant::now()) < margin);
         if !(idle || ending) {

@@ -109,8 +109,11 @@ use remote::{ProviderProcess, Remote};
 /// Codex's thread requests and `turn/start`. 180 s, since the agent may connect the user's MCP
 /// servers or sign in first.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(180);
-/// How long the agent may take to end its turn after `session/cancel`.
-const CANCEL_GRACE: Duration = Duration::from_secs(30);
+/// How long the agent may take to end its turn after `session/cancel`: 30 s
+/// (`Timing::session_cancel_grace`, which a test process may shorten).
+fn cancel_grace() -> Duration {
+    crate::timing::get().session_cancel_grace
+}
 
 /// The user's answer to an [`Event::ApprovalRequested`] or an [`Event::QuestionAsked`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -302,7 +305,7 @@ impl Session {
             .clone()
             .filter(|done| done.abandoned.load(Ordering::SeqCst));
         if let Some(done) = abandoned {
-            done.wait_for(CANCEL_GRACE + 2 * GRACE);
+            done.wait_for(cancel_grace() + 2 * GRACE);
         }
         let turn = self
             .start_turn(input, options)
@@ -1763,7 +1766,7 @@ impl Conn {
 
     /// One look at the agent: kills what it left running once it has exited, cancels a turn
     /// past its deadline, and stops an agent that doesn't end its turn within
-    /// [`CANCEL_GRACE`] of a cancel. False once the session has stopped.
+    /// [`cancel_grace`] of a cancel. False once the session has stopped.
     fn watch(&self) -> bool {
         let mut state = self.lock();
         if state.stopped {
@@ -1800,14 +1803,14 @@ impl Conn {
         let Some(cancelled_at) = active.cancelled_at else {
             return true;
         };
-        if cancelled_at.elapsed() <= CANCEL_GRACE {
+        if cancelled_at.elapsed() <= cancel_grace() {
             return true;
         }
         let timed_out = active.timed_out;
         let why = format!(
             "{} didn't end its turn within {} s of the cancel, so eevee stopped it",
             self.name,
-            CANCEL_GRACE.as_secs()
+            cancel_grace().as_secs_f64()
         );
         state.closed = Some(why.clone());
         state.calls.clear();

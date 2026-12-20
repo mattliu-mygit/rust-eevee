@@ -820,14 +820,27 @@ fn an_idle_session_pauses_and_the_next_send_resumes_it() {
     world.assert_no_secret();
 }
 
+/// A provider whose longest lifetime is just what a carried session with a setup timeout of
+/// [`LIFETIME_SETUP`] needs: its setup, a turn's timeout (30 s), and the 5 minutes eevee adds.
+/// The session pauses once less than a turn's timeout and its lifetime margin is left, and
+/// these tests' margin is 5 minutes and 55 s (`support::test_timing`), so it pauses 5 s in.
+fn lifetime_provider(world: &World) -> std::sync::Arc<eevee_sandbox::client::Provider> {
+    let margin = support::test_timing().lifetime_margin.as_secs();
+    let lifetime = LIFETIME_SETUP.as_secs() + 30 + 300;
+    assert_eq!(lifetime - 30 - margin, 5);
+    world.provider_with(json!([]), json!({"max_lifetime_seconds": lifetime}))
+}
+
+/// The setup timeout of [`lifetime_provider`]'s sessions: long enough for a loaded machine.
+const LIFETIME_SETUP: Duration = Duration::from_secs(60);
+
 #[test]
 fn a_session_pauses_before_its_lifetime_ends() {
     let world = world("session-live-lifetime");
-    // Lifetime enough for its setup, a turn's timeout, and 5 minutes: it pauses once less
-    // than a turn's timeout and 5 minutes is left, about 5 s in, idle or not.
-    let provider = world.provider_with(json!([]), json!({"max_lifetime_seconds": 5 + 30 + 300}));
+    // It pauses about 5 s in, idle or not.
+    let provider = lifetime_provider(&world);
     let mut spec = carried_spec(&world, &provider, Duration::from_secs(3600));
-    placement(&mut spec).setup_timeout = Duration::from_secs(5);
+    placement(&mut spec).setup_timeout = LIFETIME_SETUP;
     let session = Session::start(&spec).unwrap();
     run_turn(&session, "remember lime");
     until("the pause", || world.environments().is_empty());
@@ -840,9 +853,9 @@ fn a_session_pauses_before_its_lifetime_ends() {
 #[test]
 fn a_session_that_paused_before_its_first_turn_says_it_resumed_from_that_checkpoint() {
     let world = world("session-live-lifetime-first");
-    let provider = world.provider_with(json!([]), json!({"max_lifetime_seconds": 5 + 30 + 300}));
+    let provider = lifetime_provider(&world);
     let mut spec = carried_spec(&world, &provider, Duration::from_secs(3600));
-    placement(&mut spec).setup_timeout = Duration::from_secs(5);
+    placement(&mut spec).setup_timeout = LIFETIME_SETUP;
     let session = Session::start(&spec).unwrap();
     until("the pause", || world.environments().is_empty());
     let resumed = run_turn(&session, "hello");
@@ -1293,8 +1306,8 @@ fn a_turn_that_timed_out_counts_and_one_eevee_stopped_its_agent_in_doesnt() {
     assert_eq!(world.environments().len(), 1);
     let _ = session.stop();
 
-    // A turn eevee stopped its agent in, as it does 30 s after an interrupt the agent ignores:
-    // the send resumes from the turn before.
+    // A turn eevee stopped its agent in, as it does `session_cancel_grace` (30 s) after an
+    // interrupt the agent ignores: the send resumes from the turn before.
     let stopped = self::world("session-live-agent-exit-interrupt");
     let provider = stopped.provider();
     let (session, _) = counting_saves(&stopped, &provider, "[ $n -gt 1 ]");
@@ -1305,7 +1318,7 @@ fn a_turn_that_timed_out_counts_and_one_eevee_stopped_its_agent_in_doesnt() {
     let turn = session.turn("slow deaf").unwrap();
     std::thread::sleep(Duration::from_millis(500));
     turn.interrupt().unwrap();
-    // Past the interrupt's 30 s grace.
+    // Past the interrupt's grace.
     let events = turn.events();
     while !matches!(
         events

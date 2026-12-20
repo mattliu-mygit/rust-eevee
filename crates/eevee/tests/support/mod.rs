@@ -9,11 +9,42 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// The waits these tests run eevee with (`eevee::timing`): the production ones, but a provider
+/// run's step timeout of 10 s (a minute), cancel graces of 5 s (30 s), and a delete wait of 2 s
+/// (5 s), so a test of a provider or an agent that stops answering waits seconds, not a minute;
+/// and a carried session's lifetime margin 55 s past the 5 minutes eevee adds to an environment's
+/// lifetime, so a session on a provider whose longest lifetime is just what it needs pauses 55 s
+/// before its setup timeout would have run out. `--version` keeps its 10 s.
+pub fn test_timing() -> eevee::timing::Timing {
+    let mut timing = eevee::timing::Timing::PRODUCTION;
+    timing.step_timeout = std::time::Duration::from_secs(10);
+    timing.run_cancel_grace = std::time::Duration::from_secs(5);
+    timing.delete_wait = std::time::Duration::from_secs(2);
+    timing.session_cancel_grace = std::time::Duration::from_secs(5);
+    timing.lifetime_margin = std::time::Duration::from_secs(5 * 60 + 55);
+    timing
+}
+
+/// Sets [`test_timing`] for this process, which every test does through [`Folder::new`] before
+/// it runs eevee; fails when eevee read its waits before.
+pub fn use_test_timing() {
+    if let Err(in_force) = eevee::timing::set(test_timing()) {
+        assert_eq!(
+            in_force,
+            test_timing(),
+            "eevee read its waits before the test set them: make the first thing a test does \
+             create its folder"
+        );
+    }
+}
+
 /// A temporary folder, removed when dropped.
 pub struct Folder(pub PathBuf);
 
 impl Folder {
+    /// A temporary folder; first sets the tests' waits ([`use_test_timing`]).
     pub fn new(name: &str) -> Folder {
+        use_test_timing();
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "eevee-test-{name}-{}-{}",

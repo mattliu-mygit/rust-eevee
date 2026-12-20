@@ -274,6 +274,19 @@ process's `PATH`, such as one checking that `parent_env` replaces it (`tests/par
 gives its child process and its runs only the stand-ins' `bin/` and `/usr/bin:/bin`, which hold
 no agent CLI, so a regression finds no real CLI to start.
 
+### Tests shorten eevee's waits
+
+eevee waits fixed times for a CLI or a provider that stops answering: a minute for a provider
+run's login step or redaction, 30 s for a cancelled command or turn, 5 s for a delete, 5 minutes
+of an environment's lifetime before a carried session pauses, 10 s for `--version`. A test of such
+a case would wait them out, so a test process may set other waits once, before anything reads
+them, with the hidden `eevee::timing::set`. `Folder::new` in `tests/support/mod.rs` sets
+`test_timing` for every test (seconds instead of minutes; `--version` keeps its 10 s), and a test
+that waits for one of these reads it from `support::test_timing()` rather than repeating the
+number. `tests/version_timeout.rs` sets its own, a 1 s `--version`, in a process of its own. Only
+code in the process can set them, never a variable or a file, so a product's runs keep
+`Timing::PRODUCTION` unless the product's own code says otherwise, as its tests may.
+
 ### The golden record
 
 `tests/fixtures/cli-golden.json` records what each CLI received at level `none` when the command

@@ -174,6 +174,8 @@ pub mod registry;
 pub mod session;
 pub mod spec;
 mod streams;
+#[doc(hidden)]
+pub mod timing;
 pub mod version;
 
 /// The repository's README, whose Rust examples are checked with the crate's doc tests.
