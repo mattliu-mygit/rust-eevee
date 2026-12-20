@@ -6,6 +6,8 @@
 # this checkout, or anything in a test's temporary folder (`eevee-test-…`), that didn't run
 # before the tests began. Shells, `sleep`s, and scripts orphaned meanwhile, which is what the
 # stand-ins run, are listed as a warning, since another program may have left them.
+# A run that goes past `$TEST_LEAVES_NOTHING_LIMIT` seconds (default 1200, about four times a
+# run's length on a loaded machine) is stopped and fails, so a hung test can't block forever.
 set -uo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -17,8 +19,27 @@ orphans() {
 orphans_before=$(orphans)
 
 if [[ $# -eq 0 ]]; then set -- --workspace --all-features; fi
-(cd "$root" && cargo test "$@")
+limit=${TEST_LEAVES_NOTHING_LIMIT:-1200}
+# The tests and the watchdog each run in a process group of their own (`set -m`), so stopping
+# one stops everything it started.
+set -m
+(cd "$root" && exec cargo test "$@") &
+tests=$!
+(
+  sleep "$limit"
+  echo "test-leaves-nothing: the tests ran past $limit seconds; stopping them" >&2
+  kill -TERM -- "-$tests" 2>/dev/null
+  sleep 10
+  kill -KILL -- "-$tests" 2>/dev/null
+) &
+watchdog=$!
+set +m
+trap 'kill -TERM -- "-$tests" "-$watchdog" 2>/dev/null' INT TERM
+wait "$tests"
 status=$?
+kill -TERM -- "-$watchdog" 2>/dev/null
+wait "$watchdog" 2>/dev/null
+trap - INT TERM
 
 # Let what the tests stopped finish exiting.
 sleep 3

@@ -1008,10 +1008,13 @@ fn resume_after_a_product_restart_uses_the_archive() {
 
 #[test]
 fn a_carried_claude_session_pauses_once_it_has_something_to_resume() {
-    // Under an id eevee makes, or one the product chose (`session_id`), which resuming drops.
-    for chosen in [None, Some("0b1d6c56-4f2a-4c3e-9a51-2f7e8d9c0a1b")] {
-        carried_claude_session_pauses(chosen);
-    }
+    carried_claude_session_pauses(None);
+}
+
+#[test]
+fn a_carried_claude_session_under_a_chosen_id_pauses_once_it_has_something_to_resume() {
+    // The id the product chose (`session_id`), which resuming drops.
+    carried_claude_session_pauses(Some("0b1d6c56-4f2a-4c3e-9a51-2f7e8d9c0a1b"));
 }
 
 fn carried_claude_session_pauses(chosen: Option<&str>) {
@@ -1141,7 +1144,7 @@ fn after_the_agent_exits_the_next_send_resumes_from_the_checkpoint() {
 }
 
 #[test]
-fn after_the_agent_exits_with_nothing_saved_the_next_send_saves_first_or_keeps_the_environment() {
+fn after_the_agent_exits_with_nothing_saved_the_next_send_saves_first() {
     // The checkpoint after the first turn fails, as its after command does once: the send after
     // the agent exits saves the session, then resumes from it.
     let world = world("session-live-agent-exit-unsaved");
@@ -1170,7 +1173,10 @@ fn after_the_agent_exits_with_nothing_saved_the_next_send_saves_first_or_keeps_t
     );
     // The new environment's after command fails once too.
     let _ = session.stop();
+}
 
+#[test]
+fn after_the_agent_exits_with_nothing_saved_ever_the_send_keeps_the_environment() {
     // Every save fails: the environment, the only copy, stays, and the send fails as the
     // agent's exit says.
     let never = self::world("session-live-agent-exit-never-saved");
@@ -1270,7 +1276,7 @@ fn a_turn_the_user_interrupted_counts_when_the_agent_exits_between_turns() {
 }
 
 #[test]
-fn a_turn_that_timed_out_counts_and_one_eevee_stopped_its_agent_in_doesnt() {
+fn a_turn_that_timed_out_counts_when_the_agent_exits() {
     // A turn that timed out, its agent running on, and whose checkpoint failed: when the agent
     // exits in the next turn, the environment, which alone holds it, stays.
     let world = world("session-live-agent-exit-timed-out");
@@ -1305,9 +1311,12 @@ fn a_turn_that_timed_out_counts_and_one_eevee_stopped_its_agent_in_doesnt() {
     assert!(error.message.contains("stop the session"), "{error}");
     assert_eq!(world.environments().len(), 1);
     let _ = session.stop();
+}
 
-    // A turn eevee stopped its agent in, as it does `session_cancel_grace` (30 s) after an
-    // interrupt the agent ignores: the send resumes from the turn before.
+#[test]
+fn a_turn_eevee_stopped_its_agent_in_doesnt_count_when_the_agent_exits() {
+    // eevee stops the agent `session_cancel_grace` (30 s) after an interrupt it ignores: the
+    // send resumes from the turn before.
     let stopped = self::world("session-live-agent-exit-interrupt");
     let provider = stopped.provider();
     let (session, _) = counting_saves(&stopped, &provider, "[ $n -gt 1 ]");
@@ -1428,17 +1437,19 @@ fn after_the_agent_exits_in_a_resumed_environment_the_send_resumes_without_savin
     let _ = session.stop();
 }
 
+/// Kills the world's latest agent, and gives its end a second to be seen.
+fn kill_agent(world: &World) {
+    let pid = logged(world, "started").last().unwrap()["pid"]
+        .as_i64()
+        .unwrap() as i32;
+    // SAFETY: kill(2) takes plain integers and touches no memory of ours.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    std::thread::sleep(Duration::from_secs(1));
+}
+
 #[test]
-fn an_agent_that_exits_before_the_first_turn_or_between_turns_is_resumed_or_kept() {
-    let kill_agent = |world: &World| {
-        let pid = logged(world, "started").last().unwrap()["pid"]
-            .as_i64()
-            .unwrap() as i32;
-        // SAFETY: kill(2) takes plain integers and touches no memory of ours.
-        unsafe { libc::kill(pid, libc::SIGKILL) };
-        std::thread::sleep(Duration::from_secs(1));
-    };
-    // Before the first turn: the send saves the session and resumes from it.
+fn an_agent_that_exits_before_the_first_turn_is_resumed() {
+    // The send saves the session and resumes from it.
     let world = world("session-live-agent-exit-first");
     let provider = world.provider();
     let session = Session::start(&saving_spec(
@@ -1455,9 +1466,12 @@ fn an_agent_that_exits_before_the_first_turn_or_between_turns_is_resumed_or_kept
     let first = run_turn(&session, "remember kiwi");
     assert_eq!(statuses(&first)[0], "resuming: starting the environment");
     let _ = session.stop();
+}
 
-    // Between turns, after a turn whose checkpoint failed and whose save fails again: the
-    // environment, which alone holds that turn, stays.
+#[test]
+fn an_agent_that_exits_between_turns_with_an_unsaved_turn_is_kept() {
+    // After a turn whose checkpoint failed and whose save fails again: the environment, which
+    // alone holds that turn, stays.
     let between = self::world("session-live-agent-exit-idle");
     let provider = between.provider();
     let (session, _) = counting_saves(&between, &provider, "[ $n -gt 1 ]");

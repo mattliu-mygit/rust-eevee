@@ -1425,86 +1425,107 @@ fn run_bounded(
     (result, started.elapsed())
 }
 
-#[test]
-fn a_provider_that_stops_reading_a_large_prompt_ends_by_the_timeout_and_the_cancel() {
+/// A run whose provider stops reading its prompt, ended by its timeout or its cancel.
+fn stalled_prompt(cancelled: bool) {
     // The provider passes the CLI's command on, then reads nothing more: the 1 MiB prompt can't
     // all be written.
-    for cancelled in [false, true] {
-        let world = World::new("stalled-prompt");
-        world.stand_in("claude", &counting_replay());
-        let provider = world.provider_with(
-            json!([{"method": "exec", "argv": "claude", "stall": true}]),
-            json!({}),
-        );
-        let mut spec = world.spec(claude(), Level::None, &provider);
-        let (expected, cancel_at, close) = match cancelled {
-            false => {
-                spec.timeout = Duration::from_secs(3);
-                (Kind::Timeout, None, Duration::from_secs(3))
-            }
-            true => (
-                Kind::Cancelled,
-                Some(Duration::from_secs(1)),
-                Duration::from_secs(1),
-            ),
-        };
-        let (result, took) = run_bounded(spec, "x".repeat(1024 * 1024), cancel_at);
-        let error = result.unwrap_err();
-        assert_eq!(error.kind, expected, "{error}");
-        // The delete, which can't go out before the prompt, waits 5 seconds, then goes on
-        // after the run.
+    let world = World::new("stalled-prompt");
+    world.stand_in("claude", &counting_replay());
+    let provider = world.provider_with(
+        json!([{"method": "exec", "argv": "claude", "stall": true}]),
+        json!({}),
+    );
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    let (expected, cancel_at, close) = match cancelled {
+        false => {
+            spec.timeout = Duration::from_secs(3);
+            (Kind::Timeout, None, Duration::from_secs(3))
+        }
+        true => (
+            Kind::Cancelled,
+            Some(Duration::from_secs(1)),
+            Duration::from_secs(1),
+        ),
+    };
+    let (result, took) = run_bounded(spec, "x".repeat(1024 * 1024), cancel_at);
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, expected, "{error}");
+    // The delete, which can't go out before the prompt, waits `delete_wait`, then goes on
+    // after the run.
+    assert!(
+        took < close + Duration::from_secs(9),
+        "{expected:?} after {took:?}"
+    );
+}
+
+#[test]
+fn a_provider_that_stops_reading_a_large_prompt_ends_by_the_timeout() {
+    stalled_prompt(false);
+}
+
+#[test]
+fn a_provider_that_stops_reading_a_large_prompt_ends_by_the_cancel() {
+    stalled_prompt(true);
+}
+
+/// A run whose provider holds `method` back, ended by a cancel or its setup timeout.
+fn slow_step(method: &str, cancelled: bool) {
+    let name = format!("{method} {}", if cancelled { "cancel" } else { "timeout" });
+    let world = World::new("slow-step");
+    world.stand_in("claude", &counting_replay());
+    // The provider holds the request back 8 seconds, then does it.
+    let provider = world.provider_with(json!([{"method": method, "delay": 8}]), json!({}));
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    let (expected, cancel_at, close) = match cancelled {
+        true => (
+            Kind::Cancelled,
+            Some(Duration::from_secs(1)),
+            Duration::from_secs(1),
+        ),
+        false => {
+            placement(&mut spec).setup_timeout = Duration::from_secs(2);
+            (Kind::Timeout, None, Duration::from_secs(2))
+        }
+    };
+    let (result, took) = run_bounded(spec, "Go.".into(), cancel_at);
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, expected, "{name}: {error}");
+    assert!(
+        took < close + Duration::from_secs(3),
+        "{name}: {expected:?} after {took:?}"
+    );
+    assert_eq!(cli_runs(&world), 0, "{name}");
+    // A create given up on deletes its environment once its id comes.
+    let since = Instant::now();
+    while !(world.environments().is_empty() && world.sent("delete").len() == 1) {
         assert!(
-            took < close + Duration::from_secs(9),
-            "{expected:?} after {took:?}"
+            since.elapsed() < Duration::from_secs(15),
+            "{name}: {:?} left, {} deletes",
+            world.environments(),
+            world.sent("delete").len()
         );
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
 #[test]
-fn a_slow_create_or_put_holds_off_neither_the_setup_timeout_nor_the_cancel() {
-    for (method, cancelled) in [
-        ("create", true),
-        ("create", false),
-        ("put", true),
-        ("put", false),
-    ] {
-        let name = format!("{method} {}", if cancelled { "cancel" } else { "timeout" });
-        let world = World::new("slow-step");
-        world.stand_in("claude", &counting_replay());
-        // The provider holds the request back 8 seconds, then does it.
-        let provider = world.provider_with(json!([{"method": method, "delay": 8}]), json!({}));
-        let mut spec = world.spec(claude(), Level::None, &provider);
-        let (expected, cancel_at, close) = match cancelled {
-            true => (
-                Kind::Cancelled,
-                Some(Duration::from_secs(1)),
-                Duration::from_secs(1),
-            ),
-            false => {
-                placement(&mut spec).setup_timeout = Duration::from_secs(2);
-                (Kind::Timeout, None, Duration::from_secs(2))
-            }
-        };
-        let (result, took) = run_bounded(spec, "Go.".into(), cancel_at);
-        let error = result.unwrap_err();
-        assert_eq!(error.kind, expected, "{name}: {error}");
-        assert!(
-            took < close + Duration::from_secs(3),
-            "{name}: {expected:?} after {took:?}"
-        );
-        assert_eq!(cli_runs(&world), 0, "{name}");
-        // A create given up on deletes its environment once its id comes.
-        let since = Instant::now();
-        while !(world.environments().is_empty() && world.sent("delete").len() == 1) {
-            assert!(
-                since.elapsed() < Duration::from_secs(15),
-                "{name}: {:?} left, {} deletes",
-                world.environments(),
-                world.sent("delete").len()
-            );
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
+fn a_slow_create_holds_off_no_cancel() {
+    slow_step("create", true);
+}
+
+#[test]
+fn a_slow_create_holds_off_no_setup_timeout() {
+    slow_step("create", false);
+}
+
+#[test]
+fn a_slow_put_holds_off_no_cancel() {
+    slow_step("put", true);
+}
+
+#[test]
+fn a_slow_put_holds_off_no_setup_timeout() {
+    slow_step("put", false);
 }
 
 #[test]
@@ -1567,28 +1588,33 @@ fn output_after_an_unanswered_cancel_never_reaches_the_run() {
     );
 }
 
-#[test]
-fn a_slow_or_lost_login_step_ends_by_the_setup_timeout() {
+/// A run whose provider holds back or loses Codex's login step (`fault`).
+fn login_step_fault(name: &str, fault: Value) {
     // Codex's login step is an exec before the CLI. The provider holds it back (`delay`) or
     // never answers it (`drop`); the run's setup timeout is 2 seconds.
-    for (name, fault) in [
-        ("slow", json!({"method": "exec", "argv": "sh", "delay": 8})),
-        (
-            "lost",
-            json!({"method": "exec", "argv": "sh", "drop": true}),
-        ),
-    ] {
-        let world = World::new("slow-login");
-        world.stand_in("codex", &counting_replay());
-        let provider = world.provider_with(json!([fault]), json!({}));
-        let mut spec = world.spec(codex(), Level::None, &provider);
-        placement(&mut spec).setup_timeout = Duration::from_secs(2);
-        let (result, took) = run_bounded(spec, "Go.".into(), None);
-        let error = result.unwrap_err();
-        assert_eq!(error.kind, Kind::Timeout, "{name}: {error}");
-        assert!(took < Duration::from_secs(7), "{name}: after {took:?}");
-        assert_eq!(cli_runs(&world), 0, "{name}");
-    }
+    let world = World::new("slow-login");
+    world.stand_in("codex", &counting_replay());
+    let provider = world.provider_with(json!([fault]), json!({}));
+    let mut spec = world.spec(codex(), Level::None, &provider);
+    placement(&mut spec).setup_timeout = Duration::from_secs(2);
+    let (result, took) = run_bounded(spec, "Go.".into(), None);
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, Kind::Timeout, "{name}: {error}");
+    assert!(took < Duration::from_secs(7), "{name}: after {took:?}");
+    assert_eq!(cli_runs(&world), 0, "{name}");
+}
+
+#[test]
+fn a_slow_login_step_ends_by_the_setup_timeout() {
+    login_step_fault("slow", json!({"method": "exec", "argv": "sh", "delay": 8}));
+}
+
+#[test]
+fn a_lost_login_step_ends_by_the_setup_timeout() {
+    login_step_fault(
+        "lost",
+        json!({"method": "exec", "argv": "sh", "drop": true}),
+    );
 }
 
 #[test]
@@ -1618,42 +1644,42 @@ fn a_lost_redaction_ends_by_its_own_minute() {
     assert_eq!(cli_runs(&world), 1);
 }
 
-#[test]
-fn a_prompt_still_going_out_at_read_back_ends_the_run_without_the_redaction() {
+/// A `read_only` run whose CLI ends with its prompt still going out, its body `body`.
+fn prompt_going_out_at_read_back(name: &str, body: &str, expected: Kind) {
     // At `read_only` the CLI's output comes back through the redaction. The provider passes
     // the CLI's command on, then reads nothing more, so the 1 MiB prompt is still going out
     // when the CLI ends: the redaction would wait behind it.
-    for (name, body, expected) in [
-        // The fake times the CLI out at 3 s; a cancel comes at 6 s.
-        ("timeout", counting_replay(), Kind::Timeout),
-        // The CLI exits without reading its prompt.
-        (
-            "exit",
-            "echo ran >>\"$dir/runs\"".to_string(),
-            Kind::Unreadable,
-        ),
-    ] {
-        let world = World::new("stalled-prompt-read-back");
-        world.stand_in("claude", &body);
-        let provider = world.provider_with(
-            json!([{"method": "exec", "argv": "claude", "stall": true}]),
-            json!({}),
-        );
-        let mut spec = world.spec(claude(), Level::ReadOnly, &provider);
-        spec.timeout = Duration::from_secs(3);
-        let (result, took) =
-            run_bounded(spec, "x".repeat(1024 * 1024), Some(Duration::from_secs(6)));
-        let error = result.unwrap_err();
-        assert_eq!(error.kind, expected, "{name}: {error}");
-        // The CLI's end, plus the delete's 5 s wait, with slack.
-        assert!(took < Duration::from_secs(12), "{name}: after {took:?}");
-        let redactions = world
-            .sent("exec")
-            .iter()
-            .filter(|exec| exec["argv"][0] == "perl")
-            .count();
-        assert_eq!(redactions, 0, "{name}");
-    }
+    let world = World::new("stalled-prompt-read-back");
+    world.stand_in("claude", body);
+    let provider = world.provider_with(
+        json!([{"method": "exec", "argv": "claude", "stall": true}]),
+        json!({}),
+    );
+    let mut spec = world.spec(claude(), Level::ReadOnly, &provider);
+    spec.timeout = Duration::from_secs(3);
+    let (result, took) = run_bounded(spec, "x".repeat(1024 * 1024), Some(Duration::from_secs(6)));
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, expected, "{name}: {error}");
+    // The CLI's end, plus the delete's wait (`delete_wait`), with slack.
+    assert!(took < Duration::from_secs(12), "{name}: after {took:?}");
+    let redactions = world
+        .sent("exec")
+        .iter()
+        .filter(|exec| exec["argv"][0] == "perl")
+        .count();
+    assert_eq!(redactions, 0, "{name}");
+}
+
+#[test]
+fn a_prompt_still_going_out_when_the_cli_times_out_ends_the_run_without_the_redaction() {
+    // The fake times the CLI out at 3 s; a cancel comes at 6 s.
+    prompt_going_out_at_read_back("timeout", &counting_replay(), Kind::Timeout);
+}
+
+#[test]
+fn a_prompt_still_going_out_when_the_cli_exits_ends_the_run_without_the_redaction() {
+    // The CLI exits without reading its prompt.
+    prompt_going_out_at_read_back("exit", "echo ran >>\"$dir/runs\"", Kind::Unreadable);
 }
 
 #[test]
@@ -1703,82 +1729,90 @@ echo '{"jsonrpc":"2.0","id":0,"result":{"contract_versions":[1],"capabilities":{
     Arc::new(eevee_sandbox::client::Provider::spawn(&command, &json!({}), &[]).unwrap())
 }
 
-#[test]
-fn a_command_that_never_went_out_is_the_providers_error_not_a_timeout() {
+/// A run whose provider stops taking messages after `answers`, before `step`'s exec.
+fn unsent_command(name: &str, agent: Agent, answers: &[&str], step: &str) {
     // Claude's command, after create (1) and put (2), and Codex's login step, after create
     // (1): none of the exec reaches the provider, 0 s into a 600 s run.
-    for (name, agent, answers, step) in [
-        ("cli", claude(), &[r#"{"id":"env-1"}"#, "{}"][..], "the CLI"),
-        (
-            "login",
-            codex(),
-            &[r#"{"id":"env-1"}"#][..],
-            "the login step",
-        ),
-    ] {
-        let world = World::new("unsent-exec");
-        world.stand_in("claude", "cat >/dev/null");
-        world.stand_in("codex", "cat >/dev/null");
-        let provider = provider_that_stops_taking_messages(answers);
-        let mut spec = world.spec(agent, Level::None, &provider);
-        spec.timeout = Duration::from_secs(600);
-        let started = Instant::now();
-        let (result, events) = run(&spec, "Go.");
-        let error = result.unwrap_err();
-        assert_eq!(
-            error.kind,
-            Kind::Sandbox(ErrorKind::NoResponse),
-            "{name}: {error}"
-        );
-        assert!(error.message.contains(step), "{name}: {error}");
+    let world = World::new("unsent-exec");
+    world.stand_in("claude", "cat >/dev/null");
+    world.stand_in("codex", "cat >/dev/null");
+    let provider = provider_that_stops_taking_messages(answers);
+    let mut spec = world.spec(agent, Level::None, &provider);
+    spec.timeout = Duration::from_secs(600);
+    let started = Instant::now();
+    let (result, events) = run(&spec, "Go.");
+    let error = result.unwrap_err();
+    assert_eq!(
+        error.kind,
+        Kind::Sandbox(ErrorKind::NoResponse),
+        "{name}: {error}"
+    );
+    assert!(error.message.contains(step), "{name}: {error}");
+    assert!(
+        error.message.contains("closed its stdin"),
+        "{name}: {error}"
+    );
+    assert!(!error.message.contains("ran past"), "{name}: {error}");
+    // Its connection is gone, so nothing retries.
+    assert_eq!(retries(&events), Vec::<&str>::new(), "{name}");
+    assert!(started.elapsed() < Duration::from_secs(10), "{name}");
+}
+
+#[test]
+fn a_cli_command_that_never_went_out_is_the_providers_error_not_a_timeout() {
+    unsent_command("cli", claude(), &[r#"{"id":"env-1"}"#, "{}"], "the CLI");
+}
+
+#[test]
+fn a_login_step_that_never_went_out_is_the_providers_error_not_a_timeout() {
+    unsent_command("login", codex(), &[r#"{"id":"env-1"}"#], "the login step");
+}
+
+/// A run its cancel or its timeout ends while the provider holds its delete back.
+fn slow_delete(cancelled: bool) {
+    let name = if cancelled { "cancel" } else { "timeout" };
+    let world = World::new("slow-delete");
+    world.stand_in("claude", &counting_replay());
+    // The provider holds the delete back 12 seconds, then does it: longer than the run
+    // may take below, had it waited for the delete.
+    let provider = world.provider_with(json!([{"method": "delete", "delay": 12}]), json!({}));
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    let cancel_at = match cancelled {
+        true => Some(Duration::from_secs(4)),
+        false => {
+            spec.timeout = Duration::from_secs(4);
+            None
+        }
+    };
+    let (result, took) = run_bounded(spec, "Go.".into(), cancel_at);
+    assert_eq!(cli_runs(&world), 1, "{name}");
+    assert!(result.is_ok(), "{name}: the CLI had finished: {result:?}");
+    // The run waits at most `delete_wait` past its cancel or timeout for the delete, which
+    // goes on after it.
+    let delete_wait = support::test_timing().delete_wait;
+    assert!(
+        took < Duration::from_secs(4 + 3) + delete_wait,
+        "{name}: took {took:?}"
+    );
+    let since = Instant::now();
+    while !world.environments().is_empty() {
         assert!(
-            error.message.contains("closed its stdin"),
-            "{name}: {error}"
+            since.elapsed() < Duration::from_secs(30),
+            "{name}: the delete didn't go on: {:?}",
+            world.environments()
         );
-        assert!(!error.message.contains("ran past"), "{name}: {error}");
-        // Its connection is gone, so nothing retries.
-        assert_eq!(retries(&events), Vec::<&str>::new(), "{name}");
-        assert!(started.elapsed() < Duration::from_secs(10), "{name}");
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
 #[test]
-fn a_cancel_or_timeout_during_a_slow_delete_ends_the_run_soon() {
-    for cancelled in [true, false] {
-        let name = if cancelled { "cancel" } else { "timeout" };
-        let world = World::new("slow-delete");
-        world.stand_in("claude", &counting_replay());
-        // The provider holds the delete back 12 seconds, then does it: longer than the run
-        // may take below, had it waited for the delete.
-        let provider = world.provider_with(json!([{"method": "delete", "delay": 12}]), json!({}));
-        let mut spec = world.spec(claude(), Level::None, &provider);
-        let cancel_at = match cancelled {
-            true => Some(Duration::from_secs(4)),
-            false => {
-                spec.timeout = Duration::from_secs(4);
-                None
-            }
-        };
-        let (result, took) = run_bounded(spec, "Go.".into(), cancel_at);
-        assert_eq!(cli_runs(&world), 1, "{name}");
-        assert!(result.is_ok(), "{name}: the CLI had finished: {result:?}");
-        // The run waits at most `delete_wait` past its cancel or timeout for the delete, which
-        // goes on after it.
-        let delete_wait = support::test_timing().delete_wait;
-        assert!(
-            took < Duration::from_secs(4 + 3) + delete_wait,
-            "{name}: took {took:?}"
-        );
-        let since = Instant::now();
-        while !world.environments().is_empty() {
-            assert!(
-                since.elapsed() < Duration::from_secs(30),
-                "{name}: the delete didn't go on: {:?}",
-                world.environments()
-            );
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
+fn a_cancel_during_a_slow_delete_ends_the_run_soon() {
+    slow_delete(true);
+}
+
+#[test]
+fn a_timeout_during_a_slow_delete_ends_the_run_soon() {
+    slow_delete(false);
 }
 
 #[test]
