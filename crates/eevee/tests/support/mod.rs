@@ -395,3 +395,25 @@ pub fn warm_version(spec: &eevee::spec::RunSpec) {
     let binary = cli.check(path.as_ref()).unwrap();
     eevee::version::check(cli, &binary, &spec.additions.env).unwrap();
 }
+
+/// Runs `round` for rounds `0..rounds` side by side, each on a thread of its own, and returns
+/// what each gave, in order; a round that panics fails the test with its message. A race test's
+/// rounds are independent sessions, so running them at once costs one round's time, and the
+/// load of the others varies each round's timing as a long serial loop did.
+pub fn side_by_side<T: Send>(rounds: usize, round: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..rounds)
+            .map(|n| {
+                let round = &round;
+                scope.spawn(move || round(n))
+            })
+            .collect();
+        (handles.into_iter())
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e))
+            })
+            .collect()
+    })
+}

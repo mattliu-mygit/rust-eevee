@@ -1619,28 +1619,6 @@ fn what_claude_does_after_a_turn_reaches_no_turn() {
     );
 }
 
-/// Runs `round` for rounds `0..rounds` side by side, each on a thread of its own, and returns
-/// what each gave, in order; a round that panics fails the test with its message. A race test's
-/// rounds are independent sessions, so running them at once costs one round's time, and the
-/// load of the others varies each round's timing as a long serial loop did.
-fn side_by_side<T: Send>(rounds: usize, round: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..rounds)
-            .map(|n| {
-                let round = &round;
-                scope.spawn(move || round(n))
-            })
-            .collect();
-        (handles.into_iter())
-            .map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|e| std::panic::resume_unwind(e))
-            })
-            .collect()
-    })
-}
-
 /// Asserts that none of the Claudes the session started still runs.
 #[track_caller]
 fn assert_none_run(setup: &Setup) {
@@ -1660,7 +1638,7 @@ fn assert_none_run(setup: &Setup) {
 #[test]
 fn a_turn_racing_a_steer_is_refused() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    let raced = side_by_side(8, |round| {
+    let raced = support::side_by_side(8, |round| {
         let setup = Setup::new(&format!("claude-session-steer-race-{round}"));
         let session = Session::start(&setup.spec()).unwrap();
         let turn = session.turn("Take it slow").unwrap();
@@ -1700,7 +1678,7 @@ fn a_turn_racing_a_steer_is_refused() {
 /// `TurnEnded` is refused, and once the session stops, no Claude it started runs.
 #[test]
 fn a_turn_right_after_a_steered_turn_ended_is_refused() {
-    let raced = side_by_side(6, |round| {
+    let raced = support::side_by_side(6, |round| {
         let setup = Setup::new(&format!("claude-session-steer-next-{round}"));
         let session = Session::start(&setup.spec()).unwrap();
         let turn = session.turn("Take it slow").unwrap();
@@ -1752,7 +1730,7 @@ fn an_interrupt_while_a_steer_lands_drops_the_steer() {
 fn an_interrupt_right_after_a_steers_turn_ended_stops_the_steered_turn() {
     // The product reads the steered-from turn's end and interrupts at once: the steered turn,
     // whose Claude may not have started yet, still ends interrupted.
-    let ends = side_by_side(8, |round| {
+    let ends = support::side_by_side(8, |round| {
         let setup = Setup::new(&format!("claude-session-steer-end-interrupt-{round}"));
         let session = Session::start(&setup.spec()).unwrap();
         let turn = session.turn("Take it slow").unwrap();
@@ -1791,7 +1769,7 @@ fn an_interrupt_right_after_a_steers_turn_ended_stops_the_steered_turn() {
 
 #[test]
 fn a_turn_dropped_right_after_a_steers_turn_ended_stops_the_steered_turn() {
-    side_by_side(6, |round| {
+    support::side_by_side(6, |round| {
         let setup = Setup::new(&format!("claude-session-steer-end-drop-{round}"));
         let session = Session::start(&setup.spec()).unwrap();
         let turn = session.turn("Take it slow").unwrap();
@@ -1857,7 +1835,7 @@ fn a_turns_claude_has_ended_when_the_turn_has() {
         let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
         !stat.is_empty() && !stat.starts_with('Z')
     };
-    let still_running: Vec<usize> = side_by_side(6, |round| {
+    let still_running: Vec<usize> = support::side_by_side(6, |round| {
         let setup = Setup::new(&format!("claude-session-ended-{round}"));
         let session = Session::start(&setup.spec()).unwrap();
         let turn = session.turn("Hello?").unwrap();
