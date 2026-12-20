@@ -654,6 +654,11 @@ mod tests {
             "cat <<< 'pkill x'",
             "echo sudo pkill x",
             "git log --author pkill",
+            // A command that only names the rule's word after a wrapper.
+            "find . -name '*.rs' | xargs grep -l pkill",
+            "xargs -n 1 grep pkill",
+            "timeout 60 grep -rn pkill src/",
+            "command -v pkill || echo missing",
         ] {
             let (code, stderr) = hook(&COMMANDS, &exec(command), folder.path(), folder.path());
             assert_eq!((code, stderr.as_str()), (0, ""), "{command:?}");
@@ -699,6 +704,23 @@ mod tests {
         assert_eq!(check("write", &work.join("build/Cargo.lock")).0, 2);
         assert_eq!(check("write", Path::new("build/Cargo.lock")).0, 2);
         assert_eq!(check("write", &work.join("build/x/Cargo.lock")).0, 0);
+        // A patch's files are its paths.
+        let patch = |body: &str| {
+            json!({"tool_name": "apply_patch", "tool_input": {"input": body}}).to_string()
+        };
+        let ssh = home.join(".ssh/config").display().to_string();
+        for body in [
+            format!("*** Begin Patch\n*** Update File: {ssh}\n@@\n-a\n+b\n*** End Patch"),
+            "*** Begin Patch\n*** Add File: build/x.lock\n+a\n*** End Patch".to_string(),
+            format!("*** Begin Patch\n*** Update File: x\n*** Move to: {ssh}\n*** End Patch"),
+        ] {
+            assert_eq!(hook(&rules, &patch(&body), &home, &work).0, 2, "{body}");
+        }
+        let other = "*** Begin Patch\n*** Update File: src/x.rs\n+ *** Update File: ~/.ssh/x\n";
+        assert_eq!(
+            hook(&rules, &patch(other), &home, &work),
+            (0, String::new())
+        );
         // `..` is resolved before matching.
         assert_eq!(check("write", &work.join("../home/.ssh/id")).0, 2);
     }

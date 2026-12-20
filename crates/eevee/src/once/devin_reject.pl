@@ -38,11 +38,17 @@ if ($tool eq 'exec' && defined $input->{command} && !ref $input->{command}) {
 }
 
 # A path is rejected when a rule's glob matches it or a folder holding it: Read rules for every
-# tool's path, Write rules for every tool's but the reading ones'.
+# tool's path, Write rules for every tool's but the reading ones'. A tool's path is its
+# `file_path`, `path`, or `notebook_path`, or a file a patch it is given names (`apply_patch`'s
+# `*** Update File: <path>`).
 my $reads = $tool =~ /\A(?:read|notebook_read|grep|glob|ls)\z/;
-for my $key (qw(file_path path notebook_path)) {
-  my $path = $input->{$key};
-  next unless defined $path && !ref $path && length $path;
+my @named = grep { defined && !ref && length } map { $input->{$_} } qw(file_path path notebook_path);
+unless ($reads) {
+  for my $value (grep { defined && !ref } values %$input) {
+    push @named, $1 while $value =~ /^\*\*\* (?:Add File|Update File|Delete File|Move to): ?(.+?)[ \t]*$/mg;
+  }
+}
+for my $path (@named) {
   my @paths = path_forms($path);
   for my $rule (@read, $reads ? () : @write) {
     for my $pattern (glob_patterns($rule->[1])) {
@@ -295,11 +301,12 @@ sub backquoted {
   return (substr($text, $start), $n);
 }
 
-# A command's words, and the forms that start at each word a command may start at: after a
-# `NAME=value`, and every word after one that runs another command (`sudo -u root pkill x` holds
-# `root pkill x` and `pkill x`), since which words are its options' values isn't known; and the
-# commands of `sh -c '...'`. A form that starts at a value, such as `root pkill x`, only costs a
-# rule naming that word a false match.
+# A command's words, and the forms that start where a command may: after a `NAME=value`, and
+# after a word that runs another command (`sudo`, `env`, `nice`, `timeout`, `xargs`, ...) at its
+# first word that isn't an option, and at each next one while the word before is an option or this
+# one a number, which may be a value (`sudo -u root pkill x` holds `root pkill x` and `pkill x`,
+# `timeout 5 pkill x` `5 pkill x` and `pkill x`, but `xargs grep pkill` only `grep pkill`); and the
+# commands of `sh -c '...'`. `command -v` only looks a command up.
 sub forms {
   my ($words, $depth) = @_;
   my @w = @$words;
@@ -313,7 +320,12 @@ sub forms {
     if ($w[$i] =~ /\A[A-Za-z_][A-Za-z0-9_]*=/) {
       $starts{$i + 1} = 1;
     } elsif ($name =~ /\A(?:sudo|doas|env|command|exec|nohup|nice|time|timeout|builtin|xargs)\z/) {
-      $starts{$_} = 1 for $i + 1 .. $#w;
+      for my $j ($i + 1 .. $#w) {
+        last if $name eq 'command' && $w[$j] =~ /\A-[A-Za-z]*[vV]/;
+        next if $w[$j] =~ /\A-/;
+        $starts{$j} = 1;
+        last unless $w[$j - 1] =~ /\A-/ || $w[$j] =~ /\A\d+(?:\.\d+)?[smhd]?\z/;
+      }
     } elsif ($name =~ /\A(?:sh|bash|zsh|dash|ksh)\z/) {
       for my $j ($i + 1 .. $#w - 1) {
         if ($w[$j] =~ /\A-[A-Za-z]*c[A-Za-z]*\z/) {

@@ -2060,7 +2060,8 @@ pub struct DevinOptions {
     /// or without the words that run another command before it and their options (`sudo -u root`,
     /// `env`, `timeout 5`, `NAME=value`); a heredoc's body is text, such as a commit message's,
     /// but for an unquoted one's `$(...)`.
-    /// A path is a tool's own path argument (a shell command's paths are not checked), matched
+    /// A path is a tool's own path argument, or a file its patch names (`apply_patch`'s `*** Update
+    /// File: <path>`), never a shell command's paths, matched
     /// with `~` expanded, relative to the workdir, and with links resolved. Any other form, or
     /// one empty inside its parentheses, is refused, as is an empty rule or one with whitespace
     /// around it.

@@ -340,8 +340,9 @@ path, `Exec(prefix)`, `Write(glob)`, and `Read(glob)`, and eevee writes them as 
 and goes on. Devin runs hooks before its deny rules, and eevee adds the rules to `deny` too, so a
 call the hook lets through, such as every call where `perl` can't run it, still ends the turn
 rather than running. The hook checks each command of a compound command (`a && pkill x`, `a; b`,
-`a | b`, `$(...)`, `sh -c '...'`, and after `sudo -u root`, `env`, `timeout 5`, or `NAME=value`), and the path a file
-tool is given, with `~` expanded and links resolved, never a shell command's paths. It is a
+`a | b`, `$(...)`, `sh -c '...'`, and after `sudo -u root`, `env`, `timeout 5`, or `NAME=value`),
+and the path a file tool is given or a patch names, with `~` expanded and links resolved, never a
+shell command's paths. It is a
 `perl` script using only Perl's base modules. A product that starts Devin with a config it writes
 itself adds the same with `eevee::once::add_devin_reject`. Claude Code needs none, since a call its deny rules
 refuse comes back to Claude as an error and the turn goes on.
