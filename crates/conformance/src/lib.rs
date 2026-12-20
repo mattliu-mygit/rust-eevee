@@ -67,18 +67,46 @@ const COMMAND_TIMEOUT: u64 = 60;
 const COMMAND_WAIT: Duration = Duration::from_secs(120);
 /// How long one case, or cleanup, may take before the suite reports it and goes on without it.
 const DEADLINE: Duration = Duration::from_secs(15 * 60);
-/// How long the contract gives `list` to reflect a create or a delete.
-const LIST_DELAY: Duration = Duration::from_secs(60);
 const LIST_POLL: Duration = Duration::from_secs(1);
-/// How long after its deadline, or a cancel, the contract gives a provider to answer a stopped
-/// command.
-const STOP_DELAY: Duration = Duration::from_secs(20);
-/// When the timeout and cancel cases' commands write `late.txt` from a background job: 10
-/// seconds past the 20 the contract gives a provider to stop a command and everything it started,
-/// so a provider that uses all 20 still stops the job first.
-const LATE_WRITE: Duration = Duration::from_secs(30);
-/// How long after the job would have written `late.txt` the cases look for it.
-const LATE_MARGIN: Duration = Duration::from_secs(2);
+/// The waits the timing cases use, which come from the contract's limits.
+///
+/// [`Timing::CONTRACT`], what every run of the binary uses, holds the contract's numbers. A test
+/// of the suite against a provider whose limits are known to be tighter, such as the fake
+/// provider's in this crate's tests, may shorten them so its cases don't wait out a real
+/// provider's minutes; a provider's own conformance run never does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timing {
+    /// The `lifetime_seconds` of the lifetime case's environment: 60.
+    pub lifetime_seconds: u64,
+    /// How long after its lifetime the contract gives a provider to end an environment: 30
+    /// seconds.
+    pub lifetime_grace: Duration,
+    /// How long after its deadline, or a cancel, the contract gives a provider to answer a
+    /// stopped command: 20 seconds.
+    pub stop_delay: Duration,
+    /// When the timeout and cancel cases' commands write `late.txt` from a background job, in
+    /// whole seconds: 30, 10 past the 20 the contract gives a provider to stop a command and
+    /// everything it started, so a provider that uses all 20 still stops the job first. Keep it
+    /// past 1 second plus `stop_delay`.
+    pub late_write: Duration,
+    /// How long after the job would have written `late.txt` the cases look for it: 2 seconds.
+    pub late_margin: Duration,
+    /// How long the contract gives `list` to reflect a create or a delete: 60 seconds. The cases
+    /// that check nothing shows up watch `list` this long.
+    pub list_delay: Duration,
+}
+
+impl Timing {
+    pub const CONTRACT: Timing = Timing {
+        lifetime_seconds: 60,
+        lifetime_grace: Duration::from_secs(30),
+        stop_delay: Duration::from_secs(20),
+        late_write: Duration::from_secs(30),
+        late_margin: Duration::from_secs(2),
+        list_delay: Duration::from_secs(60),
+    };
+}
+
 /// The contract's limit on one message's decoded tar. The 64 MiB case puts a file this size,
 /// whose tar's headers take it over.
 const TAR_LIMIT: usize = 64 * 1024 * 1024;
@@ -103,6 +131,8 @@ pub struct Settings {
     /// How long each case, and cleanup, may take: 15 minutes. One past it is reported as failed
     /// and left running on its own thread.
     pub deadline: Duration,
+    /// The timing cases' waits: the contract's, [`Timing::CONTRACT`].
+    pub timing: Timing,
 }
 
 impl Settings {
@@ -119,6 +149,7 @@ impl Settings {
             blocked_host: None,
             skip: Vec::new(),
             deadline: DEADLINE,
+            timing: Timing::CONTRACT,
         };
         let mut args = args.iter();
         while let Some(arg) = args.next() {
@@ -390,9 +421,9 @@ impl Run {
 
     /// Deletes this run's snapshots, every environment a create answered, and every
     /// environment `list` finds with its label, and returns what failed. It lists until nothing is
-    /// left, for up to 60 seconds after its last delete, the time the contract gives `list` to
-    /// reflect one. An environment whose create answer was lost, and that `list` doesn't show yet,
-    /// is missed; its 10-minute lifetime ends it.
+    /// left, for up to `list_delay` (60 seconds) after its last delete, the time the contract
+    /// gives `list` to reflect one. An environment whose create answer was lost, and that `list`
+    /// doesn't show yet, is missed; its 10-minute lifetime ends it.
     fn clean_up(&self) -> Vec<String> {
         let settings = &self.settings;
         let provider = match Provider::spawn(&settings.command, &settings.options, &[]) {
@@ -424,7 +455,8 @@ impl Run {
             delete(id, &mut errors);
         }
         let labels = BTreeMap::from([("conformance".to_string(), self.label.clone())]);
-        let mut until = Instant::now() + LIST_DELAY;
+        let list_delay = settings.timing.list_delay;
+        let mut until = Instant::now() + list_delay;
         loop {
             let listed = match provider.list(&labels) {
                 Ok(listed) => listed,
@@ -438,12 +470,13 @@ impl Run {
             }
             for environment in &listed {
                 if delete(&environment.id, &mut errors) {
-                    until = Instant::now() + LIST_DELAY;
+                    until = Instant::now() + list_delay;
                 }
             }
             if Instant::now() >= until {
                 errors.push(format!(
-                    "60 seconds after deleting them, list still finds {:?}",
+                    "{} after deleting them, list still finds {:?}",
+                    describe(list_delay),
                     ids(&listed)
                 ));
                 break;
@@ -757,14 +790,15 @@ fn ids(environments: &[Listed]) -> Vec<&str> {
     environments.iter().map(|e| e.id.0.as_str()).collect()
 }
 
-/// Lists `labels` until `done` holds for the list, for up to 60 seconds, the time the contract
-/// gives `list` to reflect a create or a delete, and returns the last list.
+/// Lists `labels` until `done` holds for the list, for up to `list_delay` (60 seconds), the time
+/// the contract gives `list` to reflect a create or a delete, and returns the last list.
 fn list_until(
+    context: &Context,
     provider: &Provider,
     labels: &BTreeMap<String, String>,
     done: impl Fn(&[Listed]) -> bool,
 ) -> Result<Vec<Listed>, Fail> {
-    let until = Instant::now() + LIST_DELAY;
+    let until = Instant::now() + context.settings().timing.list_delay;
     loop {
         let listed = provider.list(labels).must("list")?;
         if done(&listed) || Instant::now() >= until {
@@ -774,14 +808,15 @@ fn list_until(
     }
 }
 
-/// Lists `labels` for 60 seconds, the time the contract gives `list` to reflect a create, and
-/// returns the first list `wrong` holds for, if any.
+/// Lists `labels` for `list_delay` (60 seconds), the time the contract gives `list` to reflect a
+/// create, and returns the first list `wrong` holds for, if any.
 fn list_never(
+    context: &Context,
     provider: &Provider,
     labels: &BTreeMap<String, String>,
     wrong: impl Fn(&[Listed]) -> bool,
 ) -> Result<Option<Vec<Listed>>, Fail> {
-    let until = Instant::now() + LIST_DELAY;
+    let until = Instant::now() + context.settings().timing.list_delay;
     loop {
         let listed = provider.list(labels).must("list")?;
         if wrong(&listed) {
@@ -946,24 +981,25 @@ fn a_command_gets_the_images_path(context: &Context) -> CaseResult {
 }
 
 /// The script of the timeout and cancel cases: it prints `started`, starts a background job that
-/// writes `late.txt` 30 seconds later, and runs for 60 seconds.
-fn late_script() -> String {
+/// writes `late.txt` `late_write` (30 seconds) later, and runs for 60 seconds.
+fn late_script(timing: &Timing) -> String {
     format!(
         "echo started; (sleep {}; echo late > late.txt) & sleep 60",
-        LATE_WRITE.as_secs()
+        timing.late_write.as_secs()
     )
 }
 
 // Both cases time the job from when `started` arrives, which is after the command started, so a
-// job a provider didn't stop has written `late.txt` by then plus 30 seconds. A provider that stops
-// the command within 20 seconds of its 1-second timeout stops the job by 21 seconds after it
-// started, before it writes. After a cancel the margin is 10 seconds less the time `started`
-// takes to arrive and the cancel to follow it.
+// job a provider didn't stop has written `late.txt` by then plus `late_write` (30 seconds). A
+// provider that stops the command within `stop_delay` (20 seconds) of its 1-second timeout stops
+// the job by 21 seconds after it started, before it writes. After a cancel the margin is 10
+// seconds less the time `started` takes to arrive and the cancel to follow it.
 
 fn a_command_past_its_timeout_is_command_timeout(context: &Context) -> CaseResult {
     let provider = context.provider()?;
     let id = context.create(&provider)?;
-    let script = late_script();
+    let timing = context.settings().timing;
+    let script = late_script(&timing);
     let request = ExecRequest {
         argv: vec!["sh".to_string(), "-c".to_string(), script.clone()],
         cwd: None,
@@ -995,12 +1031,14 @@ fn a_command_past_its_timeout_is_command_timeout(context: &Context) -> CaseResul
     };
     let took = answered - started;
     ensure!(
-        took < Duration::from_secs(1) + STOP_DELAY,
-        "the command's answer came {took:?} after its output; the contract allows 20 seconds \
-         after its 1-second timeout"
+        took < Duration::from_secs(1) + timing.stop_delay,
+        "the command's answer came {took:?} after its output; the contract allows {} after its \
+         1-second timeout",
+        describe(timing.stop_delay)
     );
     std::thread::sleep(
-        (started + LATE_WRITE + LATE_MARGIN).saturating_duration_since(Instant::now()),
+        (started + timing.late_write + timing.late_margin)
+            .saturating_duration_since(Instant::now()),
     );
     sh(
         &provider,
@@ -1047,7 +1085,8 @@ fn stdin_round_trips(context: &Context) -> CaseResult {
 fn cancel_stops_a_command(context: &Context) -> CaseResult {
     let mut raw = context.raw()?;
     let id = context.raw_create(&mut raw, &context.request())?;
-    let script = late_script();
+    let timing = context.settings().timing;
+    let script = late_script(&timing);
     let exec = raw.send(
         "exec",
         exec_params(&id, &["sh", "-c", &script], json!({}), 2 * COMMAND_TIMEOUT),
@@ -1078,9 +1117,9 @@ fn cancel_stops_a_command(context: &Context) -> CaseResult {
     );
     let took = cancelled.elapsed();
     ensure!(
-        took < STOP_DELAY,
-        "the cancelled command's answer came {took:?} after the cancel; the contract allows 20 \
-         seconds"
+        took < timing.stop_delay,
+        "the cancelled command's answer came {took:?} after the cancel; the contract allows {}",
+        describe(timing.stop_delay)
     );
 
     let answer = raw.call("cancel", json!({"request_id": 999_999_999}), COMMAND_WAIT)?;
@@ -1090,7 +1129,8 @@ fn cancel_stops_a_command(context: &Context) -> CaseResult {
     );
 
     std::thread::sleep(
-        (started + LATE_WRITE + LATE_MARGIN).saturating_duration_since(Instant::now()),
+        (started + timing.late_write + timing.late_margin)
+            .saturating_duration_since(Instant::now()),
     );
     let argv = ["sh", "-c", "test ! -e late.txt"];
     let answer = raw.call(
@@ -1293,7 +1333,7 @@ fn list_finds_by_labels_and_forgets_after_delete(context: &Context) -> CaseResul
     let both = BTreeSet::from([a.clone(), b.clone()]);
     let found = |listed: &[Listed]| listed.iter().map(|e| e.id.clone()).collect::<BTreeSet<_>>();
 
-    let listed = list_until(&provider, &context.labels(), |l| found(l) == both)?;
+    let listed = list_until(context, &provider, &context.labels(), |l| found(l) == both)?;
     ensure!(
         found(&listed) == both,
         "list of this case's labels found {:?}; want {} and {}",
@@ -1316,7 +1356,9 @@ fn list_finds_by_labels_and_forgets_after_delete(context: &Context) -> CaseResul
         );
     }
 
-    let only_a = list_until(&provider, &request_a.labels, |l| ids(l) == [a.0.as_str()])?;
+    let only_a = list_until(context, &provider, &request_a.labels, |l| {
+        ids(l) == [a.0.as_str()]
+    })?;
     ensure!(
         ids(&only_a) == [a.0.as_str()],
         "list of which=a found {:?}; want only {}",
@@ -1324,21 +1366,24 @@ fn list_finds_by_labels_and_forgets_after_delete(context: &Context) -> CaseResul
         a.0
     );
 
-    // A deleted environment may stay listed for up to 60 seconds.
+    // A deleted environment may stay listed for up to `list_delay` (60 seconds).
+    let waited = describe(context.settings().timing.list_delay);
     provider.delete(&a).must("delete")?;
-    let left = list_until(&provider, &context.labels(), |l| ids(l) == [b.0.as_str()])?;
+    let left = list_until(context, &provider, &context.labels(), |l| {
+        ids(l) == [b.0.as_str()]
+    })?;
     ensure!(
         ids(&left) == [b.0.as_str()],
-        "60 seconds after deleting {}, list found {:?}; want only {}",
+        "{waited} after deleting {}, list found {:?}; want only {}",
         a.0,
         ids(&left),
         b.0
     );
     provider.delete(&b).must("delete")?;
-    let left = list_until(&provider, &context.labels(), <[Listed]>::is_empty)?;
+    let left = list_until(context, &provider, &context.labels(), <[Listed]>::is_empty)?;
     ensure!(
         left.is_empty(),
-        "60 seconds after deleting both, list found {:?}",
+        "{waited} after deleting both, list found {:?}",
         ids(&left)
     );
     Ok(())
@@ -1667,8 +1712,8 @@ fn an_unknown_secret_is_invalid_and_creates_nothing(context: &Context) -> CaseRe
         error.message.contains(&name),
         "the error doesn't name {name}: {error}"
     );
-    // A create shows in `list` within 60 seconds, so the case watches that long.
-    if let Some(left) = list_never(&provider, &context.labels(), |l| !l.is_empty())? {
+    // A create shows in `list` within `list_delay` (60 seconds), so the case watches that long.
+    if let Some(left) = list_never(context, &provider, &context.labels(), |l| !l.is_empty())? {
         return Err(Fail::Failed(format!(
             "the refused create left environments {:?}",
             ids(&left)
@@ -1709,20 +1754,23 @@ fn the_same_idempotency_key_returns_the_same_environment(context: &Context) -> C
         id.0
     );
 
-    // A create shows in `list` within 60 seconds, so the case watches that long for a second
-    // environment.
+    // A create shows in `list` within `list_delay` (60 seconds), so the case watches that long for
+    // a second environment.
     let other = |l: &[Listed]| l.iter().any(|e| e.id != id);
-    if let Some(listed) = list_never(&provider, &context.labels(), other)? {
+    if let Some(listed) = list_never(context, &provider, &context.labels(), other)? {
         return Err(Fail::Failed(format!(
             "list found {:?}; want only {}",
             ids(&listed),
             id.0
         )));
     }
-    let listed = list_until(&provider, &context.labels(), |l| ids(l) == [id.0.as_str()])?;
+    let listed = list_until(context, &provider, &context.labels(), |l| {
+        ids(l) == [id.0.as_str()]
+    })?;
     ensure!(
         ids(&listed) == [id.0.as_str()],
-        "60 seconds after the creates, list found {:?}; want only {}",
+        "{} after the creates, list found {:?}; want only {}",
+        describe(context.settings().timing.list_delay),
         ids(&listed),
         id.0
     );
@@ -1780,20 +1828,28 @@ fn the_network_allowlist_reaches_only_allowed_hosts(context: &Context) -> CaseRe
 
 fn a_lifetime_ends_the_environment(context: &Context) -> CaseResult {
     let provider = context.provider()?;
+    let timing = context.settings().timing;
+    let lifetime = timing.lifetime_seconds;
     let mut request = context.request();
-    request.definition.lifetime_seconds = 60;
+    request.definition.lifetime_seconds = lifetime;
     let id = context
         .create_from(&provider, &request)
-        .must("create with lifetime_seconds 60")?;
+        .must(&format!("create with lifetime_seconds {lifetime}"))?;
     let created = Instant::now();
     let ran = exec(&provider, &id, &["true"], &[], COMMAND_TIMEOUT).must("exec of true")?;
     ensure!(ran.exit_code == 0, "true gave {}", ran.describe());
-    // The contract gives a provider 30 seconds after the lifetime to end the environment.
-    std::thread::sleep(Duration::from_secs(60 + 30).saturating_sub(created.elapsed()));
+    // The contract gives a provider `lifetime_grace` (30 seconds) after the lifetime to end the
+    // environment.
+    let gone = Duration::from_secs(lifetime) + timing.lifetime_grace;
+    std::thread::sleep(gone.saturating_sub(created.elapsed()));
     must_fail(
         exec(&provider, &id, &["true"], &[], COMMAND_TIMEOUT),
         ErrorKind::NotFound,
-        "exec 90 seconds into a 60-second lifetime",
+        &format!(
+            "exec {} into a {}-second lifetime",
+            describe(gone),
+            lifetime
+        ),
     )?;
     provider
         .delete(&id)

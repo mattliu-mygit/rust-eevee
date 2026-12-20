@@ -1,6 +1,20 @@
 //! The conformance suite against the fake provider, which must pass every case it can run.
 
-use conformance::{Outcome, Settings};
+use std::time::Duration;
+
+use conformance::{Outcome, Settings, Timing};
+
+/// The timing cases' waits for the fake, which stops a command at its timeout or cancel, ends an
+/// environment at its lifetime, and lists what exists, with nothing between: a second or two
+/// where the contract allows 20 to 60, so the same cases take seconds instead of minutes.
+const FAKE_TIMING: Timing = Timing {
+    lifetime_seconds: 2,
+    lifetime_grace: Duration::from_secs(2),
+    stop_delay: Duration::from_secs(2),
+    late_write: Duration::from_secs(4),
+    late_margin: Duration::from_secs(1),
+    list_delay: Duration::from_secs(2),
+};
 
 #[test]
 fn the_fake_passes_every_case_it_can_run() {
@@ -23,7 +37,8 @@ fn the_fake_passes_every_case_it_can_run() {
         env!("CARGO_BIN_EXE_conformance-fake-provider"),
     ]
     .map(String::from);
-    let settings = Settings::from_args(&args).unwrap();
+    let mut settings = Settings::from_args(&args).unwrap();
+    settings.timing = FAKE_TIMING;
 
     let report = conformance::run(&settings);
     let _ = std::fs::remove_dir_all(&state);
@@ -100,13 +115,13 @@ fn a_provider_that_stops_answering_still_gets_a_report() {
     ]);
     args.extend(["sh", "-c", script].map(String::from));
     let mut settings = Settings::from_args(&args).unwrap();
-    settings.deadline = std::time::Duration::from_secs(2);
+    settings.deadline = Duration::from_secs(2);
 
     let started = std::time::Instant::now();
     let report = conformance::run(&settings);
 
     println!("{report}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    assert!(started.elapsed() < Duration::from_secs(30));
     let outcome = |name: &str| {
         &report
             .cases
