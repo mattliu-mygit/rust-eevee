@@ -311,7 +311,7 @@
           ]
         },
         "scope": {
-          "description": "Where the request applies, when the CLI says: the file Claude's call names, Codex's reason, the file an ACP agent's call touches.",
+          "description": "What the request covers, as the source names it: the file Claude's call names, the file an ACP agent's call touches, or Codex's reason (its words, not a path).",
           "type": [
             "string",
             "null"
@@ -726,7 +726,7 @@
       ],
       "properties": {
         "id": {
-          "description": "The id an answer by question names it by: Codex's question id, Claude's question text, or Cursor's question id, else its place in the list from 0.",
+          "description": "The question's id: Codex's question id or Claude's question text, which an answer by question names it by; or Cursor's question id, else its place in the list from 0, which Cursor's text answers don't need.",
           "type": "string"
         },
         "question": {

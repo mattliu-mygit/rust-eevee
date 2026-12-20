@@ -27,8 +27,8 @@ plan: string | null,
  */
 operation: string | null, 
 /**
- * Where the request applies, when the CLI says: the file Claude's call names, Codex's
- * reason, the file an ACP agent's call touches.
+ * What the request covers, as the source names it: the file Claude's call names, the
+ * file an ACP agent's call touches, or Codex's reason (its words, not a path).
  */
 scope: string | null, 
 /**
@@ -105,9 +105,9 @@ export type ApprovalKind = "allow_once" | "allow_always" | "reject_once" | "reje
 
 export type Question = { 
 /**
- * The id [`crate::session::Answer::Answers`] names it by: Codex's question id, Claude's
- * question text (which Claude keys its answers by), or Cursor's question id, else its
- * place in the list from 0.
+ * The question's id: Codex's question id or Claude's question text (which Claude keys its
+ * answers by), which [`crate::session::Answer::Answers`] names it by; or Cursor's question
+ * id, else its place in the list from 0, which Cursor's text answers don't need.
  */
 id: string, question: string, options: Array<QuestionOption>, multiple: boolean, };
 

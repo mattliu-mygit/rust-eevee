@@ -67,6 +67,9 @@ pub(crate) struct Pausable {
     gate: Mutex<()>,
     state: Mutex<Carried>,
     stopped: AtomicBool,
+    /// Whether a turn has named an effort of its own, which Codex may keep in the thread past a
+    /// pause, where its app-server's own note of it ends.
+    sent_effort: AtomicBool,
 }
 
 struct Carried {
@@ -134,6 +137,7 @@ pub(super) fn open(spec: &RunSpec) -> Result<Session, Error> {
             active: Instant::now(),
         }),
         stopped: AtomicBool::new(false),
+        sent_effort: AtomicBool::new(false),
     });
     let watched = Arc::downgrade(&pausable);
     std::thread::spawn(move || watch(watched));
@@ -284,6 +288,15 @@ impl Pausable {
         // Refused before a paused session resumes for it.
         let (wire, name) = super::wire_of(&self.spec);
         super::check_options(wire, name, options)?;
+        // Codex's own refusal of a turn naming no effort after one that named one, kept across
+        // the app-servers a pause ends and a resume starts.
+        if wire == super::Wire::Codex
+            && options.effort.is_none()
+            && self.spec.profile.effort.is_none()
+            && self.sent_effort.load(Ordering::SeqCst)
+        {
+            return Err(refused(super::codex::KEPT_EFFORT.into()));
+        }
         let _gate = self.gate();
         if self.stopped.load(Ordering::SeqCst) {
             return Err(refused("the session has stopped".into()));
@@ -326,6 +339,9 @@ impl Pausable {
                 (link, started)
             }
         };
+        if options.effort.is_some() {
+            self.sent_effort.store(true, Ordering::SeqCst);
+        }
         let mut state = self.lock();
         state.note_done();
         state.turns += 1;

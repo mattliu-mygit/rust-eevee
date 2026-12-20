@@ -452,9 +452,13 @@ impl Host {
         }
         let options = *self.options.lock().unwrap_or_else(|e| e.into_inner());
         let checked = initialize(&conn, &opening).and_then(|models| {
-            let applied = settings(&conn, options.context_budget, &models);
+            let answer = settings(&conn);
+            let applied = match &answer {
+                Ok(answer) => applied(&models, &answer["applied"]),
+                Err(why) => Err(why.clone()),
+            };
             *self.applied.lock().unwrap_or_else(|e| e.into_inner()) = applied.clone().ok();
-            check_applied(&options, applied)
+            check_applied(&options, &answer, &applied)
         });
         if let Err(error) = checked {
             conn.shutdown();
@@ -581,68 +585,62 @@ pub struct ClaudeApplied {
     pub supported_efforts: Vec<String>,
 }
 
-/// Claude's settings once initialized (`get_settings`, as the source asks before its message),
-/// read with the `models` its `initialize` answered: what it applied, or why it can't be read,
-/// as the source reads it. The answer's other settings, such as the account's, aren't kept. Its
-/// `effective` settings and `errors` say whether a context budget applies (`check_applied`).
-fn settings(conn: &Conn, budget: Option<u32>, models: &Value) -> Result<ClaudeApplied, Unread> {
-    let answer = conn
-        .request("get_settings", |id| {
-            control_request(
-                format!("get_settings-{id}"),
-                json!({"subtype": "get_settings"}),
-            )
-        })
-        .map_err(|e| match budget {
-            Some(tokens) => Unread::Budget(tokens),
-            None => Unread::Settings(e.message),
-        })?;
-    if let Some(tokens) = budget
-        && !budget_applied(&answer, tokens)
-    {
-        return Err(Unread::Budget(tokens));
-    }
-    applied(models, &answer["applied"]).map_err(Unread::Settings)
+/// Claude's settings once initialized (`get_settings`, as the source asks before its message):
+/// its answer, or why it gave none. Only what [`applied`] and [`budget_applied`] read of it is
+/// used; its other settings, such as the account's, aren't kept.
+fn settings(conn: &Conn) -> Result<Value, String> {
+    conn.request("get_settings", |id| {
+        control_request(
+            format!("get_settings-{id}"),
+            json!({"subtype": "get_settings"}),
+        )
+    })
+    .map_err(|e| e.message)
 }
 
-/// Why a turn's settings weren't what it asks, or couldn't be read.
-#[derive(Clone)]
-enum Unread {
-    Settings(String),
-    Budget(u32),
-}
-
-/// Refuses a turn whose own options ([`TurnOptions`]) Claude doesn't apply: an effort its model
-/// doesn't support or it doesn't apply, or a context budget its effective settings don't have,
-/// as the source refuses them before its message. A turn asking for neither runs whatever
-/// Claude says, the spec's own effort and budget included, as before the source's check came.
+/// Refuses a turn whose own options ([`TurnOptions`]) Claude doesn't apply, as the source
+/// refuses them before its message: a context budget its effective settings (`answer`) don't
+/// have, or an effort it doesn't apply (`applied`, which holds only an effort its model
+/// supports); or either when it didn't say. A turn asking for neither runs whatever Claude
+/// says, the spec's own effort and budget included, as before the source's check came.
 fn check_applied(
     options: &TurnOptions,
-    applied: Result<ClaudeApplied, Unread>,
+    answer: &Result<Value, String>,
+    applied: &Result<ClaudeApplied, String>,
 ) -> Result<(), Error> {
-    let effort = options.effort.map(effort_value).transpose()?;
-    match (applied, effort) {
-        (Err(Unread::Budget(tokens)), _) => Err(refused(format!(
-            "claude's settings don't apply the context budget of {tokens} tokens"
-        ))),
-        (Err(Unread::Settings(why)), Some(effort)) => Err(refused(format!(
+    if let Some(tokens) = options.context_budget {
+        match answer {
+            Err(why) => {
+                return Err(refused(format!(
+                    "claude: can't tell whether its settings apply the context budget of \
+                     {tokens} tokens: {why}"
+                )));
+            }
+            Ok(answer) if !budget_applied(answer, tokens) => {
+                return Err(refused(format!(
+                    "claude's settings don't apply the context budget of {tokens} tokens"
+                )));
+            }
+            Ok(_) => {}
+        }
+    }
+    let Some(effort) = options.effort.map(effort_value).transpose()? else {
+        return Ok(());
+    };
+    match applied {
+        Err(why) => Err(refused(format!(
             "claude: can't tell whether it applies effort {effort}: {why}"
         ))),
-        (Ok(applied), Some(effort))
-            if applied.effort.as_deref() != Some(effort)
-                || !applied.supported_efforts.iter().any(|e| e == effort) =>
-        {
-            Err(refused(format!(
-                "claude applies effort {} to {}, which supports {}, not the effort {effort} asked",
-                applied.effort.as_deref().unwrap_or("none"),
-                applied.model,
-                match applied.supported_efforts.as_slice() {
-                    [] => "none".to_string(),
-                    efforts => efforts.join(", "),
-                }
-            )))
-        }
-        _ => Ok(()),
+        Ok(applied) if applied.effort.as_deref() != Some(effort) => Err(refused(format!(
+            "claude applies effort {} to {}, which supports {}, not the effort {effort} asked",
+            applied.effort.as_deref().unwrap_or("none"),
+            applied.model,
+            match applied.supported_efforts.as_slice() {
+                [] => "none".to_string(),
+                efforts => efforts.join(", "),
+            }
+        ))),
+        Ok(_) => Ok(()),
     }
 }
 

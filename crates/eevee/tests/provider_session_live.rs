@@ -15,9 +15,9 @@ use std::time::Duration;
 
 use eevee::error::Kind;
 use eevee::events::{EndReason, Event};
-use eevee::session::{Answer, Session, Turn};
+use eevee::session::{Answer, Session, Turn, TurnOptions};
 use eevee::spec::{
-    Agent, CursorOptions, Level, Login, Mount, Placement, RunSpec, SessionCarry, Settings,
+    Agent, CursorOptions, Effort, Level, Login, Mount, Placement, RunSpec, SessionCarry, Settings,
 };
 use eevee_sandbox::error::ErrorKind;
 use provider::*;
@@ -1677,4 +1677,37 @@ fn after_commands_and_outputs_a_session_cant_bring_back_are_refused() {
         assert!(error.message.contains(says), "{error}");
     }
     assert!(world.sent("create").is_empty());
+}
+
+#[test]
+fn a_codex_turn_naming_no_effort_after_one_that_did_is_refused_across_a_pause() {
+    // Codex may keep a turn's effort in its thread past a pause, so a carried session keeps
+    // refusing a turn that names none, before it resumes for it.
+    let world = cli_world("session-live-codex-effort");
+    let provider = world.provider();
+    let mut spec = carried_spec(&world, &provider, Duration::from_secs(1));
+    spec.agent = codex();
+    let session = Session::start(&spec).unwrap();
+    let high = TurnOptions {
+        effort: Some(Effort::High),
+        ..TurnOptions::default()
+    };
+    let ended = events(&session.turn_with("Hello?", &high).unwrap());
+    assert!(
+        matches!(
+            ended.last(),
+            Some(Event::TurnEnded {
+                reason: EndReason::Completed,
+                ..
+            })
+        ),
+        "{ended:?}"
+    );
+    until("the pause", || world.environments().is_empty());
+    let error = session.turn("Again?").map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("effort"), "{error}");
+    assert!(world.environments().is_empty());
+    assert_eq!(world.sent("create").len(), 1);
+    session.stop().unwrap();
 }

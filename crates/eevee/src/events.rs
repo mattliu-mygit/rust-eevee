@@ -67,8 +67,8 @@ pub enum Event {
         /// change`, `permission request`); an ACP agent's permission rule (Devin's
         /// `cognition.ai/permissionRule`), else its tool call's title. `null` when it names none.
         operation: Option<String>,
-        /// Where the request applies, when the CLI says: the file Claude's call names, Codex's
-        /// reason, the file an ACP agent's call touches.
+        /// What the request covers, as the source names it: the file Claude's call names, the
+        /// file an ACP agent's call touches, or Codex's reason (its words, not a path).
         scope: Option<String>,
         /// The request's particulars, as the source keeps them, `kind` naming their shape:
         /// `{"kind": "commandExecution", "command", "cwd"}`, `{"kind": "networkAccess", "host",
@@ -236,9 +236,9 @@ pub enum ApprovalKind {
 /// A question for the user: pick from `options` (several when `multiple`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct Question {
-    /// The id [`crate::session::Answer::Answers`] names it by: Codex's question id, Claude's
-    /// question text (which Claude keys its answers by), or Cursor's question id, else its
-    /// place in the list from 0.
+    /// The question's id: Codex's question id or Claude's question text (which Claude keys its
+    /// answers by), which [`crate::session::Answer::Answers`] names it by; or Cursor's question
+    /// id, else its place in the list from 0, which Cursor's text answers don't need.
     pub id: String,
     pub question: String,
     pub options: Vec<QuestionOption>,

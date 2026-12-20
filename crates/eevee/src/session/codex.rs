@@ -48,7 +48,10 @@
 //! rules of the user's. `keep_session: false` starts an `ephemeral` thread. Effort goes with each
 //! `turn/start`, as the source sends it: the turn's own ([`super::TurnOptions`]), else the
 //! spec's; since Codex may keep a turn's effort for the turns after it, a turn naming none after
-//! one that sent one is refused when the spec names none. A turn's context budget can only be
+//! one that sent one is refused when the spec names none, a carried session's across its pauses
+//! too; a session resumed by id ([`super::Session::resume`]) can't know what an earlier
+//! session's turns sent, so a product that names efforts per turn names one in the spec too, or
+//! on every turn. A turn's context budget can only be
 //! the thread's own: the source reloads the thread (`thread/unsubscribe`, then `thread/resume`
 //! with the new config) to change it, which waits for a shared app-server here; a new thread's first prompt opens with the system
 //! prompt, as `run_once` gives Codex one. [`CodexOptions::context_budget`] goes in the thread's
@@ -140,6 +143,10 @@ const DECLINE: &str = "decline";
 /// `model_auto_compact_token_limit` and whose `thread/start` and `thread/resume` still take a
 /// `config` of overrides (checked in Codex 0.162.1's `app-server generate-json-schema`).
 const BUDGET_FROM: &str = "0.153.4";
+/// Why a turn naming no effort is refused after a turn that named one, when the spec names none.
+pub(super) const KEPT_EFFORT: &str = "codex may keep an earlier turn's effort for the turns after \
+                                      it, and the spec names none to send instead: name the \
+                                      turn's effort";
 /// How long Codex has to confirm an interrupt eevee sends on its own (a failed turn's, a
 /// sub-agent's once its turn has ended) before the app-server is stopped, as the source stops it.
 const CONFIRM: Duration = Duration::from_secs(1);
@@ -420,11 +427,7 @@ pub(super) fn turn(
         }
         let effort = effort.or(thread.effort);
         if effort.is_none() && thread.sent_effort {
-            return Err(refused(
-                "codex may keep an earlier turn's effort for the turns after it, and the spec \
-                 names none to send instead: name the turn's effort"
-                    .into(),
-            ));
+            return Err(refused(KEPT_EFFORT.into()));
         }
         thread.turn_effort = effort;
         let text = match reader(&mut state).system.take() {
