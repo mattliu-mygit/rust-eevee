@@ -18,7 +18,7 @@ use eevee::events::{
     AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, Question, QuestionOption,
     StepStatus, ToolCall, ToolKind,
 };
-use eevee::session::{Answer, Session, Turn};
+use eevee::session::{Answer, Session, Turn, TurnOptions};
 use eevee::spec::{
     Additions, Agent, ClaudeOptions, Effort, Level, Login, McpServer, Placement, Profile, RunSpec,
     Settings,
@@ -1805,4 +1805,78 @@ fn a_starts_version_check_is_not_capped_at_the_turns_timeout() {
     spec.timeout = Duration::from_secs(1);
     let started = Session::start(&spec);
     assert!(started.is_ok(), "{:?}", started.err());
+}
+
+#[test]
+fn claude_effort_per_turn_starts_the_turn_with_it() {
+    let setup = Setup::new("claude-turn-effort");
+    let mut spec = setup.spec();
+    spec.profile.effort = Some(Effort::High);
+    let session = Session::start(&spec).unwrap();
+    let low = TurnOptions {
+        effort: Some(Effort::Low),
+        ..TurnOptions::default()
+    };
+    until(&session.turn_with("Hello?", &low).unwrap(), ended);
+    // The next turn without options runs with the spec's effort again.
+    until(&session.turn("Hello?").unwrap(), ended);
+    let efforts: Vec<Value> = setup
+        .log()
+        .into_iter()
+        .filter(|entry| entry["event"] == "started")
+        .map(|entry| entry["env"]["CLAUDE_CODE_EFFORT_LEVEL"].clone())
+        .collect();
+    assert_eq!(efforts, [json!("low"), json!("high")]);
+    // Claude has no effort minimal, for a turn as for a spec; nothing starts.
+    let minimal = TurnOptions {
+        effort: Some(Effort::Minimal),
+        ..TurnOptions::default()
+    };
+    let error = session
+        .turn_with("Hello?", &minimal)
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert_eq!(setup.argvs().len(), 2);
+}
+
+#[test]
+fn context_budget_per_turn_where_supported() {
+    // Claude: the turn's Claude runs with the budget's settings and variables, as a spec's
+    // budget starts it; the next turn without one runs without them.
+    let setup = Setup::new("claude-turn-budget");
+    let session = Session::start(&setup.spec()).unwrap();
+    let budget = TurnOptions {
+        context_budget: Some(400_000),
+        ..TurnOptions::default()
+    };
+    until(&session.turn_with("Hello?", &budget).unwrap(), ended);
+    until(&session.turn("Hello?").unwrap(), ended);
+    let starts: Vec<Value> = setup
+        .log()
+        .into_iter()
+        .filter(|entry| entry["event"] == "started")
+        .collect();
+    let settings = |start: &Value| -> Option<String> {
+        let argv: Vec<String> = serde_json::from_value(start["argv"].clone()).unwrap();
+        let at = argv.iter().position(|a| a == "--settings")?;
+        Some(argv[at + 1].clone())
+    };
+    assert_eq!(
+        settings(&starts[0]).as_deref(),
+        Some(
+            r#"{"autoCompactEnabled":true,"autoCompactWindow":400000,"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"","DISABLE_AUTO_COMPACT":"0","DISABLE_COMPACT":"0"}}"#
+        )
+    );
+    assert_eq!(starts[0]["env"]["DISABLE_COMPACT"], "0");
+    assert_eq!(settings(&starts[1]), None);
+    assert_eq!(starts[1]["env"]["DISABLE_COMPACT"], Value::Null);
+    // Only the source's windows.
+    let odd = TurnOptions {
+        context_budget: Some(123_000),
+        ..TurnOptions::default()
+    };
+    let error = session.turn_with("Hello?", &odd).map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert_eq!(setup.argvs().len(), 2);
 }

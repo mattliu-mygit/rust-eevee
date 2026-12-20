@@ -40,7 +40,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use super::remote::Remote;
-use super::{Done, Link, Session, failed, refused};
+use super::{Done, Link, Session, TurnOptions, failed, refused};
 use crate::error::{Error, Kind};
 use crate::events::Event;
 use crate::once::Transcript;
@@ -276,7 +276,14 @@ impl Pausable {
 
     /// Starts a turn of `input`, resuming the session first when it is paused or its
     /// environment was lost.
-    pub(super) fn turn(&self, input: &str) -> Result<(mpsc::Receiver<Event>, Arc<Done>), Error> {
+    pub(super) fn turn(
+        &self,
+        input: &str,
+        options: &TurnOptions,
+    ) -> Result<(mpsc::Receiver<Event>, Arc<Done>), Error> {
+        // Refused before a paused session resumes for it.
+        let (wire, name) = super::wire_of(&self.spec);
+        super::check_options(wire, name, options)?;
         let _gate = self.gate();
         if self.stopped.load(Ordering::SeqCst) {
             return Err(refused("the session has stopped".into()));
@@ -304,18 +311,18 @@ impl Pausable {
         };
         let mut said = Vec::new();
         let (link, (events, done)) = match link {
-            Some(link) if !gone || link.busy() => match link.turn(input) {
+            Some(link) if !gone || link.busy() => match link.turn(input, options) {
                 // The environment went between turns: the turn resumes, as after a lost turn.
                 Err(error) if matches!(error.kind, Kind::Sandbox(_)) => {
                     let link = self.resume_from(Some(link), &mut said)?;
-                    let started = link.turn(input)?;
+                    let started = link.turn(input, options)?;
                     (link, started)
                 }
                 started => (link, started.map_err(kept)?),
             },
             stale => {
                 let link = self.resume_from(stale, &mut said)?;
-                let started = link.turn(input)?;
+                let started = link.turn(input, options)?;
                 (link, started)
             }
         };

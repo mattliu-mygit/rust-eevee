@@ -46,7 +46,11 @@
 //! user's loads. Unlike `run_once`'s `codex exec`, the app-server gets no `--ignore-user-config`
 //! or `--ignore-rules`: it relies on the isolated `CODEX_HOME` alone, which holds no config or
 //! rules of the user's. `keep_session: false` starts an `ephemeral` thread. Effort goes with each
-//! `turn/start`, as the source sends it; a new thread's first prompt opens with the system
+//! `turn/start`, as the source sends it: the turn's own ([`super::TurnOptions`]), else the
+//! spec's; since Codex may keep a turn's effort for the turns after it, a turn naming none after
+//! one that sent one is refused when the spec names none. A turn's context budget can only be
+//! the thread's own: the source reloads the thread (`thread/unsubscribe`, then `thread/resume`
+//! with the new config) to change it, which waits for a shared app-server here; a new thread's first prompt opens with the system
 //! prompt, as `run_once` gives Codex one. [`CodexOptions::context_budget`] goes in the thread's
 //! config (`model_auto_compact_token_limit`) on Codex 0.153.4, as the source sets it, through
 //! Codex's last tested version, whose config schema still has the key; it is refused on any
@@ -109,7 +113,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Answer, Conn, Done, Link, Pending as Waiting, Reader as AnyReader, SETUP_TIMEOUT, Session,
-    State, failed, protocol, refused,
+    State, TurnOptions, Wire, check_options, failed, protocol, refused,
 };
 use crate::error::{Error, Kind};
 use crate::events::{
@@ -363,6 +367,7 @@ fn open_thread(
     let reader = reader(&mut state);
     reader.thread = session.id.clone();
     reader.effort = spec.profile.effort.map(effort_value);
+    reader.budget = options.context_budget;
     if resume.is_none()
         && let Some(system) = spec.system_prompt.as_deref().filter(|s| !s.is_empty())
     {
@@ -377,7 +382,9 @@ fn open_thread(
 pub(super) fn turn(
     conn: &Arc<Conn>,
     input: &str,
+    options: &TurnOptions,
 ) -> Result<(mpsc::Receiver<Event>, Arc<Done>), Error> {
+    check_options(Wire::Codex, AGENT, options)?;
     let (sender, events) = mpsc::channel();
     let done = Arc::new(Done::default());
     let (answered, answer) = mpsc::channel();
@@ -394,6 +401,28 @@ pub(super) fn turn(
                 "a turn is running; interrupt or steer it, or wait for it to end".into(),
             ));
         }
+        let effort = options.effort.map(effort_value);
+        let thread = reader(&mut state);
+        if let Some(tokens) = options.context_budget
+            && thread.budget != Some(tokens)
+        {
+            return Err(refused(format!(
+                "codex: a turn's context_budget can only be the thread's own ({}); another \
+                 needs Codex to reload the thread",
+                thread
+                    .budget
+                    .map_or_else(|| "none".to_string(), |b| b.to_string())
+            )));
+        }
+        let effort = effort.or(thread.effort);
+        if effort.is_none() && thread.sent_effort {
+            return Err(refused(
+                "codex may keep an earlier turn's effort for the turns after it, and the spec \
+                 names none to send instead: name the turn's effort"
+                    .into(),
+            ));
+        }
+        thread.turn_effort = effort;
         let text = match reader(&mut state).system.take() {
             Some(system) => format!("{system}\n\n{input}"),
             None => input.to_string(),
@@ -459,8 +488,9 @@ fn owns(state: &State, done: &Arc<Done>) -> bool {
 pub(super) fn turn_start(state: &mut State, id: i64, input: Vec<Value>) -> Value {
     let reader = reader(state);
     let mut params = json!({"threadId": reader.thread, "input": input});
-    if let Some(effort) = reader.effort {
+    if let Some(effort) = reader.turn_effort {
         params["effort"] = json!(effort);
+        reader.sent_effort = true;
     }
     json!({"method": "turn/start", "id": id, "params": params})
 }
@@ -477,7 +507,14 @@ fn reader(state: &mut State) -> &mut Reader {
 pub(crate) struct Reader {
     /// The session's thread.
     thread: String,
+    /// The spec's effort, sent with every turn that names none of its own.
     effort: Option<&'static str>,
+    /// The effort the running turn's `turn/start` sends.
+    turn_effort: Option<&'static str>,
+    /// Whether a `turn/start` has sent an effort, which Codex may keep for the turns after it.
+    sent_effort: bool,
+    /// The thread's context budget (`model_auto_compact_token_limit`), the spec's.
+    budget: Option<u32>,
     /// What a new thread's first prompt opens with.
     system: Option<String>,
     /// The running turn's id, once Codex has named it.

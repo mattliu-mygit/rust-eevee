@@ -62,7 +62,9 @@
 //! turn. A turn opens the session with its id (`--session-id`) until a
 //! message has been sent to it, which saves it, and resumes it (`--resume`) after; a steered
 //! turn's message starts the next turn's process once the interrupted turn has ended. Each
-//! turn's process reads the spec afresh, its model and effort included. Since each turn
+//! turn's process reads the spec afresh, its model and effort included, with the turn's
+//! [`super::TurnOptions`] (effort and context budget) in place of the spec's, which a turn it
+//! steers to keeps. Since each turn
 //! resumes the session the one before saved, a Claude session needs `keep_session: true`.
 //!
 //! On a provider, [`open`] sets up the session's environment (`super::remote::Remote`), where
@@ -82,8 +84,8 @@ use serde_json::{Map, Value, json};
 
 use super::remote::Remote;
 use super::{
-    Answer, Conn, Done, Link, Pending as Waiting, Reader as AnyReader, Session, State, failed,
-    refused, text_block, transcript_in,
+    Answer, Conn, Done, Link, Pending as Waiting, Reader as AnyReader, Session, State, TurnOptions,
+    Wire, check_options, failed, refused, text_block, transcript_in,
 };
 use crate::env::{parent_of, run_env_from};
 use crate::error::{Error, Kind};
@@ -95,7 +97,7 @@ use crate::once::claude::effort_value;
 use crate::once::{CommandLine, Transcript};
 use crate::process::run_folder;
 use crate::registry::Cli;
-use crate::spec::{CLAUDE_WEB_TOOLS, ClaudeOptions, Level, Placement, RunSpec, Settings};
+use crate::spec::{Agent, CLAUDE_WEB_TOOLS, ClaudeOptions, Level, Placement, RunSpec, Settings};
 use crate::streams::Stream;
 use crate::streams::claude::{AGENT, ClaudeStream, raw, tool_title};
 
@@ -182,6 +184,7 @@ pub(super) fn open(
         resumed: resume.is_some(),
         steering: AtomicBool::new(false),
         interrupted: AtomicBool::new(false),
+        options: Mutex::new(TurnOptions::default()),
         state: Mutex::new(HostState::default()),
     });
     let mut session = Session::new(Link::Claude(host), transcript);
@@ -207,6 +210,8 @@ pub(crate) struct Host {
     /// message is sent. An atomic, so a steered start, which a reader holding its process's
     /// state begins, can clear it without the session's lock.
     interrupted: AtomicBool,
+    /// The running turn's options, which a turn it steers to starts with too.
+    options: Mutex<TurnOptions>,
     state: Mutex<HostState>,
 }
 
@@ -254,10 +259,15 @@ impl Host {
         self.lock().conn.clone()
     }
 
-    /// Starts a turn of `input`: its own Claude, initialized, then its message. Refused while
-    /// another turn runs or starts, or once the session has stopped; the error when Claude can't
-    /// start or open the session.
-    pub(super) fn turn(&self, input: &str) -> Result<(mpsc::Receiver<Event>, Arc<Done>), Error> {
+    /// Starts a turn of `input` with `options`: its own Claude, initialized, then its message.
+    /// Refused while another turn runs or starts, or once the session has stopped; the error
+    /// when Claude can't start or open the session.
+    pub(super) fn turn(
+        &self,
+        input: &str,
+        options: &TurnOptions,
+    ) -> Result<(mpsc::Receiver<Event>, Arc<Done>), Error> {
+        check_options(Wire::Claude, Cli::Claude.binary(), options)?;
         {
             let mut host = self.lock();
             if host.stopped {
@@ -277,6 +287,7 @@ impl Host {
             }
             host.starting = true;
             self.interrupted.store(false, Ordering::SeqCst);
+            *self.options.lock().unwrap_or_else(|e| e.into_inner()) = *options;
         }
         let (sender, events) = mpsc::channel();
         let done = Arc::new(Done::default());
@@ -395,8 +406,9 @@ impl Host {
                 "claude can't start the next turn there: {why}; stop the session"
             )));
         }
+        let spec = self.turn_spec();
         let (conn, _) = Conn::spawn(
-            &self.spec,
+            &spec,
             Some(Cli::Claude),
             Some(&opening),
             remote.as_ref(),
@@ -441,6 +453,22 @@ impl Host {
             conn.cancel(&mut state);
         }
         Ok(())
+    }
+
+    /// The spec the running turn's Claude starts with: the session's, with the turn's options
+    /// in place of its effort and context budget.
+    fn turn_spec(&self) -> RunSpec {
+        let options = *self.options.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spec = self.spec.clone();
+        if let Some(effort) = options.effort {
+            spec.profile.effort = Some(effort);
+        }
+        if let (Some(tokens), Agent::Claude { options, .. }) =
+            (options.context_budget, &mut spec.agent)
+        {
+            options.context_budget = Some(tokens);
+        }
+        spec
     }
 
     /// Ends a steered turn whose Claude didn't start: interrupted when the session stopped,

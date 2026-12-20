@@ -18,7 +18,7 @@ use eevee::events::{
     AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, FileChange, FileChangeKind,
     Question, QuestionOption, StepStatus, ToolCall, ToolKind,
 };
-use eevee::session::{Answer, Session, Turn};
+use eevee::session::{Answer, Session, Turn, TurnOptions};
 use eevee::spec::{
     Additions, Agent, CodexOptions, Effort, Level, Login, McpServer, Placement, Profile, RunSpec,
     Settings,
@@ -1778,4 +1778,87 @@ fn an_agent_exiting_mid_turn_fails_the_turn_while_a_child_holds_its_stdout() {
     );
     assert!(took < Duration::from_secs(5), "after {took:?}");
     assert_eq!(turn.wait().unwrap_err().kind, Kind::Failed);
+}
+
+#[test]
+fn codex_effort_per_turn_sets_the_turn_effort() {
+    let setup = Setup::new("codex-turn-effort");
+    let mut spec = setup.spec();
+    spec.profile.effort = Some(Effort::High);
+    let session = Session::start(&spec).unwrap();
+    let low = TurnOptions {
+        effort: Some(Effort::Minimal),
+        ..TurnOptions::default()
+    };
+    until(&session.turn_with("Hello?", &low).unwrap(), ended);
+    until(&session.turn("Again?").unwrap(), ended);
+    let efforts: Vec<Value> = setup
+        .read()
+        .iter()
+        .filter(|m| m["method"] == "turn/start")
+        .map(|m| m["params"]["effort"].clone())
+        .collect();
+    assert_eq!(efforts, [json!("minimal"), json!("high")]);
+    let max = TurnOptions {
+        effort: Some(Effort::Max),
+        ..TurnOptions::default()
+    };
+    let error = session.turn_with("Hello?", &max).map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    session.stop().unwrap();
+
+    // With no effort in the spec, a turn after one that named an effort must name one: Codex
+    // may keep the last one sent.
+    let setup = Setup::new("codex-turn-effort-kept");
+    let session = Session::start(&setup.spec()).unwrap();
+    until(&session.turn("Hello?").unwrap(), ended);
+    let high = TurnOptions {
+        effort: Some(Effort::High),
+        ..TurnOptions::default()
+    };
+    until(&session.turn_with("Again?", &high).unwrap(), ended);
+    let error = session.turn("Once more?").map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("effort"), "{error}");
+    let starts: Vec<Value> = setup
+        .read()
+        .iter()
+        .filter(|m| m["method"] == "turn/start")
+        .map(|m| m["params"].clone())
+        .collect();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[0].get("effort"), None);
+    assert_eq!(starts[1]["effort"], "high");
+}
+
+#[test]
+fn a_codex_turn_takes_only_its_threads_own_context_budget() {
+    let setup = Setup::new("codex-turn-budget");
+    let mut spec = setup.spec();
+    spec.agent = Agent::Codex {
+        model: None,
+        options: CodexOptions {
+            context_budget: Some(200_000),
+            ..CodexOptions::default()
+        },
+    };
+    let session = Session::start(&spec).unwrap();
+    let same = TurnOptions {
+        context_budget: Some(200_000),
+        ..TurnOptions::default()
+    };
+    until(&session.turn_with("Hello?", &same).unwrap(), ended);
+    let other = TurnOptions {
+        context_budget: Some(300_000),
+        ..TurnOptions::default()
+    };
+    let error = session.turn_with("Again?", &other).map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("reload"), "{error}");
+    let starts = setup
+        .read()
+        .iter()
+        .filter(|m| m["method"] == "turn/start")
+        .count();
+    assert_eq!(starts, 1);
 }

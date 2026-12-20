@@ -39,7 +39,8 @@
 //! spec asks for none it would have to turn off ([`Agent::Acp`]). An agent that doesn't offer the mode a
 //! level needs, or refuses it, is refused (`Refused`) and stopped, rather than run in another.
 //!
-//! [`Session::turn`] sends a prompt; its [`Turn`] streams the turn's events (`session/acp.rs`
+//! [`Session::turn`] sends a prompt ([`Session::turn_with`] with [`TurnOptions`] in place of
+//! the spec's effort and context budget, which an ACP agent's turn refuses); its [`Turn`] streams the turn's events (`session/acp.rs`
 //! says how `session/update`s become events). Every `session/request_permission` becomes an
 //! [`Event::ApprovalRequested`] and Cursor's questions an [`Event::QuestionAsked`], which wait
 //! for [`Turn::respond`]. [`Turn::interrupt`] cancels the turn (`session/cancel`), and
@@ -97,7 +98,7 @@ use crate::once::devin;
 use crate::once::{CommandLine, Transcript};
 use crate::process::{GRACE, POLL, run_folder, tail};
 use crate::registry::{Cli, which};
-use crate::spec::{Agent, Level, Placement, RunSpec, Settings};
+use crate::spec::{Agent, Effort, Level, Placement, RunSpec, Settings};
 use process::{AgentProcess, LocalProcess};
 use remote::{ProviderProcess, Remote};
 
@@ -121,6 +122,28 @@ pub enum Answer {
     Text(Vec<String>),
     /// No answer: the request is cancelled.
     Cancel,
+}
+
+/// What one turn asks for besides its prompt, in place of the spec's for that turn only
+/// ([`Session::turn_with`]). The default asks for nothing, so the turn runs as the spec says.
+///
+/// | CLI    | `effort`                             | `context_budget`                         |
+/// | ------ | ------------------------------------ | ---------------------------------------- |
+/// | Claude | the turn's Claude runs with it       | the turn's Claude runs with it           |
+/// | Codex  | `turn/start`'s `effort`              | only the thread's own (the spec's)       |
+/// | ACP    | refused: the model's name carries it | refused: the agent compacts on its own  |
+///
+/// What a CLI can't take for one turn is refused (`Refused`) before anything is sent. Claude's
+/// turn also refuses an effort or a context budget its settings don't apply
+/// ([`Session::claude_settings`]); Codex's, a turn naming no effort after a turn that named one
+/// when the spec names none, since Codex may keep the last turn's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TurnOptions {
+    /// The model's reasoning effort, instead of the spec's `profile.effort`.
+    pub effort: Option<Effort>,
+    /// The context window auto-compaction keeps the session within, in tokens (200 000,
+    /// 300 000, 400 000, or 500 000), instead of the CLI options' `context_budget`.
+    pub context_budget: Option<u32>,
 }
 
 /// A running agent and its session. Dropping it stops the agent ([`Session::stop`]).
@@ -247,6 +270,12 @@ impl Session {
     /// the cancel's 30 s grace (after which the agent is stopped) and a little more, without
     /// holding the session's state; a turn still running then is refused as any running turn is.
     pub fn turn(&self, input: &str) -> Result<Turn, Error> {
+        self.turn_with(input, &TurnOptions::default())
+    }
+
+    /// [`Session::turn`], with `options` in place of the spec's for this turn ([`TurnOptions`]
+    /// says what each CLI takes).
+    pub fn turn_with(&self, input: &str, options: &TurnOptions) -> Result<Turn, Error> {
         let abandoned = self
             .last_turn
             .lock()
@@ -257,16 +286,16 @@ impl Session {
             done.wait_for(CANCEL_GRACE + 2 * GRACE);
         }
         let turn = self
-            .start_turn(input)
+            .start_turn(input, options)
             .map_err(|error| error.with_transcript(&self.transcript))?;
         *self.last_turn.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&turn.done));
         Ok(turn)
     }
 
-    fn start_turn(&self, input: &str) -> Result<Turn, Error> {
+    fn start_turn(&self, input: &str, options: &TurnOptions) -> Result<Turn, Error> {
         let (events, done) = match &self.link {
-            Link::Carried(carried) => carried.turn(input)?,
-            link => link.turn(input)?,
+            Link::Carried(carried) => carried.turn(input, options)?,
+            link => link.turn(input, options)?,
         };
         Ok(Turn {
             link: self.link.clone(),
@@ -295,17 +324,22 @@ impl Session {
 }
 
 impl Link {
-    /// Starts a turn of `input` on the agent or Claude session it runs: its events and how it
-    /// ends.
-    fn turn(&self, input: &str) -> Result<(mpsc::Receiver<Event>, Arc<Done>), Error> {
+    /// Starts a turn of `input` with `options` on the agent or Claude session it runs: its
+    /// events and how it ends.
+    fn turn(
+        &self,
+        input: &str,
+        options: &TurnOptions,
+    ) -> Result<(mpsc::Receiver<Event>, Arc<Done>), Error> {
         let conn = match self {
             Link::Agent(conn) => conn,
-            Link::Claude(host) => return host.turn(input),
-            Link::Carried(carried) => return carried.turn(input),
+            Link::Claude(host) => return host.turn(input, options),
+            Link::Carried(carried) => return carried.turn(input, options),
         };
         if conn.wire == Wire::Codex {
-            return codex::turn(conn, input);
+            return codex::turn(conn, input, options);
         }
+        check_options(Wire::Acp, &conn.name, options)?;
         let mut state = conn.lock();
         if state.stopped {
             return Err(refused("the session has stopped".into()));
@@ -1827,6 +1861,58 @@ fn watch(conn: Weak<Conn>) {
             Some(conn) if conn.watch() => {}
             _ => return,
         }
+    }
+}
+
+/// Refuses what `options` asks that a turn of `wire`'s CLI, named `name`, can't take, before
+/// anything starts: what depends only on the options. What depends on the session (Claude's
+/// applied settings, Codex's thread) is checked as the turn starts.
+fn check_options(wire: Wire, name: &str, options: &TurnOptions) -> Result<(), Error> {
+    if let Some(tokens) = options.context_budget
+        && !crate::spec::CONTEXT_BUDGETS.contains(&tokens)
+    {
+        return Err(refused(format!(
+            "{name}: a turn's context_budget must be 200000, 300000, 400000, or 500000 tokens, \
+             not {tokens}"
+        )));
+    }
+    match wire {
+        Wire::Claude => {
+            if let Some(effort) = options.effort {
+                crate::once::claude::effort_value(effort)?;
+            }
+        }
+        Wire::Codex => {
+            if options.effort == Some(Effort::Max) {
+                return Err(refused(
+                    "codex takes no effort max; its highest is xhigh".into(),
+                ));
+            }
+        }
+        Wire::Acp => {
+            if options.effort.is_some() {
+                return Err(refused(format!(
+                    "{name}: a turn takes no effort; its model's name carries it"
+                )));
+            }
+            if options.context_budget.is_some() {
+                return Err(refused(format!(
+                    "{name}: a turn takes no context_budget; it compacts its context on its own"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The protocol `spec`'s agent speaks, and its name in messages.
+fn wire_of(spec: &RunSpec) -> (Wire, &'static str) {
+    match &spec.agent {
+        Agent::Claude { .. } => (Wire::Claude, Cli::Claude.binary()),
+        Agent::Codex { .. } => (Wire::Codex, Cli::Codex.binary()),
+        Agent::Devin { .. } => (Wire::Acp, Cli::Devin.binary()),
+        Agent::Cursor { .. } => (Wire::Acp, Cli::Cursor.binary()),
+        _ => (Wire::Acp, "the ACP agent"),
     }
 }
 

@@ -17,7 +17,7 @@ use eevee::events::{
     AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, Question, QuestionOption,
     StepStatus, ToolCall, ToolKind,
 };
-use eevee::session::{Answer, Session, Turn};
+use eevee::session::{Answer, Session, Turn, TurnOptions};
 use eevee::spec::{
     Additions, Agent, CursorOptions, DevinOptions, Level, Login, Placement, Profile, RunSpec,
     Settings,
@@ -1277,4 +1277,31 @@ fn a_request_reusing_an_open_requests_id_is_refused_and_the_first_still_waits() 
             .any(|event| matches!(event, Event::ApprovalRequested { .. })),
         "{events:?}"
     );
+}
+
+#[test]
+fn a_per_turn_option_a_cli_cant_take_is_refused() {
+    // Devin's effort is in its model's name, and it compacts its context on its own: a turn
+    // asking for either is refused before anything is sent, and the session goes on.
+    let setup = Setup::new("session-turn-options");
+    let session = Session::start(&setup.devin()).unwrap();
+    for options in [
+        TurnOptions {
+            effort: Some(eevee::spec::Effort::High),
+            ..TurnOptions::default()
+        },
+        TurnOptions {
+            context_budget: Some(200_000),
+            ..TurnOptions::default()
+        },
+    ] {
+        let error = session
+            .turn_with("Hello", &options)
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+    }
+    assert!(setup.logged("prompt").is_empty(), "{:?}", setup.log());
+    until(&session.turn("Hello").unwrap(), ended);
+    assert_eq!(setup.logged("prompt").len(), 1);
 }

@@ -123,6 +123,14 @@ the agent's (`initialize`, `authenticate`, `session/new` or `session/load`, sett
 Codex's thread requests and `turn/start`), since an agent may connect the user's MCP servers or
 sign in first; one that doesn't answer in time fails the session with `timeout`.
 
+`session.turn_with(input, &TurnOptions { effort, context_budget })` runs one turn with an effort
+or a context budget in place of the spec's. Claude's turn starts its Claude with them; Codex's
+`turn/start` carries the effort, and takes only the thread's own context budget (another needs
+Codex to reload the thread); ACP agents take neither, since their model's name carries the
+effort and they compact on their own. What a CLI can't take is refused before anything is sent.
+Codex may keep an effort for the turns after it, so once a turn has sent one, a later turn of a
+spec without an effort must name its own.
+
 ```rust,no_run
 use std::time::Duration;
 

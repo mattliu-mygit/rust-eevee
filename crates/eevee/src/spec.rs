@@ -998,7 +998,7 @@ fn check_acp(profile: &Profile) -> Result<(), Error> {
 /// Claude's built-in tools that run commands.
 const CLAUDE_COMMAND_TOOLS: [&str; 2] = ["Bash", "PowerShell"];
 /// The context windows, in tokens, a Claude session's auto-compaction can keep it within.
-const CONTEXT_BUDGETS: [u32; 4] = [200_000, 300_000, 400_000, 500_000];
+pub(crate) const CONTEXT_BUDGETS: [u32; 4] = [200_000, 300_000, 400_000, 500_000];
 
 /// Claude's web search and fetch tools.
 pub(crate) const CLAUDE_WEB_TOOLS: [&str; 2] = ["WebFetch", "WebSearch"];
