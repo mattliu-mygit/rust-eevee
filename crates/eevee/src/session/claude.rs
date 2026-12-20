@@ -63,10 +63,12 @@
 //! Before the turn's message, Claude's settings are read (`get_settings`), as the source reads
 //! them: the model and effort it applied, with the efforts that model supports from
 //! `initialize`'s `models` ([`super::Session::claude_settings`]), and whether its effective
-//! settings apply the turn's context budget. A turn asking for an effort Claude doesn't apply,
-//! or its model doesn't support, or a context budget its effective settings don't have (or that
-//! they hold errors beside), is refused before its message, Claude stopped; a turn asking for
-//! neither runs whatever the settings say, or when they can't be read.
+//! settings apply the turn's context budget. A turn whose own options ([`super::TurnOptions`])
+//! ask for an effort Claude doesn't apply, or its model doesn't support, or a context budget its
+//! effective settings don't have (or that they hold errors beside), is refused before its
+//! message, Claude stopped. The spec's own effort and budget aren't checked this way, so a
+//! session that sets them runs as it did before the check: a turn whose options ask for neither
+//! runs whatever the settings say, or when they can't be read.
 //!
 //! One Claude process runs each turn, as the source runs it: the turn starts it, initializes
 //! it, and sends its message; once the turn is over (after its sub-agents) it is stopped, its
@@ -448,10 +450,11 @@ impl Host {
             }
             host.conn = Some(Arc::clone(&conn));
         }
+        let options = *self.options.lock().unwrap_or_else(|e| e.into_inner());
         let checked = initialize(&conn, &opening).and_then(|models| {
-            let applied = settings(&conn, &spec, &models);
+            let applied = settings(&conn, options.context_budget, &models);
             *self.applied.lock().unwrap_or_else(|e| e.into_inner()) = applied.clone().ok();
-            check_applied(&spec, applied)
+            check_applied(&options, applied)
         });
         if let Err(error) = checked {
             conn.shutdown();
@@ -582,11 +585,7 @@ pub struct ClaudeApplied {
 /// read with the `models` its `initialize` answered: what it applied, or why it can't be read,
 /// as the source reads it. The answer's other settings, such as the account's, aren't kept. Its
 /// `effective` settings and `errors` say whether a context budget applies (`check_applied`).
-fn settings(conn: &Conn, spec: &RunSpec, models: &Value) -> Result<ClaudeApplied, Unread> {
-    let budget = match &spec.agent {
-        Agent::Claude { options, .. } => options.context_budget,
-        _ => None,
-    };
+fn settings(conn: &Conn, budget: Option<u32>, models: &Value) -> Result<ClaudeApplied, Unread> {
     let answer = conn
         .request("get_settings", |id| {
             control_request(
@@ -613,11 +612,15 @@ enum Unread {
     Budget(u32),
 }
 
-/// Refuses a turn whose settings Claude doesn't apply as it asks: an effort its model doesn't
-/// support or it doesn't apply, or a context budget its effective settings don't have, as the
-/// source refuses them before its message. A turn asking for neither runs whatever Claude says.
-fn check_applied(spec: &RunSpec, applied: Result<ClaudeApplied, Unread>) -> Result<(), Error> {
-    let effort = spec.profile.effort.map(effort_value).transpose()?;
+/// Refuses a turn whose own options ([`TurnOptions`]) Claude doesn't apply: an effort its model
+/// doesn't support or it doesn't apply, or a context budget its effective settings don't have,
+/// as the source refuses them before its message. A turn asking for neither runs whatever
+/// Claude says, the spec's own effort and budget included, as before the source's check came.
+fn check_applied(
+    options: &TurnOptions,
+    applied: Result<ClaudeApplied, Unread>,
+) -> Result<(), Error> {
+    let effort = options.effort.map(effort_value).transpose()?;
     match (applied, effort) {
         (Err(Unread::Budget(tokens)), _) => Err(refused(format!(
             "claude's settings don't apply the context budget of {tokens} tokens"

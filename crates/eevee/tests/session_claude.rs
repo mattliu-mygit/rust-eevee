@@ -2038,6 +2038,16 @@ fn an_effort_claude_doesnt_apply_is_refused_and_the_applied_one_reported() {
         "{:?}",
         setup.argvs()
     );
+    // The spec's own effort isn't checked: a session that sets it runs as it did before.
+    let mut capped = spec.clone();
+    capped.profile.effort = Some(Effort::High);
+    let session = Session::start(&capped).unwrap();
+    let events = until(&session.turn("Hello?").unwrap(), ended);
+    assert_eq!(events.last(), Some(&end(EndReason::Completed, None)));
+    assert_eq!(
+        session.claude_settings().unwrap().effort.as_deref(),
+        Some("medium")
+    );
     // A model that supports no effort takes none.
     let setup = Setup::new("claude-no-effort");
     let spec = with_settings(
