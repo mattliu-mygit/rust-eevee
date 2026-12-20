@@ -1540,6 +1540,33 @@ fn a_stop_during_a_steered_start_starts_no_claude() {
 }
 
 #[test]
+fn a_stop_from_another_thread_while_a_turn_starts_sends_no_message() {
+    // Claude never answers initialize: the turn waits there on one thread while another stops
+    // the shared session, which ends the start at once and sends Claude no message.
+    let setup = Setup::new("claude-session-stop-starting");
+    let spec = with_settings(&setup, json!({"hold_initialize": true}));
+    let session = std::sync::Arc::new(Session::start(&spec).unwrap());
+    let starting = std::thread::spawn({
+        let session = std::sync::Arc::clone(&session);
+        move || session.turn("Hello?").map(|_| ())
+    });
+    setup.wait_read(|m| m["request"]["subtype"] == "initialize");
+    let since = Instant::now();
+    session.stop().unwrap();
+    let error = starting.join().unwrap().unwrap_err();
+    assert!(
+        since.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        since.elapsed()
+    );
+    assert_ne!(error.kind, Kind::Timeout, "{error}");
+    assert!(prompts(&setup).is_empty());
+    assert_exited(pid(&setup, 0));
+    let error = session.turn("Again?").map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+}
+
+#[test]
 fn what_claude_does_after_a_turn_reaches_no_turn() {
     // After a background sub-agent finishes, Claude may go on by itself: the turn has ended
     // and its Claude is stopped by then, so none of that reaches any turn.

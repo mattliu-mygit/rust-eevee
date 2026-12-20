@@ -402,8 +402,10 @@ impl Session {
     /// Stops the agent and everything it started, ending a running turn interrupted. A request
     /// still waiting for the agent, such as a steer's, fails at once as `Cancelled`, as does
     /// one made after the stop, which is never sent; a steered turn still starting ends
-    /// interrupted.
-    pub fn stop(self) -> Result<(), Error> {
+    /// interrupted, and a Claude turn still starting (in [`Session::turn`] on another thread)
+    /// sends no message. Takes `&self`, so a product that shares the session between threads
+    /// can stop it while another thread waits in one of its calls; later turns are refused.
+    pub fn stop(&self) -> Result<(), Error> {
         match &self.link {
             Link::Carried(carried) => carried.stop(),
             link => {

@@ -326,6 +326,9 @@ while True:
     if kind == "control_request":
         subtype = message["request"].get("subtype")
         if subtype == "initialize":
+            if OVERRIDE.get("hold_initialize"):
+                # Never answers: reads on until its stdin closes.
+                continue
             if os.environ.get("STAND_IN_EXIT_ONCE") and not os.path.exists("exited-once"):
                 open("exited-once", "w").close()
                 sys.exit(0)
@@ -342,7 +345,8 @@ while True:
             # As Claude answers it: what it applied (the effort its variable names, else
             # "high"), and its effective settings (the --settings it was given); with
             # STAND_IN_CLAUDE_SETTINGS, that JSON's "applied", "effective", and "errors" instead;
-            # its "error" answers with that error, and "exit" exits instead.
+            # its "error" answers with that error, and "exit" exits instead; "hold_initialize" leaves
+            # initialize unanswered.
             given = json.loads(flag("--settings") or "{}")
             applied = {"model": "claude-stand-in",
                        "effort": os.environ.get("CLAUDE_CODE_EFFORT_LEVEL", "high")}
