@@ -39,7 +39,7 @@ if ($tool eq 'exec' && defined $input->{command} && !ref $input->{command}) {
 
 # A path is rejected when a rule's glob matches it or a folder holding it: Read rules for every
 # tool's path, Write rules for every tool's but the reading ones'.
-my $reads = $tool =~ /\A(?:read|grep|glob|ls)\z/;
+my $reads = $tool =~ /\A(?:read|notebook_read|grep|glob|ls)\z/;
 for my $key (qw(file_path path notebook_path)) {
   my $path = $input->{$key};
   next unless defined $path && !ref $path && length $path;
@@ -84,11 +84,12 @@ sub starts {
 
 # The commands in a shell command line, each as its list of words, unquoted, with each form a
 # wrapper word leaves (`sudo pkill x` is both itself and `pkill x`). Redirections and their
-# targets are dropped. Not a shell: `eval`, aliases, functions, and variables are not followed.
+# targets are dropped, and so are heredocs' bodies but the substitutions an unquoted one's holds
+# (`$(...)`, backquotes). Not a shell: `eval`, aliases, functions, and variables are not followed.
 sub commands {
   my ($text, $depth) = @_;
   return () if $depth > 8;
-  my (@out, @words);
+  my (@out, @words, @heredocs);
   my ($word, $in_word, $redirect) = ('', 0, 0);
   my $end_word = sub {
     if ($in_word) {
@@ -157,13 +158,28 @@ sub commands {
     } elsif ($c =~ /[;&|\n()]/) {
       $end_command->();
       $i++;
+      # The bodies of the line's heredocs follow its end.
+      if ($c eq "\n") {
+        for my $heredoc (splice @heredocs) {
+          my ($body, $next) = heredoc_body($text, $i, @$heredoc);
+          push @out, substitutions($body, $depth) unless $heredoc->[1];
+          $i = $next;
+        }
+      }
     } elsif ($c eq '<' || $c eq '>') {
       # A file descriptor's number before it (`2>`) is part of the redirection.
       ($word, $in_word) = ('', 0) if $in_word && !$redirect && $word =~ /\A\d+\z/;
       $end_word->();
+      my $from = $i;
       $i++;
       $i++ while $i < $n && substr($text, $i, 1) =~ /[<>&|]/;
-      $redirect = 1;
+      my @heredoc = substr($text, $from, $i - $from) eq '<<' ? heredoc_word($text, $i) : ();
+      if (@heredoc) {
+        $i = pop @heredoc;
+        push @heredocs, \@heredoc;
+      } else {
+        $redirect = 1;
+      }
     } elsif ($c =~ /\s/) {
       $end_word->();
       $i++;
@@ -184,9 +200,26 @@ sub commands {
 sub balanced {
   my ($text, $start) = @_;
   my ($depth, $i, $n) = (1, $start, length $text);
+  my @heredocs;
   while ($i < $n) {
     my $c = substr $text, $i, 1;
     if ($c eq '\\') { $i += 2; next }
+    # A heredoc's body, which may hold quotes and parentheses of its own, is skipped.
+    if ($c eq '<' && substr($text, $i, 3) =~ /\A<<[^<]/) {
+      my @heredoc = heredoc_word($text, $i + 2);
+      if (@heredoc) {
+        $i = pop @heredoc;
+        push @heredocs, \@heredoc;
+        next;
+      }
+    }
+    if ($c eq "\n" && @heredocs) {
+      $i++;
+      for my $heredoc (splice @heredocs) {
+        (undef, $i) = heredoc_body($text, $i, @$heredoc);
+      }
+      next;
+    }
     if ($c eq "'" || $c eq '"') {
       my $close = index $text, $c, $i + 1;
       $i = $close < 0 ? $n : $close + 1;
@@ -197,6 +230,56 @@ sub balanced {
     $i++;
   }
   return (substr($text, $start), $n);
+}
+
+# At $i, just past a heredoc's `<<`: its delimiter, whether it was quoted (`'EOF'`, `"EOF"`,
+# `\EOF`), which leaves its body unexpanded, whether `<<-` strips the body's leading tabs, and the
+# index after it; nothing when no delimiter follows.
+sub heredoc_word {
+  my ($text, $i) = @_;
+  pos($text) = $i;
+  $text =~ /\G(-?)[ \t]*(?:'([^']*)'|"([^"]*)"|(\\?)([^\s;&|<>()'"]+))/gc or return;
+  return ($2 // $3 // $5, defined $2 || defined $3 || $4 ne '', $1 ne '', pos $text);
+}
+
+# From $i, the start of a heredoc's body, to its delimiter's line: the body, and the index after
+# that line.
+sub heredoc_body {
+  my ($text, $i, $word, $quoted, $tabs) = @_;
+  my ($body, $n) = ('', length $text);
+  while ($i < $n) {
+    my $eol = index $text, "\n", $i;
+    $eol = $n if $eol < 0;
+    my $line = substr $text, $i, $eol - $i;
+    $i = $eol + 1;
+    $line =~ s/\A\t+// if $tabs;
+    return ($body, $i) if $line eq $word;
+    $body .= "$line\n";
+  }
+  return ($body, $n);
+}
+
+# The commands of the substitutions in a heredoc's body: `$(...)` and backquotes.
+sub substitutions {
+  my ($text, $depth) = @_;
+  my ($i, $n, @out) = (0, length $text);
+  while ($i < $n) {
+    my $c = substr $text, $i, 1;
+    if ($c eq '\\') {
+      $i += 2;
+    } elsif ($c eq '$' && substr($text, $i + 1, 1) eq '(') {
+      my ($inner, $next) = balanced($text, $i + 2);
+      push @out, commands($inner, $depth + 1);
+      $i = $next;
+    } elsif ($c eq '`') {
+      my ($inner, $next) = backquoted($text, $i + 1);
+      push @out, commands($inner, $depth + 1);
+      $i = $next;
+    } else {
+      $i++;
+    }
+  }
+  return @out;
 }
 
 # The text of a backquoted command from $start, just past its backquote, and the index after.

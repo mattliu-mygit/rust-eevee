@@ -2057,7 +2057,8 @@ pub struct DevinOptions {
     /// lets through, such as every call when the hook can't run, by ending the turn. A command
     /// is rejected when any command in it starts with the rule's words: each of a list or
     /// pipeline (`a && pkill x`), of a substitution (`$(pkill x)`), and of `sh -c '...'`, with
-    /// or without the words that run another command before it (`sudo`, `env`, `NAME=value`).
+    /// or without the words that run another command before it (`sudo`, `env`, `NAME=value`); a
+    /// heredoc's body is text, such as a commit message's, but for an unquoted one's `$(...)`.
     /// A path is a tool's own path argument (a shell command's paths are not checked), matched
     /// with `~` expanded, relative to the workdir, and with links resolved. Any other form, or
     /// one empty inside its parentheses, is refused, as is an empty rule or one with whitespace

@@ -602,6 +602,14 @@ mod tests {
             ("bash -c 'echo a; pkill x'", "Exec(pkill)"),
             ("sh -lc \"pkill x\"", "Exec(pkill)"),
             ("if true; then pkill x; fi", "Exec(pkill)"),
+            // A heredoc's body is text, but an unquoted one's substitutions run, and so does
+            // what follows it.
+            ("cat <<EOF\nsome $(pkill x) text\nEOF", "Exec(pkill)"),
+            ("cat <<'EOF'\nhi\nEOF\npkill x", "Exec(pkill)"),
+            (
+                "echo \"$(cat <<'EOF'\nit's (fine)\nEOF\n)\" && pkill x",
+                "Exec(pkill)",
+            ),
             ("cd repo && git push origin main", "Exec(git push)"),
             ("git   push", "Exec(git push)"),
             ("rm -rf /", "Exec(rm -rf /)"),
@@ -632,6 +640,12 @@ mod tests {
             "rm -rf build",
             "cat file # && pkill x",
             "ls > pkill",
+            // Heredocs' bodies, such as a commit message's or a file's.
+            "cat > DEPLOY.md <<'EOF'\ngit push origin main\nEOF",
+            "git commit -m \"$(cat <<'EOF'\nsudo is gone; it's fine (really)\nEOF\n)\"",
+            "cat <<-EOF\n\tpkill x\n\tEOF\necho done",
+            "cat <<\\EOF\n$(pkill x)\nEOF",
+            "cat <<< 'pkill x'",
         ] {
             let (code, stderr) = hook(&COMMANDS, &exec(command), folder.path(), folder.path());
             assert_eq!((code, stderr.as_str()), (0, ""), "{command:?}");
@@ -656,6 +670,7 @@ mod tests {
         assert_eq!(check("write", &home.join(".ssh/id")).0, 2);
         assert_eq!(check("edit", &home.join(".ssh/new/key")).0, 2);
         assert_eq!(check("read", &home.join(".ssh/id")), (0, String::new()));
+        assert_eq!(check("notebook_read", &home.join(".ssh/a.ipynb")).0, 0);
         let (code, stderr) = check("write", &home.join(".gitconfig"));
         assert_eq!(code, 2);
         assert_eq!(
