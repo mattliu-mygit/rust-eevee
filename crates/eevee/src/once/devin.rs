@@ -647,12 +647,12 @@ mod tests {
         std::fs::create_dir_all(&work).unwrap();
         let rules = [
             "Write(~/.ssh/**)",
-            "Edit(~/.gitconfig)",
+            "Write(~/.gitconfig)",
             "Read(~/.secrets)",
             "Write(build/*.lock)",
         ];
         let check = |tool: &str, path: &Path| hook(&rules, &file(tool, path), &home, &work);
-        // Write and Edit rules bind the tools that write, not those that read.
+        // Write rules bind the tools that write, not those that read.
         assert_eq!(check("write", &home.join(".ssh/id")).0, 2);
         assert_eq!(check("edit", &home.join(".ssh/new/key")).0, 2);
         assert_eq!(check("read", &home.join(".ssh/id")), (0, String::new()));
@@ -661,7 +661,7 @@ mod tests {
         assert_eq!(
             stderr,
             format!(
-                "Writing {} is not allowed in this run: Edit(~/.gitconfig). Skip it and \
+                "Writing {} is not allowed in this run: Write(~/.gitconfig). Skip it and \
                  continue.\n",
                 home.join(".gitconfig").display()
             )
@@ -725,6 +725,15 @@ mod tests {
         let escaped =
             r#"{"tool_name":"exec","tool_input":{"command":"echo \"\u00e9\" && p\u006bill x"}}"#;
         assert_eq!(hook(&rules, escaped, folder.path(), folder.path()).0, 2);
+        // A file's content can pass Perl's regex recursion limit, about 65,000 characters.
+        let long = json!({"tool_name": "write", "tool_input": {
+            "file_path": folder.path().join("big.txt"),
+            "content": "a\\\"".repeat(40_000) + &"b".repeat(80_000),
+        }});
+        assert_eq!(
+            hook(&rules, &long.to_string(), folder.path(), folder.path()),
+            (0, String::new())
+        );
         let (code, stderr) = hook(&rules, "not json", folder.path(), folder.path());
         assert_eq!(code, 2);
         assert!(stderr.contains("is not allowed in this run"), "{stderr}");

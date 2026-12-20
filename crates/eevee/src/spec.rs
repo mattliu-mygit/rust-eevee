@@ -476,16 +476,17 @@ pub(crate) fn check_reject(rules: &[String]) -> Result<(), Error> {
     match rules.iter().find(|rule| !rejectable(rule)) {
         Some(rule) => Err(refused(format!(
             "devin: options.reject holds the rule {rule:?}; its hook takes only Exec(prefix), \
-             Write(glob), Edit(glob), and Read(glob), so give any other rule as options.deny"
+             Write(glob), and Read(glob), so give any other rule as options.deny"
         ))),
         None => Ok(()),
     }
 }
 
-/// Whether a [`DevinOptions::reject`] rule is one its hook evaluates: `Exec`, `Write`, `Edit`, or
-/// `Read`, with something inside its parentheses.
+/// Whether a [`DevinOptions::reject`] rule is one its hook evaluates: `Exec`, `Write`, or `Read`,
+/// with something inside its parentheses. Not `Edit`, which Devin's deny rules don't know, so a
+/// call the hook let through would run.
 fn rejectable(rule: &str) -> bool {
-    ["Exec", "Write", "Edit", "Read"].iter().any(|kind| {
+    ["Exec", "Write", "Read"].iter().any(|kind| {
         (rule.strip_prefix(kind))
             .and_then(|rest| rest.strip_prefix('('))
             .and_then(|rest| rest.strip_suffix(')'))
@@ -2047,9 +2048,9 @@ pub struct DevinOptions {
     /// ends the agent's whole turn, with no answer; use [`DevinOptions::reject`] for the rules
     /// it can take.
     pub deny: Vec<String>,
-    /// Rules whose calls are rejected while the turn goes on: `Exec(prefix)`, `Write(glob)`,
-    /// `Edit(glob)` (the same as `Write`), and `Read(glob)`, matched as Devin matches its deny
-    /// rules. eevee writes them as a `PreToolUse` hook (`perl`, with its base modules) in the
+    /// Rules whose calls are rejected while the turn goes on: `Exec(prefix)`, `Write(glob)`
+    /// (which binds the `write` and `edit` tools), and `Read(glob)`, matched as Devin matches its
+    /// deny rules. eevee writes them as a `PreToolUse` hook (`perl`, with its base modules) in the
     /// run's config, which tells the agent the call isn't allowed, naming the rule, so it skips
     /// the call and goes on, where a deny rule would end the turn. Devin runs hooks before its
     /// deny rules; the rules are added to [`DevinOptions::deny`] too, which stops what the hook

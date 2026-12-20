@@ -1725,6 +1725,7 @@ fn a_rejected_rule_the_hook_cant_evaluate_is_refused() {
         "Exec()",
         "Exec( )",
         "Exec(pkill",
+        "Edit(~/.gitconfig)",
         " Exec(pkill)",
         "",
     ] {
@@ -1738,12 +1739,7 @@ fn a_rejected_rule_the_hook_cant_evaluate_is_refused() {
             assert!(error.message.contains(&word), "{word:?} in {error}");
         }
     }
-    for rule in [
-        "Exec(pkill)",
-        "Write(/x/**)",
-        "Edit(~/.gitconfig)",
-        "Read(.env)",
-    ] {
+    for rule in ["Exec(pkill)", "Write(/x/**)", "Read(.env)"] {
         let mut spec = setup.user_spec(Level::Auto);
         spec.profile.network = true;
         spec.profile.web = true;

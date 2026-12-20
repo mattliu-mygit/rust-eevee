@@ -330,12 +330,12 @@ a shared "allow" list would be enforced on some CLIs and ignored on others.
 | --- | --- |
 | Claude (`ClaudeOptions`) | `tools` (the built-in tools, replacing the level's list), `allowed_tools` and `disallowed_tools` (rules such as `Bash(gh pr view *)` or `mcp__chat__*`), `budget_usd`, `disable_auto_memory`, `disable_project_instructions` (`CLAUDE.md`), `partial_messages`, and, for sessions, `context_budget` |
 | Codex (`CodexOptions`) | `disabled_mcp_servers` (by name, with `settings: user`), `skip_git_repo_check` (`run_once`), and, for sessions, `context_budget` |
-| Devin (`DevinOptions`) | `allow` and `deny` permission rules (such as `Exec(gh pr view)`), `reject` rules (`Exec`, `Write`, `Edit`, and `Read`, below), `answer_file` (the file the prompt asks Devin to write its answer to), `sessions_dir` (where it keeps its sessions) |
+| Devin (`DevinOptions`) | `allow` and `deny` permission rules (such as `Exec(gh pr view)`), `reject` rules (`Exec`, `Write`, and `Read`, below), `answer_file` (the file the prompt asks Devin to write its answer to), `sessions_dir` (where it keeps its sessions) |
 | Cursor (`CursorOptions`) | none yet |
 
 A call a Devin deny rule names ends the agent's whole turn with no answer, and a session's turn
 with no message. `DevinOptions::reject` takes the rules Devin's deny rules match by command or
-path, `Exec(prefix)`, `Write(glob)`, `Edit(glob)`, and `Read(glob)`, and eevee writes them as a
+path, `Exec(prefix)`, `Write(glob)`, and `Read(glob)`, and eevee writes them as a
 `PreToolUse` hook in the run's config: the agent is told the call isn't allowed, naming the rule,
 and goes on. Devin runs hooks before its deny rules, and eevee adds the rules to `deny` too, so a
 call the hook lets through, such as every call where `perl` can't run it, still ends the turn

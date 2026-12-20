@@ -20,7 +20,7 @@ my $input = ref $event->{tool_input} eq 'HASH' ? $event->{tool_input} : {};
 my (@exec, @write, @read);
 for my $rule (@rules) {
   if ($rule =~ /\AExec\((.+)\)\z/s) { push @exec, [$rule, $1] }
-  elsif ($rule =~ /\A(?:Write|Edit)\((.+)\)\z/s) { push @write, [$rule, $1] }
+  elsif ($rule =~ /\AWrite\((.+)\)\z/s) { push @write, [$rule, $1] }
   elsif ($rule =~ /\ARead\((.+)\)\z/s) { push @read, [$rule, $1] }
 }
 
@@ -38,7 +38,7 @@ if ($tool eq 'exec' && defined $input->{command} && !ref $input->{command}) {
 }
 
 # A path is rejected when a rule's glob matches it or a folder holding it: Read rules for every
-# tool's path, Write and Edit rules for every tool's but the reading ones'.
+# tool's path, Write rules for every tool's but the reading ones'.
 my $reads = $tool =~ /\A(?:read|grep|glob|ls)\z/;
 for my $key (qw(file_path path notebook_path)) {
   my $path = $input->{$key};
@@ -351,8 +351,12 @@ sub value {
 
 sub string {
   my ($r) = @_;
-  $$r =~ /\G"((?:[^"\\]|\\.)*)"/gcs or die "not a string\n";
-  my $raw = $1;
+  # A loop, not one regex: a regex's repeated group stops at Perl's recursion limit, about 65,000
+  # characters, which a file's content passes.
+  $$r =~ /\G"/gc or die "not a string\n";
+  my $raw = '';
+  $raw .= $1 while $$r =~ /\G([^"\\]+|\\.)/gcs;
+  $$r =~ /\G"/gc or die "not a string\n";
   my %plain = ('"' => '"', '\\' => '\\', '/' => '/', b => "\b", f => "\f", n => "\n", r => "\r",
     t => "\t");
   $raw =~ s{\\u([dD][89abAB][0-9a-fA-F]{2})\\u([dD][c-fC-F][0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})|\\(.)}{
