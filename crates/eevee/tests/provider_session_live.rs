@@ -995,12 +995,25 @@ fn resume_after_a_product_restart_uses_the_archive() {
 
 #[test]
 fn a_carried_claude_session_pauses_once_it_has_something_to_resume() {
-    let world = cli_world("session-live-claude-pause");
+    // Under an id eevee makes, or one the product chose (`session_id`), which resuming drops.
+    for chosen in [None, Some("0b1d6c56-4f2a-4c3e-9a51-2f7e8d9c0a1b")] {
+        carried_claude_session_pauses(chosen);
+    }
+}
+
+fn carried_claude_session_pauses(chosen: Option<&str>) {
+    let world = cli_world(&format!("session-live-claude-pause-{}", chosen.is_some()));
     let provider = world.provider();
     let mut spec = carried_spec(&world, &provider, Duration::from_secs(1));
     spec.agent = claude();
+    if let Agent::Claude { options, .. } = &mut spec.agent {
+        options.session_id = chosen.map(str::to_string);
+    }
     let session = Session::start(&spec).unwrap();
     let id = session.id().to_string();
+    if let Some(chosen) = chosen {
+        assert_eq!(id, chosen);
+    }
     // No message has reached Claude, so nothing could resume it: it stays.
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(world.environments().len(), 1);

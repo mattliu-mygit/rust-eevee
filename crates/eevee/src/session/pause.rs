@@ -44,7 +44,7 @@ use super::{Done, Link, Session, TurnOptions, failed, refused};
 use crate::error::{Error, Kind};
 use crate::events::Event;
 use crate::once::Transcript;
-use crate::spec::{DEFAULT_IDLE, Placement, RunSpec, SessionCarry};
+use crate::spec::{Agent, DEFAULT_IDLE, Placement, RunSpec, SessionCarry};
 
 /// How much of its environment's lifetime a session keeps in hand beyond a turn's timeout: less
 /// left, and it pauses between turns, so a turn it starts can finish.
@@ -441,6 +441,10 @@ impl Pausable {
         };
         let mut spec = self.spec.clone();
         spec.resume = Some(self.id.clone());
+        // A new session's chosen id has done its work: the session resumes under it now.
+        if let Agent::Claude { options, .. } = &mut spec.agent {
+            options.session_id = None;
+        }
         if let Placement::Provider(placement) = &mut spec.placement
             && let Some(carry) = &mut placement.session
         {

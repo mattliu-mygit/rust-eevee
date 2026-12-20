@@ -1063,6 +1063,7 @@ fn each_level_and_setting_maps_to_claudes_command_line() {
                 partial_messages: false,
                 context_budget: Some(300_000),
                 report_settings: true,
+                session_id: None,
                 extra_args_unchecked: vec!["--extra".into()],
             },
         };
@@ -1537,6 +1538,32 @@ fn a_stop_during_a_steered_start_starts_no_claude() {
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(setup.argvs().len(), 1, "{:?}", setup.argvs());
     assert_exited(pid(&setup, 0));
+}
+
+#[test]
+fn a_new_session_opens_under_the_id_the_spec_names() {
+    let setup = Setup::new("claude-session-chosen-id");
+    let id = "0b1d6c56-4f2a-4c3e-9a51-2f7e8d9c0a1b";
+    let mut spec = setup.spec();
+    if let Agent::Claude { options, .. } = &mut spec.agent {
+        options.session_id = Some(id.into());
+    }
+    let session = Session::start(&spec).unwrap();
+    assert_eq!(session.id(), id);
+    until(&session.turn("Hello?").unwrap(), ended);
+    assert_eq!(setup.argvs(), [source_argv(&format!("--session-id={id}"))]);
+    for bad in ["0B1D6C56-4F2A-4C3E-9A51-2F7E8D9C0A1B", "--resume=x", ""] {
+        if let Agent::Claude { options, .. } = &mut spec.agent {
+            options.session_id = Some(bad.into());
+        }
+        let error = Session::start(&spec).map(|_| ()).unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{bad}: {error}");
+    }
+    if let Agent::Claude { options, .. } = &mut spec.agent {
+        options.session_id = Some(id.into());
+    }
+    let error = Session::resume(&spec, id).map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
 }
 
 #[test]

@@ -1972,6 +1972,12 @@ pub struct ClaudeOptions {
     /// Off, a turn asks only when its own [`crate::session::TurnOptions`] need checking, and
     /// `claude_settings` stays `None`. Sessions only; `run_once` refuses it.
     pub report_settings: bool,
+    /// A new session's id (`--session-id`), in place of one eevee makes: a lowercase UUID, such
+    /// as `0b1d6c56-4f2a-4c3e-9a51-2f7e8d9c0a1b`. Claude saves a session only once a message is
+    /// sent to it, so a product that stopped a session before its first message opens it again
+    /// under the id it already keeps. Anything else, or one with `resume`, is refused. Sessions
+    /// only; `run_once` refuses it.
+    pub session_id: Option<String>,
     /// Appended to the command line as given, for a flag eevee doesn't support yet. On a
     /// provider, a run with any never streams its output back, even at level `none`, where
     /// streaming assumes eevee's own flags are the only ones given: since these could turn the

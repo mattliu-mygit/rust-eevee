@@ -52,6 +52,11 @@ pub(crate) fn command_line(
              needs a session",
         ));
     }
+    if options.session_id.is_some() {
+        return Err(refused(
+            "claude: run_once takes no session_id; only a session opens one under its id",
+        ));
+    }
     if options.report_settings {
         return Err(refused(
             "claude: run_once takes no report_settings; only a session's turns read Claude's \

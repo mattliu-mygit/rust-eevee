@@ -22,7 +22,8 @@
 //! The command line is the source's: `--print --input-format stream-json --output-format
 //! stream-json --verbose [--include-partial-messages] --no-chrome --permission-mode <mode>
 //! --permission-prompt-tool stdio`, then the settings, `--session-id=<id>` for a new session (a
-//! UUID eevee makes) or `--resume=<id>`, and `--model`. The levels:
+//! UUID eevee makes, or [`ClaudeOptions::session_id`]) or `--resume=<id>`, and `--model`. The
+//! levels:
 //!
 //! - `ask`: `--permission-mode default`, which asks before commands, anything outside the
 //!   workspace, and workspace edits.
@@ -162,9 +163,24 @@ pub(super) fn open(
             &AtomicBool::new(false),
         )?;
     }
-    let id = match resume {
-        Some(id) => id.to_string(),
-        None => new_session_id()?,
+    let chosen = match &spec.agent {
+        Agent::Claude { options, .. } => options.session_id.as_deref(),
+        _ => None,
+    };
+    let id = match (resume, chosen) {
+        (Some(_), Some(_)) => {
+            return Err(refused(
+                "claude: session_id names a new session's id; it can't go with resume".into(),
+            ));
+        }
+        (Some(id), None) => id.to_string(),
+        (None, Some(id)) if is_session_id(id) => id.to_string(),
+        (None, Some(id)) => {
+            return Err(refused(format!(
+                "claude: session_id must be a lowercase UUID, not {id:?}"
+            )));
+        }
+        (None, None) => new_session_id()?,
     };
     // A session resumed in place goes on in its transcript.
     let (folder, transcript) = match resumed.and_then(|t| Some((t.raw.parent()?, t))) {
@@ -939,6 +955,15 @@ fn mcp_config(spec: &RunSpec) -> String {
         })
         .collect();
     json!({"mcpServers": servers}).to_string()
+}
+
+/// Whether `id` is a lowercase UUID, as [`ClaudeOptions::session_id`] takes.
+fn is_session_id(id: &str) -> bool {
+    id.len() == 36
+        && id.char_indices().all(|(at, c)| match at {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_digit() || ('a'..='f').contains(&c),
+        })
 }
 
 /// A new session id: a random (version 4) UUID, which `--session-id` takes.

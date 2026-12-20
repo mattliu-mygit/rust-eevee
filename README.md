@@ -134,7 +134,9 @@ own options, and a turn whose options ask for an effort or a context budget Clau
 such as an effort its model or organization caps, is refused before its message. With the spec's
 `ClaudeOptions::report_settings`, every turn reads them, and `session.claude_settings()` then says
 the model and effort Claude applied and the efforts that model supports, so a product can show the
-applied effort or ask again with it.
+applied effort or ask again with it. `ClaudeOptions::session_id` opens a new Claude session
+under an id the product chose (`--session-id`), so a session stopped before its first message
+can be opened again under the id the product already keeps.
 
 ```rust,no_run
 use std::time::Duration;

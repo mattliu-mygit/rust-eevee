@@ -1508,6 +1508,13 @@ fn a_context_budget_or_settings_report_is_refused() {
                 ..ClaudeOptions::default()
             },
         ),
+        (
+            "session_id",
+            ClaudeOptions {
+                session_id: Some("0b1d6c56-4f2a-4c3e-9a51-2f7e8d9c0a1b".into()),
+                ..ClaudeOptions::default()
+            },
+        ),
     ];
     for (name, options) in session_only {
         let setup = Setup::replaying(&format!("claude-{name}"), "resumed.jsonl");
