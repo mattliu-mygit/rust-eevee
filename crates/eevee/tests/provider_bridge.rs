@@ -544,7 +544,8 @@ fn a_relay_that_breaks_the_protocol_ends_the_bridges() {
     backwards.extend(frame(3, OPEN, &0u32.to_be_bytes()));
     let mut window = frame(1, OPEN, &0u32.to_be_bytes());
     window.extend(frame(1, WINDOW, &1u32.to_be_bytes()));
-    for (name, frames, why, decoy) in [
+    // The cases are independent runs, side by side.
+    let cases = [
         (
             "index",
             frame(1, OPEN, &2u32.to_be_bytes()),
@@ -568,7 +569,9 @@ fn a_relay_that_breaks_the_protocol_ends_the_bridges() {
             "isn't the bridge's protocol",
             false,
         ),
-    ] {
+    ];
+    support::side_by_side(cases.len(), |case| {
+        let (name, frames, why, decoy) = &cases[case];
         let world = World::new(&format!("bridge-forged-{name}"));
         // The bridges' socket here accepts and never reads, so what the relay sends piles up.
         let local = world.socket("s.sock");
@@ -586,7 +589,7 @@ fn a_relay_that_breaks_the_protocol_ends_the_bridges() {
         let decoy_path = world.socket("decoy.sock");
         let decoy_listener = UnixListener::bind(&decoy_path).unwrap();
         decoy_listener.set_nonblocking(true).unwrap();
-        forging_relay(&world, "tmp/forged.sock", &frames);
+        forging_relay(&world, "tmp/forged.sock", frames);
         claude_waiting(&world, RELAY_ENDED);
         let provider = world.provider();
         let mut spec = world.spec(claude(), Level::None, &provider);
@@ -605,14 +608,14 @@ fn a_relay_that_breaks_the_protocol_ends_the_bridges() {
         let statuses = bridge_statuses(&events);
         assert_eq!(statuses.len(), 1, "{name}: {statuses:?}");
         assert!(statuses[0].contains(why), "{name}: {statuses:?}");
-        if decoy {
+        if *decoy {
             assert!(
                 decoy_listener.accept().is_err(),
                 "{name}: this machine reached the decoy"
             );
         }
         assert!(world.environments().is_empty(), "{name}");
-    }
+    });
 }
 
 /// The relay opens one connection more than 32 at once: this machine answers it with an abort
