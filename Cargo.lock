@@ -124,6 +124,7 @@ name = "eevee"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "eevee-env",
  "eevee-sandbox",
  "flate2",
  "jsonschema",

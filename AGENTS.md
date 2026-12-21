@@ -3,8 +3,10 @@
 eevee is a shared Rust library that runs coding-agent CLIs locally or in cloud sandboxes. This
 repository holds the agent layer (`crates/eevee`), which runs Claude Code, Codex, Devin, Cursor's
 `agent`, and ACP agents; the sandbox layer (`crates/eevee-sandbox`, lib `eevee_sandbox`), which
-products use to call providers; the provider contract (`docs/contract.md`, validated by
-`schema/contract-v1.json`); the conformance suite every provider must pass
+products use to call providers; `crates/eevee-env` (lib `eevee_env`), which reads the
+environment files that say how a repository's environments are made, makes their setup secrets,
+and turns their built-in setup steps into a script; the provider contract (`docs/contract.md`,
+validated by `schema/contract-v1.json`); the conformance suite every provider must pass
 (`crates/conformance`); and the providers themselves. A provider is a program the products start
 as `<provider> serve` and speak JSON-RPC 2.0 to over its stdin and stdout, so a job can run in a
 container or a cloud sandbox instead of on the user's machine. `README.md` says how to use both
@@ -74,7 +76,8 @@ the document, the schema, and the types together.
   product needs it; until then images are built and pushed to a registry by hand.
 - Every dependency, Rust or npm, is at a version published at least 7 days before it is added or
   updated, and `Cargo.lock` and `package-lock.json` are committed.
-- Blocking interface: no async runtime in `eevee` or `eevee-sandbox`. Products bridge into theirs.
+- Blocking interface: no async runtime in `eevee`, `eevee-sandbox`, or `eevee-env`. Products
+  bridge into theirs.
 
 ## The agent layer's conventions
 

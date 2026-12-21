@@ -17,7 +17,7 @@ fn format() -> Format {
             p != "head"
                 && p != "head/.git"
                 && !p.starts_with("head/.git/")
-                && !p.starts_with(".whooper")
+                && !p.starts_with(".product")
         },
     }
 }
@@ -129,7 +129,7 @@ fn the_products_format_still_refuses_what_it_refused() {
             "store must be",
         ),
         (
-            r#"{"image": "i", "store": {"lockfiles": ["a"], "archive": [".whooper-setup-env"]}}"#,
+            r#"{"image": "i", "store": {"lockfiles": ["a"], "archive": [".product-state"]}}"#,
             "store must be",
         ),
     ] {

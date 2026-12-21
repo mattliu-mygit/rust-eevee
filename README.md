@@ -26,6 +26,8 @@ sessions run on this machine.
 
 - `crates/eevee`: the agent layer.
 - `crates/eevee-sandbox`: the sandbox layer.
+- `crates/eevee-env`: environment files, setup secrets, and setup steps (see
+  [Environments](#environments-eevee-env)).
 - `crates/conformance`: the conformance suite every provider must pass
   (`cargo run -p conformance -- <provider command...>`).
 - `providers/coreweave`: a provider on CoreWeave Sandboxes, in TypeScript; its README says how to
@@ -1394,6 +1396,213 @@ doesn't fit its schema, or ended without one), so a product can keep a failed ru
 Format, which trajectory viewers show as a chat) from a run's events, with one rule set for every
 CLI; a sub-agent's steps are embedded in its parent. Devin's trajectory is its own export, kept as
 Devin wrote it.
+
+## Environments (eevee-env)
+
+`eevee-env` (`crates/eevee-env`, lib `eevee_env`) reads the **environment file** that says how a
+repository's environments on a provider are made, makes its setup secrets on the product's
+machine, and turns its built-in setup steps into the script the setup environment runs. It
+blocks, like the rest of eevee, and holds nothing about any registry, company, or repository:
+everything specific lives in the user's own environment files.
+
+### The file
+
+```json
+{
+  "image": "registry.example.com/example-org/tools:1",
+  "setup": {"steps": [
+    {"uses": "bun", "token": "NPM_TOKEN"},
+    {"uses": "go", "where": ["services/api", "tools"]},
+    {"run": "make generate"}
+  ]},
+  "setup_secrets": [
+    "READ_TOKEN",
+    {"name": "NPM_TOKEN", "from": "keychain", "service": "example-registry", "account": "read",
+     "fix": "add it with: security add-generic-password -s example-registry -a read -w"}
+  ],
+  "setup_network": {"mode": "allow", "hosts": ["registry.npmjs.org", "proxy.golang.org"]},
+  "start": "[ -x /workspace/.db/start ] && /workspace/.db/start",
+  "teardown": "/workspace/.db/stop",
+  "work_network": {"mode": "off"},
+  "resources": {"cpu": "8", "memory": "16Gi"},
+  "work_resources": {"cpu": "16", "memory": "32Gi"},
+  "store": {"lockfiles": ["bun.lock", "services/*/go.sum"], "keep": 2,
+            "invalidate": ["db/migrations/**"], "archive": [".cache", "web/node_modules"],
+            "prune": true}
+}
+```
+
+| Key | Meaning |
+| --- | --- |
+| `image` | The registry reference every environment starts from. The only key required. |
+| `setup` | A shell command, or `{"steps": [...]}` (below). It runs once in the **setup environment**, which alone holds `setup_secrets` and reaches `setup_network`; the product then snapshots it. |
+| `setup_secrets` | The setup's secrets, each a variable of its name: the name of one the provider holds, or an object saying where the product finds the value (below). |
+| `setup_network`, `work_network` | `{"mode": "off"}` (the default), `{"mode": "open"}`, or `{"mode": "allow", "hosts": [...]}`. **Work environments**, made from the setup's snapshot, reach only the hosts `work_network` lists besides what the product adds, so it can't be `open`. |
+| `start`, `teardown` | Commands run in each work environment before the work, and in each environment just before the product deletes it. |
+| `resources`, `work_resources` | CPUs and memory as Kubernetes quantities: each environment's (8 CPUs and 16 GiB by default), and the environment a product's work steps share (16 CPUs and 32 GiB, or `resources`' where that is more). |
+| `store` | How the repository's dependency stores are made: a snapshot of the default branch after `store.setup` (the file's `setup` when left out) ran there, rebuilt when a file `lockfiles` matches changes, `keep` (2) of them kept; a change to a file `invalidate` matches rules a store out as a hit; `archive` names folders under the workdir kept as one archive each; `prune` drops what no work runs from them. |
+
+`EnvironmentFile::read` refuses a key it doesn't know and says what each key must be. A product
+that shipped files before this crate, under its own names for the work environments' keys, reads
+them with a `Format` naming those keys, so its users' files parse unchanged; the same `Format`
+says which folders its own layout keeps out of a store's archives. The keys are the product's
+names, not the crate's: an extension type would have had to let unknown keys through, and a
+misspelled key would then be dropped instead of refused.
+
+```rust
+use eevee_env::{Changes, Context, EnvironmentFile, Format, Minter};
+
+# fn example(path: &std::path::Path, changed: Vec<String>) -> Result<(), eevee_env::Error> {
+let format = Format {
+    work_network: "job_network",
+    work_resources: "job_resources",
+    archive_allowed: |folder| folder != "repo/.git",
+};
+let file = EnvironmentFile::read(path, &format)?;
+// The values live in memory; a failure says why and how to mend it, never the value.
+let minting = Minter::default().mint(&file.setup_secrets);
+for failure in &minting.failures {
+    eprintln!("{failure}");
+}
+let context = Context::new("repo", "/workspace")?
+    .changes(Changes::Files(changed))
+    .secrets(file.secret_names())
+    .settings_file("/workspace/.setup-env")?;
+if let Some(setup) = &file.setup {
+    let script = setup.script(&context);
+    // Run `script` in the setup environment with `minting.minted.lines()` as the secrets,
+    // and pass its output through `minting.minted.hide` before showing it to anyone.
+    # let _ = script;
+}
+# Ok(())
+# }
+```
+
+### Setup secrets
+
+Each object entry names the variable (`name`), where its value comes from (`from`), and optionally
+how to mend a source that fails (`fix`). The product makes each value before each setup, in
+memory, within a minute; a source that fails is left out and reported, so the setup runs without
+it. A value is one line of at least 8 characters, so the product can replace it wherever it shows
+up in the setup's output.
+
+| `from` | Keys | The value |
+| --- | --- | --- |
+| `command` | `command`: an argv, run without a shell; `json_field`: optional, a dotted path | The command's output, trimmed, or the string at `json_field` of its JSON output. `{"name", "command", "fix"}` with no `from` is this source. |
+| `keychain` | `service`, `account` | The macOS Keychain's generic password with that service and account. |
+| `env` | `variable` | A variable of the product's own environment. |
+| `file` | `path`: absolute or under `~/` | The file's content, trimmed. Refused unless its owner is the user running the product and no one else may read or write it (mode 0600 or 0400). |
+
+A command's or Keychain item's own login is the user's: sign in with the registry's tool once on
+the product's machine, and each setup mints a fresh, short-lived token from it. Recipes, with
+`example` names to replace with your own:
+
+- **JFrog Artifactory**, with the JFrog CLI signed in (`jf c add`): `jf atc` prints a new access
+  token as JSON.
+
+  ```json
+  {"name": "NPM_TOKEN", "from": "command", "command": ["jf", "atc", "--expiry", "3600"],
+   "json_field": "access_token", "fix": "sign in with jf c add, then check jf atc"}
+  ```
+
+  The project's `.npmrc` names the registry (`@example:registry=https://example.jfrog.io/artifactory/api/npm/npm/`),
+  and `setup_network` lists `example.jfrog.io` and any host Artifactory redirects downloads to.
+- **GitHub Packages**: `gh auth token` prints the GitHub CLI's token, which can do whatever your
+  login can; a fine-grained token with only `read:packages`, kept in the Keychain, is narrower.
+
+  ```json
+  {"name": "NODE_AUTH_TOKEN", "from": "command", "command": ["gh", "auth", "token"],
+   "fix": "sign in with gh auth login"}
+  {"name": "NODE_AUTH_TOKEN", "from": "keychain", "service": "github-packages", "account": "read"}
+  ```
+
+  With `@example-org:registry=https://npm.pkg.github.com` in the project's `.npmrc` and
+  `npm.pkg.github.com` in `setup_network`.
+- **AWS CodeArtifact**, with the AWS CLI signed in:
+
+  ```json
+  {"name": "NPM_TOKEN", "from": "command",
+   "command": ["aws", "codeartifact", "get-authorization-token", "--domain", "example-domain",
+               "--domain-owner", "111122223333", "--duration-seconds", "3600"],
+   "json_field": "authorizationToken", "fix": "sign in with aws sso login"}
+  ```
+- **Google Artifact Registry**, with gcloud signed in: `["gcloud", "auth", "print-access-token"]`.
+  npm takes it as the registry's token; uv and pip take it as the password of user
+  `oauth2accesstoken`, so name the secret `UV_INDEX_EXAMPLE_PASSWORD` and put the user in the
+  index URL (`https://oauth2accesstoken@us-west1-python.pkg.dev/example-project/example-repo/simple/`).
+- **Azure Artifacts**, with the Azure CLI signed in: an Entra token for Azure DevOps,
+
+  ```json
+  {"name": "UV_INDEX_EXAMPLE_PASSWORD", "from": "command",
+   "command": ["az", "account", "get-access-token", "--resource", "499b84ac-1321-427f-aa17-267ca6975798"],
+   "json_field": "accessToken", "fix": "sign in with az login"}
+  ```
+
+  as the password of the feed's index, `https://example@pkgs.dev.azure.com/example-org/_packaging/example-feed/pypi/simple/`.
+- **npm**, a read-only token from npmjs.com kept in the Keychain or a 0600 file:
+
+  ```json
+  {"name": "NPM_TOKEN", "from": "keychain", "service": "npmjs", "account": "read-only"}
+  {"name": "NPM_TOKEN", "from": "file", "path": "~/.config/example/npm-token"}
+  ```
+
+### Setup steps
+
+`setup` may be `{"steps": [...]}`, each step `{"uses": ...}` or `{"run": "<bash>"}`:
+
+```json
+{"steps": [
+  {"uses": "bun", "token": "NPM_TOKEN"},
+  {"uses": "pnpm", "where": "all", "timeout": 600},
+  {"uses": "go", "where": ["services/api", "tools"]},
+  {"uses": "uv"},
+  {"uses": "cargo", "where": ["."]},
+  {"run": "make generate && echo 'Generated code is in place.'"}
+]}
+```
+
+| `uses` | A project is a folder holding | Install |
+| --- | --- | --- |
+| `npm` | `package-lock.json` or `npm-shrinkwrap.json` | `npm ci --no-audit --no-fund --prefer-offline` |
+| `pnpm` | `pnpm-lock.yaml` | `pnpm install --frozen-lockfile --prefer-offline` |
+| `yarn` | `yarn.lock` | Yarn 1: `yarn install --frozen-lockfile --prefer-offline --non-interactive`; later: `yarn install --immutable` |
+| `bun` | `bun.lock` or `bun.lockb` | `bun install --frozen-lockfile` |
+| `go` | `go.mod` | `go mod download` |
+| `uv` | `uv.lock` | `uv sync --frozen` |
+| `pip` | `requirements.txt` | `pip install -r requirements.txt` into the project's `.venv` |
+| `cargo` | `Cargo.lock` | `cargo fetch --locked` |
+
+- `where` picks the projects. `"changed"`, the default, takes the nearest project at or above each
+  changed file, once each; a store build, which has no changes, takes every one. `"all"` takes
+  every project in the checkout outside `.git`, `node_modules`, `.venv`, `target`, `vendor`, and
+  `testdata`. A list names folders relative to the checkout (`"."` is its root).
+- Each install has a time limit, `timeout` seconds (900 by default), and prints one line, such as
+  `setup: bun in web: installed in 12 s`, or that it failed, ran out of time, or was skipped (no
+  lockfile, the image lacks the tool, its token is missing). Its own output goes to standard error.
+  A failed install doesn't stop the setup, so the work still runs, without that project's
+  dependencies.
+- Every install is idempotent on top of installed dependencies, so a setup run on an older store
+  fetches only what changed.
+- Caches go under the root's `.cache` (`BUN_INSTALL_CACHE_DIR`, `GOMODCACHE`, `UV_CACHE_DIR` and
+  `UV_PYTHON_INSTALL_DIR`, `CARGO_HOME`, `npm_config_cache`, and so on), so the snapshot keeps
+  them; archive `.cache` in a store.
+- The script writes what later steps need to run offline to the product's settings file, as
+  `NAME=value` lines a shell can source and Go reads as a `GOENV` file: the cache locations,
+  `GOPROXY=file://<root>/.cache/go-mod/cache/download` with `GOSUMDB=off`, `UV_OFFLINE=1`,
+  `CARGO_NET_OFFLINE=true`, and the package managers' prefer-offline settings.
+- `token` names a setup secret. The install sees that secret alone of the setup's secrets, and is
+  skipped when it is missing. npm, pnpm, Yarn 1, and bun get it as the `_authToken` of each
+  registry the project's `.npmrc` names, or of the default registry when it names none, through a
+  temporary user config that refers to the variable (`${NPM_TOKEN}`) and holds no value; Yarn 2
+  and later as `YARN_NPM_AUTH_TOKEN`. go, uv, pip, and cargo read it under its own name, so name
+  the secret after the variable the tool reads: `UV_INDEX_<NAME>_PASSWORD`,
+  `CARGO_REGISTRIES_<NAME>_TOKEN`, or `GOPROXY` holding the proxy's URL with its credentials.
+- A `run` step runs its bash where the setup runs, with every setup secret, and its standard
+  output passes through; one that fails stops the setup with its exit code.
+
+A string `setup` runs unchanged. `crates/eevee-env/tests/steps.rs` runs the scripts with stand-in
+tools; `tests/live_tools.rs`, ignored by default since it reaches package registries, runs them in
+a container with the real tools and then builds each project with no network.
 
 ## What products keep
 

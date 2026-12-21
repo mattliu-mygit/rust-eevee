@@ -1,7 +1,7 @@
 //! Environment files: how a repository's sandboxes are made, read and checked, with the setup
 //! secrets a product makes on its own machine and the setup script built-in steps turn into.
 //!
-//! - [`file`]: the environment file's format ([`EnvironmentFile`]): image, setup, secrets,
+//! - [`file`](mod@file): the environment file's format ([`EnvironmentFile`]): image, setup, secrets,
 //!   networks, start and teardown, resources, and the dependency store recipe.
 //! - [`secrets`]: where each setup secret's value comes from (a command, the macOS Keychain, a
 //!   variable, a file) and [`Minter`], which makes the values in memory.

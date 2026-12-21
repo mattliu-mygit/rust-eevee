@@ -75,6 +75,22 @@ impl Rig {
             stand_in(&rig.bin(), tool, "");
         }
         std::fs::create_dir_all(rig.dir.0.join("tmp")).unwrap();
+        // The system's tools the script and the stand-ins use, and no others, so no real package
+        // manager on this machine is found.
+        let sys = rig.dir.0.join("sys");
+        std::fs::create_dir_all(&sys).unwrap();
+        for tool in [
+            "bash", "sh", "find", "sed", "sort", "dirname", "mktemp", "timeout", "tr", "cat", "rm",
+            "mkdir", "sleep",
+        ] {
+            let found = ["/usr/bin", "/bin"]
+                .iter()
+                .map(|dir| Path::new(dir).join(tool))
+                .find(|path| path.exists());
+            if let Some(path) = found {
+                std::os::unix::fs::symlink(path, sys.join(tool)).unwrap();
+            }
+        }
         rig
     }
 
@@ -108,7 +124,14 @@ impl Rig {
             .arg(&script)
             .current_dir(root)
             .env_clear()
-            .env("PATH", format!("{}:/usr/bin:/bin", self.bin().display()))
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    self.bin().display(),
+                    self.dir.0.join("sys").display()
+                ),
+            )
             .env("HOME", self.dir.0.join("home"))
             .env("TMPDIR", self.dir.0.join("tmp"))
             .env("LOG", &log)
@@ -267,12 +290,7 @@ fn each_project_says_how_it_went_and_a_failed_install_lets_the_setup_go_on() {
         "",
     );
     assert_eq!(ran.code, 0, "{}", ran.out);
-    let timed = Command::new("sh")
-        .args(["-c", "command -v timeout"])
-        .output()
-        .unwrap()
-        .status
-        .success();
+    let timed = rig.dir.0.join("sys/timeout").exists();
     let cargo = match timed {
         true => "setup: cargo in rs: stopped after 1 s, so its dependencies may be missing\n",
         false => "setup: cargo in rs: installed in N s\n",
