@@ -2193,7 +2193,8 @@ pub struct ProviderPlacement {
     /// none of them, as in a new environment, and the run's folder
     /// (`/tmp/eevee-run-…`), the login's file with it; the CLI's command has ended by then, but
     /// what it left running, as what the product's own commands start, stays until the product
-    /// deletes the environment. The environment holds the CLI's login secret, which the provider
+    /// deletes the environment, and can change the snapshot's folder after a later run's start
+    /// check: share one only between runs the product trusts alike. The environment holds the CLI's login secret, which the provider
     /// gives every command there as a variable: eevee's own commands run without it, and the
     /// product's own should too (`env -u <secret>`), as they may run a repository's code.
     /// `None` creates one, as before. [`RunSpec::check`] refuses one without `from_snapshot`, or

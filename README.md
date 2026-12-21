@@ -693,7 +693,11 @@ the run), and when the run ends removes only the run's folder, the login's file 
 run's outputs, the placement's and the CLI's own, Devin's answer file among them, so the next run
 there finds none of them, where it would have deleted the environment. What the CLI left running
 stays, as does everything else, until the product deletes the environment, which it does once
-its runs end.
+its runs end. So a process an earlier run's CLI left running can change the snapshot's folder
+after a later run's start check, such as writing project config the check would refuse: share an
+environment only between runs the product trusts alike, such as the agent and the test commands
+of one review of one pull request, never between runs on different users' or repositories'
+behalf.
 Runs that share an environment each have their own folder, but share everything else, the
 snapshot's folder included, so give each its own copy of what it changes. The environment holds
 the CLI's login secret, which the provider gives every command there as a variable: eevee's own

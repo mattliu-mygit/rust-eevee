@@ -245,7 +245,11 @@ change to `src/provider/` (`README.md`'s "Running on a provider" says why for us
 - **Every environment is deleted on every path.** Each attempt holds its environment in a drop
   guard; a new step runs inside it, so a timeout, a cancel, an error, or a panic still deletes it.
   A delete the provider can't answer is sent as an `Event::Status`, never dropped silently: the
-  environment then lives to its lifetime, or until a product's sweep by its labels.
+  environment then lives to its lifetime, or until a product's sweep by its labels. The one
+  exception is the product's own environment (`ProviderPlacement::environment`), which the product
+  made and deletes: the guard removes only the run's folder and outputs there, and what a run's
+  CLI left running stays, so a later run there can't rely on its start check's view of the
+  snapshot's folder; the README says to share one only between runs the product trusts alike.
 - **Each environment reaches only its CLI's hosts and `additions.hosts`.** A host is added to a
   CLI's list in `src/provider/login.rs` with the reason; Devin's login adds hosts only from the
   keys `LOGIN_SERVER_KEYS` names, since the allowlist is where a run could send what it read.
