@@ -251,6 +251,7 @@ binary data with `put` and `get`.
 
 Bytes for the stdin of a command started with `stdin: true`. `close: true` closes its stdin after
 these bytes, which may be empty. The provider drops a notification for a command that has ended.
+It never logs the bytes ([Secrets](#secrets)).
 
 ```json contract-example exec_stdin
 {"request_id": 4, "data_base64": "aGVsbG8K", "close": false}
@@ -416,6 +417,11 @@ naming the secret, and leaves no environment behind.
 
 A secret's value never appears in a command's arguments, in a message of this contract, in the
 provider's log, or in a file the environment's commands can read.
+
+A value a product makes itself, which no provider holds, such as a short-lived token it mints for
+one command, isn't a secret: it goes on that command's stdin (`exec/stdin`), never in its `argv`
+or `env`, which a provider may pass as arguments. A provider passes `exec/stdin` bytes only to the
+command's input: it never logs them or keeps them once the command has read them.
 
 ## Conformance
 
