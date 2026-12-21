@@ -250,6 +250,8 @@ change to `src/provider/` (`README.md`'s "Running on a provider" says why for us
   made and deletes: the guard removes only the run's folder and outputs there, and what a run's
   CLI left running stays, so a later run there can't rely on its start check's view of the
   snapshot's folder; the README says to share one only between runs the product trusts alike.
+  Its hosts and login secret are those of the `once::environment_request` it was made with, not
+  each run's, so the product makes one per CLI and set of hosts.
 - **Each environment reaches only its CLI's hosts and `additions.hosts`.** A host is added to a
   CLI's list in `src/provider/login.rs` with the reason; Devin's login adds hosts only from the
   keys `LOGIN_SERVER_KEYS` names, since the allowlist is where a run could send what it read.

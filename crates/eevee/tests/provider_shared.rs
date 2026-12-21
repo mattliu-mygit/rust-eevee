@@ -118,10 +118,10 @@ fn runs_share_the_products_environment_which_stays_without_their_folders() {
             at: "/mnt/findings".into(),
             read_only: false,
         },
-        // A folder mount at a folder already there takes back only what it put.
+        // A folder mount in a folder already there goes, the folder staying.
         eevee::spec::Mount {
             local: into_repo,
-            at: "/opt".into(),
+            at: "/opt/extra".into(),
             read_only: false,
         },
     ];
@@ -169,7 +169,7 @@ fn runs_share_the_products_environment_which_stays_without_their_folders() {
     );
     let opt = world.path().join("state/envs").join(&id).join("root/opt");
     assert!(opt.is_dir());
-    assert!(!opt.join("run-finding.txt").exists());
+    assert!(!opt.join("extra").exists());
     let root = world.path().join("state/envs").join(&id).join("root");
     assert_eq!(
         std::fs::read_to_string(root.join("workspace/repo/written")).unwrap(),
@@ -202,6 +202,17 @@ fn runs_share_the_products_environment_which_stays_without_their_folders() {
         std::fs::read_to_string(root.join("opt/app.conf")).unwrap(),
         "image's own"
     );
+    // So is a folder mount at a folder it has, whose mode the put would change.
+    let Placement::Provider(placement) = &mut over.placement else {
+        unreachable!()
+    };
+    placement.mounts = vec![eevee::spec::Mount {
+        local: world.path().join("into-repo"),
+        at: "/opt".into(),
+        read_only: true,
+    }];
+    let error = run(&over, "Go.").0.unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
     // The runs' folders, and the login's file in them, are gone.
     let left: Vec<String> = std::fs::read_dir(root.join("tmp"))
         .into_iter()

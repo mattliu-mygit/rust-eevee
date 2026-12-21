@@ -2232,12 +2232,7 @@ impl<'c> Job<'_, 'c> {
                         false => relative(&self.start.join(output)),
                     })
                     .collect();
-                // A mount's own path, and for a folder, each entry it puts there, so one at a
-                // folder already there takes back only what it put.
-                let folders: Vec<String> = (mounts.iter())
-                    .filter(|mount| mount.local.is_dir())
-                    .map(|mount| relative(&mount.at))
-                    .collect();
+                // A mount's own path, and for a folder, each entry it puts there.
                 let mount_paths: Vec<String> = mounts
                     .iter()
                     .flat_map(|mount| {
@@ -2273,10 +2268,10 @@ impl<'c> Job<'_, 'c> {
                         ),
                     ))));
                 }
-                // A mount over what the environment has would leave its copy for the next run:
-                // only a folder mount's own folder may be there already.
+                // A mount over what the environment has, a file or a folder, whose mode the put
+                // would change, would leave its copy for the next run.
                 let over = (outputs.iter().skip(outputs.len() - mount_count))
-                    .find(|path| there.contains(path) && !folders.contains(path));
+                    .find(|path| there.contains(path));
                 if let Some(over) = over {
                     return Err(Err(Failure::Final(Error::new(
                         Kind::Refused,
@@ -2829,7 +2824,8 @@ impl<'c> Job<'_, 'c> {
     ) -> Result<(), Result<Ended, Failure>> {
         let snapshot = Path::new(SNAPSHOT_FOLDER);
         let before = !self.spec.before.is_empty() || !self.spec.services.is_empty();
-        // In the product's own environment an earlier run's answer may be there too, wherever it is.
+        // In the product's own environment an earlier run's answer may be there too, wherever
+        // it is.
         let answer = (self.line.answer_file.as_ref())
             .filter(|file| before || file.starts_with(snapshot) || self.existing.is_some());
         let top = match (self.check_start, before) {

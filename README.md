@@ -588,7 +588,8 @@ refusing a provider that doesn't speak contract version 1, are the product's.
 - `from_snapshot`: a snapshot to create the environment from (see
   [Runs from a snapshot](#runs-from-a-snapshot)), or `None`.
 - `environment`: an environment the product already made from `from_snapshot` and keeps, which
-  the run uses instead of creating one, or `None` (see [Sharing one environment](#sharing-one-environment)).
+  the run uses instead of creating one, or `None` (see
+  [Sharing one environment](#sharing-one-environment)).
 - `start_in`: a folder in the snapshot the CLI starts in, or `None` for the run's own `work/`
   (see [Runs from a snapshot](#runs-from-a-snapshot)).
 - `setup_timeout`: how long the run's setup may take before its CLI starts, usually
@@ -686,33 +687,39 @@ Each run from a snapshot restores it, which for a large snapshot takes most of a
 product that runs several things in the same checkouts, such as an agent and its own test
 commands, can restore it once: it makes the environment itself, with the request
 `eevee::once::environment_request(&spec, lifetime)` gives (the snapshot, image, and resources,
-the CLI's hosts and the spec's, and the CLI's login secret), and names it in the placement's
-`environment`, keeping `from_snapshot`. The run then uses that environment: eevee creates
-nothing, never retries in another environment (a provider error before the CLI's command is
-retried in the same one, where what a before command already did stays, so give such a run only
-before commands that can run twice), and when the run ends removes only the run's folder, the login's file with it, and the
-outputs and mounts the run made, the placement's and the CLI's own, Devin's answer file among
-them, but those there before it, such as the snapshot's own files, so the next run there finds
-what it would in a new environment, where it would have deleted the environment; a mount over a
-file already there, but for a folder mount's own folder, is refused. An output
-already there outside the snapshot's folder, an earlier run's whose removal failed, refuses the
-run, as does an answer file already there; inside it, such a leftover can't be told from the
-snapshot's own file, and comes back as the run's output. What the CLI left running stays, as does everything
-else, until the product deletes the environment, which it does once its runs end. So a process
-an earlier run's CLI left running can change the snapshot's folder after a later run's start
-check, such as writing project config the check would refuse: share an environment only between
-runs the product trusts alike, such as the agent and the test commands of one review of one pull
-request, never between runs on different users' or repositories' behalf.
+the CLI's hosts and the spec's, and the CLI's login secret), names it in the placement's
+`environment`, keeping `from_snapshot`, and deletes it once its runs end. The environment's
+network, secrets, image, and resources are those of the request it was made with, not each
+run's, so make one per CLI and set of hosts.
 
-Runs that share an environment each have their own folder, but share everything else, the
-snapshot's folder included, so give each its own copy of what it changes. The environment holds
-the CLI's login secret, which the provider gives every command there as a variable: eevee's own
-commands run without it, and the product's own, which may run a repository's code, should too
-(`env -u <the CLI's secret>`). A session can't use one: it pauses by deleting its environment.
-`RunSpec::check` refuses an `environment` without `from_snapshot`, with session carry
-(`session`), whose run folder is the same in every run, with a mount in the snapshot's folder,
-whose files would stay over the snapshot's, or with `services`, which only an environment's delete
-stops: start them there before its runs.
+The run then uses that environment. eevee creates nothing and never retries in another
+environment; a provider error before the CLI's command is retried in the same one, where what a
+before command already did stays, so give such a run only before commands that can run twice.
+
+When the run ends, where it would have deleted the environment, eevee removes:
+
+- the run's folder, the login's file with it;
+- the outputs and mounts the run made, the CLI's own outputs (Devin's answer file) too.
+
+The run is refused when:
+
+- an output or an answer file is already there outside the snapshot's folder, an earlier run's
+  whose removal failed (inside it, such a leftover can't be told from the snapshot's own file,
+  and comes back as the run's output);
+- a mount would go over a file or folder already there;
+- `RunSpec::check`: there is no `from_snapshot`, a session is carried (`session`), whose run
+  folder is the same in every run, a mount is in the snapshot's folder, or there are `services`,
+  which only an environment's delete stops (start them there before its runs). A session can't
+  use one either: it pauses by deleting its environment.
+
+What stays: everything else, the snapshot's folder included, which the runs share, so give each
+its own copy of what it changes; and what a run's CLI left running, which can change the
+snapshot's folder after a later run's start check, such as writing project config the check
+would refuse. Share an environment only between runs the product trusts alike, such as the agent
+and the test commands of one review of one pull request, never between runs on different users'
+or repositories' behalf. The environment holds the CLI's login secret, which the provider gives
+every command there as a variable: eevee's own commands run without it, and the product's own,
+which may run a repository's code, should too (`env -u <the CLI's secret>`).
 
 ### Before commands
 
