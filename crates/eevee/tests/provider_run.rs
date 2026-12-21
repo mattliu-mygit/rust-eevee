@@ -154,7 +154,7 @@ fn a_claude_run_on_the_fake_returns_the_same_outcome_as_locally() {
             .unwrap();
         // A blocked host fails at once through the dead proxy; the allowed ones and loopback
         // go direct.
-        let direct = "api.anthropic.com,pypi.org,localhost,127.0.0.1,::1";
+        let direct = "api.anthropic.com,pypi.org,localhost,127.0.0.1,::1,0.0.0.0";
         assert_eq!(
             exec["env"],
             json!({

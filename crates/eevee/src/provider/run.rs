@@ -1435,10 +1435,12 @@ const DEAD_PROXY: &str = "http://127.0.0.1:9";
 /// does), so a CLI that fetches something it can't reach, such as Devin's plugin downloads,
 /// waits out its own timeout, about 20 s before Devin starts and 36 s before it exits.
 /// `HTTPS_PROXY` and `HTTP_PROXY`, in both cases, point at [`DEAD_PROXY`], and `NO_PROXY` and
-/// `no_proxy` name every allowed host and loopback (`localhost`, `127.0.0.1`, `::1`), which go
-/// direct: loopback so a service on it, such as a database's HTTP port, still answers.
+/// `no_proxy` name every allowed host and this machine's own addresses (`localhost`, `127.0.0.1`,
+/// `::1`, and `0.0.0.0`, which a server listening on every address prints as its own), which go
+/// direct, so a service there, such as a database's HTTP port, still answers. The environment's
+/// own host name isn't known here, so a request to it goes to the dead proxy.
 ///
-/// With `allow` that is its hosts plus loopback; with `off`, which reaches nothing, loopback
+/// With `allow` that is its hosts plus those addresses; with `off`, which reaches nothing, those
 /// alone; with `open`, which reaches everything, nothing is set, since no request is blocked.
 /// A program that ignores the variables, as Node's own `fetch` does, still waits; a program that
 /// honours them reaches an allowed host direct, as it would without them.
@@ -1449,7 +1451,7 @@ fn dead_proxy(network: &Network) -> Vec<(String, String)> {
         Network::Open => return Vec::new(),
     };
     let mut direct: Vec<&str> = hosts.iter().map(String::as_str).collect();
-    direct.extend(["localhost", "127.0.0.1", "::1"]);
+    direct.extend(["localhost", "127.0.0.1", "::1", "0.0.0.0"]);
     let direct = direct.join(",");
     let mut env: Vec<(String, String)> = ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"]
         .into_iter()
@@ -3740,9 +3742,10 @@ mod tests {
     }
 
     #[test]
-    fn the_dead_proxy_sends_only_loopback_direct_with_no_network_and_isnt_set_when_open() {
+    fn the_dead_proxy_sends_only_the_environments_own_addresses_direct_with_no_network_and_isnt_set_when_open()
+     {
         let off: BTreeMap<_, _> = dead_proxy(&Network::Off).into_iter().collect();
-        assert_eq!(off["NO_PROXY"], "localhost,127.0.0.1,::1");
+        assert_eq!(off["NO_PROXY"], "localhost,127.0.0.1,::1,0.0.0.0");
         assert_eq!(off["no_proxy"], off["NO_PROXY"]);
         for key in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
             assert_eq!(off[key], DEAD_PROXY, "{key}");

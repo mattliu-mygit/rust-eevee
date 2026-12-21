@@ -350,7 +350,7 @@ fn the_agent_never_sees_the_secret_variable() {
     );
     let direct = started["env"]["NO_PROXY"].as_str().unwrap();
     assert!(
-        direct.starts_with("api.devin.ai,") && direct.ends_with(",localhost,127.0.0.1,::1"),
+        direct.starts_with("api.devin.ai,") && direct.ends_with(",localhost,127.0.0.1,::1,0.0.0.0"),
         "{direct}"
     );
     // Its login file is there, which the redactor reads.

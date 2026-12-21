@@ -1025,14 +1025,16 @@ revoke, such as a token made for it alone.
 
 A provider may drop a connection to a host the allowlist doesn't name rather than refuse it, as
 CoreWeave's does, so a program that tries one waits for its own timeout. Devin, for one, tries to
-download plugins as it starts and again as it exits, which took about 20 s before its first step
-and 36 s after its answer. So the CLI, its before and after commands, and its services run with
+download plugins as it starts and again as it exits, which took about 20 s before its first step and
+36 s after its answer. So the CLI, its before and after commands, and its services run with
 `HTTPS_PROXY`, `HTTP_PROXY`, `https_proxy`, and `http_proxy` set to `http://127.0.0.1:9`, where
 nothing listens, and with `NO_PROXY` and `no_proxy` naming every host the environment allows, plus
-`localhost`, `127.0.0.1`, and `::1`, which go direct: a blocked request then fails at once, and a
-service on loopback, such as a database's HTTP port, still answers. eevee's environments always
-use an allowlist; an environment of the product's own (`ProviderPlacement::environment`) is
-taken to allow what `once::environment_request` would. A network of `off` would get only loopback
+`localhost`, `127.0.0.1`, `::1`, and `0.0.0.0`, which go direct: a blocked request then fails at
+once, and a service on the environment's own addresses, such as a database's HTTP port or a dev
+server that prints `0.0.0.0` as its address, still answers. A request to the environment's own host
+name, which eevee doesn't know, goes to the dead proxy; use `localhost`. eevee's environments always
+use an allowlist; an environment of the product's own (`ProviderPlacement::environment`) is taken to
+allow what `once::environment_request` would. A network of `off` would get only those addresses
 direct, and an `open` one none of these, as nothing there is blocked. A product that sets any of
 `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, or `ALL_PROXY` (either case) in `additions.env` chose its
 own proxy, and eevee sets none of them. Programs that ignore these variables, such as Node's own
