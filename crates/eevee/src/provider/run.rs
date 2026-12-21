@@ -618,10 +618,10 @@ fn run_staged(
             } => {
                 let message = provider_message(cli, &doing, &error);
                 // Once the CLI's command started, the CLI may have acted (pushed, paid for its
-                // model), and a `no_response` may leave it running: never again elsewhere.
-                // Nor in the product's own environment, the only one the run may use.
-                let retry = retry_wait(provider, &error, attempt)
-                    .filter(|_| !cli_started && placement.environment.is_none());
+                // model), and a `no_response` may leave it running: never again elsewhere. In the
+                // product's own environment the next attempt is in the same one, after the
+                // attempt's drop removed its folder.
+                let retry = retry_wait(provider, &error, attempt).filter(|_| !cli_started);
                 let Some(wait) = retry else {
                     lock(&shared).ended(EndReason::Failed, Some(message.clone()));
                     return Err(Error::new(Kind::Sandbox(error.kind), message)

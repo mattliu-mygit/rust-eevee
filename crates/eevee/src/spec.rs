@@ -571,6 +571,15 @@ fn check_placement(spec: &RunSpec) -> Result<(), Error> {
                             .into(),
                     ));
                 }
+                Some(_)
+                    if (placement.mounts.iter())
+                        .any(|mount| mount.at.starts_with(SNAPSHOT_FOLDER)) =>
+                {
+                    return Err(refused(format!(
+                        "placement.environment can't take a mount in {SNAPSHOT_FOLDER}: what it \
+                         put over the snapshot's files would stay for the next run there"
+                    )));
+                }
                 Some(_) if !spec.services.is_empty() => {
                     return Err(refused(
                         "placement.environment can't start services: one that detaches, as a \
@@ -2196,7 +2205,7 @@ pub struct ProviderPlacement {
     /// one restore of a snapshot. Make it with [`crate::once::environment_request`]'s request, which
     /// gives it the CLI's hosts and login secret, and delete it once its runs end. eevee neither
     /// creates nor deletes it, and never retries a run in another environment: a provider error
-    /// before the CLI's command fails the run. When the run ends eevee removes the run's folder
+    /// before the CLI's command is retried in the same one. When the run ends eevee removes the run's folder
     /// (`/tmp/eevee-run-…`), the login's file with it, and the outputs and mounts the run made,
     /// the placement's and the CLI's own, Devin's answer file among them, but those there before
     /// it, such as the snapshot's own files, so the next run there finds what it would in a new
@@ -2210,8 +2219,8 @@ pub struct ProviderPlacement {
     /// a variable: eevee's own commands run without it, and the product's own should too
     /// (`env -u <secret>`), as they may run a repository's code. `None` creates one, as before.
     /// [`RunSpec::check`] refuses one without `from_snapshot`, with session carry (`session`),
-    /// whose folder is the same in every run, or with `services`, which only an environment's
-    /// delete stops, and a session ([`crate::session::Session`]), which pauses by deleting its
+    /// whose folder is the same in every run, with a mount in the snapshot's folder, or with
+    /// `services`, which only an environment's delete stops, and a session ([`crate::session::Session`]), which pauses by deleting its
     /// environment, refuses one.
     pub environment: Option<String>,
     /// How long the run's setup may take before its CLI starts: creating the environment,

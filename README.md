@@ -688,8 +688,8 @@ commands, can restore it once: it makes the environment itself, with the request
 `eevee::once::environment_request(&spec, lifetime)` gives (the snapshot, image, and resources,
 the CLI's hosts and the spec's, and the CLI's login secret), and names it in the placement's
 `environment`, keeping `from_snapshot`. The run then uses that environment: eevee creates
-nothing, never retries in another environment (a provider error before the CLI's command fails
-the run), and when the run ends removes only the run's folder, the login's file with it, and the
+nothing, never retries in another environment (a provider error before the CLI's command is
+retried in the same one), and when the run ends removes only the run's folder, the login's file with it, and the
 outputs and mounts the run made, the placement's and the CLI's own, Devin's answer file among
 them, but those there before it, such as the snapshot's own files, so the next run there finds
 what it would in a new environment, where it would have deleted the environment. An output
@@ -708,8 +708,10 @@ the CLI's login secret, which the provider gives every command there as a variab
 commands run without it, and the product's own, which may run a repository's code, should too
 (`env -u <the CLI's secret>`). A session can't use one: it pauses by deleting its environment.
 `RunSpec::check` refuses an `environment` without `from_snapshot`, with session carry
-(`session`), whose run folder is the same in every run, or with `services`, which only an
-environment's delete stops: start them there before its runs.
+(`session`), whose run folder is the same in every run, with a mount in the snapshot's folder,
+whose files would stay over the snapshot's, or with `services`, which only an environment's delete
+stops: start them there before its runs. A folder mount elsewhere at a folder already there takes
+back the entries it put at its top, not what it put inside folders already there.
 ### Before commands
 
 `RunSpec::before` holds shell commands a run on a provider runs before its CLI, such as one

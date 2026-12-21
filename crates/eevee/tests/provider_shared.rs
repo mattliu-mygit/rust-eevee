@@ -95,6 +95,8 @@ fn runs_share_the_products_environment_which_stays_without_their_folders() {
         unreachable!()
     };
     placement.environment = Some(id.clone());
+    // A folder outside the snapshot's that the environment has, as an image's.
+    std::fs::create_dir_all(world.path().join("state/envs").join(&id).join("root/opt")).unwrap();
 
     // Two runs in it: neither creates or deletes an environment, and each sees the other's
     // writes in the snapshot's folder; only the first writes the output, which the second doesn't
@@ -119,7 +121,7 @@ fn runs_share_the_products_environment_which_stays_without_their_folders() {
         // A folder mount at a folder already there takes back only what it put.
         eevee::spec::Mount {
             local: into_repo,
-            at: "/workspace/repo".into(),
+            at: "/opt".into(),
             read_only: false,
         },
     ];
@@ -165,13 +167,9 @@ fn runs_share_the_products_environment_which_stays_without_their_folders() {
             .join("root/mnt/findings")
             .exists()
     );
-    let repo = world
-        .path()
-        .join("state/envs")
-        .join(&id)
-        .join("root/workspace/repo");
-    assert!(!repo.join("run-finding.txt").exists());
-    assert!(repo.join("file").is_file());
+    let opt = world.path().join("state/envs").join(&id).join("root/opt");
+    assert!(opt.is_dir());
+    assert!(!opt.join("run-finding.txt").exists());
     let root = world.path().join("state/envs").join(&id).join("root");
     assert_eq!(
         std::fs::read_to_string(root.join("workspace/repo/written")).unwrap(),
@@ -255,6 +253,20 @@ fn an_environment_without_its_snapshot_or_for_a_session_is_refused() {
         "{}",
         error.message
     );
+    // Nor one with a mount in the snapshot's folder, whose files would stay over the snapshot's.
+    let mut mounted = spec.clone();
+    let Placement::Provider(placement) = &mut mounted.placement else {
+        unreachable!()
+    };
+    placement.from_snapshot = Some("snap-1".into());
+    placement.mounts = vec![eevee::spec::Mount {
+        local: world.path().to_path_buf(),
+        at: "/workspace/repo".into(),
+        read_only: true,
+    }];
+    let error = mounted.check().unwrap_err();
+    assert_eq!(error.kind, Kind::Refused);
+    assert!(error.message.contains("mount in"), "{}", error.message);
     // Nor one that starts services, which only an environment's delete stops.
     let mut served = spec.clone();
     let Placement::Provider(placement) = &mut served.placement else {
@@ -378,4 +390,31 @@ echo printed
     std::fs::write(out.join("answer.txt"), "stale answer").unwrap();
     let error = run(&spec, "Answer.").0.unwrap_err();
     assert_eq!(error.kind, Kind::Refused, "{error}");
+}
+
+#[test]
+fn a_passing_provider_error_before_the_cli_is_retried_in_the_same_environment() {
+    let world = World::new("shared-retried");
+    world.stand_in("claude", &claude_noting());
+    let provider =
+        world.provider_with(json!([{"method": "put", "kind": "no_response"}]), json!({}));
+    let snapshot = snapshot_of(&provider);
+    let mut spec = world.spec(claude(), Level::Auto, &provider);
+    spec.profile.network = true;
+    let Placement::Provider(placement) = &mut spec.placement else {
+        unreachable!()
+    };
+    placement.from_snapshot = Some(snapshot);
+    let request = eevee::once::environment_request(&spec, Duration::from_secs(900)).unwrap();
+    let EnvironmentId(id) = provider.create(&request).unwrap();
+    let Placement::Provider(placement) = &mut spec.placement else {
+        unreachable!()
+    };
+    placement.environment = Some(id.clone());
+    let made = world.sent("create").len();
+    let (result, _) = run(&spec, "Go.");
+    assert_eq!(result.unwrap().answer, "First part.\n\nSecond part.");
+    assert_eq!(world.sent("create").len(), made);
+    assert!(world.sent("put").len() >= 2);
+    assert_eq!(world.environments(), vec![id]);
 }
