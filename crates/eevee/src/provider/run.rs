@@ -2214,10 +2214,7 @@ impl<'c> Job<'_, 'c> {
                     .collect();
                 // Those already there, as the snapshot's own files, stay, as in a new
                 // environment from it.
-                let there = match self.existing_files(id, &outputs, deadline) {
-                    Ok(there) => there,
-                    Err(failure) => return Err(failure),
-                };
+                let there = self.existing_files(id, &outputs, deadline)?;
                 let mut kept = vec![relative(&self.layout.root)];
                 kept.extend(outputs.into_iter().filter(|output| !there.contains(output)));
                 (id.clone(), Some(kept))
