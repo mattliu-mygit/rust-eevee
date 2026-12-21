@@ -421,7 +421,10 @@ provider's log, or in a file the environment's commands can read.
 A value a product makes itself, which no provider holds, such as a short-lived token it mints for
 one command, isn't a secret: it goes on that command's stdin (`exec/stdin`), never in its `argv`
 or `env`, which a provider may pass as arguments. A provider passes `exec/stdin` bytes only to the
-command's input: it never logs them or keeps them once the command has read them.
+command's input: it never logs them or keeps them once the command has read them. The
+conformance case `stdin_bytes_reach_only_the_command` checks the
+first. On a provider whose `initialize` reports `stdin: false`, a product doesn't send such a
+value at all: it refuses the job there, or runs it without the value.
 
 ## Conformance
 

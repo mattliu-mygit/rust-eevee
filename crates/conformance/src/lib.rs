@@ -579,6 +579,7 @@ const CASES: &[Case] = &[
     case!(a_command_gets_the_images_path),
     case!(a_command_past_its_timeout_is_command_timeout, slow),
     case!(stdin_round_trips),
+    case!(stdin_bytes_reach_only_the_command),
     case!(cancel_stops_a_command, slow),
     case!(put_then_get_round_trips_modes),
     case!(put_past_64_mib_is_invalid_naming_the_limit),
@@ -1080,6 +1081,57 @@ fn stdin_round_trips(context: &Context) -> CaseResult {
         "cat answered exit code {exit_code} with stdout {stdout:?}; want exit code 0 and {want:?}"
     );
     provider.delete(&id).must("delete")
+}
+
+/// A product's own value, such as a token it minted, goes on a command's stdin; the provider
+/// passes it to the command and writes it nowhere else (the contract's Secrets).
+fn stdin_bytes_reach_only_the_command(context: &Context) -> CaseResult {
+    if !context.provider()?.capabilities().stdin {
+        return Err(Fail::Skipped("the provider reports stdin: false".into()));
+    }
+    let mut raw = context.raw()?;
+    let id = context.raw_create(&mut raw, &context.request())?;
+    let value = format!("stdin-value-{}", random_label());
+    let mut params = exec_params(
+        &id,
+        &[
+            "sh",
+            "-c",
+            &format!("test \"$(cat)\" = '{value}' && echo read"),
+        ],
+        json!({}),
+        COMMAND_TIMEOUT,
+    );
+    params["stdin"] = json!(true);
+    let exec = raw.send("exec", params)?;
+    let data = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        format!("{value}\n"),
+    );
+    raw.notify(
+        "exec/stdin",
+        json!({"request_id": exec, "data_base64": data, "close": true}),
+    )?;
+    let answer = raw.answer(exec, COMMAND_WAIT)?;
+    let code = exit_code(answer, "exec of a command reading its stdin")?;
+    let stdout = raw.output(exec, "stdout");
+    ensure!(
+        code == 0 && stdout == b"read\n",
+        "the command reading its stdin answered exit code {code} with stdout {:?}; want exit \
+         code 0 and \"read\\n\", having read the bytes sent",
+        String::from_utf8_lossy(&stdout)
+    );
+    raw.call("delete", json!({"id": id}), COMMAND_WAIT)?
+        .must("delete")?;
+    raw.finish();
+    let needle = Needle::Known(value.into_bytes());
+    for (place, data) in raw.everything_written() {
+        ensure!(
+            !needle.found_in(&data),
+            "the bytes sent to a command's stdin appear in {place}"
+        );
+    }
+    Ok(())
 }
 
 fn cancel_stops_a_command(context: &Context) -> CaseResult {

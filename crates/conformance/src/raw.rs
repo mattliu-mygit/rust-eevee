@@ -104,6 +104,17 @@ impl Raw {
         Ok(id)
     }
 
+    /// Sends a notification, which has no id and gets no answer.
+    pub(crate) fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
+        let message = json!({"jsonrpc": "2.0", "method": method, "params": params});
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or("the provider's stdin is closed")?;
+        let written = writeln!(stdin, "{message}").and_then(|()| stdin.flush());
+        written.map_err(|e| format!("can't write to the provider: {e}{}", self.stderr_tail()))
+    }
+
     /// Sends a request and waits up to `timeout` for its answer.
     pub(crate) fn call(
         &mut self,
