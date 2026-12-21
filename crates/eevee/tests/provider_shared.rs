@@ -257,3 +257,50 @@ fn a_run_whose_provider_stops_reading_ends_by_its_timeout_in_the_products_enviro
     let took = started.elapsed();
     assert!(took < Duration::from_secs(3 + 9), "{took:?}");
 }
+
+#[test]
+fn devins_answer_from_an_earlier_run_isnt_a_later_ones() {
+    // Devin at full writes its answer file only when told to; its answer file is absolute.
+    let world = World::new("shared-devin-answer");
+    world.stand_in(
+        "devin",
+        r#"root="${FAKE_PROVIDER_ROOT:?}"
+prev=""
+for arg in "$@"; do
+  [ "$prev" = "--export" ] && export="$root$arg"
+  prev="$arg"
+done
+printf '{"schema_version":"ATIF-v1.7","agent":{"name":"devin","version":"1"},"session_id":"d1","steps":[{"step_id":1,"source":"user","message":"hi"}]}' >"$export"
+if [ -f "$dir/answer-now" ]; then mkdir -p "$root/out"; printf 'first answer' >"$root/out/answer.txt"; fi
+echo printed
+"#,
+    );
+    let provider = world.provider();
+    let snapshot = snapshot_of(&provider);
+    let mut spec = world.spec(devin(), Level::Full, &provider);
+    spec.profile.network = true;
+    spec.profile.web = true;
+    if let eevee::spec::Agent::Devin { options, .. } = &mut spec.agent {
+        options.answer_file = Some(std::path::PathBuf::from("/out/answer.txt"));
+    }
+    let Placement::Provider(placement) = &mut spec.placement else {
+        unreachable!()
+    };
+    placement.from_snapshot = Some(snapshot);
+    let request = eevee::once::environment_request(&spec, Duration::from_secs(900)).unwrap();
+    let EnvironmentId(id) = provider.create(&request).unwrap();
+    let Placement::Provider(placement) = &mut spec.placement else {
+        unreachable!()
+    };
+    placement.environment = Some(id);
+    let marker = world.path().join("answer-now");
+    std::fs::write(&marker, "").unwrap();
+    let first = run(&spec, "Answer.").0.unwrap();
+    assert_eq!(first.answer, "first answer");
+    std::fs::remove_file(&marker).unwrap();
+    // The second writes none: its answer isn't the first's.
+    match run(&spec, "Answer.").0 {
+        Ok(outcome) => assert_ne!(outcome.answer, "first answer"),
+        Err(error) => assert!(!error.message.contains("first answer"), "{error}"),
+    }
+}

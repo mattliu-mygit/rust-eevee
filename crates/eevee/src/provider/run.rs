@@ -2302,11 +2302,18 @@ impl<'c> Job<'_, 'c> {
         if self.cancelled() {
             return Err(Ok(Ended::Cancelled));
         }
-        // In the product's own environment an earlier run's outputs may be there still: they go,
-        // so a file this run's CLI doesn't write comes back missing, as from a new environment.
-        if self.existing.is_some() && !self.outputs.is_empty() {
+        // In the product's own environment an earlier run's outputs, the placement's and the
+        // command line's, Devin's answer file among them, may be there still: they go, so a file
+        // this run's CLI doesn't write comes back missing, as from a new environment.
+        let earlier: Vec<String> = (self.outputs.iter().chain(&self.line.outputs))
+            .map(|output| match output.is_absolute() {
+                true => relative(output),
+                false => relative(&self.start.join(output)),
+            })
+            .collect();
+        if self.existing.is_some() && !earlier.is_empty() {
             let mut argv = ["rm", "-f", "--"].map(String::from).to_vec();
-            argv.extend(self.outputs.iter().map(|output| relative(output)));
+            argv.extend(earlier);
             match self.step(id, argv, BTreeMap::new(), deadline, |_, _| {}) {
                 Ok(Command::Exited(0)) => {}
                 Ok(Command::Cancelled) => return Err(Ok(Ended::Cancelled)),
