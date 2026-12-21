@@ -142,6 +142,7 @@ fn placement(provider: &Arc<Provider>, labels: &[(&str, &str)]) -> Placement {
         mounts: Vec::new(),
         outputs: Vec::new(),
         from_snapshot: None,
+        environment: None,
         setup_timeout: eevee::spec::DEFAULT_SETUP_TIMEOUT,
         start_in: None,
         session: None,

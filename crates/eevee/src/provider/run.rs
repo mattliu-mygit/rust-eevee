@@ -568,6 +568,7 @@ fn run_staged(
         },
         lifetime,
         after_as_agent: false,
+        existing: placement.environment.clone().map(EnvironmentId),
     };
     let mut attempt = 0;
     // When the run's setup time is up: its setup timeout from now, moved on by each wait between
@@ -618,7 +619,9 @@ fn run_staged(
                 let message = provider_message(cli, &doing, &error);
                 // Once the CLI's command started, the CLI may have acted (pushed, paid for its
                 // model), and a `no_response` may leave it running: never again elsewhere.
-                let retry = retry_wait(provider, &error, attempt).filter(|_| !cli_started);
+                // Nor in the product's own environment, the only one the run may use.
+                let retry = retry_wait(provider, &error, attempt)
+                    .filter(|_| !cli_started && placement.environment.is_none());
                 let Some(wait) = retry else {
                     lock(&shared).ended(EndReason::Failed, Some(message.clone()));
                     return Err(Error::new(Kind::Sandbox(error.kind), message)
@@ -764,6 +767,13 @@ impl SessionEnvironment {
         folder: &Path,
         notes: Notes,
     ) -> Result<(SessionEnvironment, CommandLine), Error> {
+        if placement.environment.is_some() {
+            return Err(refused(format!(
+                "{}: a session pauses by deleting its environment, so it can't use the product's \
+                 own (ProviderPlacement::environment)",
+                cli.binary()
+            )));
+        }
         if cli == Cli::Claude && spec.profile.keep_session && placement.session.is_none() {
             let mut kept = spec.clone();
             kept.profile.keep_session = false;
@@ -821,6 +831,7 @@ impl SessionEnvironment {
             notes: Arc::clone(&notes),
             lifetime,
             after_as_agent: false,
+            existing: None,
         };
         let created_at = Instant::now();
         let mut attempt = 0;
@@ -969,6 +980,7 @@ impl SessionEnvironment {
             notes: Arc::clone(&self.notes),
             lifetime: self.lifetime,
             after_as_agent: true,
+            existing: None,
         };
         let name = self.cli.binary();
         let failed = |failure: Failure| match failure {
@@ -1319,6 +1331,17 @@ fn job_name(cli: Cli) -> &'static str {
     }
 }
 
+/// [`crate::once::environment_request`]: the request [`create_request`] makes for a run from a
+/// snapshot, whose workdir is the snapshot's folder whatever the run's layout.
+pub(crate) fn environment_request(
+    spec: &RunSpec,
+    placement: &ProviderPlacement,
+    cli: Cli,
+    lifetime: u64,
+) -> Result<CreateRequest, Error> {
+    create_request(spec, placement, cli, &Layout::new(false)?, lifetime)
+}
+
 /// The create request: the placement's image and resources, the CLI's hosts (Devin's from the
 /// user's own login, which names its servers) and the spec's, the CLI's secret, and the caller's
 /// labels with `job` when they have none; living `lifetime` seconds.
@@ -1602,6 +1625,9 @@ struct Job<'a, 'c> {
     /// Whether the after commands run as the session's agent's user ([`AFTER_AS_AGENT`]), as a
     /// session's do at each save, rather than as eevee's steps' user.
     after_as_agent: bool,
+    /// The product's environment the run uses instead of creating one
+    /// ([`ProviderPlacement::environment`]).
+    existing: Option<EnvironmentId>,
 }
 
 /// Why an attempt has no outcome.
@@ -1680,10 +1706,17 @@ struct Environment<'a> {
     /// Set when the provider stopped reading the run's messages: the delete waits as after a
     /// cancel.
     hurry: std::cell::Cell<bool>,
+    /// For the product's own environment ([`ProviderPlacement::environment`]), the run's folder,
+    /// relative to `/`, which goes in place of the delete.
+    kept: Option<String>,
 }
 
 impl Drop for Environment<'_> {
     fn drop(&mut self) {
+        if let Some(root) = &self.kept {
+            self.clear(root);
+            return;
+        }
         let (send, deleted) = mpsc::channel();
         // Set once the provider asked for the delete to be tried again.
         let retrying = Arc::new(AtomicBool::new(false));
@@ -1738,6 +1771,40 @@ impl Drop for Environment<'_> {
         (self.notes)(text);
     }
 }
+
+impl Environment<'_> {
+    /// In the product's own environment, which stays, removes the run's folder `root` (relative
+    /// to `/`), the login's file with it, within [`CLEAR_WAIT`]; a failure is noted.
+    fn clear(&self, root: &str) {
+        let request = ExecRequest {
+            argv: ["rm", "-rf", "--", root].map(String::from).to_vec(),
+            cwd: Some("/".into()),
+            env: BTreeMap::new(),
+            timeout_seconds: CLEAR_WAIT.as_secs(),
+            stdin: false,
+        };
+        let id = &self.id.0;
+        let text = match self
+            .provider
+            .exec(&self.id, &request, &mut |_, _| {}, &|| false)
+        {
+            Ok(0) => return,
+            Ok(code) => {
+                format!("couldn't remove the run's folder in environment {id}: rm exited {code}")
+            }
+            Err(error) => {
+                format!(
+                    "couldn't remove the run's folder in environment {id}: {}",
+                    error.kind
+                )
+            }
+        };
+        (self.notes)(text);
+    }
+}
+
+/// How long removing the run's folder from the product's own environment may take.
+const CLEAR_WAIT: Duration = Duration::from_secs(60);
 
 /// Deletes the environment `id`, retrying a passing error (`no_response`, `quota`) as the steps
 /// before the CLI are: up to [`RETRIES`] times, after [`BACKOFF`], doubling, or the provider's
@@ -2089,13 +2156,20 @@ impl<'c> Job<'_, 'c> {
                 cli_started: false,
             }
         };
-        let id = match self.create(request, deadline) {
-            Ok(Some(id)) => id,
-            Ok(None) if self.cancelled() => return Err(Ok(Ended::Cancelled)),
-            Ok(None) => return Err(Ok(Ended::TimedOut)),
-            Err(error) => return Err(Err(provider_failure("create the run's environment")(error))),
+        // The product's own environment is used as it is: nothing is created, and at the end
+        // only the run's folder goes.
+        let (id, kept) = match &self.existing {
+            Some(id) => (id.clone(), Some(relative(&self.layout.root))),
+            None => match self.create(request, deadline) {
+                Ok(Some(id)) => (id, None),
+                Ok(None) if self.cancelled() => return Err(Ok(Ended::Cancelled)),
+                Ok(None) => return Err(Ok(Ended::TimedOut)),
+                Err(error) => {
+                    return Err(Err(provider_failure("create the run's environment")(error)));
+                }
+            },
         };
-        *created = true;
+        *created = kept.is_none();
         let environment = Environment {
             provider: Arc::clone(self.provider),
             id,
@@ -2103,6 +2177,7 @@ impl<'c> Job<'_, 'c> {
             cancel: self.cancel,
             deadline: std::cell::Cell::new(deadline),
             hurry: std::cell::Cell::new(false),
+            kept,
         };
         let id = &environment.id;
 
@@ -3068,6 +3143,7 @@ impl<'c> Job<'_, 'c> {
                         cancel: self.cancel,
                         deadline: std::cell::Cell::new(deadline),
                         hurry: std::cell::Cell::new(false),
+                        kept: None,
                     });
                 }
                 return Ok(None);

@@ -1,0 +1,177 @@
+//! Runs in the product's own environment (`ProviderPlacement::environment`): a product restores a
+//! snapshot once, in an environment it makes with `once::environment_request`'s request, and its
+//! runs use that environment instead of each creating one. eevee creates nothing, never retries
+//! in another environment, and when a run ends removes only the run's folder, the login's file
+//! with it, leaving the environment and its snapshot's folder to the product.
+//!
+//! The provider is `eevee-fake-provider` behind `tests/fixtures/provider-proxy` ([`provider`]),
+//! as in `tests/provider_snapshot.rs`.
+
+#[path = "support/provider.rs"]
+mod provider;
+mod support;
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use eevee::error::Kind;
+use eevee::spec::{Level, Placement, SNAPSHOT_FOLDER};
+use eevee_sandbox::types::{
+    CreateRequest, EnvironmentDefinition, EnvironmentId, Network, Resources, SnapshotId,
+};
+use provider::*;
+
+/// A Claude stand-in that reads its prompt, notes where it started and what the snapshot holds,
+/// and replays a short answer.
+fn claude_noting() -> String {
+    format!(
+        "cat >/dev/null\n\
+         root=$(cd \"$FAKE_PROVIDER_ROOT\" && pwd -P)\n\
+         pwd -P | sed \"s|^$root||\" >>\"$dir/seen-cwd\"\n\
+         cat \"$FAKE_PROVIDER_ROOT/workspace/repo/file\" >>\"$dir/seen-file\"\n\
+         echo mine >>\"$FAKE_PROVIDER_ROOT/workspace/repo/written\"\n\
+         cat '{}'",
+        fixture("claude/text-blocks.jsonl").display()
+    )
+}
+
+fn snapshot_of(provider: &eevee_sandbox::client::Provider) -> String {
+    let setup = provider
+        .create(&CreateRequest {
+            definition: EnvironmentDefinition {
+                image: IMAGE.into(),
+                install: Some("mkdir -p repo && echo hi >repo/file".into()),
+                workdir: SNAPSHOT_FOLDER.into(),
+                resources: Resources {
+                    cpu: "1".into(),
+                    memory: "1Gi".into(),
+                },
+                lifetime_seconds: 600,
+                network: Network::Off,
+                secrets: Vec::new(),
+                services: None,
+            },
+            labels: BTreeMap::from([("team".to_string(), "agents".to_string())]),
+            idempotency_key: "setup-shared".into(),
+            from_snapshot: None,
+        })
+        .unwrap();
+    let SnapshotId(snapshot) = provider.snapshot(&setup).unwrap();
+    provider.delete(&setup).unwrap();
+    snapshot
+}
+
+#[test]
+fn runs_share_the_products_environment_which_stays_without_their_folders() {
+    let world = World::new("shared");
+    world.stand_in("claude", &claude_noting());
+    let provider = world.provider();
+    let snapshot = snapshot_of(&provider);
+    let mut spec = world.spec(claude(), Level::Auto, &provider);
+    spec.profile.network = true;
+    let Placement::Provider(placement) = &mut spec.placement else {
+        unreachable!()
+    };
+    placement.from_snapshot = Some(snapshot.clone());
+    placement.start_in = Some("/workspace/repo".into());
+
+    // The product's environment, made from eevee's request: the snapshot, the CLI's hosts, and
+    // its login secret.
+    let request = eevee::once::environment_request(&spec, Duration::from_secs(900)).unwrap();
+    assert_eq!(request.from_snapshot, Some(SnapshotId(snapshot.clone())));
+    assert_eq!(request.definition.workdir, SNAPSHOT_FOLDER);
+    assert_eq!(request.definition.lifetime_seconds, 900);
+    assert_eq!(
+        request.definition.secrets,
+        vec!["CLAUDE_CODE_OAUTH_TOKEN".to_string()]
+    );
+    let (made, deleted) = (world.sent("create").len(), world.sent("delete").len());
+    let EnvironmentId(id) = provider.create(&request).unwrap();
+    let Placement::Provider(placement) = &mut spec.placement else {
+        unreachable!()
+    };
+    placement.environment = Some(id.clone());
+
+    // Two runs in it: neither creates or deletes an environment, and each sees the other's
+    // writes in the snapshot's folder.
+    for _ in 0..2 {
+        let (result, _) = run(&spec, "Go.");
+        assert_eq!(result.unwrap().answer, "First part.\n\nSecond part.");
+    }
+    assert_eq!(world.sent("create").len(), made + 1);
+    assert_eq!(world.sent("delete").len(), deleted);
+    assert_eq!(world.environments(), vec![id.clone()]);
+    let seen = |file: &str| std::fs::read_to_string(world.path().join(file)).unwrap();
+    assert_eq!(seen("seen-cwd"), "/workspace/repo\n/workspace/repo\n");
+    assert_eq!(seen("seen-file"), "hi\nhi\n");
+    let root = world.path().join("state/envs").join(&id).join("root");
+    assert_eq!(
+        std::fs::read_to_string(root.join("workspace/repo/written")).unwrap(),
+        "mine\nmine\n"
+    );
+    // The runs' folders, and the login's file in them, are gone.
+    let left: Vec<String> = std::fs::read_dir(root.join("tmp"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("eevee-run-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    world.assert_no_secret();
+
+    provider.delete(&EnvironmentId(id)).unwrap();
+    provider.delete_snapshot(&SnapshotId(snapshot)).unwrap();
+}
+
+#[test]
+fn a_provider_error_in_the_products_environment_isnt_retried_elsewhere() {
+    let world = World::new("shared-gone");
+    world.stand_in("claude", &claude_noting());
+    let provider = world.provider();
+    let snapshot = snapshot_of(&provider);
+    let mut spec = world.spec(claude(), Level::Auto, &provider);
+    spec.profile.network = true;
+    let Placement::Provider(placement) = &mut spec.placement else {
+        unreachable!()
+    };
+    placement.from_snapshot = Some(snapshot.clone());
+    // An environment the provider doesn't have.
+    placement.environment = Some("env-gone".into());
+    let (made, deleted) = (world.sent("create").len(), world.sent("delete").len());
+    let (result, _) = run(&spec, "Go.");
+    let error = result.unwrap_err();
+    assert!(matches!(error.kind, Kind::Sandbox(_)), "{error:?}");
+    assert_eq!(world.sent("create").len(), made);
+    assert_eq!(world.sent("delete").len(), deleted);
+    provider.delete_snapshot(&SnapshotId(snapshot)).unwrap();
+}
+
+#[test]
+fn an_environment_without_its_snapshot_or_for_a_session_is_refused() {
+    let world = World::new("shared-refused");
+    let provider = world.provider();
+    let mut spec = world.spec(claude(), Level::Auto, &provider);
+    spec.profile.network = true;
+    let Placement::Provider(placement) = &mut spec.placement else {
+        unreachable!()
+    };
+    placement.environment = Some("env-1".into());
+    let error = spec.check().unwrap_err();
+    assert_eq!(error.kind, Kind::Refused);
+    assert!(error.message.contains("from_snapshot"), "{}", error.message);
+    let error = eevee::once::environment_request(&spec, Duration::from_secs(60)).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused);
+
+    let Placement::Provider(placement) = &mut spec.placement else {
+        unreachable!()
+    };
+    placement.from_snapshot = Some("snap-1".into());
+    spec.profile.keep_session = true;
+    let error = match eevee::session::Session::start(&spec) {
+        Err(error) => error,
+        Ok(_) => panic!("a session in the product's environment started"),
+    };
+    assert_eq!(error.kind, Kind::Refused, "{}", error.message);
+    assert!(error.message.contains("pauses"), "{}", error.message);
+}

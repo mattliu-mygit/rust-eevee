@@ -554,6 +554,17 @@ fn check_placement(spec: &RunSpec) -> Result<(), Error> {
             if placement.from_snapshot.as_deref() == Some("") {
                 return Err(refused("placement.from_snapshot is empty".into()));
             }
+            match placement.environment.as_deref() {
+                Some("") => return Err(refused("placement.environment is empty".into())),
+                Some(_) if placement.from_snapshot.is_none() => {
+                    return Err(refused(
+                        "placement.environment names an environment, but from_snapshot names \
+                         no snapshot it was made from"
+                            .into(),
+                    ));
+                }
+                _ => {}
+            }
             check_read_only(&spec.workdir, &placement.read_only)?;
             check_mounts(placement)?;
             check_start(spec, placement)?;
@@ -2164,6 +2175,18 @@ pub struct ProviderPlacement {
     /// folder of the snapshot; a prompt names the snapshot's files by their paths there. A
     /// provider without snapshots refuses it before anything is created.
     pub from_snapshot: Option<String>,
+    /// An environment the product already made from `from_snapshot` and keeps, which the run uses
+    /// instead of creating its own, so several runs, and the product's own commands, can share
+    /// one restore of a snapshot. Make it with [`crate::once::environment_request`]'s request, which
+    /// gives it the CLI's hosts and login secret, and delete it once its runs end. eevee neither
+    /// creates nor deletes it, and never retries a run in another environment: a provider error
+    /// before the CLI's command fails the run. When the run ends eevee removes the run's folder
+    /// (`/tmp/eevee-run-…`), the login's file with it; the CLI's command has ended by then, but
+    /// what it left running, as what the product's own commands start, stays until the product
+    /// deletes the environment. `None` creates one, as before. [`RunSpec::check`] refuses one
+    /// without `from_snapshot`, and a session ([`crate::session::Session`]), which pauses by
+    /// deleting its environment, refuses one.
+    pub environment: Option<String>,
     /// How long the run's setup may take before its CLI starts: creating the environment,
     /// writing the login, putting the run's files and mounts, starting the socket bridges,
     /// running the before commands, starting the services, and the start checks, across every
@@ -2289,8 +2312,8 @@ pub struct Mount {
 }
 
 /// Two placements are equal when they name the same started provider (the same `Arc`) and the
-/// same image, labels, resources, read-only inputs, mounts, outputs, snapshot, setup timeout,
-/// start folder, session carry, and idle time.
+/// same image, labels, resources, read-only inputs, mounts, outputs, snapshot, environment, setup
+/// timeout, start folder, session carry, and idle time.
 impl PartialEq for ProviderPlacement {
     fn eq(&self, other: &ProviderPlacement) -> bool {
         Arc::ptr_eq(&self.provider, &other.provider)
@@ -2302,6 +2325,7 @@ impl PartialEq for ProviderPlacement {
             && self.mounts == other.mounts
             && self.outputs == other.outputs
             && self.from_snapshot == other.from_snapshot
+            && self.environment == other.environment
             && self.setup_timeout == other.setup_timeout
             && self.start_in == other.start_in
             && self.session == other.session
@@ -2324,6 +2348,7 @@ impl fmt::Debug for ProviderPlacement {
             .field("mounts", &self.mounts)
             .field("outputs", &self.outputs)
             .field("from_snapshot", &self.from_snapshot)
+            .field("environment", &self.environment)
             .field("setup_timeout", &self.setup_timeout)
             .field("start_in", &self.start_in)
             .field("session", &self.session)

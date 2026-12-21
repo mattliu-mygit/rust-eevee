@@ -252,6 +252,47 @@ pub struct Usage {
     pub cost_usd: Option<f64>,
 }
 
+/// The create request of the environment a [`run_once`] of `spec` would make, which a product
+/// makes itself and names in [`crate::spec::ProviderPlacement::environment`] to share one
+/// environment between runs and its own commands: from the placement's snapshot, image, and
+/// resources, reaching the CLI's hosts and the spec's, with the CLI's login secret and the
+/// placement's labels, living `lifetime`. Refused for a spec [`RunSpec::check`] refuses, one not
+/// on a provider, and one without `from_snapshot`.
+pub fn environment_request(
+    spec: &RunSpec,
+    lifetime: std::time::Duration,
+) -> Result<eevee_sandbox::types::CreateRequest, Error> {
+    let Placement::Provider(placement) = &spec.placement else {
+        return Err(refused(
+            "environment_request is for a run on a provider".into(),
+        ));
+    };
+    if placement.from_snapshot.is_none() {
+        return Err(refused(
+            "environment_request needs placement.from_snapshot, the snapshot the environment is \
+             made from"
+                .into(),
+        ));
+    }
+    let mut checked = spec.clone();
+    if let Placement::Provider(p) = &mut checked.placement {
+        p.environment = None;
+    }
+    checked.check()?;
+    let cli = match &spec.agent {
+        Agent::Claude { .. } => Cli::Claude,
+        Agent::Codex { .. } => Cli::Codex,
+        Agent::Devin { .. } => Cli::Devin,
+        Agent::Cursor { .. } => Cli::Cursor,
+        Agent::Acp { .. } => {
+            return Err(refused(
+                "environment_request is for run_once's CLIs; an ACP agent runs as a session".into(),
+            ));
+        }
+    };
+    crate::provider::run::environment_request(spec, placement, cli, lifetime.as_secs())
+}
+
 /// Runs `spec`'s agent once on `prompt`, until it ends, `spec.timeout` passes, or `cancel` is
 /// set, on this machine or in a provider's environment, as `spec.placement` says. Events go to
 /// `events` as they are read. Checks the spec first ([`RunSpec::check`]), and refuses what this

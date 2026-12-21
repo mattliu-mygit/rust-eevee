@@ -485,6 +485,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             mounts: Vec::new(),
             outputs: Vec::new(),
             from_snapshot: None,
+            environment: None,
             // Creating the environment (its image pull included), the login, the puts, and
             // any before commands get 10 minutes; `timeout` is the CLI's alone.
             setup_timeout: DEFAULT_SETUP_TIMEOUT,
@@ -586,6 +587,8 @@ refusing a provider that doesn't speak contract version 1, are the product's.
   same rules, and comes back the same way, as the run's answer.
 - `from_snapshot`: a snapshot to create the environment from (see
   [Runs from a snapshot](#runs-from-a-snapshot)), or `None`.
+- `environment`: an environment the product already made from `from_snapshot` and keeps, which
+  the run uses instead of creating one, or `None` (see [Sharing one environment](#sharing-one-environment)).
 - `start_in`: a folder in the snapshot the CLI starts in, or `None` for the run's own `work/`
   (see [Runs from a snapshot](#runs-from-a-snapshot)).
 - `setup_timeout`: how long the run's setup may take before its CLI starts, usually
@@ -676,6 +679,23 @@ The product stays responsible for the rest of what the snapshot holds: the instr
 reads from it (`CLAUDE.md`, `AGENTS.md`), which steer the agent but don't loosen its
 permissions, and what the `folders` hold.
 
+
+### Sharing one environment
+
+Each run from a snapshot restores it, which for a large snapshot takes most of a run's setup. A
+product that runs several things in the same checkouts, such as an agent and its own test
+commands, can restore it once: it makes the environment itself, with the request
+`eevee::once::environment_request(&spec, lifetime)` gives (the snapshot, image, and resources,
+the CLI's hosts and the spec's, and the CLI's login secret), and names it in the placement's
+`environment`, keeping `from_snapshot`. The run then uses that environment: eevee creates
+nothing, never retries in another environment (a provider error before the CLI's command fails
+the run), and when the run ends removes only the run's folder, the login's file with it, where it
+would have deleted the environment. What the CLI left running stays, as does everything outside
+the run's folder, until the product deletes the environment, which it does once its runs end.
+Runs that share an environment each have their own folder, but share everything else, the
+snapshot's folder included, so give each its own copy of what it changes. A session can't use
+one: it pauses by deleting its environment. `RunSpec::check` refuses an `environment` without
+`from_snapshot`.
 ### Before commands
 
 `RunSpec::before` holds shell commands a run on a provider runs before its CLI, such as one
