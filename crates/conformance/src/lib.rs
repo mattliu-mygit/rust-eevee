@@ -1529,17 +1529,20 @@ fn list_snapshots_finds_by_labels_and_forgets_deleted(context: &Context) -> Case
 
     let long = "v".repeat(55);
     for (key, value) in [("bad.key", "v"), ("key", "ends_"), ("long", long.as_str())] {
-        let bad = BTreeMap::from([(key.to_string(), value.to_string())]);
+        // With this case's labels too, so cleanup finds a snapshot a provider wrongly takes.
+        let mut bad = context.labels();
+        bad.insert(key.to_string(), value.to_string());
         let what = format!("snapshot with the label {key:?} = {value:?}");
-        let e = must_fail(
-            provider.snapshot_labeled(&environment, &bad),
-            ErrorKind::Invalid,
-            &what,
-        )?;
+        let taken = provider.snapshot_labeled(&environment, &bad);
+        if let Ok(snapshot) = &taken {
+            note_snapshot(context, snapshot.clone());
+        }
+        let e = must_fail(taken, ErrorKind::Invalid, &what)?;
         ensure!(
             e.message.contains(key),
             "{what} failed with {e:?}, whose message doesn't name {key:?}"
         );
+        let bad = BTreeMap::from([(key.to_string(), value.to_string())]);
         must_fail(
             provider.list_snapshots(&bad),
             ErrorKind::Invalid,
