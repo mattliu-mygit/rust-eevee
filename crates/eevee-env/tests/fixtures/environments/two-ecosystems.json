@@ -1,0 +1,31 @@
+{
+ "image": "registry.example.com/example-org/review-tools:1",
+ "setup": "export CARGO_HOME=/workspace/.cargo npm_config_cache=/workspace/.npm && (cd head && cargo fetch --locked) && (cd head/web && npm ci --no-audit --no-fund) && { (cd head && cargo test --workspace --no-run --locked) || echo \"setup: building the tests failed\" >&2; }",
+ "setup_network": {
+  "mode": "allow",
+  "hosts": [
+   "crates.io",
+   "index.crates.io",
+   "static.crates.io",
+   "github.com",
+   "codeload.github.com",
+   "registry.npmjs.org"
+  ]
+ },
+ "review_network": {
+  "mode": "off"
+ },
+ "store": {
+  "lockfiles": [
+   "Cargo.lock",
+   "web/package-lock.json"
+  ],
+  "keep": 2,
+  "archive": [
+   ".cargo",
+   ".npm",
+   "head/web/node_modules"
+  ],
+  "prune": true
+ }
+}

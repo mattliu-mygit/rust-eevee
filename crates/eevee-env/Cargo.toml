@@ -1,0 +1,12 @@
+[package]
+name = "eevee-env"
+description = "Environment files: the image, setup, secrets, and dependency store a repository's sandboxes are made with, and the setup script its steps turn into"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+eevee-sandbox = { path = "../eevee-sandbox" }
+# Stops a secret's command and everything it started when it runs past its time.
+libc = "0.2.191"
+serde_json = "1.0.157"

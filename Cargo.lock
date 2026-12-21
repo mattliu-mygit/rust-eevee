@@ -135,6 +135,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "eevee-env"
+version = "0.1.0"
+dependencies = [
+ "eevee-sandbox",
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "eevee-sandbox"
 version = "0.1.0"
 dependencies = [

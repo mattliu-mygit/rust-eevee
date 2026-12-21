@@ -1,0 +1,24 @@
+{
+ "image": "registry.example.com/example-org/review-tools:1",
+ "setup": "export GOMODCACHE=/workspace/.go/mod && (cd head && go mod download) && { (cd head && go vet ./...) || echo \"setup: go vet failed\" >&2; }",
+ "setup_network": {
+  "mode": "allow",
+  "hosts": [
+   "proxy.golang.org"
+  ]
+ },
+ "review_network": {
+  "mode": "off"
+ },
+ "store": {
+  "lockfiles": [
+   "go.sum"
+  ],
+  "keep": 2,
+  "archive": [
+   ".go",
+   "head/.cache/tools"
+  ],
+  "prune": true
+ }
+}

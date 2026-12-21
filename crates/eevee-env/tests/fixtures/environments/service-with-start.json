@@ -1,0 +1,34 @@
+{
+ "image": "registry.example.com/example-org/review-tools:2",
+ "setup": "set -u; cd /workspace; export GOMODCACHE=/workspace/.go/mod; (cd head && go mod download) >&2 && echo \"Go: modules downloaded.\"; (cd head/web && bun install --frozen-lockfile) >&2 && echo \"JavaScript: installed.\"; mkdir -p /workspace/.db && printf '#!/bin/sh\\necho starting the database\\n' > /workspace/.db/start && chmod 755 /workspace/.db/start",
+ "setup_network": {
+  "mode": "allow",
+  "hosts": [
+   "proxy.golang.org",
+   "sum.golang.org",
+   "storage.googleapis.com",
+   "registry.npmjs.org",
+   "github.com",
+   "codeload.github.com"
+  ]
+ },
+ "start": "[ -x /workspace/.db/start ] && /workspace/.db/start || true",
+ "review_network": {
+  "mode": "off"
+ },
+ "store": {
+  "lockfiles": [
+   "go.sum",
+   "web/bun.lock"
+  ],
+  "keep": 2,
+  "invalidate": [
+   "db/migrations/**"
+  ],
+  "archive": [
+   ".go",
+   "head/web/node_modules"
+  ],
+  "prune": true
+ }
+}
