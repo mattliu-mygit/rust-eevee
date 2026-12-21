@@ -152,7 +152,21 @@ fn a_claude_run_on_the_fake_returns_the_same_outcome_as_locally() {
             .into_iter()
             .find(|exec| exec["argv"].as_array().unwrap().contains(&json!("claude")))
             .unwrap();
-        assert_eq!(exec["env"], json!({"HOME": format!("{root}/home")}));
+        // A blocked host fails at once through the dead proxy; the allowed ones and loopback
+        // go direct.
+        let direct = "api.anthropic.com,pypi.org,localhost,127.0.0.1,::1";
+        assert_eq!(
+            exec["env"],
+            json!({
+                "HOME": format!("{root}/home"),
+                "HTTPS_PROXY": "http://127.0.0.1:9",
+                "HTTP_PROXY": "http://127.0.0.1:9",
+                "https_proxy": "http://127.0.0.1:9",
+                "http_proxy": "http://127.0.0.1:9",
+                "NO_PROXY": direct,
+                "no_proxy": direct,
+            })
+        );
         assert!(world.sent("get").is_empty(), "nothing is fetched");
         assert!(world.environments().is_empty(), "{level:?}");
         world.assert_no_secret();
@@ -1150,6 +1164,41 @@ fn the_clis_exit_code_comes_back() {
     let error = run(&spec, "Go.").0.unwrap_err();
     assert_eq!(error.kind, Kind::Sandbox(ErrorKind::Auth), "{error}");
     assert_eq!(error.exit_code, None);
+}
+
+#[test]
+fn a_products_own_proxy_replaces_the_dead_one() {
+    // A product that sets any proxy variable in additions.env chose its own: eevee sets none of
+    // the dead proxy's, so they don't mix.
+    let world = World::new("own-proxy");
+    let stream = fixture("claude/text-blocks.jsonl");
+    world.stand_in(
+        "claude",
+        &format!("cat >/dev/null\ncat '{}'", stream.display()),
+    );
+    let provider = world.provider();
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    spec.additions.env = BTreeMap::from([(
+        "https_proxy".to_string(),
+        "http://proxy.example.com:3128".to_string(),
+    )]);
+    run(&spec, "Go.").0.unwrap();
+    let exec = world
+        .sent("exec")
+        .into_iter()
+        .find(|exec| exec["argv"].as_array().unwrap().contains(&json!("claude")))
+        .unwrap();
+    let env = exec["env"].as_object().unwrap();
+    assert_eq!(env["https_proxy"], "http://proxy.example.com:3128");
+    for key in [
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "http_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ] {
+        assert!(!env.contains_key(key), "{key} in {env:?}");
+    }
 }
 
 #[test]
