@@ -22,7 +22,7 @@
 //! of the run's own, Claude's included; Codex's `CODEX_HOME`, with its `HOME` inside, as on this
 //! machine). Nothing of this machine's home is put: `settings: user` is refused. The CLI, its
 //! before and after commands, and its services get proxy variables that fail a request to a host the
-//! network doesn't allow at once ([`dead_proxy`]), unless the spec sets its own. The
+//! network doesn't allow at once ([`Network::dead_proxy`]), unless the spec sets its own. The
 //! placement's mounts go in a second put, at `/`, each at its absolute path, and its `outputs`
 //! are read back with the command line's, through the redaction, into `Outcome::outputs`.
 //!
@@ -1397,7 +1397,7 @@ fn create_request(
 }
 
 /// The CLI's environment there: its home (and Codex's own), the dead proxy for `network`
-/// ([`dead_proxy`]), the spec's additions, then what its command line sets. Nothing of this
+/// ([`Network::dead_proxy`]), the spec's additions, then what its command line sets. Nothing of this
 /// machine's: the image's `PATH` and locale apply.
 fn environment(
     spec: &RunSpec,
@@ -1415,7 +1415,7 @@ fn environment(
         .chain(line.env.keys())
         .any(|key| PROXY_VARIABLES.contains(&key.to_ascii_lowercase().as_str()));
     if !own_proxy {
-        env.extend(dead_proxy(network));
+        env.extend(network.dead_proxy());
     }
     env.extend(spec.additions.env.clone());
     env.extend(line.env.clone());
@@ -1423,44 +1423,8 @@ fn environment(
 }
 
 /// The variables, lowercased, that name a proxy: one in `additions.env` or the command line's
-/// means the product chose its own, and eevee sets none of [`dead_proxy`]'s.
+/// means the product chose its own, and eevee sets none of [`Network::dead_proxy`]'s.
 const PROXY_VARIABLES: [&str; 4] = ["https_proxy", "http_proxy", "no_proxy", "all_proxy"];
-
-/// Where [`dead_proxy`] sends a blocked request: the discard port on loopback, where nothing
-/// listens, so the connection is refused at once.
-const DEAD_PROXY: &str = "http://127.0.0.1:9";
-
-/// The proxy variables that make a request to a host the environment's `network` doesn't allow
-/// fail at once, rather than hang: a provider may drop such a connection silently (CoreWeave's
-/// does), so a CLI that fetches something it can't reach, such as Devin's plugin downloads,
-/// waits out its own timeout, about 20 s before Devin starts and 36 s before it exits.
-/// `HTTPS_PROXY` and `HTTP_PROXY`, in both cases, point at [`DEAD_PROXY`], and `NO_PROXY` and
-/// `no_proxy` name every allowed host and this machine's own addresses (`localhost`, `127.0.0.1`,
-/// `::1`, and `0.0.0.0`, which a server listening on every address prints as its own), which go
-/// direct, so a service there, such as a database's HTTP port, still answers. The environment's
-/// own host name isn't known here, so a request to it goes to the dead proxy.
-///
-/// With `allow` that is its hosts plus those addresses; with `off`, which reaches nothing, those
-/// alone; with `open`, which reaches everything, nothing is set, since no request is blocked.
-/// A program that ignores the variables, as Node's own `fetch` does, still waits; a program that
-/// honours them reaches an allowed host direct, as it would without them.
-fn dead_proxy(network: &Network) -> Vec<(String, String)> {
-    let hosts: &[String] = match network {
-        Network::Allow { hosts } => hosts,
-        Network::Off => &[],
-        Network::Open => return Vec::new(),
-    };
-    let mut direct: Vec<&str> = hosts.iter().map(String::as_str).collect();
-    direct.extend(["localhost", "127.0.0.1", "::1", "0.0.0.0"]);
-    let direct = direct.join(",");
-    let mut env: Vec<(String, String)> = ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"]
-        .into_iter()
-        .map(|key| (key.to_string(), DEAD_PROXY.to_string()))
-        .collect();
-    env.push(("NO_PROXY".to_string(), direct.clone()));
-    env.push(("no_proxy".to_string(), direct));
-    env
-}
 
 /// Where a run's files go in its environment, under `/tmp/eevee-run-<random>`, or for a run
 /// that carries its session `/tmp/eevee-run-session` ([`SESSION_ROOT`]).
@@ -3739,18 +3703,6 @@ mod tests {
             project_names(Cli::Claude, Level::Full),
             [".claude/settings.json", ".claude/settings.local.json"]
         );
-    }
-
-    #[test]
-    fn the_dead_proxy_sends_only_the_environments_own_addresses_direct_with_no_network_and_isnt_set_when_open()
-     {
-        let off: BTreeMap<_, _> = dead_proxy(&Network::Off).into_iter().collect();
-        assert_eq!(off["NO_PROXY"], "localhost,127.0.0.1,::1,0.0.0.0");
-        assert_eq!(off["no_proxy"], off["NO_PROXY"]);
-        for key in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
-            assert_eq!(off[key], DEAD_PROXY, "{key}");
-        }
-        assert!(dead_proxy(&Network::Open).is_empty());
     }
 
     #[test]

@@ -218,6 +218,11 @@ fn parse(entry: &Value) -> Option<SetupSecret> {
 pub struct SecretValue(String);
 
 impl SecretValue {
+    /// A value the product holds already, such as one made by a source of its own.
+    pub fn new(value: impl Into<String>) -> SecretValue {
+        SecretValue(value.into())
+    }
+
     /// The value itself, for the setup's environment alone.
     pub fn expose(&self) -> &str {
         &self.0

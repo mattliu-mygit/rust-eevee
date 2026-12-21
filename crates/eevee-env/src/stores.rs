@@ -1,0 +1,1177 @@
+//! Dependency stores: snapshots of a repository's default branch with its dependencies installed,
+//! which work on the repository starts from instead of running its own setup.
+//!
+//! A store is built from the default branch's newest commit, X, never from a change's code (a
+//! change's setup could poison what other work starts from): a setup environment of the
+//! environment file's image gets X checked out, runs the store's setup ([`EnvironmentFile::store_setup`]),
+//! and is snapshotted. The product does the build, since it owns the environments; this module
+//! says when one is due ([`Index::due`]), records it ([`Index::change`]), and later finds it.
+//!
+//! The **index** is a JSON file at a path the product picks ([`Index::new`]), so two products on
+//! one machine can share it: it records each store's repository, provider, X, recipe
+//! ([`recipe_key`]: a hash of the image, the setup, the lockfile globs, and the archives, so a
+//! changed recipe builds again), each lockfile's git blob ID at X, the snapshot, the image's
+//! `PATH`, its size, its setup's output, and when it was built and last used. Every change holds
+//! an exclusive `flock` on the index's folder. It is a local file because not every provider can
+//! list snapshots by label.
+//!
+//! Work on a change ([`Index::lookup`]) starts from the newest store of its recipe on its provider
+//! when, for each file the change touches and each lockfile name, the lockfile of that name
+//! nearest above the file is the same at the change's head as at X, and no file the recipe's
+//! `invalidate` matches differs ([`decide`]): a **hit**. Its environments then start from the
+//! store and check the head (and a base) out over X, from a pack of the objects they hold that X
+//! lacks ([`Git::pack`], made from the product's clone; `crate::prepare::STORE_CHECKOUT`).
+//! Otherwise, when a store of the recipe exists, a **near miss**: the work's setup runs on top of
+//! the newest store, so installs fetch only the difference, and the store itself is never
+//! written. With no store of the recipe, a **miss**: setup from the image.
+//!
+//! Eviction ([`choose`]) keeps the `keep` most recently used stores per repository and a total
+//! size budget across them, never one in use or just used, nor a repository's newest.
+//!
+//! Git runs on the product's clone ([`Git`]): a blob-less clone works, as lockfiles are compared
+//! by blob ID, which git reads from the commits' folders alone.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use regex::Regex;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::file::EnvironmentFile;
+
+/// The most bytes of objects a hit's checkout pack may take by default: a product puts it in an
+/// environment with its other files, and a put carries at most 64 MiB. A change further from the
+/// store is a near miss.
+pub const PACK_MOST: usize = 48 * 1024 * 1024;
+/// How recently a store was used for eviction to leave it by default: a product records the store
+/// in its own work's records moments after it picks it.
+pub const RECENT_USE: i64 = 10 * 60;
+/// How long a git command may take by default.
+pub const GIT_LIMIT: Duration = Duration::from_secs(5 * 60);
+
+/// One store, as the index records it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Store {
+    pub repo: String,
+    /// The provider's name in eevee's config.
+    pub provider: String,
+    /// The [`recipe_key`] of the environment file it was built by.
+    pub recipe: String,
+    /// The default branch's commit it holds, X.
+    pub commit: String,
+    /// Each lockfile at X, by path, and its git blob ID.
+    pub lockfiles: BTreeMap<String, String>,
+    /// A [`digest`] of the files `invalidate` matches at X, so the default branch's change to one,
+    /// such as a new migration, builds a new store.
+    pub invalidated: String,
+    pub snapshot: String,
+    /// The image's `PATH`, as the build's environment had it.
+    pub path: String,
+    pub image: String,
+    pub size_bytes: u64,
+    /// Unix seconds.
+    pub built_at: i64,
+    pub last_used_at: i64,
+    /// What the store's setup printed on its standard output.
+    pub setup_output: String,
+}
+
+impl Store {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "repo": self.repo, "provider": self.provider, "recipe": self.recipe,
+            "commit": self.commit, "lockfiles": self.lockfiles, "invalidated": self.invalidated,
+            "snapshot": self.snapshot,
+            "path": self.path, "image": self.image, "size_bytes": self.size_bytes,
+            "built_at": self.built_at, "last_used_at": self.last_used_at,
+            "setup_output": self.setup_output,
+        })
+    }
+
+    pub fn from_json(v: &Value) -> Option<Store> {
+        let text = |k: &str| v[k].as_str().map(str::to_string);
+        Some(Store {
+            repo: text("repo")?,
+            provider: text("provider")?,
+            recipe: text("recipe")?,
+            commit: text("commit")?,
+            lockfiles: v["lockfiles"]
+                .as_object()?
+                .iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                .collect(),
+            invalidated: text("invalidated").unwrap_or_default(),
+            snapshot: text("snapshot")?,
+            path: text("path").unwrap_or_default(),
+            image: text("image").unwrap_or_default(),
+            size_bytes: v["size_bytes"].as_u64().unwrap_or_default(),
+            built_at: v["built_at"].as_i64()?,
+            last_used_at: v["last_used_at"].as_i64().unwrap_or_default(),
+            setup_output: text("setup_output").unwrap_or_default(),
+        })
+    }
+
+    /// When it was last used, or built when never.
+    pub fn used(&self) -> i64 {
+        self.last_used_at.max(self.built_at)
+    }
+
+    /// The first 12 characters of its commit.
+    pub fn short_commit(&self) -> &str {
+        &self.commit[..self.commit.len().min(12)]
+    }
+}
+
+/// Whose stores a lookup or a build is about: a repository's on a provider, built by an
+/// environment file's recipe.
+#[derive(Clone, Copy, Debug)]
+pub struct Target<'a> {
+    pub provider: &'a str,
+    pub repo: &'a str,
+    pub file: &'a EnvironmentFile,
+}
+
+/// A hash of what makes a store of file's what it is: the image, the store's setup, the lockfile
+/// globs, and the archived folders and whether they are pruned. None when file names no store.
+pub fn recipe_key(file: &EnvironmentFile) -> Option<String> {
+    let recipe = file.store.as_ref()?;
+    let setup = file.store_setup().map(|s| s.to_value());
+    // A recipe from before archives and pruning hashes as it did, so its stores keep fitting.
+    let text = match (recipe.archive.is_empty(), recipe.prune) {
+        (true, _) => json!([file.image, setup, recipe.lockfiles]),
+        (false, false) => json!([file.image, setup, recipe.lockfiles, recipe.archive]),
+        (false, true) => json!([file.image, setup, recipe.lockfiles, recipe.archive, "prune"]),
+    }
+    .to_string();
+    Some(hex(&Sha256::digest(text.as_bytes())[..8]))
+}
+
+/// A digest of a lockfile map, which a store and a product's build records keep.
+pub fn digest(lockfiles: &BTreeMap<String, String>) -> String {
+    hex(&Sha256::digest(json!(lockfiles).to_string().as_bytes())[..8])
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// bytes as people read a size: `3.4 GB`, `48 MB`, `12 KB`.
+pub fn size(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= 1024.0 * MB {
+        format!("{:.1} GB", b / (1024.0 * MB))
+    } else if b >= MB {
+        format!("{:.0} MB", b / MB)
+    } else {
+        format!("{:.0} KB", b / 1024.0)
+    }
+}
+
+/// A path glob as a regex over a whole path: `**` matches any run of folders, `*` and `?` match
+/// within one folder or file name, and every other character matches itself.
+pub fn glob(pattern: &str) -> Regex {
+    let mut re = String::from("^");
+    let mut rest = pattern;
+    while let Some(c) = rest.chars().next() {
+        let (part, len) = if rest.starts_with("**/") {
+            ("(?:.*/)?".to_string(), 3)
+        } else if rest.starts_with("**") {
+            (".*".to_string(), 2)
+        } else if c == '*' {
+            ("[^/]*".to_string(), 1)
+        } else if c == '?' {
+            ("[^/]".to_string(), 1)
+        } else {
+            (regex::escape(&c.to_string()), c.len_utf8())
+        };
+        re.push_str(&part);
+        rest = &rest[len..];
+    }
+    re.push('$');
+    Regex::new(&re).expect("every literal character is escaped")
+}
+
+/// The index of stores, a JSON file.
+#[derive(Clone, Debug)]
+pub struct Index {
+    path: PathBuf,
+}
+
+/// An exclusive flock, held until it drops.
+struct Flock(#[allow(dead_code)] std::fs::File);
+
+impl Index {
+    /// The index at path, such as `<state>/stores/index.json`; a missing file is an empty index.
+    pub fn new(path: impl Into<PathBuf>) -> Index {
+        Index { path: path.into() }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The stores it records.
+    pub fn read(&self) -> Vec<Store> {
+        std::fs::read(&self.path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|v| v["stores"].as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(Store::from_json)
+            .collect()
+    }
+
+    /// Changes the stores with change and writes them back, whole (a new file renamed over the
+    /// old), under an exclusive flock on the index's folder, which every change of every product
+    /// sharing the index waits for.
+    pub fn change<T>(&self, change: impl FnOnce(&mut Vec<Store>) -> T) -> std::io::Result<T> {
+        let dir = self.path.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        let _held = lock(dir)?;
+        let mut stores = self.read();
+        let result = change(&mut stores);
+        let stores: Vec<Value> = stores.iter().map(Store::to_json).collect();
+        let text = serde_json::to_string_pretty(&json!({"format": 1, "stores": stores}))
+            .expect("JSON values encode")
+            + "\n";
+        let name = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let new = dir.join(format!(".{name}.{}.new", std::process::id()));
+        std::fs::write(&new, text)?;
+        std::fs::rename(&new, &self.path)?;
+        Ok(result)
+    }
+
+    /// The stores of target's repository on its provider built by its file's recipe, newest
+    /// first; none when the file names no store.
+    pub fn fitting(&self, target: Target) -> Vec<Store> {
+        let Some(key) = recipe_key(target.file) else {
+            return Vec::new();
+        };
+        let mut stores: Vec<Store> = self
+            .read()
+            .into_iter()
+            .filter(|s| s.repo == target.repo && s.provider == target.provider && s.recipe == key)
+            .collect();
+        stores.sort_by_key(|s| std::cmp::Reverse(s.built_at));
+        stores
+    }
+
+    /// The newest of [`Index::fitting`], which most work starts from.
+    pub fn newest(&self, target: Target) -> Option<Store> {
+        self.fitting(target).into_iter().next()
+    }
+
+    /// Whether a store with this snapshot is still recorded.
+    pub fn exists(&self, snapshot: &str) -> bool {
+        self.read().iter().any(|s| s.snapshot == snapshot)
+    }
+
+    /// Records the store with this snapshot as used at now (Unix seconds).
+    pub fn mark_used(&self, snapshot: &str, now: i64) -> std::io::Result<()> {
+        self.change(|stores| {
+            for s in stores.iter_mut().filter(|s| s.snapshot == snapshot) {
+                s.last_used_at = now;
+            }
+        })
+    }
+
+    /// Where work on target's repository at head, branched from base, starts: None when its file
+    /// names no store, else a store, which the index then records as used now, or why none. A
+    /// hit's pack is at most pack_most bytes; a near miss's has no limit, since its setup
+    /// environment takes it in parts.
+    pub fn lookup(
+        &self,
+        target: Target,
+        git: &Git,
+        head: &str,
+        base: &str,
+        pack_most: usize,
+    ) -> Option<Lookup> {
+        let recipe = target.file.store.as_ref()?;
+        let stores = self.fitting(target);
+        if stores.is_empty() {
+            let any = self.read().iter().any(|s| s.repo == target.repo);
+            return Some(Lookup::Miss(match any {
+                true => {
+                    "no store matches the environment file's image, setup, and lockfiles yet".into()
+                }
+                false => "none is built yet".into(),
+            }));
+        }
+        let found = (|| -> Result<Lookup, String> {
+            let changed = git.changed_between(base, head)?;
+            let at_head = git.lockfiles_at(head, &recipe.lockfiles)?;
+            let mut why = None;
+            let newest = stores[0].clone();
+            for store in stores {
+                let drift = git.changed_between(&store.commit, head)?;
+                if let Err(w) = decide(&store, &recipe.invalidate, &changed, &drift, &at_head) {
+                    why.get_or_insert(w);
+                    continue;
+                }
+                let pack = git.pack(&store.commit, &[head, base])?;
+                if pack.len() > pack_most {
+                    why.get_or_insert(format!(
+                        "the head and its base differ from the store's commit by {} of objects, over the {} a checkout from a store carries",
+                        size(pack.len() as u64),
+                        size(pack_most as u64)
+                    ));
+                    continue;
+                }
+                return Ok(Lookup::Hit(Box::new(store), pack));
+            }
+            let why = why.unwrap_or_else(|| "no store fits".into());
+            let pack = git.pack(&newest.commit, &[head, base])?;
+            Ok(Lookup::Near(Box::new(newest), pack, why))
+        })();
+        let now = now();
+        Some(match found {
+            Ok(Lookup::Hit(store, pack)) => {
+                let _ = self.mark_used(&store.snapshot, now);
+                Lookup::Hit(store, pack)
+            }
+            Ok(Lookup::Near(store, pack, why)) => {
+                let _ = self.mark_used(&store.snapshot, now);
+                Lookup::Near(store, pack, why)
+            }
+            Ok(miss) => miss,
+            Err(why) => Lookup::Miss(why),
+        })
+    }
+
+    /// Whether target's repository needs a store built at its default branch's state: Ok with
+    /// the store that already matches, or Err with why one is due.
+    pub fn due(&self, target: Target, branch: &Branch) -> Result<Store, String> {
+        let stores = self.fitting(target);
+        if let Some(store) = stores
+            .iter()
+            .find(|s| s.lockfiles == branch.lockfiles && s.invalidated == branch.invalidated)
+        {
+            return Ok(store.clone());
+        }
+        Err(if stores.is_empty() {
+            "it has none of its recipe".into()
+        } else if stores.iter().any(|s| s.lockfiles == branch.lockfiles) {
+            "files the store's invalidate matches changed on the default branch".into()
+        } else {
+            "the default branch's lockfiles changed".into()
+        })
+    }
+}
+
+/// Unix seconds now.
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+/// An exclusive flock on folder, waiting for it.
+fn lock(folder: &Path) -> std::io::Result<Flock> {
+    let file = std::fs::File::open(folder)?;
+    loop {
+        // SAFETY: flock on a descriptor this function owns.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Flock(file));
+        }
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EWOULDBLOCK) {
+            return Err(e);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// What a lookup found.
+pub enum Lookup {
+    /// A store to start from, and the pack its checkouts need.
+    Hit(Box<Store>, Vec<u8>),
+    /// No store matches, but one of the recipe exists: the newest, the pack of its checkouts, and
+    /// why none matched. The work's setup tops it up.
+    Near(Box<Store>, Vec<u8>, String),
+    /// No store to start from, and why.
+    Miss(String),
+}
+
+/// The default branch's newest commit and what a store of it would record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Branch {
+    pub head: String,
+    pub lockfiles: BTreeMap<String, String>,
+    /// The [`digest`] of the files `invalidate` matches there.
+    pub invalidated: String,
+}
+
+/// For each changed file and each name the known lockfiles have, the known lockfile of that name
+/// nearest above the file (in its folder, else its folder's, up to the repository's top), as a
+/// setup installs in the nearest folder with a lockfile.
+pub fn nearest<'a>(changed: &[String], known: &BTreeSet<&'a str>) -> BTreeSet<&'a str> {
+    let names: BTreeSet<&str> = known
+        .iter()
+        .map(|p| p.rsplit('/').next().unwrap_or(p))
+        .collect();
+    let mut found = BTreeSet::new();
+    for file in changed {
+        for name in &names {
+            let mut dir = file.rsplit_once('/').map(|(d, _)| d);
+            loop {
+                let candidate = match dir {
+                    Some(d) => format!("{d}/{name}"),
+                    None => name.to_string(),
+                };
+                if let Some(hit) = known.get(candidate.as_str()) {
+                    found.insert(*hit);
+                    break;
+                }
+                match dir {
+                    Some(d) => dir = d.rsplit_once('/').map(|(d, _)| d),
+                    None => break,
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Whether work on a change that touches changed, with at_head its head's lockfiles and drift the
+/// files that differ between the store's commit and its head, may start from store: Ok, or why
+/// not. A file invalidate matches rules the store out when the change touches it, or when it
+/// differs from the store's in the project of a lockfile nearest the change, such as a migration
+/// the default branch added after the change branched, which the store's setup applied, in the
+/// service the change touches. A file's project is that of the innermost lockfiles above it, so
+/// a lockfile at the top of the repository, such as one for its lint tools, holds only the files
+/// no other lockfile's folder does.
+pub fn decide(
+    store: &Store,
+    invalidate: &[String],
+    changed: &[String],
+    drift: &[String],
+    at_head: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let invalidate: Vec<Regex> = invalidate.iter().map(|g| glob(g)).collect();
+    let invalid = |f: &&String| invalidate.iter().any(|g| g.is_match(f));
+    if let Some(file) = changed.iter().find(invalid) {
+        return Err(format!(
+            "{file} changed, which the store's invalidate rules out"
+        ));
+    }
+    let known: BTreeSet<&str> = store
+        .lockfiles
+        .keys()
+        .chain(at_head.keys())
+        .map(String::as_str)
+        .collect();
+    let touched = nearest(changed, &known);
+    for lockfile in &touched {
+        match (store.lockfiles.get(*lockfile), at_head.get(*lockfile)) {
+            (Some(a), Some(b)) if a == b => {}
+            (Some(_), Some(_)) => return Err(format!("{lockfile} changed")),
+            (None, _) => return Err(format!("{lockfile} is new since the store")),
+            (_, None) => return Err(format!("{lockfile} is gone at the head")),
+        }
+    }
+    let folder = |l: &str| {
+        l.rsplit_once('/')
+            .map_or(String::new(), |(d, _)| d.to_string())
+    };
+    // The lockfiles of the deepest folder above file that holds any.
+    let innermost = |file: &str| -> Vec<&str> {
+        let mut best: Option<usize> = None;
+        let mut found = Vec::new();
+        for l in &known {
+            let d = folder(l);
+            if !(d.is_empty() || file.starts_with(&format!("{d}/"))) {
+                continue;
+            }
+            let depth = match d.is_empty() {
+                true => 0,
+                false => d.matches('/').count() + 1,
+            };
+            match best {
+                Some(b) if depth < b => {}
+                Some(b) if depth == b => found.push(*l),
+                _ => {
+                    best = Some(depth);
+                    found = vec![*l];
+                }
+            }
+        }
+        found
+    };
+    let under = |file: &str| innermost(file).iter().any(|l| touched.contains(l));
+    if let Some(file) = drift.iter().filter(invalid).find(|f| under(f)) {
+        return Err(format!(
+            "{file} differs between the store's commit and the head, which the store's invalidate rules out"
+        ));
+    }
+    Ok(())
+}
+
+/// What eviction keeps for a repository: how many of its stores, and its recipe now.
+#[derive(Clone, Debug)]
+pub struct Policy {
+    pub keep: usize,
+    pub recipe: String,
+}
+
+impl Policy {
+    /// The policy file's store sets, or None when it names no store.
+    pub fn of(file: &EnvironmentFile) -> Option<Policy> {
+        Some(Policy {
+            keep: file.store.as_ref()?.keep,
+            recipe: recipe_key(file)?,
+        })
+    }
+}
+
+/// What [`choose`] spares.
+#[derive(Clone, Debug, Default)]
+pub struct Spared {
+    /// The snapshots of stores work uses now.
+    pub in_use: BTreeSet<String>,
+    /// Repositories whose policy can't be read now, as while someone edits their environment
+    /// file: their stores stay until it reads again, though they count against the budget.
+    pub unknown: BTreeSet<String>,
+    /// How recently, in seconds before now, a store was used for it to stay ([`RECENT_USE`]).
+    pub recent: i64,
+}
+
+/// The stores to delete, by index in stores: a repository's beyond its keep, least recently used
+/// first, and those of an old recipe or a repository with no policy; then, while the rest take
+/// more than budget bytes, the least recently used across repositories. Never one spared, nor a
+/// repository's newest of its recipe.
+pub fn choose(
+    stores: &[Store],
+    policies: &BTreeMap<String, Policy>,
+    spared: &Spared,
+    budget: u64,
+    now: i64,
+) -> Vec<usize> {
+    let is_spared = |s: &Store| {
+        spared.in_use.contains(&s.snapshot)
+            || now - s.used() < spared.recent
+            || spared.unknown.contains(&s.repo)
+    };
+    let mut newest: BTreeMap<&str, usize> = BTreeMap::new();
+    for (i, s) in stores.iter().enumerate() {
+        if policies.get(&s.repo).is_some_and(|p| p.recipe == s.recipe)
+            && newest
+                .get(s.repo.as_str())
+                .is_none_or(|&j| stores[j].built_at < s.built_at)
+        {
+            newest.insert(&s.repo, i);
+        }
+    }
+    let mut order: Vec<usize> = (0..stores.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(stores[i].used()));
+    let mut doomed = BTreeSet::new();
+    let mut kept: BTreeMap<&str, usize> = BTreeMap::new();
+    for &i in &order {
+        let s = &stores[i];
+        let current = policies.get(&s.repo).filter(|p| p.recipe == s.recipe);
+        let keep = match current {
+            Some(p) => {
+                let n = kept.entry(&s.repo).or_default();
+                *n += 1;
+                *n <= p.keep || newest.get(s.repo.as_str()) == Some(&i)
+            }
+            None => false,
+        };
+        if !keep && !is_spared(s) {
+            doomed.insert(i);
+        }
+    }
+    let mut total: u64 = (0..stores.len())
+        .filter(|i| !doomed.contains(i))
+        .map(|i| stores[i].size_bytes)
+        .sum();
+    for &i in order.iter().rev() {
+        if total <= budget {
+            break;
+        }
+        let s = &stores[i];
+        if doomed.contains(&i) || is_spared(s) || newest.get(s.repo.as_str()) == Some(&i) {
+            continue;
+        }
+        doomed.insert(i);
+        total = total.saturating_sub(s.size_bytes);
+    }
+    doomed.into_iter().collect()
+}
+
+/// git on a product's clone of the repository, a blob-less one or not.
+#[derive(Clone, Debug)]
+pub struct Git {
+    clone: PathBuf,
+    limit: Duration,
+    stop: fn() -> bool,
+}
+
+impl Git {
+    /// git in clone, each command within [`GIT_LIMIT`].
+    pub fn new(clone: impl Into<PathBuf>) -> Git {
+        Git {
+            clone: clone.into(),
+            limit: GIT_LIMIT,
+            stop: || false,
+        }
+    }
+
+    /// Each command within limit.
+    pub fn limit(mut self, limit: Duration) -> Git {
+        self.limit = limit;
+        self
+    }
+
+    /// Ends a running command, which then fails with "stopped", once stop says to, such as when
+    /// the product is asked to stop.
+    pub fn stop_when(mut self, stop: fn() -> bool) -> Git {
+        self.stop = stop;
+        self
+    }
+
+    /// git in the clone, with no pager, no prompt, and none of the caller's variables that point
+    /// git elsewhere.
+    fn command(&self) -> Command {
+        let mut command = Command::new("git");
+        command
+            .arg("-C")
+            .arg(&self.clone)
+            .arg("--no-pager")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_EXTERNAL_DIFF")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null());
+        command
+    }
+
+    /// Runs git with args, input on its standard input, within the limit, and returns its output,
+    /// or why it failed: its last line on standard error, the limit, or a stop.
+    pub fn run(&self, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, String> {
+        self.run_with(args, input, &[])
+    }
+
+    fn run_with(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+        env: &[(&str, &str)],
+    ) -> Result<Vec<u8>, String> {
+        let what = args
+            .iter()
+            .find(|a| !a.starts_with('-') && !a.contains('='))
+            .copied()
+            .unwrap_or("");
+        let mut command = self.command();
+        command
+            .args(args)
+            .envs(env.iter().copied())
+            .stdin(match input {
+                Some(_) => Stdio::piped(),
+                None => Stdio::null(),
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        let mut child = command
+            .spawn()
+            .map_err(|e| format!("git didn't start: {e}"))?;
+        let writer = input.map(|bytes| {
+            let mut stdin = child.stdin.take().expect("piped");
+            let bytes = bytes.to_vec();
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&bytes);
+            })
+        });
+        let reader = |mut from: Box<dyn Read + Send>| {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = from.read_to_end(&mut bytes);
+                bytes
+            })
+        };
+        let out = reader(Box::new(child.stdout.take().expect("piped")));
+        let err = reader(Box::new(child.stderr.take().expect("piped")));
+        let deadline = Instant::now() + self.limit;
+        let ended = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) if (self.stop)() => break Err("stopped".to_string()),
+                Ok(None) if Instant::now() >= deadline => {
+                    break Err(format!(
+                        "git {what} ran over {} minutes",
+                        self.limit.as_secs().div_ceil(60)
+                    ));
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => break Err(format!("git {what} couldn't be waited for: {e}")),
+            }
+        };
+        if ended.is_err() {
+            // SAFETY: killpg with the unreaped child's own group id, which process_group(0) made.
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+            let _ = child.wait();
+        }
+        if let Some(writer) = writer {
+            let _ = writer.join();
+        }
+        let out = out.join().unwrap_or_default();
+        let err = String::from_utf8_lossy(&err.join().unwrap_or_default()).into_owned();
+        match ended? {
+            status if status.success() => Ok(out),
+            _ => Err(format!(
+                "git {what} failed: {}",
+                err.lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("it said nothing")
+                    .trim()
+            )),
+        }
+    }
+
+    /// Each file at commit that a glob matches, with its git blob ID, which git reads from the
+    /// commit's folders alone, so a blob-less clone needs no file's contents.
+    pub fn lockfiles_at(
+        &self,
+        commit: &str,
+        globs: &[String],
+    ) -> Result<BTreeMap<String, String>, String> {
+        let globs: Vec<Regex> = globs.iter().map(|g| glob(g)).collect();
+        let listed = self.run(&["ls-tree", "-r", "-z", "--full-tree", commit], None)?;
+        Ok(listed
+            .split(|&b| b == 0)
+            .filter_map(|entry| {
+                let entry = std::str::from_utf8(entry).ok()?;
+                let (meta, path) = entry.split_once('\t')?;
+                let mut meta = meta.split(' ');
+                let (_, kind, oid) = (meta.next()?, meta.next()?, meta.next()?);
+                (kind == "blob" && globs.iter().any(|g| g.is_match(path)))
+                    .then(|| (path.to_string(), oid.to_string()))
+            })
+            .collect())
+    }
+
+    /// The files that differ between base and head, a renamed file under both names.
+    pub fn changed_between(&self, base: &str, head: &str) -> Result<Vec<String>, String> {
+        let listed = self.run(
+            &["diff", "--name-only", "-z", "--no-renames", base, head],
+            None,
+        )?;
+        Ok(listed
+            .split(|&b| b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect())
+    }
+
+    /// The object IDs commits hold, their folders and files, without their history, listing a
+    /// file whose contents the clone lacks without fetching it.
+    fn objects(&self, commits: &[&str]) -> Result<BTreeSet<String>, String> {
+        let mut args = vec!["rev-list", "--objects", "--no-walk", "--missing=allow-any"];
+        args.extend(commits.iter().copied());
+        let listed = self.run(&args, None)?;
+        Ok(String::from_utf8_lossy(&listed)
+            .lines()
+            .filter_map(|l| l.split(' ').next())
+            .filter(|oid| !oid.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// A pack of the objects commits hold that commit, a store's, lacks: with it, a store's
+    /// shallow repository of commit checks each of them out (`crate::prepare::STORE_CHECKOUT`).
+    /// Empty when it needs none. The file contents a blob-less clone lacks come first, in one
+    /// fetch per commit.
+    pub fn pack(&self, commit: &str, commits: &[&str]) -> Result<Vec<u8>, String> {
+        for c in commits {
+            self.fetch_contents(c)?;
+        }
+        let have = self.objects(&[commit])?;
+        let wanted: Vec<String> = self
+            .objects(commits)?
+            .into_iter()
+            .filter(|oid| !have.contains(oid))
+            .collect();
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let list = wanted.join("\n") + "\n";
+        self.run(&["pack-objects", "--stdout", "-q"], Some(list.as_bytes()))
+    }
+
+    /// The default branch's newest commit on origin, fetched when the clone lacks it.
+    pub fn default_head(&self) -> Result<String, String> {
+        let listed = self.run(&["ls-remote", "origin", "HEAD"], None)?;
+        let head = String::from_utf8_lossy(&listed)
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        if head.is_empty() {
+            return Err("origin names no default branch".into());
+        }
+        let commit = format!("{head}^{{commit}}");
+        let known = self
+            .run_with(
+                &["cat-file", "-e", &commit],
+                None,
+                &[("GIT_NO_LAZY_FETCH", "1")],
+            )
+            .is_ok();
+        if !known {
+            self.run(&fetch_args(false, &["origin", &head]), None)?;
+        }
+        Ok(head)
+    }
+
+    /// The default branch's newest commit, with the lockfiles and the digest of the files
+    /// `invalidate` matches there, for file's recipe; None when it names no store.
+    pub fn branch(&self, file: &EnvironmentFile) -> Option<Result<Branch, String>> {
+        let recipe = file.store.as_ref()?;
+        Some((|| {
+            let head = self.default_head()?;
+            let lockfiles = self.lockfiles_at(&head, &recipe.lockfiles)?;
+            let invalidated = digest(&self.lockfiles_at(&head, &recipe.invalidate)?);
+            Ok(Branch {
+                head,
+                lockfiles,
+                invalidated,
+            })
+        })())
+    }
+
+    /// Fetches the file contents commit holds that the clone lacks, in one fetch, so a shallow
+    /// repository of commit can be made from it.
+    pub fn fetch_contents(&self, commit: &str) -> Result<(), String> {
+        let listed = self.run_with(
+            &[
+                "rev-list",
+                "--objects",
+                "--no-walk",
+                "--missing=print",
+                commit,
+            ],
+            None,
+            &[("GIT_NO_LAZY_FETCH", "1")],
+        )?;
+        let missing: Vec<String> = String::from_utf8_lossy(&listed)
+            .lines()
+            .filter_map(|l| l.strip_prefix('?'))
+            .map(str::to_string)
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let list = missing.join("\n") + "\n";
+        self.run(
+            &fetch_args(true, &["--stdin", "origin"]),
+            Some(list.as_bytes()),
+        )
+        .map(|_| ())
+    }
+}
+
+/// A quiet blob-less fetch's arguments, with rest after them; only_named fetches only the objects
+/// named, without negotiating history.
+fn fetch_args<'a>(only_named: bool, rest: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec![];
+    if only_named {
+        args.extend(["-c", "fetch.negotiationAlgorithm=noop"]);
+    }
+    args.extend([
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--recurse-submodules=no",
+        "--no-auto-gc",
+        "--filter=blob:none",
+    ]);
+    args.extend(rest);
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file::Format;
+
+    fn store(lockfiles: &[(&str, &str)]) -> Store {
+        Store {
+            repo: "o/r".into(),
+            provider: "p".into(),
+            recipe: "k".into(),
+            commit: "x".into(),
+            lockfiles: lockfiles
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+            invalidated: String::new(),
+            snapshot: "s".into(),
+            path: String::new(),
+            image: "i".into(),
+            size_bytes: 0,
+            built_at: 0,
+            last_used_at: 0,
+            setup_output: String::new(),
+        }
+    }
+
+    fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    }
+
+    fn files(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|p| p.to_string()).collect()
+    }
+
+    #[test]
+    fn globs_match_whole_paths() {
+        assert!(glob("services/*/go.sum").is_match("services/a/go.sum"));
+        assert!(!glob("services/*/go.sum").is_match("services/a/b/go.sum"));
+        assert!(glob("**/go.sum").is_match("go.sum"));
+        assert!(glob("**/go.sum").is_match("a/b/go.sum"));
+        assert!(glob("db/**").is_match("db/m/1.sql"));
+        assert!(!glob("a.lock").is_match("xa.lock"));
+        assert!(glob("a?.lock").is_match("ab.lock"));
+    }
+
+    #[test]
+    fn a_recipe_key_hashes_the_image_setup_lockfiles_and_archives() {
+        let key =
+            |text: &str| recipe_key(&EnvironmentFile::parse(text, &Format::default()).unwrap());
+        assert_eq!(key(r#"{"image": "i"}"#), None);
+        // A string setup hashes as the products that shipped stores before this crate hashed it,
+        // so their stores keep fitting.
+        assert_eq!(
+            key(r#"{"image": "i", "setup": "make", "store": {"lockfiles": ["a.lock"]}}"#).unwrap(),
+            hex(&Sha256::digest(br#"["i","make",["a.lock"]]"#)[..8])
+        );
+        let a = key(
+            r#"{"image": "i", "setup": {"steps": [{"uses": "go"}]}, "store": {"lockfiles": ["a"]}}"#,
+        );
+        let b = key(
+            r#"{"image": "i", "setup": {"steps": [{"uses": "go", "where": "changed", "timeout": 900}]}, "store": {"lockfiles": ["a"]}}"#,
+        );
+        assert_eq!(a, b);
+        let c = key(
+            r#"{"image": "i", "setup": {"steps": [{"uses": "go", "where": "all"}]}, "store": {"lockfiles": ["a"]}}"#,
+        );
+        assert_ne!(a, c);
+        let archived = key(
+            r#"{"image": "i", "setup": "make", "store": {"lockfiles": ["a.lock"], "archive": [".cache"]}}"#,
+        );
+        let pruned = key(
+            r#"{"image": "i", "setup": "make", "store": {"lockfiles": ["a.lock"], "archive": [".cache"], "prune": true}}"#,
+        );
+        assert_ne!(archived, pruned);
+    }
+
+    #[test]
+    fn the_nearest_lockfile_of_each_name_above_a_changed_file_counts() {
+        let known: BTreeSet<&str> = [
+            "go.sum",
+            "services/a/go.sum",
+            "app/bun.lock",
+            "app/web/bun.lock",
+        ]
+        .into_iter()
+        .collect();
+        let found = nearest(&files(&["services/a/x/y.go", "app/web/src/a.ts"]), &known);
+        assert_eq!(
+            found.into_iter().collect::<Vec<_>>(),
+            ["app/web/bun.lock", "go.sum", "services/a/go.sum"]
+        );
+        let found = nearest(&files(&["README.md"]), &known);
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), ["go.sum"]);
+        let found = nearest(&files(&["app/bun.lock"]), &known);
+        assert!(found.contains("app/bun.lock"));
+    }
+
+    #[test]
+    fn work_starts_from_a_store_while_the_lockfiles_nearest_its_changes_match() {
+        let s = store(&[("app/bun.lock", "1"), ("svc/go.sum", "2")]);
+        let head = map(&[("app/bun.lock", "1"), ("svc/go.sum", "3")]);
+        // The change touches the app only: svc's go.sum differs, but nothing it touches is under it.
+        assert_eq!(decide(&s, &[], &files(&["app/a.ts"]), &[], &head), Ok(()));
+        assert_eq!(
+            decide(&s, &[], &files(&["svc/main.go"]), &[], &head),
+            Err("svc/go.sum changed".into())
+        );
+        assert_eq!(
+            decide(
+                &s,
+                &[],
+                &files(&["app/bun.lock"]),
+                &[],
+                &map(&[("app/bun.lock", "9")])
+            ),
+            Err("app/bun.lock changed".into())
+        );
+        let new = map(&[
+            ("app/bun.lock", "1"),
+            ("svc/go.sum", "2"),
+            ("new/go.sum", "4"),
+        ]);
+        assert_eq!(
+            decide(&s, &[], &files(&["new/x.go"]), &[], &new),
+            Err("new/go.sum is new since the store".into())
+        );
+        assert_eq!(
+            decide(
+                &s,
+                &["svc/migrations/**".into()],
+                &files(&["svc/migrations/1.sql"]),
+                &[],
+                &head
+            ),
+            Err("svc/migrations/1.sql changed, which the store's invalidate rules out".into())
+        );
+        // A migration the default branch added since the change branched, which the store
+        // applied, rules the store out for a change in its service, but not for one elsewhere.
+        let same = map(&[("app/bun.lock", "1"), ("svc/go.sum", "2")]);
+        let invalidate = ["svc/migrations/**".to_string()];
+        let drift = files(&["svc/migrations/2.sql", "svc/x.go"]);
+        assert_eq!(
+            decide(&s, &invalidate, &files(&["svc/x.go"]), &drift, &same),
+            Err("svc/migrations/2.sql differs between the store's commit and the head, which the store's invalidate rules out".into())
+        );
+        assert_eq!(
+            decide(&s, &invalidate, &files(&["app/a.ts"]), &drift, &same),
+            Ok(())
+        );
+        // A lockfile at the top, for the repository's tools, is nearest a change outside both
+        // projects, but the migration is svc's, whose go.sum is the innermost above it.
+        let s = store(&[
+            ("bun.lock", "0"),
+            ("app/bun.lock", "1"),
+            ("svc/go.sum", "2"),
+        ]);
+        let same = map(&[
+            ("bun.lock", "0"),
+            ("app/bun.lock", "1"),
+            ("svc/go.sum", "2"),
+        ]);
+        assert_eq!(
+            decide(&s, &invalidate, &files(&["docs/a.ts"]), &drift, &same),
+            Ok(())
+        );
+        assert!(decide(&s, &invalidate, &files(&["svc/x.go"]), &drift, &same).is_err());
+        // A migration in no project of its own is the top lockfile's.
+        let drift = files(&["db/2.sql"]);
+        assert!(
+            decide(
+                &s,
+                &["db/**".to_string()],
+                &files(&["docs/a.ts"]),
+                &drift,
+                &same
+            )
+            .is_err()
+        );
+    }
+
+    fn sized(repo: &str, recipe: &str, snapshot: &str, built: i64, used: i64, size: u64) -> Store {
+        Store {
+            repo: repo.into(),
+            recipe: recipe.into(),
+            snapshot: snapshot.into(),
+            built_at: built,
+            last_used_at: used,
+            size_bytes: size,
+            ..store(&[])
+        }
+    }
+
+    #[test]
+    fn eviction_keeps_the_most_recently_used_per_repository_and_spares_those_in_use() {
+        let now = 1_000_000;
+        let day = 86400;
+        let stores = vec![
+            sized("a", "k", "a1", now - 9 * day, now - 9 * day, 1),
+            sized("a", "k", "a2", now - 5 * day, now - day, 1),
+            sized("a", "k", "a3", now - 2 * day, now - 2 * day, 1),
+            sized("a", "old", "a4", now - 20 * day, now - 20 * day, 1),
+            sized("gone", "k", "g1", now - 3 * day, now - 3 * day, 1),
+            sized("a", "k", "a5", now - 30 * day, now - 60, 1),
+        ];
+        let policies = BTreeMap::from([(
+            "a".to_string(),
+            Policy {
+                keep: 2,
+                recipe: "k".into(),
+            },
+        )]);
+        let picked = |in_use: &[&str], budget: u64| -> Vec<&str> {
+            let spared = Spared {
+                in_use: in_use.iter().map(|s| s.to_string()).collect(),
+                unknown: BTreeSet::new(),
+                recent: RECENT_USE,
+            };
+            choose(&stores, &policies, &spared, budget, now)
+                .into_iter()
+                .map(|i| stores[i].snapshot.as_str())
+                .collect()
+        };
+        // a5 was used a minute ago, so it and a2 are the two most recent; a3 is a's newest.
+        assert_eq!(picked(&[], 100), ["a1", "a4", "g1"]);
+        assert_eq!(picked(&["a1", "g1"], 100), ["a4"]);
+        // Over the budget, the least recently used go too, but never a repository's newest or
+        // one just used.
+        assert_eq!(picked(&[], 1), ["a1", "a2", "a4", "g1"]);
+        // A repository whose environment file can't be read keeps its stores, which still count
+        // against the budget, so another repository's go instead.
+        let spared = Spared {
+            unknown: BTreeSet::from(["gone".to_string()]),
+            recent: RECENT_USE,
+            ..Spared::default()
+        };
+        let kept = |budget: u64| -> Vec<&str> {
+            choose(&stores, &policies, &spared, budget, now)
+                .into_iter()
+                .map(|i| stores[i].snapshot.as_str())
+                .collect()
+        };
+        assert_eq!(kept(100), ["a1", "a4"]);
+        assert_eq!(kept(3), ["a1", "a2", "a4"]);
+    }
+
+    #[test]
+    fn the_index_round_trips_and_marks_use() {
+        let dir = std::env::temp_dir().join(format!("eevee-env-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let index = Index::new(dir.join("stores").join("index.json"));
+        assert!(index.read().is_empty());
+        let s = Store {
+            snapshot: "snap-1".into(),
+            built_at: 5,
+            ..store(&[("go.sum", "abc")])
+        };
+        index.change(|stores| stores.push(s.clone())).unwrap();
+        assert_eq!(index.read(), vec![s.clone()]);
+        index.mark_used("snap-1", 99).unwrap();
+        assert_eq!(index.read()[0].last_used_at, 99);
+        assert!(index.exists("snap-1") && !index.exists("snap-2"));
+        let written: Value = serde_json::from_slice(&std::fs::read(index.path()).unwrap()).unwrap();
+        assert_eq!(written["format"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

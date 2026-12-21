@@ -1,0 +1,266 @@
+//! The scripts a product runs in its environments (`eevee_env::prepare`), run here with this
+//! machine's `sh`, `perl`, `git`, and `tar`.
+
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use eevee_env::prepare::{self, Layout};
+use eevee_env::{Changes, Context, Minted, SecretValue, Setup};
+
+/// A fresh folder for one test, removed first.
+fn folder(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("eevee-env-prepare-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Runs argv in dir with input on its standard input and env added; returns its exit code,
+/// standard output, and standard error.
+fn run(dir: &Path, argv: &[String], input: &[u8], env: &[(&str, &Path)]) -> (i32, String, String) {
+    let mut child = Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(dir)
+        .envs(env.iter().map(|(k, v)| (*k, v.as_os_str())))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // SETUP_RUN stops its whole process group past its time, as a provider runs each command
+        // in a group of its own.
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || {
+        use std::io::Write;
+        let _ = stdin.write_all(&input);
+    });
+    let out = child.wait_with_output().unwrap();
+    writer.join().unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn sh(dir: &Path, script: &str, args: &[&str], env: &[(&str, &Path)]) -> String {
+    let mut argv = vec!["sh".to_string(), "-c".into(), script.into(), "sh".into()];
+    argv.extend(args.iter().map(|a| a.to_string()));
+    let (code, out, err) = run(dir, &argv, b"", env);
+    assert_eq!(code, 0, "{script}: {err}");
+    out.trim().to_string()
+}
+
+fn minted(pairs: &[(&str, &str)]) -> Minted {
+    Minted(
+        pairs
+            .iter()
+            .map(|(n, v)| (n.to_string(), SecretValue::new(*v)))
+            .collect(),
+    )
+}
+
+#[test]
+fn a_setup_larger_than_one_argument_runs_from_standard_input_with_its_secrets_replaced() {
+    let dir = folder("setup");
+    let made = minted(&[("MADE_TOKEN", "made-secret-value-1")]);
+    // Over 128 KiB, which Linux caps one argument at: a comment line per changed folder.
+    let mut script = String::from("echo \"made $MADE_TOKEN provider $PROVIDER_TOKEN\"\n");
+    for n in 0..6000 {
+        script.push_str(&format!("# services/s{n}/some/changed/folder/name\n"));
+    }
+    script.push_str("export LEFT_FOR_AFTER=yes\necho to-stderr >&2\n");
+    assert!(script.len() > 200 * 1024);
+    let mut argv = prepare::setup_argv(60, "/workspace", &["PROVIDER_TOKEN"]);
+    argv.splice(
+        0..0,
+        [
+            "env".to_string(),
+            "PROVIDER_TOKEN=provider-secret-value-2".into(),
+        ],
+    );
+    let (code, out, err) = run(&dir, &argv, &prepare::setup_input(&made, &script), &[]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.trim(),
+        "made [setup secret MADE_TOKEN] provider [setup secret PROVIDER_TOKEN]"
+    );
+    assert!(err.contains("to-stderr"), "{err}");
+    // The setup's file went with it.
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_cache_outside_the_root_is_named() {
+    let dir = folder("cache");
+    let (code, _, err) = run(
+        &dir,
+        &prepare::setup_argv(60, "/workspace", &[]),
+        &prepare::setup_input(
+            &minted(&[]),
+            "export GOMODCACHE=/tmp/gomod npm_config_cache=/workspace/.npm\n",
+        ),
+        &[],
+    );
+    assert_eq!(code, 0, "{err}");
+    // Named as go reports it, or as the variable says where go is missing.
+    assert!(
+        err.contains("GOMODCACHE is /tmp/gomod, outside /workspace"),
+        "{err}"
+    );
+    assert!(!err.contains("npm_config_cache is"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_setup_that_fails_exits_as_it_did_and_one_past_its_time_exits_124() {
+    let dir = folder("exits");
+    let made = minted(&[]);
+    let (code, _, _) = run(
+        &dir,
+        &prepare::setup_argv(60, "/workspace", &[]),
+        &prepare::setup_input(&made, "exit 7\n"),
+        &[],
+    );
+    assert_eq!(code, 7);
+    let (code, _, _) = run(
+        &dir,
+        &prepare::setup_argv(1, "/workspace", &[]),
+        &prepare::setup_input(&made, "sleep 30\n"),
+        &[],
+    );
+    assert_eq!(code, 124);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_steps_setup_for_a_change_of_thousands_of_folders_runs_through_the_setup_runner() {
+    let dir = folder("steps");
+    std::fs::create_dir_all(dir.join("repo/app")).unwrap();
+    let file = eevee_env::EnvironmentFile::parse(
+        r#"{"image": "i", "setup": {"steps": [{"run": "echo ran in $(basename \"$PWD\")"}]}}"#,
+        &eevee_env::Format::default(),
+    )
+    .unwrap();
+    let root = dir.to_string_lossy().into_owned();
+    let changed: Vec<String> = (0..5000)
+        .map(|n| format!("app/folder-{n}/with/a/long/name/file.ts"))
+        .collect();
+    let context = Context::new("repo", &root)
+        .unwrap()
+        .changes(Changes::Files(changed));
+    let script = Setup::script(file.setup.as_ref().unwrap(), &context);
+    let (code, out, err) = run(
+        &dir,
+        &prepare::setup_argv(60, "/workspace", &[]),
+        &prepare::setup_input(&minted(&[]), &script),
+        &[],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("ran in eevee-env-prepare-steps"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn secrets_left_names_the_file_and_the_secret_never_the_value() {
+    let dir = folder("left");
+    std::fs::create_dir_all(dir.join("repo")).unwrap();
+    std::fs::write(dir.join("repo/.npmrc"), "token=made-secret-value-1\n").unwrap();
+    std::fs::write(dir.join("repo/clean"), "nothing here\n").unwrap();
+    let argv: Vec<String> = ["sh", "-c", prepare::SECRETS_LEFT, "sh"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let made = minted(&[("MADE_TOKEN", "made-secret-value-1")]);
+    let (code, out, _) = run(&dir, &argv, &made.lines(), &[]);
+    assert_eq!(code, 0);
+    assert_eq!(out.trim(), "MADE_TOKEN\trepo/.npmrc");
+    assert!(!out.contains("made-secret-value-1"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_layout_takes_plain_names_only() {
+    assert!(Layout::new(".store", "head", "base", "eevee").is_ok());
+    for bad in ["", ".", "..", "a/b", "a b", "a$b"] {
+        assert!(Layout::new(bad, "head", "base", "eevee").is_err(), "{bad}");
+        assert!(
+            Layout::new(".store", bad, "base", "eevee").is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn a_store_archives_its_folders_and_a_checkout_over_it_unpacks_them_into_memory() {
+    let dir = folder("checkout");
+    let shm = folder("checkout-shm");
+    let layout = Layout::new(".store", "head", "base", "eevee").unwrap();
+    let commit = "git -c user.name=t -c user.email=t@t commit -qm";
+    // The store's commit, then the base's, then the head's, in a repository at head checked out
+    // at the store's, with a dependency folder git doesn't track, and some to prune.
+    let revs = sh(
+        &dir,
+        &format!(
+            "git init -q head && cd head && echo store > a && git add a && {commit} store && \
+             echo base > a && {commit} base -a && echo head > a && {commit} head -a && \
+             git rev-parse HEAD HEAD~1 && git checkout -q HEAD~2 && \
+             mkdir -p node_modules/p/__tests__ && echo pad > node_modules/p/index.js && \
+             echo map > node_modules/p/index.js.map && echo t > node_modules/p/__tests__/t.js"
+        ),
+        &[],
+        &[],
+    );
+    let (head, base) = revs.split_once('\n').unwrap();
+    let pruned = sh(&dir, prepare::PRUNE, &["head/node_modules"], &[]);
+    assert!(pruned.starts_with("pruned "), "{pruned}");
+    assert!(!dir.join("head/node_modules/p/index.js.map").exists());
+    assert!(!dir.join("head/node_modules/p/__tests__").exists());
+    sh(&dir, &layout.archive(), &["head/node_modules"], &[]);
+    assert!(!dir.join("head/node_modules").exists());
+    assert!(dir.join(".store/1.tar").is_file());
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".store/1.path")).unwrap(),
+        "head/node_modules\n"
+    );
+    sh(
+        &dir,
+        &layout.checkout(),
+        &["none", head, base, "memory"],
+        &[("EEVEE_SHM", &shm)],
+    );
+    // The head in place, the base a worktree in memory, linked from base, and the dependencies
+    // unpacked into memory, linked from where they were, which git ignores.
+    assert_eq!(
+        std::fs::read_to_string(dir.join("head/a")).unwrap(),
+        "head\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("base/a")).unwrap(),
+        "base\n"
+    );
+    let link = std::fs::read_link(dir.join("base")).unwrap();
+    assert!(link.starts_with(&shm), "{link:?}");
+    let deps = std::fs::read_link(dir.join("head/node_modules")).unwrap();
+    assert!(deps.starts_with(&shm), "{deps:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("head/node_modules/p/index.js")).unwrap(),
+        "pad\n"
+    );
+    assert_eq!(sh(&dir, "git -C head status --porcelain", &[], &[]), "");
+    assert_eq!(
+        sh(&dir, "git -C head config core.checkStat", &[], &[]),
+        "minimal"
+    );
+    // A setup on top changes the dependencies; they become the archive again.
+    std::fs::write(dir.join("head/node_modules/p/new.js"), "new\n").unwrap();
+    sh(&dir, &layout.rearchive(), &[], &[]);
+    assert!(!dir.join("head/node_modules").exists() && !deps.exists());
+    let listed = sh(&dir, "tar -tf .store/1.tar", &[], &[]);
+    assert!(listed.contains("node_modules/p/new.js"), "{listed}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&shm);
+}

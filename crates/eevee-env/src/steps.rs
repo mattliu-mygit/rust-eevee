@@ -157,6 +157,35 @@ impl Tool {
         }
     }
 
+    /// The tool whose project a file of this name marks ([`Tool::lockfiles`]), such as `npm` for
+    /// `package-lock.json`.
+    pub fn for_lockfile(name: &str) -> Option<Tool> {
+        Tool::ALL
+            .into_iter()
+            .find(|t| t.lockfiles().contains(&name))
+    }
+
+    /// The hosts its install reaches on the public registries, for a setup network's allowlist:
+    /// a project whose `.npmrc`, index, or proxy names a private registry needs that host too,
+    /// and any host it redirects downloads to.
+    pub fn hosts(self) -> &'static [&'static str] {
+        match self {
+            Tool::Npm | Tool::Pnpm | Tool::Bun => &["registry.npmjs.org"],
+            Tool::Yarn => &[
+                "registry.npmjs.org",
+                "registry.yarnpkg.com",
+                "repo.yarnpkg.com",
+            ],
+            Tool::Go => &[
+                "proxy.golang.org",
+                "sum.golang.org",
+                "storage.googleapis.com",
+            ],
+            Tool::Uv | Tool::Pip => &["pypi.org", "files.pythonhosted.org"],
+            Tool::Cargo => &["index.crates.io", "static.crates.io", "crates.io"],
+        }
+    }
+
     /// The program it runs, which the image must hold.
     fn program(self) -> &'static str {
         match self {
@@ -458,6 +487,48 @@ fn quote(text: &str) -> String {
 }
 
 impl Setup {
+    /// It as the file writes it, with every default spelled out, so two setups that run alike
+    /// give the same value: what a store's recipe key hashes (`crate::stores::recipe_key`).
+    pub fn to_value(&self) -> Value {
+        let steps = match self {
+            Setup::Script(script) => return Value::String(script.clone()),
+            Setup::Steps(steps) => steps,
+        };
+        let steps: Vec<Value> = steps
+            .iter()
+            .map(|step| match step {
+                Step::Uses(install) => {
+                    let mut object = Map::new();
+                    object.insert("uses".into(), install.tool.name().into());
+                    object.insert(
+                        "where".into(),
+                        match &install.place {
+                            Where::Changed => "changed".into(),
+                            Where::All => "all".into(),
+                            Where::Dirs(dirs) => dirs.clone().into(),
+                        },
+                    );
+                    if let Some(token) = &install.token {
+                        object.insert("token".into(), token.clone().into());
+                    }
+                    object.insert("timeout".into(), install.timeout.into());
+                    Value::Object(object)
+                }
+                Step::Run { script, timeout } => {
+                    let mut object = Map::new();
+                    object.insert("run".into(), script.clone().into());
+                    if let Some(timeout) = timeout {
+                        object.insert("timeout".into(), (*timeout).into());
+                    }
+                    Value::Object(object)
+                }
+            })
+            .collect();
+        let mut object = Map::new();
+        object.insert("steps".into(), steps.into());
+        Value::Object(object)
+    }
+
     /// The tools its steps use, once each.
     pub fn tools(&self) -> Vec<Tool> {
         let Setup::Steps(steps) = self else {
@@ -788,6 +859,20 @@ mod tests {
 
     fn steps(json: &str) -> Setup {
         parse_setup(&serde_json::from_str(json).unwrap(), "setup").unwrap()
+    }
+
+    #[test]
+    fn each_lockfile_names_its_tool_and_each_tool_its_registry_hosts() {
+        assert_eq!(Tool::for_lockfile("bun.lockb"), Some(Tool::Bun));
+        assert_eq!(Tool::for_lockfile("go.mod"), Some(Tool::Go));
+        assert_eq!(Tool::for_lockfile("go.sum"), None);
+        assert_eq!(Tool::for_lockfile("Cargo.lock"), Some(Tool::Cargo));
+        for tool in Tool::ALL {
+            assert!(!tool.hosts().is_empty(), "{}", tool.name());
+            for name in tool.lockfiles() {
+                assert_eq!(Tool::for_lockfile(name), Some(tool));
+            }
+        }
     }
 
     #[test]

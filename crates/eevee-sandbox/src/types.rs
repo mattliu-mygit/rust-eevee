@@ -91,6 +91,46 @@ pub enum Network {
     Open,
 }
 
+/// Where [`Network::dead_proxy`] sends a blocked request: the discard port on loopback, where
+/// nothing listens, so the connection is refused at once.
+pub const DEAD_PROXY: &str = "http://127.0.0.1:9";
+
+impl Network {
+    /// The proxy variables that make a request to a host this network doesn't allow fail at
+    /// once, rather than hang: a provider may drop such a connection silently (CoreWeave's does),
+    /// so a program that fetches something it can't reach, such as a CLI's plugin downloads or a
+    /// package manager following a registry's redirect to a host the list lacks, waits out its
+    /// own timeout. `HTTPS_PROXY` and `HTTP_PROXY`, in both cases, point at [`DEAD_PROXY`], and
+    /// `NO_PROXY` and `no_proxy` name every allowed host and the environment's own addresses
+    /// (`localhost`, `127.0.0.1`, `::1`, and `0.0.0.0`, which a server listening on every address
+    /// prints as its own), which go direct, so a service there, such as a database's HTTP port,
+    /// still answers. The environment's own host name isn't known here, so a request to it goes
+    /// to the dead proxy.
+    ///
+    /// With `allow` that is its hosts plus those addresses; with `off`, which reaches nothing,
+    /// those alone; with `open`, which reaches everything, nothing is set, since no request is
+    /// blocked. A program that ignores the variables, as Node's own `fetch` does, still waits; a
+    /// program that honours them reaches an allowed host direct, as it would without them.
+    pub fn dead_proxy(&self) -> Vec<(String, String)> {
+        let hosts: &[String] = match self {
+            Network::Allow { hosts } => hosts,
+            Network::Off => &[],
+            Network::Open => return Vec::new(),
+        };
+        let mut direct: Vec<&str> = hosts.iter().map(String::as_str).collect();
+        direct.extend(["localhost", "127.0.0.1", "::1", "0.0.0.0"]);
+        let direct = direct.join(",");
+        let mut env: Vec<(String, String)> =
+            ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"]
+                .into_iter()
+                .map(|key| (key.to_string(), DEAD_PROXY.to_string()))
+                .collect();
+        env.push(("NO_PROXY".to_string(), direct.clone()));
+        env.push(("no_proxy".to_string(), direct));
+        env
+    }
+}
+
 /// `create` params.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateRequest {
@@ -299,4 +339,31 @@ pub struct Listed {
     pub labels: BTreeMap<String, String>,
     /// The provider's word for the environment's state, such as `running`, for people to read.
     pub state: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_dead_proxy_sends_only_the_environments_own_addresses_direct_with_no_network_and_isnt_set_when_open()
+     {
+        let off: BTreeMap<_, _> = Network::Off.dead_proxy().into_iter().collect();
+        assert_eq!(off["NO_PROXY"], "localhost,127.0.0.1,::1,0.0.0.0");
+        assert_eq!(off["no_proxy"], off["NO_PROXY"]);
+        for key in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
+            assert_eq!(off[key], DEAD_PROXY, "{key}");
+        }
+        let allow: BTreeMap<_, _> = Network::Allow {
+            hosts: vec!["registry.example.com".into()],
+        }
+        .dead_proxy()
+        .into_iter()
+        .collect();
+        assert_eq!(
+            allow["NO_PROXY"],
+            "registry.example.com,localhost,127.0.0.1,::1,0.0.0.0"
+        );
+        assert!(Network::Open.dead_proxy().is_empty());
+    }
 }

@@ -1,11 +1,16 @@
 //! Environment files: how a repository's sandboxes are made, read and checked, with the setup
-//! secrets a product makes on its own machine and the setup script built-in steps turn into.
+//! secrets a product makes on its own machine, the setup script built-in steps turn into, the
+//! dependency stores work starts from, and the scripts that prepare an environment.
 //!
 //! - [`file`](mod@file): the environment file's format ([`EnvironmentFile`]): image, setup, secrets,
 //!   networks, start and teardown, resources, and the dependency store recipe.
 //! - [`secrets`]: where each setup secret's value comes from (a command, the macOS Keychain, a
 //!   variable, a file) and [`Minter`], which makes the values in memory.
 //! - [`steps`]: `{"steps": [...]}` setups and the script they run as ([`Setup::script`]).
+//! - [`stores`]: dependency stores: their index, when one is due, and whether work on a change
+//!   starts from one (a hit, a near miss, or a miss), with the pack its checkout takes.
+//! - [`prepare`]: what a product runs in an environment to set up with secrets on standard input
+//!   and replaced in the output, to check none is left, and to make and unpack a store.
 //!
 //! Everything here blocks; nothing starts an async runtime.
 //!
@@ -33,8 +38,10 @@
 //! ```
 
 pub mod file;
+pub mod prepare;
 pub mod secrets;
 pub mod steps;
+pub mod stores;
 
 pub use file::{EnvironmentFile, Error, Format, StoreRecipe};
 pub use secrets::{Minted, Minter, Minting, SecretSource, SecretValue, SetupSecret};

@@ -1625,13 +1625,70 @@ the product's machine, and each setup mints a fresh, short-lived token from it. 
   `CARGO_REGISTRIES_<NAME>_TOKEN`, or `GOPROXY` holding the proxy's URL with its credentials.
 - A `run` step runs its bash where the setup runs, with every setup secret, and its standard
   output passes through; one that fails stops the setup with its exit code.
+- `Tool::for_lockfile` names the tool a lockfile's project takes, and `Tool::hosts` the public
+  registry hosts its install reaches, for `setup_network`: a product writing a starter file for a
+  repository lists these from its lockfiles. A private registry, and any host it redirects
+  downloads to, goes in the list too.
 
 A string `setup` runs unchanged. A steps script writes its bash to a temporary file and runs
 it, and it lists each changed folder once, so for a large change it is long: a product runs it
-from a file, on standard input, or with `eval`, never as one argument (`sh -c`), which Linux caps
-at 128 KiB. `crates/eevee-env/tests/steps.rs` runs the scripts with stand-in
+from a file or on standard input, as `prepare::SETUP_RUN` does, never as one argument (`sh -c`),
+which Linux caps at 128 KiB. `crates/eevee-env/tests/steps.rs` runs the scripts with stand-in
 tools; `tests/live_tools.rs`, ignored by default since it reaches package registries, runs them in
 a container with the real tools and then builds each project with no network.
+
+### Dependency stores
+
+A **store** is a provider snapshot of a repository's default branch with its dependencies
+installed, which work on the repository starts from instead of running its own setup. The product
+builds it, as it owns the environments: a setup environment of the file's image gets the default
+branch's newest commit checked out, runs `store.setup` (the file's `setup` when left out, with
+`Changes::Everything`, so `changed` steps install every project), and is snapshotted. Never build
+one from a change's code: everything started from the store would run what the change installed.
+
+`eevee_env::stores` keeps the rest:
+
+- `Index::new(path)` is the index, a JSON file at a path the product picks, so products on one
+  machine can share it; every change holds an exclusive `flock` on its folder. It is a local file
+  because not every provider can list snapshots by label.
+- `Git::new(clone)` reads the product's clone, a blob-less one or not: `branch` gives the default
+  branch's head with its lockfiles' blob IDs, `Index::due` says whether a store of it is due and
+  why, and `recipe_key` names the recipe (the image, the store's setup, the lockfile globs, and
+  the archives), so a changed recipe builds again.
+- `Index::lookup(target, git, head, base, pack_most)` says where work on a change starts: a
+  **hit** when, for each file the change touches and each lockfile name, the lockfile of that name
+  nearest above the file is the same at the head as in the store, and no file `invalidate` matches
+  differs in the projects the change touches; then the pack of the objects the head and base hold
+  that the store's commit lacks, at most `pack_most` bytes. A **near miss** when a store of the
+  recipe exists but none fits: the work's setup runs on top of the newest, so installs fetch only
+  the difference, in an environment of its own; the store itself is never written. A **miss**
+  otherwise, saying why. A hit or near miss records the store as used.
+- `choose(stores, policies, spared, budget, now)` picks what eviction deletes: past each
+  repository's `keep`, least recently used first, then past a size budget across repositories,
+  never a store in use or used within `spared.recent` seconds, nor a repository's newest.
+
+### Preparing an environment
+
+`eevee_env::prepare` holds what a product runs in its environments, in the root folder its
+snapshots keep:
+
+- `SETUP_RUN` runs a setup (`Setup::script`) with its secrets and prints its output with each
+  secret's value replaced by `[setup secret NAME]`, saying its newest line as it runs
+  (`SETUP_LINE`). Run it as `setup_argv(seconds, provider_secrets)` with `setup_input(minted,
+  script)` on standard input: the secrets the product made, an empty line, then the script. The
+  script never goes on a command line, where a steps script for a large change could pass Linux's
+  128 KiB limit on one argument.
+- `SECRETS_LEFT` lists the files under the root holding a secret's value, which a snapshot would
+  give everything started from it; refuse to snapshot then.
+- `Layout::new(archives, checkout, worktree, tag)` names where a store's archives and checkouts
+  are. `PRUNE` and `Layout::archive` drop what no work runs from the `store.archive` folders and
+  keep each as one archive, since a provider restores a snapshot file by file; `Layout::checkout`
+  checks a change out over the store's checkout from the pack and unpacks the archives into
+  memory when there is room; `Layout::rearchive` archives them again after a near miss's setup.
+
+Run these commands with the network's dead proxy (`Network::dead_proxy` in `eevee-sandbox`), so a
+request to a host the network doesn't allow, such as a registry's redirect to a host the list
+lacks, fails at once instead of hanging until the tool's own timeout.
 
 ## What products keep
 
