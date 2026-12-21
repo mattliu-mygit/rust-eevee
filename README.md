@@ -706,8 +706,9 @@ snapshot's folder included, so give each its own copy of what it changes. The en
 the CLI's login secret, which the provider gives every command there as a variable: eevee's own
 commands run without it, and the product's own, which may run a repository's code, should too
 (`env -u <the CLI's secret>`). A session can't use one: it pauses by deleting its environment.
-`RunSpec::check` refuses an `environment` without `from_snapshot`, or with session carry
-(`session`), whose run folder is the same in every run.
+`RunSpec::check` refuses an `environment` without `from_snapshot`, with session carry
+(`session`), whose run folder is the same in every run, or with `services`, which only an
+environment's delete stops: start them there before its runs.
 ### Before commands
 
 `RunSpec::before` holds shell commands a run on a provider runs before its CLI, such as one

@@ -571,6 +571,14 @@ fn check_placement(spec: &RunSpec) -> Result<(), Error> {
                             .into(),
                     ));
                 }
+                Some(_) if !spec.services.is_empty() => {
+                    return Err(refused(
+                        "placement.environment can't start services: one that detaches, as a \
+                         database server does, would outlive the run there, and the next run's \
+                         would fail to start; start them in the environment before its runs"
+                            .into(),
+                    ));
+                }
                 _ => {}
             }
             check_read_only(&spec.workdir, &placement.read_only)?;
@@ -2200,9 +2208,10 @@ pub struct ProviderPlacement {
     /// environment holds the CLI's login secret, which the provider gives every command there as
     /// a variable: eevee's own commands run without it, and the product's own should too
     /// (`env -u <secret>`), as they may run a repository's code. `None` creates one, as before.
-    /// [`RunSpec::check`] refuses one without `from_snapshot`, or with session carry (`session`),
-    /// whose folder is the same in every run, and a session ([`crate::session::Session`]), which
-    /// pauses by deleting its environment, refuses one.
+    /// [`RunSpec::check`] refuses one without `from_snapshot`, with session carry (`session`),
+    /// whose folder is the same in every run, or with `services`, which only an environment's
+    /// delete stops, and a session ([`crate::session::Session`]), which pauses by deleting its
+    /// environment, refuses one.
     pub environment: Option<String>,
     /// How long the run's setup may take before its CLI starts: creating the environment,
     /// writing the login, putting the run's files and mounts, starting the socket bridges,

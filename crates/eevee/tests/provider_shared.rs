@@ -237,6 +237,16 @@ fn an_environment_without_its_snapshot_or_for_a_session_is_refused() {
         "{}",
         error.message
     );
+    // Nor one that starts services, which only an environment's delete stops.
+    let mut served = spec.clone();
+    let Placement::Provider(placement) = &mut served.placement else {
+        unreachable!()
+    };
+    placement.from_snapshot = Some("snap-1".into());
+    served.services = vec!["sleep 1000".into()];
+    let error = served.check().unwrap_err();
+    assert_eq!(error.kind, Kind::Refused);
+    assert!(error.message.contains("services"), "{}", error.message);
     let error = eevee::once::environment_request(&spec, Duration::from_secs(60)).unwrap_err();
     assert_eq!(error.kind, Kind::Refused);
 
