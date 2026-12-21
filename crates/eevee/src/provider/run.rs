@@ -1794,9 +1794,24 @@ impl Environment<'_> {
             let (provider, id) = (Arc::clone(&self.provider), self.id.clone());
             let given_up = Arc::clone(&given_up);
             move || {
-                let ran = provider.exec(&id, &request, &mut |_, _| {}, &|| {
-                    given_up.load(Ordering::SeqCst)
-                });
+                // Passing errors are retried, as the delete's are.
+                let mut attempt = 0;
+                let ran = loop {
+                    let ran = provider.exec(&id, &request, &mut |_, _| {}, &|| {
+                        given_up.load(Ordering::SeqCst)
+                    });
+                    let wait = match &ran {
+                        Err(error) => retry_wait(&provider, error, attempt),
+                        Ok(_) => None,
+                    };
+                    match wait {
+                        Some(wait) if !given_up.load(Ordering::SeqCst) => {
+                            std::thread::sleep(wait);
+                            attempt += 1;
+                        }
+                        _ => break ran,
+                    }
+                };
                 let _ = send.send(ran);
             }
         });
@@ -2219,6 +2234,10 @@ impl<'c> Job<'_, 'c> {
                     .collect();
                 // A mount's own path, and for a folder, each entry it puts there, so one at a
                 // folder already there takes back only what it put.
+                let folders: Vec<String> = (mounts.iter())
+                    .filter(|mount| mount.local.is_dir())
+                    .map(|mount| relative(&mount.at))
+                    .collect();
                 let mount_paths: Vec<String> = mounts
                     .iter()
                     .flat_map(|mount| {
@@ -2251,6 +2270,19 @@ impl<'c> Job<'_, 'c> {
                         format!(
                             "output /{leftover} is already in the product's environment, outside \
                              the snapshot's folder: an earlier run's, whose removal failed"
+                        ),
+                    ))));
+                }
+                // A mount over what the environment has would leave its copy for the next run:
+                // only a folder mount's own folder may be there already.
+                let over = (outputs.iter().skip(outputs.len() - mount_count))
+                    .find(|path| there.contains(path) && !folders.contains(path));
+                if let Some(over) = over {
+                    return Err(Err(Failure::Final(Error::new(
+                        Kind::Refused,
+                        format!(
+                            "a mount would put /{over} over what the product's environment has \
+                             there, which would then stay changed for the next run"
                         ),
                     ))));
                 }

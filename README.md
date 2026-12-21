@@ -693,7 +693,8 @@ retried in the same one, where what a before command already did stays, so give 
 before commands that can run twice), and when the run ends removes only the run's folder, the login's file with it, and the
 outputs and mounts the run made, the placement's and the CLI's own, Devin's answer file among
 them, but those there before it, such as the snapshot's own files, so the next run there finds
-what it would in a new environment, where it would have deleted the environment. An output
+what it would in a new environment, where it would have deleted the environment; a mount over a
+file already there, but for a folder mount's own folder, is refused. An output
 already there outside the snapshot's folder, an earlier run's whose removal failed, refuses the
 run, as does an answer file already there; inside it, such a leftover can't be told from the
 snapshot's own file, and comes back as the run's output. What the CLI left running stays, as does everything
@@ -711,8 +712,8 @@ commands run without it, and the product's own, which may run a repository's cod
 `RunSpec::check` refuses an `environment` without `from_snapshot`, with session carry
 (`session`), whose run folder is the same in every run, with a mount in the snapshot's folder,
 whose files would stay over the snapshot's, or with `services`, which only an environment's delete
-stops: start them there before its runs. A folder mount elsewhere at a folder already there takes
-back the entries it put at its top, not what it put inside folders already there.
+stops: start them there before its runs.
+
 ### Before commands
 
 `RunSpec::before` holds shell commands a run on a provider runs before its CLI, such as one

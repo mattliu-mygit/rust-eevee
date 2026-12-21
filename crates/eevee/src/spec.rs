@@ -2210,7 +2210,8 @@ pub struct ProviderPlacement {
     /// (`/tmp/eevee-run-…`), the login's file with it, and the outputs and mounts the run made,
     /// the placement's and the CLI's own, Devin's answer file among them, but those there before
     /// it, such as the snapshot's own files, so the next run there finds what it would in a new
-    /// environment. An output already there outside the snapshot's folder, an earlier run's whose
+    /// environment; a mount over a file already there, but for a folder mount's own folder, is
+    /// refused. An output already there outside the snapshot's folder, an earlier run's whose
     /// removal failed, refuses the run, as does an answer file already there; inside it, such a
     /// leftover can't be told from the snapshot's own file, and comes back as the run's output. The CLI's command
     /// has ended by then, but what it left running, as what the product's own commands start,

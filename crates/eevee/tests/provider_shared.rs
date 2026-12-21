@@ -183,6 +183,25 @@ fn runs_share_the_products_environment_which_stays_without_their_folders() {
     assert_eq!(error.kind, Kind::Refused, "{error}");
     assert!(error.message.contains("/outputs/review.txt"), "{error}");
     std::fs::remove_file(root.join("outputs/review.txt")).unwrap();
+    // A mount over a file the environment has is refused: its copy would stay.
+    std::fs::write(root.join("opt/app.conf"), "image's own").unwrap();
+    let conf = world.path().join("app.conf");
+    std::fs::write(&conf, "this run's").unwrap();
+    let mut over = spec.clone();
+    let Placement::Provider(placement) = &mut over.placement else {
+        unreachable!()
+    };
+    placement.mounts = vec![eevee::spec::Mount {
+        local: conf,
+        at: "/opt/app.conf".into(),
+        read_only: true,
+    }];
+    let error = run(&over, "Go.").0.unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("opt/app.conf")).unwrap(),
+        "image's own"
+    );
     // The runs' folders, and the login's file in them, are gone.
     let left: Vec<String> = std::fs::read_dir(root.join("tmp"))
         .into_iter()
@@ -417,4 +436,44 @@ fn a_passing_provider_error_before_the_cli_is_retried_in_the_same_environment() 
     assert_eq!(world.sent("create").len(), made);
     assert!(world.sent("put").len() >= 2);
     assert_eq!(world.environments(), vec![id]);
+}
+
+#[test]
+fn the_removal_after_a_run_retries_a_passing_error() {
+    let world = World::new("shared-clear-retried");
+    world.stand_in("claude", &claude_noting());
+    let provider = world.provider_with(
+        json!([{"method": "exec", "argv": "rm", "kind": "quota"}]),
+        json!({}),
+    );
+    let snapshot = snapshot_of(&provider);
+    let mut spec = world.spec(claude(), Level::Auto, &provider);
+    spec.profile.network = true;
+    let Placement::Provider(placement) = &mut spec.placement else {
+        unreachable!()
+    };
+    placement.from_snapshot = Some(snapshot);
+    placement.outputs = vec!["/outputs/review.txt".into()];
+    let request = eevee::once::environment_request(&spec, Duration::from_secs(900)).unwrap();
+    let EnvironmentId(id) = provider.create(&request).unwrap();
+    let Placement::Provider(placement) = &mut spec.placement else {
+        unreachable!()
+    };
+    placement.environment = Some(id);
+    let marker = world.path().join("wrote-output");
+    std::fs::write(&marker, "").unwrap();
+    let first = run(&spec, "Go.").0.unwrap();
+    assert!(
+        first
+            .outputs
+            .contains_key(std::path::Path::new("/outputs/review.txt"))
+    );
+    std::fs::remove_file(&marker).unwrap();
+    // The first run's output went despite the quota, so the second isn't refused for it.
+    let second = run(&spec, "Go.").0.unwrap();
+    assert!(
+        !second
+            .outputs
+            .contains_key(std::path::Path::new("/outputs/review.txt"))
+    );
 }
