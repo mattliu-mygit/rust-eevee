@@ -694,7 +694,8 @@ outputs and mounts the run made, the placement's and the CLI's own, Devin's answ
 them, but those there before it, such as the snapshot's own files, so the next run there finds
 what it would in a new environment, where it would have deleted the environment. An output
 already there outside the snapshot's folder, an earlier run's whose removal failed, refuses the
-run, as does an answer file already there. What the CLI left running stays, as does everything
+run, as does an answer file already there; inside it, such a leftover can't be told from the
+snapshot's own file, and comes back as the run's output. What the CLI left running stays, as does everything
 else, until the product deletes the environment, which it does once its runs end. So a process
 an earlier run's CLI left running can change the snapshot's folder after a later run's start
 check, such as writing project config the check would refuse: share an environment only between

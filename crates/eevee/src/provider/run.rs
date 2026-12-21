@@ -1839,7 +1839,8 @@ impl Environment<'_> {
                 given_up.store(true, Ordering::SeqCst);
                 format!(
                     "gave up removing the run's folder and outputs in environment {id}; they \
-                     go with the environment, and a later run there refuses an output left"
+                     go with the environment, and a later run there refuses an output left \
+                     outside the snapshot's folder"
                 )
             }
         };
@@ -2215,8 +2216,25 @@ impl<'c> Job<'_, 'c> {
                         true => relative(output),
                         false => relative(&self.start.join(output)),
                     })
-                    .chain(mounts.iter().map(|mount| relative(&mount.at)))
                     .collect();
+                // A mount's own path, and for a folder, each entry it puts there, so one at a
+                // folder already there takes back only what it put.
+                let mount_paths: Vec<String> = mounts
+                    .iter()
+                    .flat_map(|mount| {
+                        let mut paths = vec![relative(&mount.at)];
+                        if let Ok(entries) = std::fs::read_dir(&mount.local) {
+                            paths.extend(
+                                entries
+                                    .flatten()
+                                    .map(|entry| relative(&mount.at.join(entry.file_name()))),
+                            );
+                        }
+                        paths
+                    })
+                    .collect();
+                let mount_count = mount_paths.len();
+                let outputs: Vec<String> = outputs.into_iter().chain(mount_paths).collect();
                 // Those already there, as the snapshot's own files, stay, as in a new
                 // environment from it. An output already there outside the snapshot's folder
                 // is an earlier run's, whose removal failed, so the run is refused rather than
@@ -2225,7 +2243,7 @@ impl<'c> Job<'_, 'c> {
                 let snapshot = relative(Path::new(SNAPSHOT_FOLDER));
                 let in_snapshot =
                     |p: &String| *p == snapshot || p.starts_with(&format!("{snapshot}/"));
-                let leftover = (outputs.iter().take(outputs.len() - mounts.len()))
+                let leftover = (outputs.iter().take(outputs.len() - mount_count))
                     .find(|output| there.contains(output) && !in_snapshot(output));
                 if let Some(leftover) = leftover {
                     return Err(Err(Failure::Final(Error::new(

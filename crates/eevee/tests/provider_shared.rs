@@ -107,11 +107,22 @@ fn runs_share_the_products_environment_which_stays_without_their_folders() {
     let findings = world.path().join("findings");
     std::fs::create_dir_all(&findings).unwrap();
     std::fs::write(findings.join("old.txt"), "old").unwrap();
-    placement.mounts = vec![eevee::spec::Mount {
-        local: findings,
-        at: "/mnt/findings".into(),
-        read_only: false,
-    }];
+    let into_repo = world.path().join("into-repo");
+    std::fs::create_dir_all(&into_repo).unwrap();
+    std::fs::write(into_repo.join("run-finding.txt"), "found").unwrap();
+    placement.mounts = vec![
+        eevee::spec::Mount {
+            local: findings,
+            at: "/mnt/findings".into(),
+            read_only: false,
+        },
+        // A folder mount at a folder already there takes back only what it put.
+        eevee::spec::Mount {
+            local: into_repo,
+            at: "/workspace/repo".into(),
+            read_only: false,
+        },
+    ];
     placement.outputs = vec!["/outputs/review.txt".into(), "/workspace/repo/file".into()];
     for n in 0..2 {
         let marker = world.path().join("wrote-output");
@@ -154,6 +165,13 @@ fn runs_share_the_products_environment_which_stays_without_their_folders() {
             .join("root/mnt/findings")
             .exists()
     );
+    let repo = world
+        .path()
+        .join("state/envs")
+        .join(&id)
+        .join("root/workspace/repo");
+    assert!(!repo.join("run-finding.txt").exists());
+    assert!(repo.join("file").is_file());
     let root = world.path().join("state/envs").join(&id).join("root");
     assert_eq!(
         std::fs::read_to_string(root.join("workspace/repo/written")).unwrap(),
