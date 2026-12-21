@@ -2302,6 +2302,34 @@ impl<'c> Job<'_, 'c> {
         if self.cancelled() {
             return Err(Ok(Ended::Cancelled));
         }
+        // In the product's own environment an earlier run's outputs may be there still: they go,
+        // so a file this run's CLI doesn't write comes back missing, as from a new environment.
+        if self.existing.is_some() && !self.outputs.is_empty() {
+            let mut argv = ["rm", "-f", "--"].map(String::from).to_vec();
+            argv.extend(self.outputs.iter().map(|output| relative(output)));
+            match self.step(id, argv, BTreeMap::new(), deadline, |_, _| {}) {
+                Ok(Command::Exited(0)) => {}
+                Ok(Command::Cancelled) => return Err(Ok(Ended::Cancelled)),
+                Ok(Command::TimedOut) => return Err(Ok(Ended::TimedOut)),
+                Ok(Command::Exited(code)) => {
+                    return Err(Err(Failure::Final(Error::new(
+                        Kind::Failed,
+                        format!(
+                            "couldn't remove an earlier run's outputs from the product's \
+                             environment: rm exited {code}"
+                        ),
+                    ))));
+                }
+                Err((step, error)) => {
+                    return Err(Err(Failure::Provider {
+                        doing: format!("{step} the removal of an earlier run's outputs"),
+                        error,
+                        exited: None,
+                        cli_started: false,
+                    }));
+                }
+            }
+        }
         // The socket bridges listen before the before commands and the CLI run, and stop
         // when the CLI ends, or when this returns, before the environment is deleted.
         let bridges = self.bridges(id, deadline)?;

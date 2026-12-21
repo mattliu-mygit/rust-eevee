@@ -33,6 +33,7 @@ fn claude_noting() -> String {
          pwd -P | sed \"s|^$root||\" >>\"$dir/seen-cwd\"\n\
          cat \"$FAKE_PROVIDER_ROOT/workspace/repo/file\" >>\"$dir/seen-file\"\n\
          echo mine >>\"$FAKE_PROVIDER_ROOT/workspace/repo/written\"\n\
+         if [ -f \"$dir/wrote-output\" ]; then mkdir -p \"$FAKE_PROVIDER_ROOT/outputs\"; echo first >\"$FAKE_PROVIDER_ROOT/outputs/review.txt\"; fi\n\
          cat '{}'",
         fixture("claude/text-blocks.jsonl").display()
     )
@@ -96,10 +97,30 @@ fn runs_share_the_products_environment_which_stays_without_their_folders() {
     placement.environment = Some(id.clone());
 
     // Two runs in it: neither creates or deletes an environment, and each sees the other's
-    // writes in the snapshot's folder.
-    for _ in 0..2 {
+    // writes in the snapshot's folder; only the first writes the output, which the second doesn't
+    // get back as its own.
+    let Placement::Provider(placement) = &mut spec.placement else {
+        unreachable!()
+    };
+    placement.outputs = vec!["/outputs/review.txt".into()];
+    for n in 0..2 {
+        let marker = world.path().join("wrote-output");
+        if n == 0 {
+            std::fs::write(&marker, "").unwrap();
+        } else {
+            let _ = std::fs::remove_file(&marker);
+        }
         let (result, _) = run(&spec, "Go.");
-        assert_eq!(result.unwrap().answer, "First part.\n\nSecond part.");
+        let outcome = result.unwrap();
+        assert_eq!(outcome.answer, "First part.\n\nSecond part.");
+        let output = outcome
+            .outputs
+            .get(std::path::Path::new("/outputs/review.txt"))
+            .cloned();
+        match n {
+            0 => assert_eq!(output.as_deref(), Some(&b"first\n"[..])),
+            _ => assert_eq!(output, None),
+        }
     }
     assert_eq!(world.sent("create").len(), made + 1);
     assert_eq!(world.sent("delete").len(), deleted);
