@@ -237,7 +237,18 @@ impl Tool {
 }"#
             }
             Tool::Bun => {
-                "ee_bun() { ee_npmrc \"$2\" || return; ee_limit \"$1\" bun install --frozen-lockfile; }"
+                r#"ee_bun() {
+  ee_npmrc "$2" || return
+  if [ -n "$2" ]; then
+    # bun before 1.4.4 reads a user .npmrc only in $XDG_CONFIG_HOME or $HOME, not where
+    # NPM_CONFIG_USERCONFIG says: give it a home of the config's own, with the user's bunfig.
+    local ee_bunfig=${XDG_CONFIG_HOME:-$HOME}/.bunfig.toml
+    if [ -f "$ee_bunfig" ]; then cp "$ee_bunfig" "$ee_npmrc_dir/.bunfig.toml" || return; fi
+    cp "$NPM_CONFIG_USERCONFIG" "$ee_npmrc_dir/.npmrc" || return
+    export HOME="$ee_npmrc_dir" XDG_CONFIG_HOME="$ee_npmrc_dir"
+  fi
+  ee_limit "$1" bun install --frozen-lockfile
+}"#
             }
             Tool::Go => "ee_go() { ee_limit \"$1\" go mod download; }",
             Tool::Uv => "ee_uv() { ee_limit \"$1\" uv sync --frozen; }",
@@ -491,7 +502,10 @@ impl Setup {
 
     /// The shell command that runs it: a string setup as it is; steps as a POSIX shell preamble
     /// that exports the caches' variables, so the shell that runs it sees them after, and a bash
-    /// script that runs the steps.
+    /// script, written to a temporary file, that runs the steps. Its exit status is the bash
+    /// script's. It lists each changed folder once, so for a large change it can pass the 128 KiB
+    /// one argument may hold on Linux: run it from a file or standard input (`sh -s`), or `eval`
+    /// it, rather than passing it as `sh -c`'s argument.
     pub fn script(&self, cx: &Context) -> String {
         let steps = match self {
             Setup::Script(script) => return script.clone(),
@@ -509,10 +523,22 @@ impl Setup {
                 .collect();
             let _ = writeln!(outer, "export {}", assigned.join(" "));
         }
-        let _ = writeln!(
+        // The body goes to bash in a file, not as an argument: it lists every changed folder,
+        // which for a large change passes the 128 KiB an argument may hold.
+        let body = self.body(steps, cx);
+        let mut end = String::from("EEVEE_ENV_SETUP");
+        while body.lines().any(|line| line == end) {
+            end.push('_');
+        }
+        let _ = write!(
             outer,
-            "bash -c {} eevee-env-setup",
-            quote(&self.body(steps, cx))
+            "ee_setup=$(mktemp \"${{TMPDIR:-/tmp}}/eevee-env-setup.XXXXXX\") &&\n\
+             cat > \"$ee_setup\" <<'{end}' &&\n{body}{end}\n\
+             bash \"$ee_setup\"\n\
+             ee_status=$?\n\
+             rm -f \"$ee_setup\"\n\
+             unset ee_setup\n\
+             (exit \"$ee_status\")\n"
         );
         outer
     }
@@ -558,6 +584,8 @@ impl Setup {
                 })
                 .collect(),
         };
+        let changed: Vec<String> = changed.iter().map(|d| quote(d)).collect();
+        let _ = writeln!(s, "ee_changed=({})", changed.join(" "));
         for (n, step) in steps.iter().enumerate() {
             let n = n + 1;
             match step {
@@ -575,23 +603,16 @@ impl Setup {
                             format!("\"$(ee_all {})\"", quote(&lockfiles)),
                             format!("no folder holds {}", tool.lockfiles().join(" or ")),
                         ),
-                        (Where::Changed, Changes::Files(_)) => {
-                            let dirs: Vec<String> = changed.iter().map(|d| quote(d)).collect();
-                            (
-                                match dirs.is_empty() {
-                                    true => "''".to_string(),
-                                    false => format!(
-                                        "\"$(ee_nearest {} {})\"",
-                                        quote(&lockfiles),
-                                        dirs.join(" ")
-                                    ),
-                                },
-                                format!(
-                                    "no changed file is in a project, a folder holding {}",
-                                    tool.lockfiles().join(" or ")
-                                ),
-                            )
-                        }
+                        (Where::Changed, Changes::Files(_)) => (
+                            format!(
+                                "\"$(ee_nearest {} ${{ee_changed[@]+\"${{ee_changed[@]}}\"}})\"",
+                                quote(&lockfiles)
+                            ),
+                            format!(
+                                "no changed file is in a project, a folder holding {}",
+                                tool.lockfiles().join(" or ")
+                            ),
+                        ),
                         (Where::Dirs(dirs), _) => {
                             let dirs: Vec<String> = dirs.iter().map(|d| quote(d)).collect();
                             (
@@ -651,7 +672,10 @@ ee_nearest() {
         fi
       done
       [ "$ee_d" = . ] && break
-      ee_d=$(dirname "$ee_d")
+      case $ee_d in
+        */*) ee_d=${ee_d%/*} ;;
+        *) ee_d=. ;;
+      esac
     done
   done
   printf '%s' "$ee_out"
@@ -884,8 +908,11 @@ mod tests {
              npm_config_store_dir='/work/.cache/pnpm-store' npm_config_cache_dir='/work/.cache/pnpm' \
              GOMODCACHE='/work/.cache/go-mod' CARGO_HOME='/work/.cache/cargo'"
         );
-        assert!(script.contains("bash -c 'set -uo pipefail\n"), "{script}");
-        assert!(script.ends_with("' eevee-env-setup\n"), "{script}");
+        let start = "cat > \"$ee_setup\" <<'EEVEE_ENV_SETUP' &&\nset -uo pipefail\n";
+        assert!(script.contains(start), "{script}");
+        let end = "\nEEVEE_ENV_SETUP\nbash \"$ee_setup\"\nee_status=$?\nrm -f \"$ee_setup\"\n\
+                   unset ee_setup\n(exit \"$ee_status\")\n";
+        assert!(script.ends_with(end), "{script}");
         assert_eq!(
             setup.settings("/work")[6..],
             [
@@ -898,12 +925,12 @@ mod tests {
                 ("CARGO_NET_OFFLINE".into(), "true".into()),
             ]
         );
-        let body = &script[script.find("bash -c '").unwrap()..];
+        let body = &script[script.find(start).unwrap()..];
         assert!(
-            body.contains(r"printf '\''%s\n'\'' '\''npm_config_cache=/work/.cache/npm'\''"),
+            body.contains("printf '%s\\n' 'npm_config_cache=/work/.cache/npm'"),
             "{body}"
         );
-        assert!(body.contains(r"> '\''/work/.setup/env'\''"), "{body}");
+        assert!(body.contains("> '/work/.setup/env'"), "{body}");
         for tool in [
             "ee_go()",
             "ee_cargo()",
@@ -917,8 +944,16 @@ mod tests {
     }
 
     #[test]
+    fn the_body_ends_at_a_line_no_run_step_holds() {
+        let setup = steps(r#"{"steps": [{"run": "cat <<X\nEEVEE_ENV_SETUP\nX"}]}"#);
+        let script = setup.script(&Context::new("repo", "/work").unwrap());
+        assert!(script.contains("<<'EEVEE_ENV_SETUP_' &&\n"), "{script}");
+        assert!(script.contains("\nEEVEE_ENV_SETUP_\nbash "), "{script}");
+    }
+
+    #[test]
     fn changed_steps_look_up_from_each_changed_folder_once() {
-        let setup = steps(r#"{"steps": [{"uses": "bun", "token": "NPM_TOKEN"}]}"#);
+        let setup = steps(r#"{"steps": [{"uses": "bun", "token": "NPM_TOKEN"}, {"uses": "go"}]}"#);
         let cx = Context::new("repo", "/work")
             .unwrap()
             .secrets(vec!["NPM_TOKEN".into(), "OTHER".into()])
@@ -929,26 +964,23 @@ mod tests {
                 "../outside".into(),
             ]));
         let body = setup.script(&cx);
+        assert!(body.contains("ee_secrets=('NPM_TOKEN' 'OTHER')"), "{body}");
+        assert_eq!(body.matches("ee_changed=(").count(), 1, "{body}");
         assert!(
-            body.contains(r"ee_secrets=('\''NPM_TOKEN'\'' '\''OTHER'\'')"),
+            body.contains("\nee_changed=('.' 'web/app/src')\n"),
             "{body}"
         );
+        let nearest = r#""$(ee_nearest 'bun.lock bun.lockb' ${ee_changed[@]+"${ee_changed[@]}"})""#;
         assert!(
-            body.contains(
-                r#"ee_each bun 900 '\''NPM_TOKEN'\'' bun '\''bun.lock bun.lockb'\'' "$(ee_nearest '\''bun.lock bun.lockb'\'' '\''.'\'' '\''web/app/src'\'')""#
-            ),
+            body.contains(&format!(
+                "ee_each bun 900 'NPM_TOKEN' bun 'bun.lock bun.lockb' {nearest}"
+            )),
             "{body}"
         );
         assert!(!body.contains("outside"));
         let all = setup.script(&cx.clone().changes(Changes::Everything));
-        assert!(
-            all.contains(r#""$(ee_all '\''bun.lock bun.lockb'\'')""#),
-            "{all}"
-        );
+        assert!(all.contains(r#""$(ee_all 'bun.lock bun.lockb')""#), "{all}");
         let none = setup.script(&cx.changes(Changes::Files(vec![])));
-        assert!(
-            none.contains(r"bun.lockb'\'' '\'''\'' '\''no changed file"),
-            "{none}"
-        );
+        assert!(none.contains("\nee_changed=()\n"), "{none}");
     }
 }

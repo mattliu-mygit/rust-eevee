@@ -384,7 +384,7 @@ fn store(value: &Value, format: &Format) -> Result<StoreRecipe, Error> {
     let archive = globs("archive").ok_or_else(bad)?;
     if !archive
         .iter()
-        .all(|p| steps::plain_relative(p) && p != "." && (format.archive_allowed)(p))
+        .all(|p| steps::plain_relative(p) && (format.archive_allowed)(p))
     {
         return Err(bad());
     }

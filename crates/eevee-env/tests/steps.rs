@@ -81,7 +81,7 @@ impl Rig {
         std::fs::create_dir_all(&sys).unwrap();
         for tool in [
             "bash", "sh", "find", "sed", "sort", "dirname", "mktemp", "timeout", "tr", "cat", "rm",
-            "mkdir", "sleep",
+            "mkdir", "sleep", "cp",
         ] {
             let found = ["/usr/bin", "/bin"]
                 .iter()
@@ -107,6 +107,11 @@ impl Rig {
     }
 
     fn run(&self, file: &str, changes: Changes, token: &str) -> Ran {
+        self.run_as(file, changes, token, false)
+    }
+
+    /// Runs the script as `sh -c SCRIPT`, or from a file when in_file.
+    fn run_as(&self, file: &str, changes: Changes, token: &str, in_file: bool) -> Ran {
         let file = EnvironmentFile::parse(file, &Format::default()).unwrap();
         let root = self.work();
         let root = root.to_str().unwrap();
@@ -119,9 +124,16 @@ impl Rig {
         let script = file.setup.as_ref().unwrap().script(&cx);
         let log = self.dir.0.join("log");
         let _ = std::fs::remove_file(&log);
-        let out = Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&script)
+        let mut sh = Command::new("/bin/sh");
+        match in_file {
+            true => {
+                let path = self.dir.0.join("setup.sh");
+                std::fs::write(&path, &script).unwrap();
+                sh.arg(path)
+            }
+            false => sh.arg("-c").arg(&script),
+        };
+        let out = sh
             .current_dir(root)
             .env_clear()
             .env(
@@ -348,4 +360,27 @@ fn a_changed_path_with_odd_characters_stays_one_word() {
     assert_eq!(ran.code, 0, "{}", ran.out);
     assert_eq!(ran.out, "setup: bun in we'b $x: installed in N s\n");
     assert!(!rig.work().join("pwned").exists());
+}
+
+#[test]
+fn a_change_of_thousands_of_folders_lists_them_once_and_runs() {
+    let rig = Rig::new("large");
+    rig.repo("web/bun.lock", "");
+    rig.repo("svc/go.mod", "module m\n");
+    let changed: Vec<String> = (0..4000)
+        .map(|n| format!("web/src/a-rather-long-folder-name-for-a-component-{n:05}/index.ts"))
+        .collect();
+    let ran = rig.run_as(
+        r#"{"image": "i", "setup": {"steps": [{"uses": "bun"}, {"uses": "go"}, {"uses": "bun", "where": "changed"}]}}"#,
+        Changes::Files(changed),
+        "",
+        true,
+    );
+    assert_eq!(ran.code, 0, "{}", ran.out);
+    assert_eq!(
+        ran.out,
+        "setup: bun in web: installed in N s\n\
+         setup: go: no changed file is in a project, a folder holding go.mod\n\
+         setup: bun in web: installed in N s\n"
+    );
 }

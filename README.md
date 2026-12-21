@@ -1600,7 +1600,10 @@ the product's machine, and each setup mints a fresh, short-lived token from it. 
 - A `run` step runs its bash where the setup runs, with every setup secret, and its standard
   output passes through; one that fails stops the setup with its exit code.
 
-A string `setup` runs unchanged. `crates/eevee-env/tests/steps.rs` runs the scripts with stand-in
+A string `setup` runs unchanged. A steps script writes its bash to a temporary file and runs
+it, and it lists each changed folder once, so for a large change it is long: a product runs it
+from a file, on standard input, or with `eval`, never as one argument (`sh -c`), which Linux caps
+at 128 KiB. `crates/eevee-env/tests/steps.rs` runs the scripts with stand-in
 tools; `tests/live_tools.rs`, ignored by default since it reaches package registries, runs them in
 a container with the real tools and then builds each project with no network.
 
