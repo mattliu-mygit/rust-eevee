@@ -689,11 +689,11 @@ commands, can restore it once: it makes the environment itself, with the request
 the CLI's hosts and the spec's, and the CLI's login secret), and names it in the placement's
 `environment`, keeping `from_snapshot`. The run then uses that environment: eevee creates
 nothing, never retries in another environment (a provider error before the CLI's command fails
-the run), removes the outputs an earlier run there left before the CLI starts, the placement's
-and the CLI's own, Devin's answer file among them, so one this run doesn't write comes back
-missing, and when the run ends removes only the run's
-folder, the login's file with it, where it would have deleted the environment. What the CLI left running stays, as does everything outside
-the run's folder, until the product deletes the environment, which it does once its runs end.
+the run), and when the run ends removes only the run's folder, the login's file with it, and the
+run's outputs, the placement's and the CLI's own, Devin's answer file among them, so the next run
+there finds none of them, where it would have deleted the environment. What the CLI left running
+stays, as does everything else, until the product deletes the environment, which it does once
+its runs end.
 Runs that share an environment each have their own folder, but share everything else, the
 snapshot's folder included, so give each its own copy of what it changes. The environment holds
 the CLI's login secret, which the provider gives every command there as a variable: eevee's own

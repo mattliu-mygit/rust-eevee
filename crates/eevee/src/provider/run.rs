@@ -1706,15 +1706,15 @@ struct Environment<'a> {
     /// Set when the provider stopped reading the run's messages: the delete waits as after a
     /// cancel.
     hurry: std::cell::Cell<bool>,
-    /// For the product's own environment ([`ProviderPlacement::environment`]), the run's folder,
-    /// relative to `/`, which goes in place of the delete.
-    kept: Option<String>,
+    /// For the product's own environment ([`ProviderPlacement::environment`]), what goes in place
+    /// of the delete, relative to `/`: the run's folder and the run's outputs outside it.
+    kept: Option<Vec<String>>,
 }
 
 impl Drop for Environment<'_> {
     fn drop(&mut self) {
-        if let Some(root) = &self.kept {
-            self.clear(root);
+        if let Some(kept) = &self.kept {
+            self.clear(kept);
             return;
         }
         let (send, deleted) = mpsc::channel();
@@ -1773,13 +1773,16 @@ impl Drop for Environment<'_> {
 }
 
 impl Environment<'_> {
-    /// In the product's own environment, which stays, removes the run's folder `root` (relative
-    /// to `/`), the login's file with it, on a thread of its own, waiting as the delete does:
+    /// In the product's own environment, which stays, removes `paths` (relative to `/`), the run's
+    /// folder, the login's file with it, and its outputs, on a thread of its own, waiting as the
+    /// delete does:
     /// within [`CLEAR_WAIT`], and at most [`delete_wait`] more once the run is stopped or the
     /// provider stopped reading its messages; a failure, or a wait given up on, is noted.
-    fn clear(&self, root: &str) {
+    fn clear(&self, paths: &[String]) {
+        let mut argv = ["rm", "-rf", "--"].map(String::from).to_vec();
+        argv.extend(paths.iter().cloned());
         let request = ExecRequest {
-            argv: ["rm", "-rf", "--", root].map(String::from).to_vec(),
+            argv,
             cwd: Some("/".into()),
             env: BTreeMap::new(),
             timeout_seconds: CLEAR_WAIT.as_secs(),
@@ -2199,8 +2202,21 @@ impl<'c> Job<'_, 'c> {
         };
         // The product's own environment is used as it is: nothing is created, and at the end
         // only the run's folder goes.
+        // Its outputs, the placement's and the CLI's own, Devin's answer file among them, go with
+        // the run's folder, so the next run there finds none of them, as a new environment.
         let (id, kept) = match &self.existing {
-            Some(id) => (id.clone(), Some(relative(&self.layout.root))),
+            Some(id) => {
+                let mut kept = vec![relative(&self.layout.root)];
+                kept.extend(
+                    (self.outputs.iter().chain(&self.line.outputs)).map(|output| {
+                        match output.is_absolute() {
+                            true => relative(output),
+                            false => relative(&self.start.join(output)),
+                        }
+                    }),
+                );
+                (id.clone(), Some(kept))
+            }
             None => match self.create(request, deadline) {
                 Ok(Some(id)) => (id, None),
                 Ok(None) if self.cancelled() => return Err(Ok(Ended::Cancelled)),
@@ -2301,41 +2317,6 @@ impl<'c> Job<'_, 'c> {
         }
         if self.cancelled() {
             return Err(Ok(Ended::Cancelled));
-        }
-        // In the product's own environment an earlier run's outputs, the placement's and the
-        // command line's, Devin's answer file among them, may be there still: they go, so a file
-        // this run's CLI doesn't write comes back missing, as from a new environment.
-        let earlier: Vec<String> = (self.outputs.iter().chain(&self.line.outputs))
-            .map(|output| match output.is_absolute() {
-                true => relative(output),
-                false => relative(&self.start.join(output)),
-            })
-            .collect();
-        if self.existing.is_some() && !earlier.is_empty() {
-            let mut argv = ["rm", "-f", "--"].map(String::from).to_vec();
-            argv.extend(earlier);
-            match self.step(id, argv, BTreeMap::new(), deadline, |_, _| {}) {
-                Ok(Command::Exited(0)) => {}
-                Ok(Command::Cancelled) => return Err(Ok(Ended::Cancelled)),
-                Ok(Command::TimedOut) => return Err(Ok(Ended::TimedOut)),
-                Ok(Command::Exited(code)) => {
-                    return Err(Err(Failure::Final(Error::new(
-                        Kind::Failed,
-                        format!(
-                            "couldn't remove an earlier run's outputs from the product's \
-                             environment: rm exited {code}"
-                        ),
-                    ))));
-                }
-                Err((step, error)) => {
-                    return Err(Err(Failure::Provider {
-                        doing: format!("{step} the removal of an earlier run's outputs"),
-                        error,
-                        exited: None,
-                        cli_started: false,
-                    }));
-                }
-            }
         }
         // The socket bridges listen before the before commands and the CLI run, and stop
         // when the CLI ends, or when this returns, before the environment is deleted.
