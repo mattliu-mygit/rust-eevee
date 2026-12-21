@@ -349,6 +349,38 @@ fn a_failed_run_step_stops_the_setup_with_its_code() {
 }
 
 #[test]
+fn the_offline_settings_reach_the_settings_file_only_after_every_step() {
+    let rig = Rig::new("settings");
+    rig.repo("go.mod", "module m\n");
+    // A run step between installs sees the caches but not the offline settings, which a tool that
+    // reads the file during the setup would install from caches still empty; its own line stays.
+    let ran = rig.run(
+        r#"{"image": "i", "setup": {"steps": [
+            {"run": "cat .setup/env; echo FROM_RUN=1 >> .setup/env"},
+            {"uses": "go", "where": ["."]}]}}"#,
+        Changes::Files(vec![]),
+        "",
+    );
+    assert_eq!(ran.code, 0, "{}", ran.out);
+    let root = rig.work();
+    let root = root.display();
+    assert!(
+        ran.out
+            .starts_with(&format!("GOMODCACHE={root}/.cache/go-mod\n")),
+        "{}",
+        ran.out
+    );
+    assert!(!ran.out.contains("GOPROXY"), "{}", ran.out);
+    let file = std::fs::read_to_string(rig.work().join(".setup/env")).unwrap();
+    assert_eq!(
+        file,
+        format!(
+            "GOMODCACHE={root}/.cache/go-mod\nFROM_RUN=1\nGOPROXY=file://{root}/.cache/go-mod/cache/download\nGOSUMDB=off\n"
+        )
+    );
+}
+
+#[test]
 fn a_changed_path_with_odd_characters_stays_one_word() {
     let rig = Rig::new("odd");
     rig.repo("we'b $x/bun.lock", "");

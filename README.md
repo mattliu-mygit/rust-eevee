@@ -1612,7 +1612,9 @@ the product's machine, and each setup mints a fresh, short-lived token from it. 
 - Caches go under the root's `.cache` (`BUN_INSTALL_CACHE_DIR`, `GOMODCACHE`, `UV_CACHE_DIR` and
   `UV_PYTHON_INSTALL_DIR`, `CARGO_HOME`, `npm_config_cache`, and so on), so the snapshot keeps
   them; archive `.cache` in a store.
-- The script writes what later steps need to run offline to the product's settings file, as
+- The script writes the caches' locations to the product's settings file as it starts, and what
+  later steps need to run offline only once every step ran, so a tool that reads the file during
+  the setup, as an image's wrapper may, doesn't install offline from caches still empty; both as
   `NAME=value` lines a shell can source and Go reads as a `GOENV` file: the cache locations,
   `GOPROXY=file://<root>/.cache/go-mod/cache/download` with `GOSUMDB=off`, `UV_OFFLINE=1`,
   `CARGO_NET_OFFLINE=true`, and the package managers' prefer-offline settings.

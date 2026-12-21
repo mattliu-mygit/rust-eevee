@@ -628,19 +628,30 @@ impl Setup {
             s.push_str(tool.function());
             s.push('\n');
         }
-        if let Some(file) = &cx.settings_file {
-            let _ = writeln!(s, "mkdir -p {}", quote(parent(file)));
-            let lines: Vec<String> = self
-                .settings(&cx.root)
+        // The caches' locations go in the settings file first, and the offline settings only after
+        // every step: a tool that reads the file while the setup runs, as an image's wrapper may,
+        // would otherwise install offline from caches that are still empty. A run step may add
+        // lines of its own in between.
+        let caches = self.caches(&cx.root);
+        let offline: Vec<(String, String)> = self
+            .settings(&cx.root)
+            .into_iter()
+            .filter(|pair| !caches.contains(pair))
+            .collect();
+        let lines = |pairs: &[(String, String)]| -> Vec<String> {
+            pairs
                 .iter()
                 .map(|(name, value)| quote(&format!("{name}={value}")))
-                .collect();
-            match lines.is_empty() {
-                true => {
+                .collect()
+        };
+        if let Some(file) = &cx.settings_file {
+            let _ = writeln!(s, "mkdir -p {}", quote(parent(file)));
+            match lines(&caches) {
+                l if l.is_empty() => {
                     let _ = writeln!(s, ": > {}", quote(file));
                 }
-                false => {
-                    let _ = writeln!(s, "printf '%s\\n' {} > {}", lines.join(" "), quote(file));
+                l => {
+                    let _ = writeln!(s, "printf '%s\\n' {} > {}", l.join(" "), quote(file));
                 }
             }
         }
@@ -704,6 +715,21 @@ impl Setup {
                     );
                 }
             }
+        }
+        if let Some(file) = &cx.settings_file
+            && !offline.is_empty()
+        {
+            // A file it can't write leaves later steps to reach the network, as one it couldn't
+            // make as it started does: said, not a failed setup.
+            let _ = writeln!(
+                s,
+                "printf '%s\\n' {} >> {} || ee_note {}",
+                lines(&offline).join(" "),
+                quote(file),
+                quote(&format!(
+                    "couldn't write the offline settings to {file}, so later steps reach the network for what the setup installed"
+                ))
+            );
         }
         s
     }
