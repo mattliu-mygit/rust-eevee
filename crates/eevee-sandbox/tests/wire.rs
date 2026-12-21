@@ -466,6 +466,114 @@ fn a_snapshot_restores_the_workdir_into_a_new_environment() {
 }
 
 #[test]
+fn list_snapshots_finds_labeled_snapshots_until_they_are_deleted() {
+    let mut session = Session::start();
+    let env = session.create(definition());
+    session.sh(&env, "echo kept > file");
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let labels = json!({"store": "deps", "which": "a"});
+    let labeled =
+        session.call("snapshot", json!({"id": env, "labels": labels}))["snapshot_id"].clone();
+    let other = session.call(
+        "snapshot",
+        json!({"id": env, "labels": {"store": "deps", "which": "b"}}),
+    )["snapshot_id"]
+        .clone();
+    let unlabeled =
+        session.call("snapshot", json!({"id": env, "labels": {}}))["snapshot_id"].clone();
+    let plain = session.call("snapshot", json!({"id": env}))["snapshot_id"].clone();
+
+    let listed = session.call("list_snapshots", json!({"labels": {"which": "a"}}));
+    let found = &listed["snapshots"];
+    assert_eq!(found.as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(found[0]["snapshot_id"], labeled);
+    assert_eq!(found[0]["labels"], labels);
+    assert_eq!(found[0]["state"], "ready");
+    assert_eq!(
+        found[0]["size_bytes"], 5,
+        "the snapshot holds file, 5 bytes"
+    );
+    let created = found[0]["created_unix_seconds"].as_u64().unwrap();
+    assert!(
+        (before..before + 60).contains(&created),
+        "{created} vs {before}"
+    );
+
+    let ids = |listed: &Value| -> Vec<Value> {
+        listed["snapshots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["snapshot_id"].clone())
+            .collect()
+    };
+    let deps = session.call("list_snapshots", json!({"labels": {"store": "deps"}}));
+    let mut want = vec![labeled.clone(), other.clone()];
+    want.sort_by_key(|id| id.as_str().unwrap().to_string());
+    assert_eq!(ids(&deps), want);
+    // No labels lists every snapshot, the unlabeled ones included.
+    let all = session.call("list_snapshots", json!({"labels": {}}));
+    for id in [&labeled, &other, &unlabeled, &plain] {
+        assert!(ids(&all).contains(id), "{id} isn't in {all}");
+    }
+
+    session.call("delete_snapshot", json!({"snapshot_id": labeled}));
+    let deps = session.call("list_snapshots", json!({"labels": {"store": "deps"}}));
+    assert_eq!(ids(&deps), std::slice::from_ref(&other));
+    for id in [&other, &unlabeled, &plain] {
+        session.call("delete_snapshot", json!({"snapshot_id": id}));
+    }
+    let all = session.call("list_snapshots", json!({"labels": {}}));
+    assert_eq!(all, json!({"snapshots": []}));
+}
+
+#[test]
+fn a_snapshot_label_outside_the_rule_is_invalid_naming_it() {
+    let mut session = Session::start();
+    let env = session.create(definition());
+    for (key, value) in [("bad.key", "v"), ("key", "ends_"), ("key", "")] {
+        let error = session.error("snapshot", json!({"id": env, "labels": {key: value}}));
+        assert_eq!(kind(&error), "invalid", "{key}={value}: {error}");
+        assert!(error["message"].as_str().unwrap().contains(key), "{error}");
+        let error = session.error("list_snapshots", json!({"labels": {key: value}}));
+        assert_eq!(
+            kind(&error),
+            "invalid",
+            "list_snapshots {key}={value}: {error}"
+        );
+    }
+    assert_eq!(
+        session.call("list_snapshots", json!({"labels": {}})),
+        json!({"snapshots": []})
+    );
+}
+
+#[test]
+fn without_snapshot_labels_labeled_snapshots_and_list_snapshots_are_unsupported() {
+    let mut session = Session::start_with(&[(
+        "FAKE_PROVIDER_CAPABILITIES",
+        r#"{"snapshot_labels": false}"#,
+    )]);
+    let initialized = session.call(
+        "initialize",
+        json!({"contract_versions": [1], "options": {}}),
+    );
+    assert_eq!(initialized["capabilities"]["snapshot_labels"], false);
+    let env = session.create(definition());
+    let error = session.error("snapshot", json!({"id": env, "labels": {"store": "deps"}}));
+    assert_eq!(kind(&error), "unsupported", "{error}");
+    let error = session.error("list_snapshots", json!({"labels": {}}));
+    assert_eq!(kind(&error), "unsupported", "{error}");
+    // Without labels, a snapshot works as on any provider with snapshots.
+    let snapshot =
+        session.call("snapshot", json!({"id": env, "labels": {}}))["snapshot_id"].clone();
+    session.call("delete_snapshot", json!({"snapshot_id": snapshot}));
+}
+
+#[test]
 fn a_timeout_stops_the_command_and_what_it_started() {
     let mut session = Session::start();
     let env = session.create(definition());

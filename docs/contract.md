@@ -33,7 +33,7 @@ its `timeout_seconds` and `cancel` bound it.
 | `initialize`, `check` | 60 seconds |
 | `create` (not counting the `install` script the client runs after it) | 10 minutes |
 | `put`, `get`, `snapshot` | 10 minutes |
-| `delete`, `delete_snapshot`, `list` | 2 minutes |
+| `delete`, `delete_snapshot`, `list`, `list_snapshots` | 2 minutes |
 
 `initialize`'s answer carries the capabilities, so they come within its 60 seconds.
 
@@ -77,6 +77,10 @@ than failing halfway.
 - `max_lifetime_seconds`: the largest `lifetime_seconds` a definition may ask for.
 - `max_cpu`, `max_memory`: the largest `resources` one environment may ask for, as Kubernetes
   quantities, or `null` when the provider doesn't know its limit.
+- `snapshot_labels`: `snapshot` takes `labels`, and `list_snapshots` works. A provider that leaves
+  it out, as one written before it existed does, has it `false`; with it `false`, a `snapshot`
+  with labels and `list_snapshots` fail with `unsupported`, and a client sends neither (an older
+  provider might otherwise ignore the labels and answer a snapshot that carries none).
 
 A request that needs a capability the provider reports `false` fails with `unsupported`.
 
@@ -90,7 +94,8 @@ A request that needs a capability the provider reports `false` fails with `unsup
     "stdin": true,
     "max_lifetime_seconds": 2592000,
     "max_cpu": null,
-    "max_memory": null
+    "max_memory": null,
+    "snapshot_labels": true
   }
 }
 ```
@@ -317,8 +322,19 @@ Captures the files in the environment's `workdir`, and nothing outside it, for `
 `from_snapshot` to restore into the new environment's `workdir`. A snapshot outlives the
 environment it came from until `delete_snapshot`.
 
+`labels`, which may be left out, are string pairs the snapshot carries, which `list_snapshots`
+matches, so a product can find its snapshots again from any machine, without a record of its
+own. They follow the rule of an environment's labels ([`create`](#create)), and a label outside it
+is `invalid`, naming it. A snapshot doesn't take its environment's labels. On a provider without
+`snapshot_labels`, `snapshot` with any label fails with `unsupported`; without labels, or with
+`{}`, it works as on any provider with `snapshots`.
+
 ```json contract-example snapshot_params
 {"id": "env-7d41"}
+```
+
+```json contract-example snapshot_params
+{"id": "env-7d41", "labels": {"owner": "a1b2", "product": "example-product", "store": "deps"}}
 ```
 
 ```json contract-example snapshot_result
@@ -370,6 +386,41 @@ lifetime has ended, may still be listed, with any `state`.
       "id": "env-7d41",
       "labels": {"owner": "a1b2", "product": "example-product", "job": "draft_calls"},
       "state": "running"
+    }
+  ]
+}
+```
+
+### `list_snapshots`
+
+Lists the snapshots that carry every given label, on a provider with `snapshot_labels`; on one
+without, it fails with `unsupported`. A label outside the rule is `invalid`, as in `list`. With no
+labels it lists every snapshot the provider's credentials can see, labeled or not.
+
+- `snapshot_id`: what `snapshot` answered.
+- `labels`: every label the snapshot carries.
+- `created_unix_seconds`: when `snapshot` captured it, in whole seconds since the Unix epoch.
+- `size_bytes`: how many bytes the provider stores it in, which may be compressed, or `null` when
+  the provider doesn't know.
+- `state`: `ready` when `create` can restore it with `from_snapshot`; any other word is the
+  provider's own, such as `creating` or `failed`, for people to read.
+
+`list_snapshots` may lag as `list` does: it reflects a `snapshot` or a `delete_snapshot` within 60
+seconds after the provider answers it.
+
+```json contract-example list_snapshots_params
+{"labels": {"owner": "a1b2", "store": "deps"}}
+```
+
+```json contract-example list_snapshots_result
+{
+  "snapshots": [
+    {
+      "snapshot_id": "snap-19c0",
+      "labels": {"owner": "a1b2", "product": "example-product", "store": "deps"},
+      "created_unix_seconds": 1767225600,
+      "size_bytes": 734003200,
+      "state": "ready"
     }
   ]
 }
@@ -445,6 +496,9 @@ contract allows:
 - Output reaches it as UTF-8 text, so output that isn't UTF-8 may change on the way.
 - `allow` grants HTTPS (port 443) to each host and nothing else.
 - It reports `services` false.
+- It reports `snapshot_labels` false: a CoreWeave snapshot has no tags, name, or other field a
+  label could be stored in (`@coreweave/cwsandbox` 1.3.0's `snapshot()` and `listSnapshots`), so
+  a `snapshot` with labels and `list_snapshots` fail with `unsupported`.
 
 ## The fake provider
 
@@ -454,9 +508,10 @@ binary from `eevee_sandbox::fake::serve`.
 
 - Its state lives in the folder `$FAKE_PROVIDER_STATE`. Environment `<id>` is `envs/<id>/`, whose
   `root/` stands for the environment's `/`, so `/workspace/x` is `envs/<id>/root/workspace/x`.
-  Snapshot `<id>` is `snapshots/<id>/`, a copy of the environment's `root/<workdir>`. A deleted
-  or expired environment's folder moves to `trash/` and is removed from there, read-only folders a
-  `put` made included.
+  Snapshot `<id>` is `snapshots/<id>/`, a copy of the environment's `root/<workdir>`, and
+  `snapshots/<id>.json` holds its labels, creation time, and size. A deleted or expired
+  environment's folder moves to `trash/` and is removed from there, read-only folders a `put`
+  made included.
 - Commands run on the Mac as the provider's user, in `root/` plus `cwd`, each in a process group
   of its own that `cancel`, a timeout, `delete`, and the end of the lifetime kill. Commands see
   the Mac's paths, not the environment's, so they should use paths relative to their folder; a

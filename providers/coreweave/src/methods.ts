@@ -23,10 +23,17 @@ export const CAPABILITIES = {
   max_lifetime_seconds: 2592000,
   max_cpu: null,
   max_memory: null,
+  // A CoreWeave snapshot has no tags, name, or other field to hold a label (SDK 1.3.0's
+  // `FileSystemSnapshotResult` and `listSnapshots`), and a record kept here would be this
+  // machine's alone, so a labeled snapshot and `list_snapshots` are `unsupported`.
+  snapshot_labels: false,
 } as const;
 
 /** The Forge secret store that resolves secrets for the authenticated Forge team. */
 const SECRET_STORE = "wandb";
+/** Why a labeled snapshot and `list_snapshots` are refused. */
+const NO_SNAPSHOT_LABELS =
+  "CoreWeave snapshots carry no tags or names, so this provider has no snapshot labels (snapshot_labels: false)";
 /** CoreWeave's limit on secrets per sandbox. */
 const MAX_SECRETS = 50;
 const LABEL_MAX_CHARS = 58;
@@ -150,6 +157,9 @@ export class Methods {
         return this.get(params);
       case "snapshot":
         return this.snapshot(params);
+      case "list_snapshots":
+        object(params, "params");
+        throw new ContractError("unsupported", NO_SNAPSHOT_LABELS);
       case "delete_snapshot":
         return this.deleteSnapshot(params);
       case "delete":
@@ -428,6 +438,8 @@ export class Methods {
    */
   private async snapshot(params: unknown): Promise<{ snapshot_id: string }> {
     const p = object(params, "params");
+    const labels = p.labels === undefined ? {} : stringMap(p.labels, "labels");
+    if (Object.keys(labels).length > 0) throw new ContractError("unsupported", NO_SNAPSHOT_LABELS);
     const id = this.environment(p.id);
     const sandboxes = this.sandboxes();
     let failure: unknown;
