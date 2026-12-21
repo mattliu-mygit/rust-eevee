@@ -1110,7 +1110,7 @@ fn stdin_bytes_reach_only_the_command(context: &Context) -> CaseResult {
     );
     raw.notify(
         "exec/stdin",
-        json!({"request_id": exec, "data_base64": data, "close": true}),
+        json!({"request_id": exec, "data_base64": &data, "close": true}),
     )?;
     let answer = raw.answer(exec, COMMAND_WAIT)?;
     let code = exit_code(answer, "exec of a command reading its stdin")?;
@@ -1124,10 +1124,14 @@ fn stdin_bytes_reach_only_the_command(context: &Context) -> CaseResult {
     raw.call("delete", json!({"id": id}), COMMAND_WAIT)?
         .must("delete")?;
     raw.finish();
-    let needle = Needle::Known(value.into_bytes());
-    for (place, data) in raw.everything_written() {
+    // A provider that logs the notification it got logs the base64, not the bytes.
+    let needles = [
+        Needle::Known(value.into_bytes()),
+        Needle::Known(data.into_bytes()),
+    ];
+    for (place, written) in raw.everything_written() {
         ensure!(
-            !needle.found_in(&data),
+            !needles.iter().any(|needle| needle.found_in(&written)),
             "the bytes sent to a command's stdin appear in {place}"
         );
     }
