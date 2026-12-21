@@ -1162,7 +1162,7 @@ uses, such as a repository's database, runs as root, out of its reach.
 
 A product that runs its own commands in an environment holding a login, such as a review tool
 running the repository's tests beside its agent, can run them as a user of its own with
-`eevee::user::as_user(id, unset, argv)` (the same switch, for any uid but root's and the agent's,
+`eevee::user::as_user(id, unset, argv)` (the same switch, for any uid but root's and the agent's, which it refuses,
 without the variables `unset` names, such as the login's, which the provider gives every
 command), and
 check first, from root, with `eevee::user::apart_check(id)`: as that user it must have only that

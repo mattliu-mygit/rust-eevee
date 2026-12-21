@@ -132,7 +132,7 @@ pub(crate) const APART_CHECK: &str = r#"id=$1 agent=$2 as=$3
 command -v id >/dev/null 2>&1 || exit 25
 [ "$(id -u)" = 0 ] || exit 20
 case $id in ''|*[!0-9]*) exit 27 ;; esac
-[ "$id" -ne 0 ] && [ "$id" -ne "$agent" ] || exit 27
+[ "$id" -ne 0 ] && [ "$id" -ne "$agent" ] && [ "$id" -lt 4294967295 ] || exit 27
 canary=$(mktemp -d) || exit 28
 held=
 trap 'if [ -n "$held" ]; then kill "$held" 2>/dev/null; fi; rm -rf "$canary"' EXIT
@@ -169,13 +169,17 @@ checked=$?
 case $checked in 0|22|23|24|26) exit $checked ;; *) exit 21 ;; esac
 "#;
 
-/// The command that runs `argv` as the user and group `id` (neither 0 nor [`AGENT_ID`] for a
-/// product's own commands), from root, through eevee's user switch: with no supplementary groups
-/// and no way to gain privileges, keeping its variables but those named in `unset`, such as the
-/// secrets the provider gives every command, which `env -u` takes out first. It exits 126,
-/// running nothing, when it can't switch, as for an `id` of 0 or `u32::MAX` (`setresuid`'s "leave
-/// it unchanged"). Needs `perl` on the `PATH`, as every eevee run on a provider does.
+/// The command that runs `argv` as the user and group `id`, a product's own, from root, through
+/// eevee's user switch: with no supplementary groups and no way to gain privileges, keeping its
+/// variables but those named in `unset`, such as the secrets the provider gives every command,
+/// which `env -u` takes out first. It exits 126, running nothing, when it can't switch, and for an
+/// `id` of 0, [`AGENT_ID`] (the product's commands would share the agent's processes and files),
+/// or `u32::MAX` (`setresuid`'s "leave it unchanged"). Needs `perl` on the `PATH`, as every eevee
+/// run on a provider does.
 pub fn as_user(id: u32, unset: &[&str], argv: &[String]) -> Vec<String> {
+    if id == AGENT_ID {
+        return ["sh", "-c", "exit 126"].map(String::from).to_vec();
+    }
     let mut command: Vec<String> = Vec::new();
     if !unset.is_empty() {
         command.push("env".into());
@@ -223,7 +227,9 @@ pub fn apart_refusal(id: u32, code: i32) -> Option<String> {
         26 => "it could read a file only root or eevee's agent user may, such as a run's login \
                file"
             .to_string(),
-        27 => format!("uid {id} is root's or eevee's agent user's ({AGENT_ID})"),
+        27 => format!(
+            "uid {id} is root's, eevee's agent user's ({AGENT_ID}), or setresuid's \"leave it unchanged\""
+        ),
         28 => "the check couldn't make its own files to try".to_string(),
         29 => format!("the check couldn't start a process as eevee's agent user ({AGENT_ID})"),
         _ => "the switch to that user failed; the image needs `setpriv` (util-linux) on its \
@@ -435,6 +441,17 @@ perl -e "$RUN" CHECK; echo "check exited $?""#;
         let out = apart_in_container(u32::MAX, r#"perl -e "$RUN" AS; echo "as exited $?""#);
         assert!(out.contains("as exited 126\n"), "{out}");
         assert!(!out.contains("creds:"), "{out}");
+        // And the check refuses it as it refuses root's and the agent's.
+        let out = apart_in_container(u32::MAX, r#"perl -e "$RUN" CHECK; echo "check exited $?""#);
+        assert!(out.contains("check exited 27\n"), "{out}");
+    }
+
+    #[test]
+    fn as_user_refuses_the_agents_user() {
+        assert_eq!(
+            as_user(AGENT_ID, &[], &["id".into()]),
+            ["sh", "-c", "exit 126"]
+        );
     }
 
     #[test]
