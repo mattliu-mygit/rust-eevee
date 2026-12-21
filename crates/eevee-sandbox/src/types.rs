@@ -47,6 +47,10 @@ pub struct Capabilities {
     pub max_cpu: Option<String>,
     /// The most memory one environment may ask for, such as `"32Gi"`; `None` when unknown.
     pub max_memory: Option<String>,
+    /// `snapshot` takes `labels` and `list_snapshots` finds snapshots by them. A provider that
+    /// doesn't report it, written before it existed, has it `false`.
+    #[serde(default)]
+    pub snapshot_labels: bool,
 }
 
 /// What a job asks a provider to create.
@@ -221,10 +225,20 @@ pub struct GetResult {
     pub tar_base64: String,
 }
 
-/// `snapshot` and `delete` params: the environment.
+/// `delete` params: the environment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvironmentParams {
     pub id: EnvironmentId,
+}
+
+/// `snapshot` params: the environment, and the labels the snapshot carries, which
+/// `list_snapshots` matches. No labels is written as none, so a snapshot request without labels
+/// is the same message a provider without `snapshot_labels` reads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotParams {
+    pub id: EnvironmentId,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
 }
 
 /// `snapshot` result.
@@ -237,6 +251,33 @@ pub struct SnapshotResult {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeleteSnapshotParams {
     pub snapshot_id: SnapshotId,
+}
+
+/// `list_snapshots` params: the labels every listed snapshot carries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListSnapshotsParams {
+    pub labels: BTreeMap<String, String>,
+}
+
+/// `list_snapshots` result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListSnapshotsResult {
+    pub snapshots: Vec<ListedSnapshot>,
+}
+
+/// One snapshot `list_snapshots` found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedSnapshot {
+    pub snapshot_id: SnapshotId,
+    pub labels: BTreeMap<String, String>,
+    /// When `snapshot` captured it, in whole seconds since the Unix epoch.
+    pub created_unix_seconds: u64,
+    /// How many bytes the provider stores it in, which may be compressed; `None` when the
+    /// provider doesn't know.
+    pub size_bytes: Option<u64>,
+    /// `ready` when `create` can restore it; any other word is the provider's own, such as
+    /// `creating` or `failed`, for people to read.
+    pub state: String,
 }
 
 /// `list` params: the labels every listed environment carries.

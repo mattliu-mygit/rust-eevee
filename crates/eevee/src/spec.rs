@@ -2205,7 +2205,9 @@ pub struct ProviderPlacement {
     /// one restore of a snapshot. `None` creates one, as before. Make it with
     /// [`crate::once::environment_request`]'s request, and delete it once its runs end. Its
     /// network, secrets, image, and resources are the request's it was made with, not each run's:
-    /// make one per CLI and per set of hosts.
+    /// make one per CLI and per set of hosts. A run there names, in `NO_PROXY`, the hosts that
+    /// request allows (README's "Hosts"), so one made with other hosts sends those through a
+    /// proxy that refuses them.
     ///
     /// Runs there take turns: two at once that name the same output or mount would take each
     /// other's for their own.

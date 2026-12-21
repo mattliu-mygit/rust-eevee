@@ -633,8 +633,9 @@ socket bridges ended meanwhile; with services, checks the start folder again; ru
 back through the redaction step, with its session when it carries one; cancels the services'
 commands; and deletes the environment. A run that carries its session puts the restored
 session's files in `home/` too, and its folder is `/tmp/eevee-run-session` in every run. The
-CLI's environment there is its home (and Codex's `CODEX_HOME`), the spec's `additions.env`, and
-what its command line sets; the image's `PATH` and locale apply, and nothing
+CLI's environment there is its home (and Codex's `CODEX_HOME`), the proxy variables that make a
+blocked host fail at once ([Hosts](#hosts)), the spec's `additions.env`, and what its command
+line sets; the image's `PATH` and locale apply, and nothing
 of this machine's environment is passed on.
 
 ### Runs from a snapshot
@@ -647,6 +648,14 @@ provider restores the snapshot into `/workspace`, the new environment's workdir,
 and every absolute path in them, are where the setup left them. A snapshot keeps only that
 folder, so caches the setup fills (`GOMODCACHE`, `npm_config_cache`) must be in it too. The
 product deletes the snapshot (`delete_snapshot`) when its runs are done.
+
+A snapshot a product keeps across runs, such as one per repository with its dependencies
+installed, can carry labels on a provider whose `initialize` reports `snapshot_labels`:
+`Provider::snapshot_labeled` takes them, and `Provider::list_snapshots` finds the snapshots
+carrying given labels, with each one's creation time, size, and state, so any machine using the
+same provider account can find them by asking it, without a record of the ids. The client refuses
+both on a provider that doesn't report `snapshot_labels`, which the CoreWeave provider doesn't:
+its snapshots have no tags (`docs/contract.md`).
 
 By default the CLI still starts in the run's own `work/`, holding the local workdir's contents,
 which is what eevee checks for project config that would loosen the run (see
@@ -1015,6 +1024,23 @@ what it reads, such as its login secret's variable or the login file, in the nam
 and a name server outside sees them. So an agent at `full`, or one a prompt in its inputs steers,
 could leak the environment's secrets. Give a provider only logins you would accept losing and can
 revoke, such as a token made for it alone.
+
+A provider may drop a connection to a host the allowlist doesn't name rather than refuse it, as
+CoreWeave's does, so a program that tries one waits for its own timeout. Devin, for one, tries to
+download plugins as it starts and again as it exits, which took about 20 s before its first step and
+36 s after its answer. So the CLI, its before and after commands, and its services run with
+`HTTPS_PROXY`, `HTTP_PROXY`, `https_proxy`, and `http_proxy` set to `http://127.0.0.1:9`, where
+nothing listens, and with `NO_PROXY` and `no_proxy` naming every host the environment allows, plus
+`localhost`, `127.0.0.1`, `::1`, and `0.0.0.0`, which go direct: a blocked request then fails at
+once, and a service on the environment's own addresses, such as a database's HTTP port or a dev
+server that prints `0.0.0.0` as its address, still answers. A request to the environment's own host
+name, which eevee doesn't know, goes to the dead proxy; use `localhost`. eevee's environments always
+use an allowlist; an environment of the product's own (`ProviderPlacement::environment`) is taken to
+allow what `once::environment_request` would. A network of `off` would get only those addresses
+direct, and an `open` one none of these, as nothing there is blocked. A product that sets any of
+`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, or `ALL_PROXY` (either case) in `additions.env` chose its
+own proxy, and eevee sets none of them. Programs that ignore these variables, such as Node's own
+`fetch`, still wait.
 
 ### What comes back
 

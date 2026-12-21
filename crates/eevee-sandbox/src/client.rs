@@ -64,7 +64,7 @@ pub struct Deadlines {
     pub create: Duration,
     /// `put`, `get`, and `snapshot`: 10 minutes.
     pub transfer: Duration,
-    /// `delete`, `delete_snapshot`, and `list`: 2 minutes.
+    /// `delete`, `delete_snapshot`, `list`, and `list_snapshots`: 2 minutes.
     pub cleanup: Duration,
 }
 
@@ -429,12 +429,59 @@ impl Provider {
 
     /// Captures the environment's `workdir`.
     pub fn snapshot(&self, id: &EnvironmentId) -> Result<SnapshotId, Error> {
-        let params = EnvironmentParams { id: id.clone() };
+        self.snapshot_labeled(id, &BTreeMap::new())
+    }
+
+    /// Captures the environment's `workdir` as a snapshot carrying `labels`, which
+    /// [`Provider::list_snapshots`] finds it by. With any label, a provider whose `initialize`
+    /// didn't report `snapshot_labels` is refused here with `unsupported`, unasked, since one
+    /// written before the capability could ignore the labels and answer an unlabeled snapshot.
+    /// No labels is [`Provider::snapshot`].
+    pub fn snapshot_labeled(
+        &self,
+        id: &EnvironmentId,
+        labels: &BTreeMap<String, String>,
+    ) -> Result<SnapshotId, Error> {
+        if !labels.is_empty() {
+            self.need_snapshot_labels("a snapshot with labels")?;
+        }
+        let params = SnapshotParams {
+            id: id.clone(),
+            labels: labels.clone(),
+        };
         let SnapshotResult { snapshot_id } =
             self.process
                 .connection
                 .call_within("snapshot", params, self.deadlines.transfer)?;
         Ok(snapshot_id)
+    }
+
+    /// Lists the snapshots that carry every one of `labels`. A provider whose `initialize`
+    /// didn't report `snapshot_labels` is refused here with `unsupported`, unasked.
+    pub fn list_snapshots(
+        &self,
+        labels: &BTreeMap<String, String>,
+    ) -> Result<Vec<ListedSnapshot>, Error> {
+        self.need_snapshot_labels("list_snapshots")?;
+        let params = ListSnapshotsParams {
+            labels: labels.clone(),
+        };
+        let ListSnapshotsResult { snapshots } = self.process.connection.call_within(
+            "list_snapshots",
+            params,
+            self.deadlines.cleanup,
+        )?;
+        Ok(snapshots)
+    }
+
+    fn need_snapshot_labels(&self, what: &str) -> Result<(), Error> {
+        if self.capabilities.snapshot_labels {
+            return Ok(());
+        }
+        Err(error(
+            ErrorKind::Unsupported,
+            format!("{what} needs a provider with snapshot_labels, which this one doesn't report"),
+        ))
     }
 
     /// Deletes a snapshot.

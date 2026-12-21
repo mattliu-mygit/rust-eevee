@@ -342,6 +342,17 @@ fn the_agent_never_sees_the_secret_variable() {
             .any(|e| matches!(e, Event::Message { text, .. } if text.contains("variable: unset"))),
         "{leaked:?}"
     );
+    // A blocked host fails at once through the dead proxy; the allowed ones and loopback go
+    // direct.
+    assert_eq!(
+        started["env"]["HTTPS_PROXY"], "http://127.0.0.1:9",
+        "{started}"
+    );
+    let direct = started["env"]["NO_PROXY"].as_str().unwrap();
+    assert!(
+        direct.starts_with("api.devin.ai,") && direct.ends_with(",localhost,127.0.0.1,::1,0.0.0.0"),
+        "{direct}"
+    );
     // Its login file is there, which the redactor reads.
     assert!(
         started["env"]["HOME"]
