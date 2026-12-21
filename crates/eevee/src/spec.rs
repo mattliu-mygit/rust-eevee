@@ -2205,7 +2205,8 @@ pub struct ProviderPlacement {
     /// one restore of a snapshot. Make it with [`crate::once::environment_request`]'s request, which
     /// gives it the CLI's hosts and login secret, and delete it once its runs end. eevee neither
     /// creates nor deletes it, and never retries a run in another environment: a provider error
-    /// before the CLI's command is retried in the same one. When the run ends eevee removes the run's folder
+    /// before the CLI's command is retried in the same one, where what a before command already
+    /// did stays, so give such a run only before commands that can run twice. When the run ends eevee removes the run's folder
     /// (`/tmp/eevee-run-…`), the login's file with it, and the outputs and mounts the run made,
     /// the placement's and the CLI's own, Devin's answer file among them, but those there before
     /// it, such as the snapshot's own files, so the next run there finds what it would in a new

@@ -689,7 +689,8 @@ commands, can restore it once: it makes the environment itself, with the request
 the CLI's hosts and the spec's, and the CLI's login secret), and names it in the placement's
 `environment`, keeping `from_snapshot`. The run then uses that environment: eevee creates
 nothing, never retries in another environment (a provider error before the CLI's command is
-retried in the same one), and when the run ends removes only the run's folder, the login's file with it, and the
+retried in the same one, where what a before command already did stays, so give such a run only
+before commands that can run twice), and when the run ends removes only the run's folder, the login's file with it, and the
 outputs and mounts the run made, the placement's and the CLI's own, Devin's answer file among
 them, but those there before it, such as the snapshot's own files, so the next run there finds
 what it would in a new environment, where it would have deleted the environment. An output
