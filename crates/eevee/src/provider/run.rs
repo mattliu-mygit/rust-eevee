@@ -2201,20 +2201,25 @@ impl<'c> Job<'_, 'c> {
             }
         };
         // The product's own environment is used as it is: nothing is created, and at the end
-        // only the run's folder goes.
-        // Its outputs, the placement's and the CLI's own, Devin's answer file among them, go with
-        // the run's folder, so the next run there finds none of them, as a new environment.
+        // only the run's folder goes, with the run's outputs, the placement's and the CLI's own,
+        // Devin's answer file among them, but those already there before it, so the next run
+        // there finds what it would in a new environment.
         let (id, kept) = match &self.existing {
             Some(id) => {
+                let outputs: Vec<String> = (self.outputs.iter().chain(&self.line.outputs))
+                    .map(|output| match output.is_absolute() {
+                        true => relative(output),
+                        false => relative(&self.start.join(output)),
+                    })
+                    .collect();
+                // Those already there, as the snapshot's own files, stay, as in a new
+                // environment from it.
+                let there = match self.existing_files(id, &outputs, deadline) {
+                    Ok(there) => there,
+                    Err(failure) => return Err(failure),
+                };
                 let mut kept = vec![relative(&self.layout.root)];
-                kept.extend(
-                    (self.outputs.iter().chain(&self.line.outputs)).map(|output| {
-                        match output.is_absolute() {
-                            true => relative(output),
-                            false => relative(&self.start.join(output)),
-                        }
-                    }),
-                );
+                kept.extend(outputs.into_iter().filter(|output| !there.contains(output)));
                 (id.clone(), Some(kept))
             }
             None => match self.create(request, deadline) {
@@ -3082,6 +3087,67 @@ impl<'c> Job<'_, 'c> {
             })?;
         }
         Ok(())
+    }
+
+    /// Which of `paths` (relative to `/`) are in environment `id` already, before the run.
+    fn existing_files(
+        &self,
+        id: &EnvironmentId,
+        paths: &[String],
+        deadline: Option<Instant>,
+    ) -> Result<Vec<String>, Result<Ended, Failure>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut argv = [
+            "sh",
+            "-c",
+            "for p; do if [ -e \"$p\" ] || [ -L \"$p\" ]; then printf '%s\\n' \"$p\"; fi; done",
+            "sh",
+        ]
+        .map(String::from)
+        .to_vec();
+        argv.extend(paths.iter().cloned());
+        let listed = Arc::new(Mutex::new(Vec::new()));
+        let step = {
+            let listed = Arc::clone(&listed);
+            self.step(id, argv, BTreeMap::new(), deadline, move |stream, data| {
+                if stream == Stream::Stdout {
+                    listed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend_from_slice(&data);
+                }
+            })
+        };
+        match step {
+            Ok(Command::Exited(0)) => {}
+            Ok(Command::Cancelled) => return Err(Ok(Ended::Cancelled)),
+            Ok(Command::TimedOut) => return Err(Ok(Ended::TimedOut)),
+            Ok(Command::Exited(code)) => {
+                return Err(Err(Failure::Final(Error::new(
+                    Kind::Failed,
+                    format!(
+                        "couldn't list the run's outputs already in the product's environment: \
+                         the step exited {code}"
+                    ),
+                ))));
+            }
+            Err((step, error)) => {
+                return Err(Err(Failure::Provider {
+                    doing: format!("{step} the listing of the outputs already there"),
+                    error,
+                    exited: None,
+                    cli_started: false,
+                }));
+            }
+        }
+        let listed = listed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Ok(String::from_utf8_lossy(&listed)
+            .lines()
+            .filter(|line| paths.iter().any(|p| p == line))
+            .map(str::to_string)
+            .collect())
     }
 
     /// Removes the outputs an earlier attempt kept in the run's folder.

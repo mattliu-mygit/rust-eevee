@@ -102,7 +102,8 @@ fn runs_share_the_products_environment_which_stays_without_their_folders() {
     let Placement::Provider(placement) = &mut spec.placement else {
         unreachable!()
     };
-    placement.outputs = vec!["/outputs/review.txt".into()];
+    // The snapshot's own file, named as an output too, stays for the next run.
+    placement.outputs = vec!["/outputs/review.txt".into(), "/workspace/repo/file".into()];
     for n in 0..2 {
         let marker = world.path().join("wrote-output");
         if n == 0 {
@@ -128,6 +129,14 @@ fn runs_share_the_products_environment_which_stays_without_their_folders() {
     let seen = |file: &str| std::fs::read_to_string(world.path().join(file)).unwrap();
     assert_eq!(seen("seen-cwd"), "/workspace/repo\n/workspace/repo\n");
     assert_eq!(seen("seen-file"), "hi\nhi\n");
+    assert!(
+        world
+            .path()
+            .join("state/envs")
+            .join(&id)
+            .join("root/workspace/repo/file")
+            .is_file()
+    );
     let root = world.path().join("state/envs").join(&id).join("root");
     assert_eq!(
         std::fs::read_to_string(root.join("workspace/repo/written")).unwrap(),
