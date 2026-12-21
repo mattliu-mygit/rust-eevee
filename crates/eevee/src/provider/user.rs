@@ -42,7 +42,7 @@ pub const AGENT_ID: u32 = 10001;
 pub(crate) const AS_AGENT: &str = r#"use strict;
 use POSIX ();
 my $id = shift @ARGV;
-exit 126 unless defined $id && $id =~ /\A[1-9][0-9]*\z/ && @ARGV;
+exit 126 unless defined $id && $id =~ /\A[1-9][0-9]{0,9}\z/ && $id < 4294967295 && @ARGV;
 for my $handle (\*STDOUT, \*STDERR) { chown $id, $id, $handle if -p $handle; }
 for my $folder (split /:/, defined $ENV{PATH} ? $ENV{PATH} : '') {
   next unless $folder =~ m{\A/};
@@ -113,7 +113,8 @@ for (1 .. 100) {
 exit 1;
 "#;
 
-/// Checks, run as root from `/` as `sh -c APART_CHECK sh <id> <agent id> <AS_AGENT>`, that the
+/// Checks, run as root from `/` as `sh -c APART_CHECK sh <id> <agent id> <AS_AGENT>` (the command
+/// [`apart_check`] gives), that the
 /// user and group `<id>`, a product's own user for commands it runs in an environment that holds
 /// a login, such as the repository's code beside a review's agent, is kept apart from root's
 /// processes and files and from eevee's agent user's: exits 25 without `id`, 20 when not root,
@@ -127,7 +128,7 @@ exit 1;
 /// secret among them), 24 when it can read any other user's process's, and 26 when it can read
 /// one of the files; 21 when the switch fails any other way. Exit 0 means none of that is
 /// readable. It reads one byte of each at most and prints nothing.
-pub const APART_CHECK: &str = r#"id=$1 agent=$2 as=$3
+pub(crate) const APART_CHECK: &str = r#"id=$1 agent=$2 as=$3
 command -v id >/dev/null 2>&1 || exit 25
 [ "$(id -u)" = 0 ] || exit 20
 case $id in ''|*[!0-9]*) exit 27 ;; esac
@@ -169,21 +170,32 @@ case $checked in 0|22|23|24|26) exit $checked ;; *) exit 21 ;; esac
 "#;
 
 /// The command that runs `argv` as the user and group `id` (neither 0 nor [`AGENT_ID`] for a
-/// product's own commands), from root, through [`AS_AGENT`]: with no supplementary groups and no
-/// way to gain privileges, keeping its variables. It exits 126, running nothing, when it can't
-/// switch. Needs `perl` on the `PATH`, as every eevee run on a provider does.
-pub fn as_user(id: u32, argv: &[String]) -> Vec<String> {
-    let mut command: Vec<String> = ["perl", "-e", AS_AGENT, "--"]
-        .into_iter()
-        .map(String::from)
-        .collect();
+/// product's own commands), from root, through eevee's user switch: with no supplementary groups
+/// and no way to gain privileges, keeping its variables but those named in `unset`, such as the
+/// secrets the provider gives every command, which `env -u` takes out first. It exits 126,
+/// running nothing, when it can't switch, as for an `id` of 0 or `u32::MAX` (`setresuid`'s "leave
+/// it unchanged"). Needs `perl` on the `PATH`, as every eevee run on a provider does.
+pub fn as_user(id: u32, unset: &[&str], argv: &[String]) -> Vec<String> {
+    let mut command: Vec<String> = Vec::new();
+    if !unset.is_empty() {
+        command.push("env".into());
+        for name in unset {
+            command.extend(["-u".to_string(), name.to_string()]);
+        }
+    }
+    command.extend(["perl", "-e", AS_AGENT, "--"].map(String::from));
     command.push(id.to_string());
     command.extend(argv.iter().cloned());
     command
 }
 
-/// The command that runs [`APART_CHECK`] for the user `id`, to run as root from `/`; read it by
-/// its exit code with [`apart_refusal`].
+/// The command that checks, run as root from `/`, that the user and group `id`, a product's own
+/// user for commands it runs where a login is, is kept apart from root's and eevee's agent user's
+/// processes and files: as that user, with only that user's ids, it must fail to read the check's
+/// own `/proc/<pid>/environ` (which holds the secrets the provider gives every command), any other
+/// user's process's, a file of root's and one of the agent user's kept as eevee keeps a login
+/// file, and every file under eevee's runs' homes. Read it by its exit code with
+/// [`apart_refusal`]; it prints nothing.
 pub fn apart_check(id: u32) -> Vec<String> {
     let mut command: Vec<String> = ["sh", "-c", APART_CHECK, "sh"]
         .into_iter()
@@ -348,8 +360,9 @@ echo "left $left""#;
     }
 
     /// Runs `script` as root in [`IMAGE`], with the check's and the switch's argv hex-encoded in
-    /// `CHECK` (for `id`) and `AS` (running `id -u -G` as `id`), and the login in `DEVIN_CREDS`, as
-    /// a provider gives every command; returns what it printed.
+    /// `CHECK` (for `id`) and `AS` (printing, as `id`, its uid, its groups, and the login's
+    /// variable, which it goes without), and the login in `DEVIN_CREDS`, as a provider gives every
+    /// command; returns what it printed.
     fn apart_in_container(id: u32, script: &str) -> String {
         let run = r#"my @argv = map { pack "H*", $_ } split / /, $ENV{$ARGV[0]};
 exec { $argv[0] } @argv;"#;
@@ -360,7 +373,19 @@ exec { $argv[0] } @argv;"#;
             .args(["-e", &format!("CHECK={}", hex(&apart_check(id)))])
             .args([
                 "-e",
-                &format!("AS={}", hex(&as_user(id, &["id".into(), "-u".into()]))),
+                &format!(
+                    "AS={}",
+                    hex(&as_user(
+                        id,
+                        &["DEVIN_CREDS"],
+                        &[
+                            "sh",
+                            "-c",
+                            "id -u; id -G; echo \"creds:${DEVIN_CREDS:-none}\""
+                        ]
+                        .map(String::from)
+                    ))
+                ),
             ])
             .args([IMAGE, "sh", "-c", &format!("exec 2>&1; {script}")])
             .stdin(std::process::Stdio::null())
@@ -384,7 +409,10 @@ sleep 0.3
 perl -e "$RUN" AS; echo "as exited $?"
 perl -e "$RUN" CHECK; echo "check exited $?""#;
         let out = apart_in_container(10002, kept);
-        assert!(out.contains("10002\nas exited 0\n"), "{out}");
+        assert!(
+            out.contains("10002\n10002\ncreds:none\nas exited 0\n"),
+            "{out}"
+        );
         assert!(out.contains("check exited 0\n"), "{out}");
         assert!(!out.contains(SECRET), "{out}");
         // A login file left readable is found, and the agent's own uid is refused.
@@ -403,6 +431,10 @@ perl -e "$RUN" CHECK; echo "check exited $?""#;
         );
         assert!(out.contains("check exited 20\n"), "{out}");
         assert_eq!(apart_refusal(10002, 0), None);
+        // An id setresuid reads as "leave it unchanged" runs nothing, rather than as root.
+        let out = apart_in_container(u32::MAX, r#"perl -e "$RUN" AS; echo "as exited $?""#);
+        assert!(out.contains("as exited 126\n"), "{out}");
+        assert!(!out.contains("creds:"), "{out}");
     }
 
     #[test]

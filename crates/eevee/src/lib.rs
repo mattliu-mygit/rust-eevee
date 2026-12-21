@@ -180,7 +180,7 @@ mod streams;
 /// that user, and [`user::apart_check`], run as root, checks it can't read root's or the agent
 /// user's processes' variables or files ([`user::apart_refusal`] says why when it can).
 pub mod user {
-    pub use crate::provider::user::{AGENT_ID, APART_CHECK, apart_check, apart_refusal, as_user};
+    pub use crate::provider::user::{AGENT_ID, apart_check, apart_refusal, as_user};
 }
 #[doc(hidden)]
 pub mod timing;

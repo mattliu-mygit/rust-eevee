@@ -1134,7 +1134,9 @@ uses, such as a repository's database, runs as root, out of its reach.
 
 A product that runs its own commands in an environment holding a login, such as a review tool
 running the repository's tests beside its agent, can run them as a user of its own with
-`eevee::user::as_user(id, argv)` (the same switch, for any uid but root's and the agent's), and
+`eevee::user::as_user(id, unset, argv)` (the same switch, for any uid but root's and the agent's,
+without the variables `unset` names, such as the login's, which the provider gives every
+command), and
 check first, from root, with `eevee::user::apart_check(id)`: as that user it must have only that
 user's ids, and must fail to read the check's own `/proc/<pid>/environ` (which holds the
 provider's secrets, as every command's does), any other user's process's, a file of root's and
