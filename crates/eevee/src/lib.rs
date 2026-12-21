@@ -174,6 +174,14 @@ pub mod registry;
 pub mod session;
 pub mod spec;
 mod streams;
+/// Users in a provider's environment: eevee's agent user (uid [`user::AGENT_ID`]), and what a
+/// product needs to run its own commands there as a user of its own, such as the repository's
+/// code beside an agent whose login the environment holds: [`user::as_user`] runs a command as
+/// that user, and [`user::apart_check`], run as root, checks it can't read root's or the agent
+/// user's processes' variables or files ([`user::apart_refusal`] says why when it can).
+pub mod user {
+    pub use crate::provider::user::{AGENT_ID, APART_CHECK, apart_check, apart_refusal, as_user};
+}
 #[doc(hidden)]
 pub mod timing;
 pub mod version;

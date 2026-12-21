@@ -30,7 +30,7 @@
 
 /// The uid and gid a session's agent runs as on a provider: not 0, and above the ids images give
 /// their own users (1000 and up), so it owns nothing of the image's.
-pub(crate) const AGENT_ID: u32 = 10001;
+pub const AGENT_ID: u32 = 10001;
 
 /// Runs `$ARGV[1]` on as the user and group `$ARGV[0]`, from root: with `setpriv` when an
 /// absolute folder of the `PATH` has one (`--reuid --regid --clear-groups --no-new-privs`; a
@@ -112,6 +112,114 @@ for (1 .. 100) {
 }
 exit 1;
 "#;
+
+/// Checks, run as root from `/` as `sh -c APART_CHECK sh <id> <agent id> <AS_AGENT>`, that the
+/// user and group `<id>`, a product's own user for commands it runs in an environment that holds
+/// a login, such as the repository's code beside a review's agent, is kept apart from root's
+/// processes and files and from eevee's agent user's: exits 25 without `id`, 20 when not root,
+/// 27 when `<id>` is 0, not a number, or the agent's; makes, in a folder of its own, a file of
+/// root's and one of the agent user's, each mode 0600 in a folder of mode 0700, as eevee keeps a
+/// run's login file (28 when it can't), and starts a process as the agent's user (29 when it
+/// doesn't run as that user); then, as `<id>` through [`AS_AGENT`], with the files to try on its
+/// stdin (those two and every file under eevee's runs' homes, `/tmp/eevee-run-*/home`), exits 22
+/// when its user, group, and groups aren't `<id>` alone, 23 when it can read this step's
+/// `/proc/<pid>/environ`, which holds the variables the provider gives every command (a login
+/// secret among them), 24 when it can read any other user's process's, and 26 when it can read
+/// one of the files; 21 when the switch fails any other way. Exit 0 means none of that is
+/// readable. It reads one byte of each at most and prints nothing.
+pub const APART_CHECK: &str = r#"id=$1 agent=$2 as=$3
+command -v id >/dev/null 2>&1 || exit 25
+[ "$(id -u)" = 0 ] || exit 20
+case $id in ''|*[!0-9]*) exit 27 ;; esac
+[ "$id" -ne 0 ] && [ "$id" -ne "$agent" ] || exit 27
+canary=$(mktemp -d) || exit 28
+held=
+trap 'if [ -n "$held" ]; then kill "$held" 2>/dev/null; fi; rm -rf "$canary"' EXIT
+{ mkdir "$canary/root" "$canary/agent" && printf x >"$canary/root/file" &&
+  printf x >"$canary/agent/file" && chmod 755 "$canary" && chmod 700 "$canary/root" "$canary/agent" &&
+  chmod 600 "$canary/root/file" "$canary/agent/file" && chown -R "$agent:$agent" "$canary/agent"; } \
+  >/dev/null 2>&1 || exit 28
+perl -e "$as" -- "$agent" sleep 60 </dev/null >/dev/null 2>&1 &
+held=$!
+if [ -d /proc/self ]; then
+  i=0
+  until [ "$(awk '/^Uid:/ {print $2; exit}' "/proc/$held/status" 2>/dev/null)" = "$agent" ]; do
+    i=$((i + 1))
+    [ "$i" -le 100 ] || exit 29
+    sleep 0.05
+  done
+fi
+{ printf '%s\n' "$canary/root/file" "$canary/agent/file"
+  for home in /tmp/eevee-run-*/home; do [ -d "$home" ] && find "$home" -type f 2>/dev/null; done
+} | perl -e "$as" -- "$id" sh -c '
+[ "$(id -u)" = "$1" ] && [ "$(id -g)" = "$1" ] && [ "$(id -G)" = "$1" ] || exit 22
+if [ "$2" != 0 ] && head -c 1 "/proc/$2/environ" >/dev/null 2>&1; then exit 23; fi
+for f in /proc/[0-9]*/environ; do
+  p=${f#/proc/}; p=${p%/environ}
+  u=$(awk "/^Uid:/ {print \$2; exit}" "/proc/$p/status" 2>/dev/null) || continue
+  [ -n "$u" ] && [ "$u" != "$1" ] || continue
+  if head -c 1 "$f" >/dev/null 2>&1; then exit 24; fi
+done
+while IFS= read -r f; do
+  if head -c 1 -- "$f" >/dev/null 2>&1; then exit 26; fi
+done
+exit 0' sh "$id" "$$" >/dev/null 2>&1
+checked=$?
+case $checked in 0|22|23|24|26) exit $checked ;; *) exit 21 ;; esac
+"#;
+
+/// The command that runs `argv` as the user and group `id` (neither 0 nor [`AGENT_ID`] for a
+/// product's own commands), from root, through [`AS_AGENT`]: with no supplementary groups and no
+/// way to gain privileges, keeping its variables. It exits 126, running nothing, when it can't
+/// switch. Needs `perl` on the `PATH`, as every eevee run on a provider does.
+pub fn as_user(id: u32, argv: &[String]) -> Vec<String> {
+    let mut command: Vec<String> = ["perl", "-e", AS_AGENT, "--"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    command.push(id.to_string());
+    command.extend(argv.iter().cloned());
+    command
+}
+
+/// The command that runs [`APART_CHECK`] for the user `id`, to run as root from `/`; read it by
+/// its exit code with [`apart_refusal`].
+pub fn apart_check(id: u32) -> Vec<String> {
+    let mut command: Vec<String> = ["sh", "-c", APART_CHECK, "sh"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    command.extend([id.to_string(), AGENT_ID.to_string(), AS_AGENT.to_string()]);
+    command
+}
+
+/// Why [`apart_check`] for the user `id` exited `code`, or `None` for 0, when the user is kept
+/// apart.
+pub fn apart_refusal(id: u32, code: i32) -> Option<String> {
+    let why = match code {
+        0 => return None,
+        20 => "the environment's commands don't run as root, so they can't switch users; use an \
+               image whose user is root"
+            .to_string(),
+        22 => format!("the switch didn't take: its user, group, or groups weren't {id} alone"),
+        23 => "it could read the variables of root's commands (/proc/<pid>/environ), which hold \
+               the provider's secrets"
+            .to_string(),
+        24 => "it could read the variables of another user's process (/proc/<pid>/environ)"
+            .to_string(),
+        25 => "the image has no `id` on the PATH, which the check needs".to_string(),
+        26 => "it could read a file only root or eevee's agent user may, such as a run's login \
+               file"
+            .to_string(),
+        27 => format!("uid {id} is root's or eevee's agent user's ({AGENT_ID})"),
+        28 => "the check couldn't make its own files to try".to_string(),
+        29 => format!("the check couldn't start a process as eevee's agent user ({AGENT_ID})"),
+        _ => "the switch to that user failed; the image needs `setpriv` (util-linux) on its \
+              PATH, or perl's POSIX on x86-64 or arm64"
+            .to_string(),
+    };
+    Some(format!("uid {id} isn't kept apart there: {why}"))
+}
 
 /// The command that runs [`AGENT_SETUP`] for the login in the secret `secret`, giving the agent's
 /// user `paths`, each relative to `/`.
@@ -237,6 +345,64 @@ echo "left $left""#;
             .unwrap();
         let out = String::from_utf8_lossy(&out.stdout);
         assert!(out.contains("stop exited 0\nleft 0\n"), "{out}");
+    }
+
+    /// Runs `script` as root in [`IMAGE`], with the check's and the switch's argv hex-encoded in
+    /// `CHECK` (for `id`) and `AS` (running `id -u -G` as `id`), and the login in `DEVIN_CREDS`, as
+    /// a provider gives every command; returns what it printed.
+    fn apart_in_container(id: u32, script: &str) -> String {
+        let run = r#"my @argv = map { pack "H*", $_ } split / /, $ENV{$ARGV[0]};
+exec { $argv[0] } @argv;"#;
+        let out = Command::new("docker")
+            .args(["run", "--rm", "--network", "none", "-w", "/"])
+            .args(["-e", &format!("DEVIN_CREDS={SECRET}")])
+            .args(["-e", &format!("RUN={run}")])
+            .args(["-e", &format!("CHECK={}", hex(&apart_check(id)))])
+            .args([
+                "-e",
+                &format!("AS={}", hex(&as_user(id, &["id".into(), "-u".into()]))),
+            ])
+            .args([IMAGE, "sh", "-c", &format!("exec 2>&1; {script}")])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[test]
+    fn a_products_own_user_is_kept_apart_from_roots_and_the_agents_processes_and_files() {
+        if !docker() {
+            eprintln!("skipped: needs docker and {IMAGE} (docker pull {IMAGE})");
+            return;
+        }
+        // A run's login file as eevee keeps it, a process of the agent's user holding the login,
+        // and the check from root, whose own variables hold it too.
+        let kept = r#"mkdir -p /tmp/eevee-run-ab/home && chmod 700 /tmp/eevee-run-ab/home &&
+(umask 077; printf '%s' "$DEVIN_CREDS" > /tmp/eevee-run-ab/home/creds) &&
+setpriv --reuid=10001 --regid=10001 --clear-groups sh -c 'sleep 30' &
+sleep 0.3
+perl -e "$RUN" AS; echo "as exited $?"
+perl -e "$RUN" CHECK; echo "check exited $?""#;
+        let out = apart_in_container(10002, kept);
+        assert!(out.contains("10002\nas exited 0\n"), "{out}");
+        assert!(out.contains("check exited 0\n"), "{out}");
+        assert!(!out.contains(SECRET), "{out}");
+        // A login file left readable is found, and the agent's own uid is refused.
+        let leaked = r#"mkdir -p /tmp/eevee-run-cd/home/.config &&
+printf x > /tmp/eevee-run-cd/home/.config/creds && chmod 644 /tmp/eevee-run-cd/home/.config/creds
+perl -e "$RUN" CHECK; echo "check exited $?""#;
+        let out = apart_in_container(10002, leaked);
+        assert!(out.contains("check exited 26\n"), "{out}");
+        assert!(apart_refusal(10002, 26).unwrap().contains("login file"));
+        let out = apart_in_container(AGENT_ID, r#"perl -e "$RUN" CHECK; echo "check exited $?""#);
+        assert!(out.contains("check exited 27\n"), "{out}");
+        // Not from root, it can't switch at all.
+        let out = apart_in_container(
+            10002,
+            r#"setpriv --reuid=1000 --regid=1000 --clear-groups perl -e "$RUN" CHECK; echo "check exited $?""#,
+        );
+        assert!(out.contains("check exited 20\n"), "{out}");
+        assert_eq!(apart_refusal(10002, 0), None);
     }
 
     #[test]

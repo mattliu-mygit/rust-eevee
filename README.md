@@ -1132,6 +1132,15 @@ user could still write to eevee's processes. What this costs the agent: it can't
 packages or write outside the folders it was given, `/tmp`, and what it creates; a service it
 uses, such as a repository's database, runs as root, out of its reach.
 
+A product that runs its own commands in an environment holding a login, such as a review tool
+running the repository's tests beside its agent, can run them as a user of its own with
+`eevee::user::as_user(id, argv)` (the same switch, for any uid but root's and the agent's), and
+check first, from root, with `eevee::user::apart_check(id)`: as that user it must have only that
+user's ids, and must fail to read the check's own `/proc/<pid>/environ` (which holds the
+provider's secrets, as every command's does), any other user's process's, a file of root's and
+one of the agent user's kept as eevee keeps a login file, and every file under eevee's runs'
+homes (`/tmp/eevee-run-*/home`). `eevee::user::apart_refusal` says why from its exit code.
+
 The redactor's limits are the redaction's, plus one: a value split across two lines passes
 through. And it keeps out a login the agent prints by accident, not one an agent at level `full`
 sets out to send disguised.
