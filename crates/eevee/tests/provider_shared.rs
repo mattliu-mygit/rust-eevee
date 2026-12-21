@@ -12,7 +12,9 @@ mod provider;
 mod support;
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use eevee::error::Kind;
 use eevee::spec::{Level, Placement, SNAPSHOT_FOLDER};
@@ -20,6 +22,7 @@ use eevee_sandbox::types::{
     CreateRequest, EnvironmentDefinition, EnvironmentId, Network, Resources, SnapshotId,
 };
 use provider::*;
+use serde_json::json;
 
 /// A Claude stand-in that reads its prompt, notes where it started and what the snapshot holds,
 /// and replays a short answer.
@@ -160,6 +163,25 @@ fn an_environment_without_its_snapshot_or_for_a_session_is_refused() {
     let error = spec.check().unwrap_err();
     assert_eq!(error.kind, Kind::Refused);
     assert!(error.message.contains("from_snapshot"), "{}", error.message);
+    // Nor one that carries a session, whose folder is the same in every run.
+    let mut carried = spec.clone();
+    let Placement::Provider(placement) = &mut carried.placement else {
+        unreachable!()
+    };
+    placement.from_snapshot = Some("snap-1".into());
+    placement.session = Some(eevee::spec::SessionCarry {
+        restore: None,
+        save: world.path().join("session.tar.gz"),
+        outputs: None,
+    });
+    carried.profile.keep_session = true;
+    let error = carried.check().unwrap_err();
+    assert_eq!(error.kind, Kind::Refused);
+    assert!(
+        error.message.contains("carry a session"),
+        "{}",
+        error.message
+    );
     let error = eevee::once::environment_request(&spec, Duration::from_secs(60)).unwrap_err();
     assert_eq!(error.kind, Kind::Refused);
 
@@ -174,4 +196,43 @@ fn an_environment_without_its_snapshot_or_for_a_session_is_refused() {
     };
     assert_eq!(error.kind, Kind::Refused, "{}", error.message);
     assert!(error.message.contains("pauses"), "{}", error.message);
+}
+
+#[test]
+fn a_run_whose_provider_stops_reading_ends_by_its_timeout_in_the_products_environment() {
+    // The provider passes the CLI's command on, then reads nothing more: the 1 MiB prompt can't all
+    // be written, nor the removal of the run's folder sent after it.
+    let world = World::new("shared-stalled");
+    world.stand_in("claude", &claude_noting());
+    let provider = world.provider_with(
+        json!([{"method": "exec", "argv": "claude", "stall": true}]),
+        json!({}),
+    );
+    let snapshot = snapshot_of(&provider);
+    let mut spec = world.spec(claude(), Level::Auto, &provider);
+    spec.profile.network = true;
+    spec.timeout = Duration::from_secs(3);
+    let Placement::Provider(placement) = &mut spec.placement else {
+        unreachable!()
+    };
+    placement.from_snapshot = Some(snapshot);
+    let request = eevee::once::environment_request(&spec, Duration::from_secs(900)).unwrap();
+    let EnvironmentId(id) = provider.create(&request).unwrap();
+    let Placement::Provider(placement) = &mut spec.placement else {
+        unreachable!()
+    };
+    placement.environment = Some(id);
+    let (send, done) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _ = send.send(run_cancelled(&spec, &"x".repeat(1024 * 1024), &cancel).0);
+    });
+    let result = done
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the run should end within 60 seconds");
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, Kind::Timeout, "{error}");
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(3 + 9), "{took:?}");
 }

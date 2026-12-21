@@ -693,9 +693,12 @@ the run), and when the run ends removes only the run's folder, the login's file 
 would have deleted the environment. What the CLI left running stays, as does everything outside
 the run's folder, until the product deletes the environment, which it does once its runs end.
 Runs that share an environment each have their own folder, but share everything else, the
-snapshot's folder included, so give each its own copy of what it changes. A session can't use
-one: it pauses by deleting its environment. `RunSpec::check` refuses an `environment` without
-`from_snapshot`.
+snapshot's folder included, so give each its own copy of what it changes. The environment holds
+the CLI's login secret, which the provider gives every command there as a variable: eevee's own
+commands run without it, and the product's own, which may run a repository's code, should too
+(`env -u <the CLI's secret>`). A session can't use one: it pauses by deleting its environment.
+`RunSpec::check` refuses an `environment` without `from_snapshot`, or with session carry
+(`session`), whose run folder is the same in every run.
 ### Before commands
 
 `RunSpec::before` holds shell commands a run on a provider runs before its CLI, such as one

@@ -563,6 +563,14 @@ fn check_placement(spec: &RunSpec) -> Result<(), Error> {
                             .into(),
                     ));
                 }
+                Some(_) if placement.session.is_some() => {
+                    return Err(refused(
+                        "placement.environment can't carry a session (placement.session): a \
+                         carried run's folder is the same in every run, so two in one \
+                         environment would share it"
+                            .into(),
+                    ));
+                }
                 _ => {}
             }
             check_read_only(&spec.workdir, &placement.read_only)?;
@@ -2183,9 +2191,12 @@ pub struct ProviderPlacement {
     /// before the CLI's command fails the run. When the run ends eevee removes the run's folder
     /// (`/tmp/eevee-run-…`), the login's file with it; the CLI's command has ended by then, but
     /// what it left running, as what the product's own commands start, stays until the product
-    /// deletes the environment. `None` creates one, as before. [`RunSpec::check`] refuses one
-    /// without `from_snapshot`, and a session ([`crate::session::Session`]), which pauses by
-    /// deleting its environment, refuses one.
+    /// deletes the environment. The environment holds the CLI's login secret, which the provider
+    /// gives every command there as a variable: eevee's own commands run without it, and the
+    /// product's own should too (`env -u <secret>`), as they may run a repository's code.
+    /// `None` creates one, as before. [`RunSpec::check`] refuses one without `from_snapshot`, or
+    /// with session carry (`session`), whose folder is the same in every run, and a session
+    /// ([`crate::session::Session`]), which pauses by deleting its environment, refuses one.
     pub environment: Option<String>,
     /// How long the run's setup may take before its CLI starts: creating the environment,
     /// writing the login, putting the run's files and mounts, starting the socket bridges,

@@ -1774,7 +1774,9 @@ impl Drop for Environment<'_> {
 
 impl Environment<'_> {
     /// In the product's own environment, which stays, removes the run's folder `root` (relative
-    /// to `/`), the login's file with it, within [`CLEAR_WAIT`]; a failure is noted.
+    /// to `/`), the login's file with it, on a thread of its own, waiting as the delete does:
+    /// within [`CLEAR_WAIT`], and at most [`delete_wait`] more once the run is stopped or the
+    /// provider stopped reading its messages; a failure, or a wait given up on, is noted.
     fn clear(&self, root: &str) {
         let request = ExecRequest {
             argv: ["rm", "-rf", "--", root].map(String::from).to_vec(),
@@ -1783,19 +1785,58 @@ impl Environment<'_> {
             timeout_seconds: CLEAR_WAIT.as_secs(),
             stdin: false,
         };
+        let (send, cleared) = mpsc::channel();
+        let given_up = Arc::new(AtomicBool::new(false));
+        std::thread::spawn({
+            let (provider, id) = (Arc::clone(&self.provider), self.id.clone());
+            let given_up = Arc::clone(&given_up);
+            move || {
+                let ran = provider.exec(&id, &request, &mut |_, _| {}, &|| {
+                    given_up.load(Ordering::SeqCst)
+                });
+                let _ = send.send(ran);
+            }
+        });
+        let stopped = || {
+            self.hurry.get()
+                || self.cancel.load(Ordering::SeqCst)
+                || self
+                    .deadline
+                    .get()
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+        };
+        let mut limit = Instant::now() + CLEAR_WAIT;
+        let mut hurried = false;
+        let ran = loop {
+            let now = Instant::now();
+            if !hurried && stopped() {
+                hurried = true;
+                limit = limit.min(now + delete_wait());
+            }
+            match cleared.recv_timeout(limit.saturating_duration_since(now).min(POLL)) {
+                Ok(ran) => break Some(ran),
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= limit => break None,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+            }
+        };
         let id = &self.id.0;
-        let text = match self
-            .provider
-            .exec(&self.id, &request, &mut |_, _| {}, &|| false)
-        {
-            Ok(0) => return,
-            Ok(code) => {
+        let text = match ran {
+            Some(Ok(0)) => return,
+            Some(Ok(code)) => {
                 format!("couldn't remove the run's folder in environment {id}: rm exited {code}")
             }
-            Err(error) => {
+            Some(Err(error)) => {
                 format!(
                     "couldn't remove the run's folder in environment {id}: {}",
                     error.kind
+                )
+            }
+            None => {
+                given_up.store(true, Ordering::SeqCst);
+                format!(
+                    "still removing the run's folder in environment {id}; it goes with the \
+                     environment"
                 )
             }
         };
