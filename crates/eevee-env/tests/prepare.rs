@@ -58,7 +58,7 @@ fn minted(pairs: &[(&str, &str)]) -> Minted {
     Minted(
         pairs
             .iter()
-            .map(|(n, v)| (n.to_string(), SecretValue::new(*v)))
+            .map(|(n, v)| (n.to_string(), SecretValue::new(v).unwrap()))
             .collect(),
     )
 }

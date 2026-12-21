@@ -218,9 +218,18 @@ fn parse(entry: &Value) -> Option<SetupSecret> {
 pub struct SecretValue(String);
 
 impl SecretValue {
-    /// A value the product holds already, such as one made by a source of its own.
-    pub fn new(value: impl Into<String>) -> SecretValue {
-        SecretValue(value.into())
+    /// A value the product holds already, such as one made by a source of its own, or why it
+    /// can't be one: a value is one line, since [`Minted::lines`] writes a `NAME=value` line per
+    /// secret for the steps that read them, and at least [`SHORTEST`] characters, so it can be
+    /// replaced in output. The reason never holds the value.
+    pub fn new(value: &str) -> Result<SecretValue, String> {
+        if value.contains(['\n', '\r', '\0']) {
+            return Err("it is more than one line".into());
+        }
+        if value.chars().count() < SHORTEST {
+            return Err(format!("it is shorter than {SHORTEST} characters"));
+        }
+        Ok(SecretValue(value.to_string()))
     }
 
     /// The value itself, for the setup's environment alone.
@@ -386,14 +395,7 @@ impl Minter {
             }
             SecretSource::File { path } => self.read_file(path)?,
         };
-        let value = raw.trim();
-        if value.contains(['\n', '\r', '\0']) {
-            return Err("it is more than one line".into());
-        }
-        if value.chars().count() < SHORTEST {
-            return Err(format!("it is shorter than {SHORTEST} characters"));
-        }
-        Ok(SecretValue(value.to_string()))
+        SecretValue::new(raw.trim())
     }
 
     /// The file's content, refused unless it is a file only its owner, this user, may use.
@@ -625,6 +627,21 @@ mod tests {
             Minted(vec![("A".into(), SecretValue("v".into()))]).lines(),
             b"A=v\n"
         );
+    }
+
+    #[test]
+    fn a_value_is_one_line_of_at_least_8_characters() {
+        assert!(SecretValue::new("long-enough").is_ok());
+        for (value, why) in [
+            ("x1y2", "shorter than 8"),
+            ("first-line\nsecond-line", "more than one line"),
+            ("value-with\rreturn", "more than one line"),
+            ("value-with\0nul-byte", "more than one line"),
+        ] {
+            let e = SecretValue::new(value).unwrap_err();
+            assert!(e.contains(why), "{e}");
+            assert!(!e.contains(value), "{e}");
+        }
     }
 
     #[test]

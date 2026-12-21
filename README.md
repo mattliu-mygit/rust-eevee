@@ -1674,7 +1674,7 @@ snapshots keep:
 
 - `SETUP_RUN` runs a setup (`Setup::script`) with its secrets and prints its output with each
   secret's value replaced by `[setup secret NAME]`, saying its newest line as it runs
-  (`SETUP_LINE`). Run it as `setup_argv(seconds, provider_secrets)` with `setup_input(minted,
+  (`SETUP_LINE`). Run it as `setup_argv(seconds, root, provider_secrets)` with `setup_input(minted,
   script)` on standard input: the secrets the product made, an empty line, then the script. The
   script never goes on a command line, where a steps script for a large change could pass Linux's
   128 KiB limit on one argument.

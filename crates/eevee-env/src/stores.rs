@@ -20,7 +20,7 @@
 //! nearest above the file is the same at the change's head as at X, and no file the recipe's
 //! `invalidate` matches differs ([`decide`]): a **hit**. Its environments then start from the
 //! store and check the head (and a base) out over X, from a pack of the objects they hold that X
-//! lacks ([`Git::pack`], made from the product's clone; `crate::prepare::STORE_CHECKOUT`).
+//! lacks ([`Git::pack`], made from the product's clone; `crate::prepare::Layout::checkout`).
 //! Otherwise, when a store of the recipe exists, a **near miss**: the work's setup runs on top of
 //! the newest store, so installs fetch only the difference, and the store itself is never
 //! written. With no store of the recipe, a **miss**: setup from the image.
@@ -231,15 +231,45 @@ impl Index {
 
     /// Changes the stores with change and writes them back, whole (a new file renamed over the
     /// old), under an exclusive flock on the index's folder, which every change of every product
-    /// sharing the index waits for.
+    /// sharing the index waits for. An entry it can't read, such as one a newer product wrote, is
+    /// written back as it was; an index that exists but isn't one it can read, as one cut short or
+    /// of another format, is refused, `InvalidData`, rather than written over, which would forget
+    /// every store and leave its snapshot unused and never evicted.
     pub fn change<T>(&self, change: impl FnOnce(&mut Vec<Store>) -> T) -> std::io::Result<T> {
         let dir = self.path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir)?;
         let _held = lock(dir)?;
-        let mut stores = self.read();
+        let entries = match std::fs::read(&self.path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+            Ok(bytes) => {
+                let index: Option<Value> = serde_json::from_slice(&bytes).ok();
+                let entries = index
+                    .as_ref()
+                    .filter(|v| v["format"] == 1)
+                    .and_then(|v| v["stores"].as_array().cloned());
+                entries.ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "{} isn't an index of stores of format 1, so it is left as it is",
+                            self.path.display()
+                        ),
+                    )
+                })?
+            }
+        };
+        let (mut stores, mut unread) = (Vec::new(), Vec::new());
+        for entry in entries {
+            match Store::from_json(&entry) {
+                Some(store) => stores.push(store),
+                None => unread.push(entry),
+            }
+        }
         let result = change(&mut stores);
-        let stores: Vec<Value> = stores.iter().map(Store::to_json).collect();
-        let text = serde_json::to_string_pretty(&json!({"format": 1, "stores": stores}))
+        let mut entries: Vec<Value> = stores.iter().map(Store::to_json).collect();
+        entries.append(&mut unread);
+        let text = serde_json::to_string_pretty(&json!({"format": 1, "stores": entries}))
             .expect("JSON values encode")
             + "\n";
         let name = self
@@ -794,7 +824,7 @@ impl Git {
     }
 
     /// A pack of the objects commits hold that commit, a store's, lacks: with it, a store's
-    /// shallow repository of commit checks each of them out (`crate::prepare::STORE_CHECKOUT`).
+    /// shallow repository of commit checks each of them out (`crate::prepare::Layout::checkout`).
     /// Empty when it needs none. The file contents a blob-less clone lacks come first, in one
     /// fetch per commit.
     pub fn pack(&self, commit: &str, commits: &[&str]) -> Result<Vec<u8>, String> {
@@ -1172,6 +1202,23 @@ mod tests {
         assert!(index.exists("snap-1") && !index.exists("snap-2"));
         let written: Value = serde_json::from_slice(&std::fs::read(index.path()).unwrap()).unwrap();
         assert_eq!(written["format"], 1);
+        // An entry it can't read stays; an index it can't read isn't written over.
+        let odd = json!({"repo": "o/r", "built_at": "soon"});
+        let text = json!({"format": 1, "stores": [s.to_json(), odd.clone()]}).to_string();
+        std::fs::write(index.path(), text).unwrap();
+        index.mark_used("snap-1", 100).unwrap();
+        let written: Value = serde_json::from_slice(&std::fs::read(index.path()).unwrap()).unwrap();
+        assert_eq!(written["stores"][1], odd);
+        assert_eq!(index.read()[0].last_used_at, 100);
+        for broken in [
+            "{\"format\": 1, \"stores\": [",
+            "{\"format\": 2, \"stores\": []}",
+        ] {
+            std::fs::write(index.path(), broken).unwrap();
+            let e = index.mark_used("snap-1", 101).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(std::fs::read_to_string(index.path()).unwrap(), broken);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
