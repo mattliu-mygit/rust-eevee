@@ -690,8 +690,8 @@ the CLI's hosts and the spec's, and the CLI's login secret), and names it in the
 `environment`, keeping `from_snapshot`. The run then uses that environment: eevee creates
 nothing, never retries in another environment (a provider error before the CLI's command fails
 the run), and when the run ends removes only the run's folder, the login's file with it, and the
-outputs the run made, the placement's and the CLI's own, Devin's answer file among them, but those
-there before it, such as the snapshot's own files, so the next run there finds what it would in a
+outputs the run made, the placement's and the CLI's own, Devin's answer file among them, and its
+mounts, but those there before it, such as the snapshot's own files, so the next run there finds what it would in a
 new environment, where it would have deleted the environment. What the CLI left running
 stays, as does everything else, until the product deletes the environment, which it does once
 its runs end. So a process an earlier run's CLI left running can change the snapshot's folder

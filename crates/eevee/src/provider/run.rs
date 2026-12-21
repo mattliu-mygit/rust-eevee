@@ -2202,15 +2202,20 @@ impl<'c> Job<'_, 'c> {
         };
         // The product's own environment is used as it is: nothing is created, and at the end
         // only the run's folder goes, with the run's outputs, the placement's and the CLI's own,
-        // Devin's answer file among them, but those already there before it, so the next run
-        // there finds what it would in a new environment.
+        // Devin's answer file among them, and its mounts, but those already there before it, so
+        // the next run there finds what it would in a new environment.
         let (id, kept) = match &self.existing {
             Some(id) => {
+                let mounts = match &self.spec.placement {
+                    Placement::Provider(placement) => placement.mounts.clone(),
+                    Placement::Local => Vec::new(),
+                };
                 let outputs: Vec<String> = (self.outputs.iter().chain(&self.line.outputs))
                     .map(|output| match output.is_absolute() {
                         true => relative(output),
                         false => relative(&self.start.join(output)),
                     })
+                    .chain(mounts.iter().map(|mount| relative(&mount.at)))
                     .collect();
                 // Those already there, as the snapshot's own files, stay, as in a new
                 // environment from it.

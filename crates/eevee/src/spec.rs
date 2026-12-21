@@ -2189,8 +2189,8 @@ pub struct ProviderPlacement {
     /// gives it the CLI's hosts and login secret, and delete it once its runs end. eevee neither
     /// creates nor deletes it, and never retries a run in another environment: a provider error
     /// before the CLI's command fails the run. When the run ends eevee removes the outputs it
-    /// made, the placement's and the CLI's own, Devin's answer file among them, but those there
-    /// before it, such as the snapshot's own files, so the next run there finds what it would in a
+    /// made, the placement's and the CLI's own, Devin's answer file among them, and its mounts,
+    /// but those there before it, such as the snapshot's own files, so the next run there finds what it would in a
     /// new environment, and the run's folder
     /// (`/tmp/eevee-run-…`), the login's file with it; the CLI's command has ended by then, but
     /// what it left running, as what the product's own commands start, stays until the product

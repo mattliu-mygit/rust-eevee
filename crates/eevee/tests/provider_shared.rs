@@ -102,7 +102,16 @@ fn runs_share_the_products_environment_which_stays_without_their_folders() {
     let Placement::Provider(placement) = &mut spec.placement else {
         unreachable!()
     };
-    // The snapshot's own file, named as an output too, stays for the next run.
+    // A mount goes with the run; the snapshot's own file, named as an output too, stays for the
+    // next run.
+    let findings = world.path().join("findings");
+    std::fs::create_dir_all(&findings).unwrap();
+    std::fs::write(findings.join("old.txt"), "old").unwrap();
+    placement.mounts = vec![eevee::spec::Mount {
+        local: findings,
+        at: "/mnt/findings".into(),
+        read_only: false,
+    }];
     placement.outputs = vec!["/outputs/review.txt".into(), "/workspace/repo/file".into()];
     for n in 0..2 {
         let marker = world.path().join("wrote-output");
@@ -136,6 +145,14 @@ fn runs_share_the_products_environment_which_stays_without_their_folders() {
             .join(&id)
             .join("root/workspace/repo/file")
             .is_file()
+    );
+    assert!(
+        !world
+            .path()
+            .join("state/envs")
+            .join(&id)
+            .join("root/mnt/findings")
+            .exists()
     );
     let root = world.path().join("state/envs").join(&id).join("root");
     assert_eq!(
