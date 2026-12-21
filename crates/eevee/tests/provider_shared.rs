@@ -312,4 +312,17 @@ echo printed
         Ok(outcome) => assert_ne!(outcome.answer, "first answer"),
         Err(error) => assert!(!error.message.contains("first answer"), "{error}"),
     }
+    // One left there, as when an earlier run's removal failed, is refused, not taken.
+    let Placement::Provider(placement) = &spec.placement else {
+        unreachable!()
+    };
+    let out = world
+        .path()
+        .join("state/envs")
+        .join(placement.environment.as_ref().unwrap())
+        .join("root/out");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("answer.txt"), "stale answer").unwrap();
+    let error = run(&spec, "Answer.").0.unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
 }

@@ -2758,8 +2758,9 @@ impl<'c> Job<'_, 'c> {
     ) -> Result<(), Result<Ended, Failure>> {
         let snapshot = Path::new(SNAPSHOT_FOLDER);
         let before = !self.spec.before.is_empty() || !self.spec.services.is_empty();
-        let answer =
-            (self.line.answer_file.as_ref()).filter(|file| before || file.starts_with(snapshot));
+        // In the product's own environment an earlier run's answer may be there too, wherever it is.
+        let answer = (self.line.answer_file.as_ref())
+            .filter(|file| before || file.starts_with(snapshot) || self.existing.is_some());
         let top = match (self.check_start, before) {
             (true, _) => Some(snapshot.to_path_buf()),
             (false, true) => Some(self.layout.root.clone()),
