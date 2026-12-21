@@ -2232,21 +2232,10 @@ impl<'c> Job<'_, 'c> {
                         false => relative(&self.start.join(output)),
                     })
                     .collect();
-                // A mount's own path, and for a folder, each entry it puts there.
-                let mount_paths: Vec<String> = mounts
-                    .iter()
-                    .flat_map(|mount| {
-                        let mut paths = vec![relative(&mount.at)];
-                        if let Ok(entries) = std::fs::read_dir(&mount.local) {
-                            paths.extend(
-                                entries
-                                    .flatten()
-                                    .map(|entry| relative(&mount.at.join(entry.file_name()))),
-                            );
-                        }
-                        paths
-                    })
-                    .collect();
+                // A mount's own path, which isn't there before it (a mount over what is there
+                // is refused below), so its removal takes all the mount put.
+                let mount_paths: Vec<String> =
+                    mounts.iter().map(|mount| relative(&mount.at)).collect();
                 let mount_count = mount_paths.len();
                 let outputs: Vec<String> = outputs.into_iter().chain(mount_paths).collect();
                 // Those already there, as the snapshot's own files, stay, as in a new

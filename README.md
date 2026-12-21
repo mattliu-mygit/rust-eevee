@@ -695,6 +695,8 @@ run's, so make one per CLI and set of hosts.
 The run then uses that environment. eevee creates nothing and never retries in another
 environment; a provider error before the CLI's command is retried in the same one, where what a
 before command already did stays, so give such a run only before commands that can run twice.
+Runs there take turns: two at once that name the same output or mount would take each other's
+for their own.
 
 When the run ends, where it would have deleted the environment, eevee removes:
 

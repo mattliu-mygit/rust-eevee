@@ -2207,6 +2207,9 @@ pub struct ProviderPlacement {
     /// network, secrets, image, and resources are the request's it was made with, not each run's:
     /// make one per CLI and per set of hosts.
     ///
+    /// Runs there take turns: two at once that name the same output or mount would take each
+    /// other's for their own.
+    ///
     /// eevee neither creates nor deletes it, and never retries a run in another environment; a
     /// provider error before the CLI's command is retried in the same one, where what a before
     /// command already did stays, so give such a run only before commands that can run twice.

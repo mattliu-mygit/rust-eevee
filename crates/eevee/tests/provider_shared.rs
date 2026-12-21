@@ -118,7 +118,7 @@ fn runs_share_the_products_environment_which_stays_without_their_folders() {
             at: "/mnt/findings".into(),
             read_only: false,
         },
-        // A folder mount in a folder already there goes, the folder staying.
+        // A folder mount in a folder already there goes, that folder staying.
         eevee::spec::Mount {
             local: into_repo,
             at: "/opt/extra".into(),
