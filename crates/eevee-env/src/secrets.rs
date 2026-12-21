@@ -447,7 +447,8 @@ fn pick(out: &str, field: &str) -> Result<String, String> {
 
 /// Runs argv without a shell, its standard input empty, in a process group of its own, which is
 /// killed if it runs past limit, and returns its standard output, or why not: why never holds
-/// what it printed there.
+/// what it printed there. Output a process it left running still holds open is waited for a
+/// second at most.
 fn run(argv: &[String], limit: Duration) -> Result<String, String> {
     let mut command = Command::new(&argv[0]);
     command
@@ -478,10 +479,11 @@ fn run(argv: &[String], limit: Duration) -> Result<String, String> {
             _ => break None,
         }
     };
-    // Whatever it started goes with it, so nothing holds its output open.
-    // SAFETY: killpg with the child's own group id, which process_group(0) made.
-    unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
     let Some(status) = status else {
+        // It and whatever it started go, so nothing holds its output open. The child isn't
+        // reaped yet, so its group id is still its own.
+        // SAFETY: killpg with the child's own group id, which process_group(0) made.
+        unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
         let _ = child.wait();
         return Err(format!(
             "it didn't end within {} seconds",
