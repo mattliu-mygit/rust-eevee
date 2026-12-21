@@ -159,6 +159,14 @@ fn runs_share_the_products_environment_which_stays_without_their_folders() {
         std::fs::read_to_string(root.join("workspace/repo/written")).unwrap(),
         "mine\nmine\n"
     );
+    // An output left outside the snapshot's folder, as when a run's removal failed, refuses the
+    // next run rather than coming back as its own.
+    std::fs::create_dir_all(root.join("outputs")).unwrap();
+    std::fs::write(root.join("outputs/review.txt"), "stale").unwrap();
+    let error = run(&spec, "Go.").0.unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("/outputs/review.txt"), "{error}");
+    std::fs::remove_file(root.join("outputs/review.txt")).unwrap();
     // The runs' folders, and the login's file in them, are gone.
     let left: Vec<String> = std::fs::read_dir(root.join("tmp"))
         .into_iter()

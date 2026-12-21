@@ -1838,8 +1838,8 @@ impl Environment<'_> {
             None => {
                 given_up.store(true, Ordering::SeqCst);
                 format!(
-                    "still removing the run's folder in environment {id}; it goes with the \
-                     environment"
+                    "gave up removing the run's folder and outputs in environment {id}; they \
+                     go with the environment, and a later run there refuses an output left"
                 )
             }
         };
@@ -2218,8 +2218,24 @@ impl<'c> Job<'_, 'c> {
                     .chain(mounts.iter().map(|mount| relative(&mount.at)))
                     .collect();
                 // Those already there, as the snapshot's own files, stay, as in a new
-                // environment from it.
+                // environment from it. An output already there outside the snapshot's folder
+                // is an earlier run's, whose removal failed, so the run is refused rather than
+                // take it for its own.
                 let there = self.existing_files(id, &outputs, deadline)?;
+                let snapshot = relative(Path::new(SNAPSHOT_FOLDER));
+                let in_snapshot =
+                    |p: &String| *p == snapshot || p.starts_with(&format!("{snapshot}/"));
+                let leftover = (outputs.iter().take(outputs.len() - mounts.len()))
+                    .find(|output| there.contains(output) && !in_snapshot(output));
+                if let Some(leftover) = leftover {
+                    return Err(Err(Failure::Final(Error::new(
+                        Kind::Refused,
+                        format!(
+                            "output /{leftover} is already in the product's environment, outside \
+                             the snapshot's folder: an earlier run's, whose removal failed"
+                        ),
+                    ))));
+                }
                 let mut kept = vec![relative(&self.layout.root)];
                 kept.extend(outputs.into_iter().filter(|output| !there.contains(output)));
                 (id.clone(), Some(kept))

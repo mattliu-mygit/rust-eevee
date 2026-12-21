@@ -2188,19 +2188,21 @@ pub struct ProviderPlacement {
     /// one restore of a snapshot. Make it with [`crate::once::environment_request`]'s request, which
     /// gives it the CLI's hosts and login secret, and delete it once its runs end. eevee neither
     /// creates nor deletes it, and never retries a run in another environment: a provider error
-    /// before the CLI's command fails the run. When the run ends eevee removes the outputs it
-    /// made, the placement's and the CLI's own, Devin's answer file among them, and its mounts,
-    /// but those there before it, such as the snapshot's own files, so the next run there finds what it would in a
-    /// new environment, and the run's folder
-    /// (`/tmp/eevee-run-…`), the login's file with it; the CLI's command has ended by then, but
-    /// what it left running, as what the product's own commands start, stays until the product
-    /// deletes the environment, and can change the snapshot's folder after a later run's start
-    /// check: share one only between runs the product trusts alike. The environment holds the CLI's login secret, which the provider
-    /// gives every command there as a variable: eevee's own commands run without it, and the
-    /// product's own should too (`env -u <secret>`), as they may run a repository's code.
-    /// `None` creates one, as before. [`RunSpec::check`] refuses one without `from_snapshot`, or
-    /// with session carry (`session`), whose folder is the same in every run, and a session
-    /// ([`crate::session::Session`]), which pauses by deleting its environment, refuses one.
+    /// before the CLI's command fails the run. When the run ends eevee removes the run's folder
+    /// (`/tmp/eevee-run-…`), the login's file with it, and the outputs and mounts the run made,
+    /// the placement's and the CLI's own, Devin's answer file among them, but those there before
+    /// it, such as the snapshot's own files, so the next run there finds what it would in a new
+    /// environment. An output already there outside the snapshot's folder, an earlier run's whose
+    /// removal failed, refuses the run, as does an answer file already there. The CLI's command
+    /// has ended by then, but what it left running, as what the product's own commands start,
+    /// stays until the product deletes the environment, and can change the snapshot's folder after
+    /// a later run's start check: share one only between runs the product trusts alike. The
+    /// environment holds the CLI's login secret, which the provider gives every command there as
+    /// a variable: eevee's own commands run without it, and the product's own should too
+    /// (`env -u <secret>`), as they may run a repository's code. `None` creates one, as before.
+    /// [`RunSpec::check`] refuses one without `from_snapshot`, or with session carry (`session`),
+    /// whose folder is the same in every run, and a session ([`crate::session::Session`]), which
+    /// pauses by deleting its environment, refuses one.
     pub environment: Option<String>,
     /// How long the run's setup may take before its CLI starts: creating the environment,
     /// writing the login, putting the run's files and mounts, starting the socket bridges,
