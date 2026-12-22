@@ -264,3 +264,47 @@ fn a_store_archives_its_folders_and_a_checkout_over_it_unpacks_them_into_memory(
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&shm);
 }
+
+#[test]
+fn a_checkout_over_a_store_of_the_head_alone_makes_no_worktree() {
+    let dir = folder("checkout-head");
+    let shm = folder("checkout-head-shm");
+    let layout = Layout::new(".store", "head", "base", "eevee").unwrap();
+    let commit = "git -c user.name=t -c user.email=t@t commit -qm";
+    let head = sh(
+        &dir,
+        &format!(
+            "git init -q head && cd head && echo store > a && git add a && {commit} store && \
+             echo head > a && {commit} head -a && git rev-parse HEAD && git checkout -q HEAD~1 && \
+             mkdir deps && echo dep > deps/d"
+        ),
+        &[],
+        &[],
+    );
+    sh(&dir, &layout.archive(), &["head/deps"], &[]);
+    sh(
+        &dir,
+        &layout.checkout(),
+        &["none", &head, "", "memory"],
+        &[("EEVEE_SHM", &shm)],
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("head/a")).unwrap(),
+        "head\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("head/deps/d")).unwrap(),
+        "dep\n"
+    );
+    assert!(!dir.join("base").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("head/.git/shallow"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.is_empty())
+            .count(),
+        0
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&shm);
+}
