@@ -288,15 +288,21 @@ impl Index {
     }
 
     /// The stores of target's repository on its provider built by its file's recipe, newest
-    /// first; none when the file names no store.
+    /// first, each with the lockfiles its recipe's globs take now ([`Git::lockfiles_at`]); none
+    /// when the file names no store.
     pub fn fitting(&self, target: Target) -> Vec<Store> {
-        let Some(key) = recipe_key(target.file) else {
+        let (Some(key), Some(recipe)) = (recipe_key(target.file), target.file.store.as_ref())
+        else {
             return Vec::new();
         };
         let mut stores: Vec<Store> = self
             .read()
             .into_iter()
             .filter(|s| s.repo == target.repo && s.provider == target.provider && s.recipe == key)
+            .map(|s| Store {
+                lockfiles: counted_only(&s.lockfiles, &recipe.lockfiles),
+                ..s
+            })
             .collect();
         stores.sort_by_key(|s| std::cmp::Reverse(s.built_at));
         stores
@@ -411,6 +417,40 @@ fn now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or_default()
+}
+
+/// Whether path, which pattern, one of a recipe's lockfile globs, matches, is a lockfile of the
+/// recipe's: under no skipped folder ([`crate::skipped_folder`]) but those pattern names.
+fn counted(path: &str, pattern: &str) -> bool {
+    let named: Vec<&str> = pattern
+        .split('/')
+        .filter(|p| !p.contains(['*', '?', '[']))
+        .collect();
+    match path.rsplit_once('/') {
+        Some((dir, _)) => dir
+            .split('/')
+            .all(|d| !crate::skipped_folder(d) || named.contains(&d)),
+        None => true,
+    }
+}
+
+/// lockfiles, a store's as it recorded them, without those its recipe's globs no longer take
+/// ([`counted`]), as a store built before the rule recorded them, so they don't make it differ
+/// from the default branch or a change's head.
+fn counted_only(
+    lockfiles: &BTreeMap<String, String>,
+    globs: &[String],
+) -> BTreeMap<String, String> {
+    let globs: Vec<(Regex, &String)> = globs.iter().map(|g| (glob(g), g)).collect();
+    lockfiles
+        .iter()
+        .filter(|(path, _)| {
+            globs
+                .iter()
+                .any(|(g, pattern)| g.is_match(path) && counted(path, pattern))
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 /// An exclusive flock on folder, waiting for it.
@@ -795,14 +835,28 @@ impl Git {
         }
     }
 
-    /// Each file at commit that a glob matches, with its git blob ID, which git reads from the
-    /// commit's folders alone, so a blob-less clone needs no file's contents.
+    /// The lockfiles commit holds that one of globs matches, each with its git blob ID, but none
+    /// under a folder that holds no project of the repository's own ([`crate::skipped_folder`]:
+    /// vendored, test fixtures, test data, examples) that the glob it matches doesn't name, so
+    /// `**/uv.lock` takes no fixture's `uv.lock`, while `examples/app/uv.lock` takes that one.
     pub fn lockfiles_at(
         &self,
         commit: &str,
         globs: &[String],
     ) -> Result<BTreeMap<String, String>, String> {
-        let globs: Vec<Regex> = globs.iter().map(|g| glob(g)).collect();
+        self.matching_at(commit, globs, true)
+    }
+
+    /// The files commit holds that one of globs matches, each with its git blob ID, which git
+    /// reads from the commit's folders alone, so a blob-less clone needs no file's contents; with
+    /// projects, only the lockfiles [`Git::lockfiles_at`] takes.
+    fn matching_at(
+        &self,
+        commit: &str,
+        globs: &[String],
+        projects: bool,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let globs: Vec<(Regex, &String)> = globs.iter().map(|g| (glob(g), g)).collect();
         let listed = self.run(&["ls-tree", "-r", "-z", "--full-tree", commit], None)?;
         Ok(listed
             .split(|&b| b == 0)
@@ -811,8 +865,10 @@ impl Git {
                 let (meta, path) = entry.split_once('\t')?;
                 let mut meta = meta.split(' ');
                 let (_, kind, oid) = (meta.next()?, meta.next()?, meta.next()?);
-                (kind == "blob" && globs.iter().any(|g| g.is_match(path)))
-                    .then(|| (path.to_string(), oid.to_string()))
+                let taken = globs
+                    .iter()
+                    .any(|(g, pattern)| g.is_match(path) && (!projects || counted(path, pattern)));
+                (kind == "blob" && taken).then(|| (path.to_string(), oid.to_string()))
             })
             .collect())
     }
@@ -897,7 +953,7 @@ impl Git {
         Some((|| {
             let head = self.default_head()?;
             let lockfiles = self.lockfiles_at(&head, &recipe.lockfiles)?;
-            let invalidated = digest(&self.lockfiles_at(&head, &recipe.invalidate)?);
+            let invalidated = digest(&self.matching_at(&head, &recipe.invalidate, false)?);
             Ok(Branch {
                 head,
                 lockfiles,

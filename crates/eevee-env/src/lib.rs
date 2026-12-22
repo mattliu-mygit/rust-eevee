@@ -49,4 +49,6 @@ pub mod stores;
 
 pub use file::{EnvironmentFile, Error, Format, StoreRecipe};
 pub use secrets::{Minted, Minter, Minting, SecretSource, SecretValue, SetupSecret};
-pub use steps::{Changes, Context, Install, Setup, Step, Tool, Where};
+pub use steps::{
+    Changes, Context, Install, Setup, Step, Tool, Where, in_skipped_folder, skipped_folder,
+};

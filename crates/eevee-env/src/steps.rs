@@ -14,9 +14,13 @@
 //! lockfile ([`Tool::lockfiles`]). `where` picks them:
 //!
 //! - `"changed"` (the default): for each changed file, the nearest folder at or above it that
-//!   holds a lockfile, once each. A store build, which has no changes, takes every project.
-//! - `"all"`: every folder of the checkout holding a lockfile, outside `.git`, `node_modules`,
-//!   `.venv`, `target`, `vendor`, and `testdata`.
+//!   holds a lockfile, once each, but none in a skipped folder: a changed file under one counts
+//!   as one in the folder above it. A store build, which has no changes, takes every project.
+//! - `"all"`: every folder of the checkout holding a lockfile, outside folders that hold no
+//!   project of the repository's own ([`skipped_folder`]): vendored or generated ones (`.git`,
+//!   `node_modules`, `.venv`, `target`, `vendor`), and test fixtures, test data, and examples
+//!   (a name with `fixture` in it, `testdata`, `test-data`, `test_data`, `example`, `examples`,
+//!   `sample`, or `samples`, in any case), whose lockfiles are samples.
 //! - `["dir", ...]`: these folders, relative to the checkout (`"."` is its root); one holding no
 //!   lockfile is skipped, saying so.
 //!
@@ -314,6 +318,61 @@ impl Tool {
 
 /// Whether path is a plain relative path: parts that aren't empty, `.`, or `..`, with no control
 /// characters.
+/// The folders whose lockfiles belong to something vendored or generated, by exact name.
+pub const VENDORED: [&str; 5] = [".git", "node_modules", ".venv", "target", "vendor"];
+/// The names of folders of test data and examples, in any case, whose lockfiles are samples.
+pub const SAMPLES: [&str; 7] = [
+    "testdata",
+    "test-data",
+    "test_data",
+    "example",
+    "examples",
+    "sample",
+    "samples",
+];
+/// A folder whose name holds this, in any case, holds test fixtures (`fixtures`, `__fixtures__`,
+/// `test-fixtures`), whose lockfiles are samples.
+pub const FIXTURE: &str = "fixture";
+
+/// Whether a folder of this name holds no project of the repository's own, so nothing under it is
+/// one: vendored or generated ([`VENDORED`]), or test fixtures, test data, or examples
+/// ([`SAMPLES`], [`FIXTURE`]), such as a skill's `evals/fixtures/<case>/uv.lock`. `"all"` and
+/// `"changed"` steps install no project under one, a store's lockfile globs match no lockfile
+/// under one they don't name ([`stores::Git::lockfiles_at`](crate::stores::Git::lockfiles_at)),
+/// and a product that writes a starter file for a repository can leave theirs out.
+pub fn skipped_folder(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    VENDORED.contains(&name) || SAMPLES.contains(&lower.as_str()) || lower.contains(FIXTURE)
+}
+
+/// Whether path, relative to the checkout, is under a [`skipped_folder`]: one of its folders,
+/// not its own last name, is one.
+pub fn in_skipped_folder(path: &str) -> bool {
+    match path.rsplit_once('/') {
+        Some((dir, _)) => dir.split('/').any(skipped_folder),
+        None => false,
+    }
+}
+
+/// dir, a folder relative to the checkout (`.` its root), cut above its first skipped folder, so
+/// the nearest project of a file in it is never one under a skipped folder.
+fn above_skipped(dir: &str) -> String {
+    let parts: Vec<&str> = dir.split('/').collect();
+    match parts.iter().position(|p| skipped_folder(p)) {
+        Some(0) => ".".to_string(),
+        Some(n) => parts[..n].join("/"),
+        None => dir.to_string(),
+    }
+}
+
+/// find's test, in `\( ... \)`, for a folder [`skipped_folder`] skips.
+fn find_skipped() -> String {
+    let mut tests: Vec<String> = VENDORED.iter().map(|n| format!("-name {n}")).collect();
+    tests.extend(SAMPLES.iter().map(|n| format!("-iname {n}")));
+    tests.push(format!("-iname '*{FIXTURE}*'"));
+    tests.join(" -o ")
+}
+
 pub(crate) fn plain_relative(path: &str) -> bool {
     !path.starts_with('/')
         && !path.chars().any(char::is_control)
@@ -619,7 +678,7 @@ impl Setup {
         let _ = writeln!(s, "ee_checkout={}", quote(&cx.checkout));
         let secrets: Vec<String> = cx.secrets.iter().map(|n| quote(n)).collect();
         let _ = writeln!(s, "ee_secrets=({})", secrets.join(" "));
-        s.push_str(PRELUDE);
+        s.push_str(&PRELUDE.replace("@SKIPPED@", &find_skipped()));
         let tools = self.tools();
         if tools.iter().any(|t| t.npm_family()) {
             s.push_str(NPMRC);
@@ -661,7 +720,7 @@ impl Setup {
                 .iter()
                 .filter(|f| plain_relative(f))
                 .map(|f| match f.rsplit_once('/') {
-                    Some((dir, _)) => dir.to_string(),
+                    Some((dir, _)) => above_skipped(dir),
                     None => ".".to_string(),
                 })
                 .collect(),
@@ -780,7 +839,7 @@ ee_nearest() {
 ee_all() {
   local ee_names=() ee_f ee_p
   for ee_f in $1; do ee_names+=(-o -name "$ee_f"); done
-  find "$ee_checkout" \( -name .git -o -name node_modules -o -name .venv -o -name target -o -name vendor -o -name testdata \) -prune \
+  find "$ee_checkout" -mindepth 1 \( @SKIPPED@ \) -prune \
     -o -type f \( "${ee_names[@]:1}" \) -print 2>/dev/null |
     while IFS= read -r ee_p; do
       ee_p=${ee_p#"$ee_checkout"}
@@ -882,6 +941,38 @@ EE_REGISTRIES
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_skipped_folder_is_vendored_or_holds_fixtures_test_data_or_examples() {
+        for name in [
+            ".git",
+            "node_modules",
+            ".venv",
+            "target",
+            "vendor",
+            "testdata",
+            "Test_Data",
+            "test-data",
+            "example",
+            "Examples",
+            "sample",
+            "SAMPLES",
+            "fixtures",
+            "__fixtures__",
+            "test-Fixtures",
+        ] {
+            assert!(skipped_folder(name), "{name}");
+        }
+        for name in ["src", "web", "exampled", "Vendor", "tests", "data", "docs"] {
+            assert!(!skipped_folder(name), "{name}");
+        }
+        assert!(in_skipped_folder("evals/fixtures/case-1/uv.lock"));
+        assert!(!in_skipped_folder("examples"));
+        assert!(!in_skipped_folder("web/bun.lock"));
+        assert_eq!(above_skipped("svc/a/test-data/m"), "svc/a");
+        assert_eq!(above_skipped("Examples/demo"), ".");
+        assert_eq!(above_skipped("svc/a"), "svc/a");
+    }
 
     fn steps(json: &str) -> Setup {
         parse_setup(&serde_json::from_str(json).unwrap(), "setup").unwrap()

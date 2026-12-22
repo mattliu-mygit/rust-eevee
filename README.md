@@ -1699,8 +1699,12 @@ the product's machine, and each setup mints a fresh, short-lived token from it. 
 
 - `where` picks the projects. `"changed"`, the default, takes the nearest project at or above each
   changed file, once each; a store build, which has no changes, takes every one. `"all"` takes
-  every project in the checkout outside `.git`, `node_modules`, `.venv`, `target`, `vendor`, and
-  `testdata`. A list names folders relative to the checkout (`"."` is its root).
+  every project in the checkout outside the folders that hold none of the repository's own
+  (`eevee_env::skipped_folder`): `.git`, `node_modules`, `.venv`, `target`, and `vendor`, and test
+  fixtures, test data, and examples (a name with `fixture` in it, `testdata`, `test-data`,
+  `test_data`, `example`, `examples`, `sample`, or `samples`, in any case), whose lockfiles are
+  samples; `"changed"` takes no project under one either, a changed file there counting as one in
+  the folder above it. A list names folders relative to the checkout (`"."` is its root).
 - Each install has a time limit, `timeout` seconds (900 by default), and prints one line, such as
   `setup: bun in web: installed in 12 s`, or that it failed, ran out of time, or was skipped (no
   lockfile, the image lacks the tool, its token is missing). Its own output goes to standard error.
@@ -1756,8 +1760,10 @@ change's code: everything started from the store would run what the change insta
   machine can share it; every change holds an exclusive `flock` on its folder. It is a local file
   because not every provider can list snapshots by label.
 - `Git::new(clone)` reads the product's clone, a blob-less one or not: `branch` gives the default
-  branch's head with its lockfiles' blob IDs, `Index::due` says whether a store of it is due and
-  why, and `recipe_key` names the recipe (the image, the store's setup, the lockfile globs, and
+  branch's head with its lockfiles' blob IDs, none under a skipped folder (above) that the
+  lockfile glob doesn't name, so a glob such as `**/uv.lock` takes no fixture's or example's lockfile
+  and a change to one neither makes a store due nor rules one out; `Index::due` says whether a store
+  of it is due and why, and `recipe_key` names the recipe (the image, the store's setup, the lockfile globs, and
   the archives), so a changed recipe builds again.
 - `Index::lookup(target, git, head, base, pack_most)` says where work on a change starts: a
   **hit** when, for each file the change touches and each lockfile name, the lockfile of that name

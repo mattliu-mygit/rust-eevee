@@ -167,6 +167,100 @@ fn a_store_is_due_until_one_matches_and_a_lookup_finds_a_hit_a_near_miss_or_a_mi
 }
 
 #[test]
+fn a_fixtures_or_examples_lockfile_neither_makes_a_store_due_nor_rules_one_out() {
+    let dir = folder("samples");
+    let origin = dir.join("origin");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-q"]);
+    let x = commit(
+        &origin,
+        &[
+            ("uv.lock", "root"),
+            ("src/app.py", "a"),
+            ("skills/review/evals/fixtures/case-1/uv.lock", "f1"),
+            ("Examples/demo/uv.lock", "e1"),
+            ("tools/test-data/uv.lock", "t1"),
+            ("named/examples/app/uv.lock", "n1"),
+        ],
+        "store's commit",
+    );
+    git(&dir, &["clone", "-q", origin.to_str().unwrap(), "clone"]);
+    let clone = Git::new(dir.join("clone"));
+    let text = r#"{"image": "registry.example.com/tools:1", "setup": "make deps",
+      "store": {"lockfiles": ["**/uv.lock", "named/examples/app/uv.lock"]}}"#;
+    let file = EnvironmentFile::parse(text, &Format::default()).unwrap();
+    let target = Target {
+        provider: "p",
+        repo: "example-org/example-repo",
+        file: &file,
+    };
+    // `**/uv.lock` takes no sample's; a glob that names an examples folder takes its own.
+    let branch = clone.branch(&file).unwrap().unwrap();
+    assert_eq!(
+        branch.lockfiles.keys().collect::<Vec<_>>(),
+        ["named/examples/app/uv.lock", "uv.lock"]
+    );
+    // A store an older eevee-env recorded with the samples' lockfiles fits as one without them.
+    let mut recorded = branch.lockfiles.clone();
+    recorded.insert(
+        "skills/review/evals/fixtures/case-1/uv.lock".into(),
+        "old".into(),
+    );
+    let index = Index::new(dir.join("state/stores/index.json"));
+    let store = Store {
+        repo: target.repo.into(),
+        provider: "p".into(),
+        recipe: recipe_key(&file).unwrap(),
+        commit: x.clone(),
+        lockfiles: recorded,
+        invalidated: branch.invalidated.clone(),
+        snapshot: "snap-x".into(),
+        path: "/usr/bin:/bin".into(),
+        image: file.image.clone(),
+        size_bytes: 1,
+        built_at: 1,
+        last_used_at: 1,
+        setup_output: String::new(),
+    };
+    index.change(|stores| stores.push(store)).unwrap();
+    assert_eq!(index.due(target, &branch).unwrap().snapshot, "snap-x");
+    // The default branch changes a fixture's lockfile and an example's: no store is due.
+    commit(
+        &origin,
+        &[
+            ("skills/review/evals/fixtures/case-1/uv.lock", "f2"),
+            ("Examples/demo/uv.lock", "e2"),
+        ],
+        "samples",
+    );
+    let branch = clone.branch(&file).unwrap().unwrap();
+    assert_eq!(index.due(target, &branch).unwrap().snapshot, "snap-x");
+    // A change to a fixture's lockfile is a hit, as the root's lockfile matches.
+    let work = dir.join("clone");
+    git(&work, &["checkout", "-qb", "change"]);
+    let head = commit(
+        &work,
+        &[
+            ("tools/test-data/uv.lock", "t2"),
+            ("tools/test-data/x.py", "x"),
+        ],
+        "test data",
+    );
+    match index.lookup(target, &clone, &head, &x, PACK_MOST) {
+        Some(Lookup::Hit(found, _)) => assert_eq!(found.snapshot, "snap-x"),
+        Some(Lookup::Near(_, _, why)) => panic!("expected a hit: {why}"),
+        _ => panic!("expected a hit"),
+    }
+    // The named example's lockfile still counts.
+    let head = commit(&work, &[("named/examples/app/uv.lock", "n2")], "named");
+    match index.lookup(target, &clone, &head, &x, PACK_MOST) {
+        Some(Lookup::Near(_, _, why)) => assert_eq!(why, "named/examples/app/uv.lock changed"),
+        _ => panic!("expected a near miss"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_git_command_past_its_limit_or_stopped_is_killed_saying_so() {
     let dir = folder("limit");
     git(&dir, &["init", "-q"]);

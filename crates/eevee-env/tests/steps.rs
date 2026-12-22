@@ -252,7 +252,7 @@ fn a_token_with_no_registry_in_the_projects_npmrc_goes_to_the_default_registry()
 }
 
 #[test]
-fn all_and_a_store_build_install_every_project_outside_vendored_folders() {
+fn all_and_a_store_build_install_every_project_outside_vendored_and_sample_folders() {
     let rig = Rig::new("all");
     for path in [
         "svc/a/go.mod",
@@ -260,6 +260,11 @@ fn all_and_a_store_build_install_every_project_outside_vendored_folders() {
         "svc/a/vendor/x/go.mod",
         "svc/b/testdata/m/go.mod",
         "node_modules/p/go.mod",
+        "skills/review/evals/fixtures/case-1/go.mod",
+        "web/__Fixtures__/app/go.mod",
+        "Examples/demo/go.mod",
+        "svc/a/test-data/go.mod",
+        "samples/go.mod",
         "go.mod",
     ] {
         rig.repo(path, "module m\n");
@@ -277,6 +282,20 @@ fn all_and_a_store_build_install_every_project_outside_vendored_folders() {
     assert_eq!(
         ran.out,
         "setup: go at the checkout's root: installed in N s\n"
+    );
+    // A changed file under a fixture or an example counts as one in the folder above it, whose
+    // nearest project is installed, never the sample's.
+    let ran = rig.run(
+        file,
+        Changes::Files(vec![
+            "svc/a/test-data/x.go".into(),
+            "Examples/demo/main.go".into(),
+        ]),
+        "",
+    );
+    assert_eq!(
+        ran.out,
+        "setup: go at the checkout's root: installed in N s\nsetup: go in svc/a: installed in N s\n"
     );
 }
 
