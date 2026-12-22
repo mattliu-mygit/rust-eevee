@@ -1,6 +1,6 @@
 //! Sessions: an agent that stays up between turns, over ACP (the Agent Client Protocol), for
-//! Devin (`devin [--model M] acp`), Cursor (`agent [--model M] acp`), and any ACP command
-//! ([`Agent::Acp`]); over Claude Code's interactive print mode (`claude --print
+//! Devin (`devin [--config <file>] acp [--model=M]`), Cursor (`agent [--model=M] acp`), and any
+//! ACP command ([`Agent::Acp`]); over Claude Code's interactive print mode (`claude --print
 //! --input-format stream-json ...`) for Claude, which `session/claude.rs` describes, with its
 //! command line per level; and over `codex app-server` for Codex, which `session/codex.rs`
 //! describes, with its thread's policy per level. The protocols share everything below but the
@@ -1160,7 +1160,7 @@ fn transcript_files(folder: &Path, resumed: bool) -> Result<(Transcript, Transcr
     Ok((transcript, files))
 }
 
-/// Starts `cli` on the spec's provider: Devin's `[--model=M] --config <file> acp`, its config
+/// Starts `cli` on the spec's provider: Devin's `--config <file> acp [--model=M]`, its config
 /// the one a run on a provider gets at a level with tools, in the environment's home
 /// ([`devin::tools_home_file`]), or Codex's `app-server` ([`codex::command_line`]), each in an
 /// environment of its own ([`Remote::open`]); or a Claude turn's process opening `claude`'s
@@ -1216,9 +1216,6 @@ fn remote_line(spec: &RunSpec, home: &Path) -> Result<CommandLine, Error> {
     let mut line = CommandLine::default();
     match &spec.agent {
         Agent::Devin { model, options } => {
-            if let Some(model) = model {
-                line.args.push(format!("--model={model}"));
-            }
             let (config, text) = devin::tools_home_file(home, spec, options)?;
             line.files.push((config.clone(), text.into_bytes()));
             line.args.extend([
@@ -1226,6 +1223,7 @@ fn remote_line(spec: &RunSpec, home: &Path) -> Result<CommandLine, Error> {
                 config.display().to_string(),
                 "acp".into(),
             ]);
+            line.args.extend(devin_acp_model(model.as_deref()));
             line.args
                 .extend(options.extra_args_unchecked.iter().cloned());
             if let Some(dir) = &options.sessions_dir {
@@ -1239,6 +1237,13 @@ fn remote_line(spec: &RunSpec, home: &Path) -> Result<CommandLine, Error> {
         _ => unreachable!("refused before"),
     }
     Ok(line)
+}
+
+/// `devin acp`'s model flag, after `acp`: `devin --model=M acp` takes `--model` as the
+/// interactive command's, and its ACP server then opens sessions on Devin's default model.
+/// `--config`, which `devin acp` doesn't take, stays before `acp`, where its server reads it.
+fn devin_acp_model(model: Option<&str>) -> Option<String> {
+    model.map(|model| format!("--model={model}"))
 }
 
 /// Starts the agent on this machine, in its workdir, in a process group of its own.
@@ -1301,9 +1306,6 @@ fn local_start(
     let mut cleanup = None;
     match &spec.agent {
         Agent::Devin { model, options } => {
-            if let Some(model) = model {
-                args.push(format!("--model={model}"));
-            }
             // The run's rules go in a copy of the user's config, which Devin may rewrite.
             if !options.allow.is_empty() || !options.deny.is_empty() || !options.reject.is_empty() {
                 let user_home = PathBuf::from(env.get("HOME").cloned().unwrap_or_default());
@@ -1318,6 +1320,7 @@ fn local_start(
                 args.extend(["--config".into(), file.display().to_string()]);
             }
             args.push("acp".into());
+            args.extend(devin_acp_model(model.as_deref()));
             args.extend(options.extra_args_unchecked.iter().cloned());
             if let Some(dir) = &options.sessions_dir {
                 env.insert(devin::SESSIONS_DIR.into(), dir.display().to_string());

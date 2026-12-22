@@ -37,6 +37,8 @@ the turn.
 STAND_IN_MODES, a comma-separated list, replaces the modes it offers; with STAND_IN_REFUSE_MODES
 set, it refuses every mode change.
 
+As Devin, it reads `--model` only after `acp`, where `devin acp` takes it.
+
 It appends what it saw to agent-log.jsonl in its working folder: its start (argv, the folder,
 the environment, its pid), each session it opened, each mode it was set to, each prompt's blocks, each
 authenticate, each cancel, and each answer it got.
@@ -62,6 +64,10 @@ if os.environ.get("STAND_IN_MODES"):
     MODES = os.environ["STAND_IN_MODES"].split(",")
     mode = MODES[0]
 args = sys.argv[1:]
+# Devin takes `--model` only after `acp`: before it, `devin --model M acp` opens sessions on its
+# default model, as Devin 3000.11 does.
+if not CURSOR and "acp" in args:
+    args = args[args.index("acp") + 1:]
 model = next((a.split("=", 1)[1] for a in args if a.startswith("--model=")),
              args[args.index("--model") + 1] if "--model" in args else "default-model")
 MODELS = ["default-model", "old-model", model]

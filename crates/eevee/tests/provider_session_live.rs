@@ -299,6 +299,9 @@ fn stop_deletes_the_environment() {
         .collect();
     assert_eq!(argv[..2], ["sh", "-c"]);
     assert!(argv.contains(&"devin") && argv.contains(&"acp"), "{argv:?}");
+    // It ran the spec's model: Devin takes `--model` only after `acp`.
+    let prompts = logged(&world, "prompt");
+    assert_eq!(prompts[0]["model"], "devin-model", "{prompts:?}");
 }
 
 #[test]
@@ -627,7 +630,8 @@ fn a_provider_session_runs_its_agent_as_its_own_user() {
         "{switched:?}"
     );
     assert!(
-        switched[1].starts_with(&format!("{flags} devin ")) && switched[1].ends_with(" acp"),
+        switched[1].starts_with(&format!("{flags} devin "))
+            && switched[1].ends_with(" acp --model=devin-model"),
         "{switched:?}"
     );
     let started = &logged(&world, "started")[0];

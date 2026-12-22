@@ -1142,7 +1142,7 @@ run's is (create, login, files and mounts, socket bridges, before commands, serv
 checks, retried the same way), then the agent starts in the folder a run's CLI starts in, as one
 command whose stdin stays open for the session's messages and answers:
 
-- Devin: `devin [--model=M] --config <home>/.config/devin/config.json acp`, whose config is a
+- Devin: `devin --config <home>/.config/devin/config.json acp [--model=M]`, whose config is a
   run's at a level with tools, for the session's life.
 - Codex: `codex app-server` with the settings it gets on this machine, for the session's life,
   in its own home (`CODEX_HOME`, holding the login file), its thread's `cwd` the folder it
