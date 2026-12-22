@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { toKind } from "../src/errors.js";
 import { MAX_TAR_BYTES } from "../src/errors.js";
-import { START_WAIT_MS, sandboxesOver } from "../src/sdk.js";
+import { HEDGE_AFTER_MS, HEDGE_SUFFIX, START_WAIT_MS, sandboxesOver } from "../src/sdk.js";
 import { sdkError } from "./double.js";
 
 type Frame =
@@ -311,18 +311,21 @@ describe("snapshot", () => {
 });
 
 /**
- * CoreWeave's side of sandboxes that take a while to start, as the SDK's client sees them. A wait
- * gives up after its `timeoutMs`, or the SDK's default of 60 s, and moves the clock on by what it
- * waited; `create` without `waitUntilRunning: false` waits and stops a sandbox that didn't run, as
- * the SDK's does.
+ * CoreWeave's side of sandboxes that take a while to start, as the SDK's client sees them, on vitest's
+ * fake clock. A wait ends once its sandbox runs, or gives up after its `timeoutMs`, or the SDK's
+ * default of 60 s; `create` without `waitUntilRunning: false` waits and stops a sandbox that didn't
+ * run, as the SDK's does.
  */
 class Starting {
   readonly creates: Record<string, unknown>[] = [];
   readonly waits: (number | undefined)[] = [];
   readonly stopped: string[] = [];
+  readonly deleted: string[] = [];
   readonly sandboxes = new Map<string, { name: string; createdAt: Date; runsAt: number; status: string }>();
-  /** How long after its creation a new sandbox runs. */
-  startsInMs = 0;
+  /** How long after its creation each new sandbox runs, in order; the last repeats. */
+  startsInMs: number[] = [0];
+  /** Set to fail each create after the first, as CoreWeave out of room would. */
+  refuseSecond = false;
 
   /** A sandbox named `name`, created `agoMs` ago, which runs `runsInMs` from now. */
   add(name: string, agoMs: number, runsInMs: number): string {
@@ -339,12 +342,12 @@ class Starting {
         this.waits.push(options?.timeoutMs);
         const sandbox = this.sandboxes.get(id)!;
         const limit = options?.timeoutMs ?? 60_000;
-        if (sandbox.runsAt - Date.now() > limit) {
-          vi.setSystemTime(Date.now() + limit);
+        const runsIn = sandbox.runsAt - Date.now();
+        await new Promise((resolve) => setTimeout(resolve, Math.max(0, Math.min(runsIn, limit))));
+        if (runsIn > limit) {
           throw sdkError(`Timed out waiting for sandbox '${id}' to reach status 'running'.`, { code: "timeout_error" });
         }
-        vi.setSystemTime(Math.max(Date.now(), sandbox.runsAt));
-        sandbox.status = "running";
+        if (sandbox.status !== "terminated") sandbox.status = "running";
       },
     };
   }
@@ -352,8 +355,10 @@ class Starting {
   client(): SandboxClient {
     return {
       create: async (options: { displayName: string; waitUntilRunning?: boolean; timeoutMs?: number }) => {
+        if (this.refuseSecond && this.creates.length > 0) throw sdkError("no room", { code: "quota" });
+        const startsIn = this.startsInMs[Math.min(this.creates.length, this.startsInMs.length - 1)]!;
         this.creates.push(options);
-        const id = this.add(options.displayName, 0, this.startsInMs);
+        const id = this.add(options.displayName, 0, startsIn);
         const sandbox = this.handle(id);
         if (options.waitUntilRunning !== false) {
           try {
@@ -375,7 +380,16 @@ class Starting {
         throw sdkError(`sandbox ${name} not found`, { code: "not_found" });
       },
       fromId: async (id: string) => this.handle(id),
+      delete: async (id: string) => {
+        this.deleted.push(id);
+        this.sandboxes.get(id)!.status = "terminated";
+      },
     } as unknown as SandboxClient;
+  }
+
+  /** The ids of the sandboxes, in the order they were created. */
+  ids(): string[] {
+    return [...this.sandboxes.keys()];
   }
 }
 
@@ -394,56 +408,115 @@ function createOptions(name: string) {
   };
 }
 
+/** What `promise` settles to once the fake clock has run every timer, or the error it failed with. */
+async function settled<T>(promise: Promise<T>): Promise<T | unknown> {
+  const caught = promise.catch((error: unknown) => error);
+  await vi.runAllTimersAsync();
+  return caught;
+}
+
 describe("create", () => {
   beforeEach(() => {
-    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   });
   afterEach(() => {
     vi.useRealTimers();
   });
 
-  it("waits up to 9 minutes for the sandbox to run, not the SDK's 60 s, so a slow restore succeeds", async () => {
+  it("answers a sandbox that runs within 90 s with no second one", async () => {
     const fake = new Starting();
-    fake.startsInMs = 4 * 60_000;
-    const id = await sandboxesOver(fake.client()).create(createOptions("ep-slow"));
-    expect(id).toBe([...fake.sandboxes.keys()][0]);
-    expect(START_WAIT_MS).toBe(9 * 60_000);
-    expect(fake.creates[0]).toMatchObject({ displayName: "ep-slow", waitUntilRunning: false });
-    expect(fake.waits).toHaveLength(1);
-    expect(fake.waits[0]).toBeLessThanOrEqual(START_WAIT_MS);
-    expect(fake.waits[0]).toBeGreaterThan(START_WAIT_MS - 1000);
+    fake.startsInMs = [30_000];
+    expect(await settled(sandboxesOver(fake.client()).create(createOptions("ep-quick")))).toBe(fake.ids()[0]);
+    expect(START_WAIT_MS).toBe(3 * 60_000);
+    expect(HEDGE_AFTER_MS).toBe(90_000);
+    expect(fake.creates).toHaveLength(1);
+    expect(fake.creates[0]).toMatchObject({ displayName: "ep-quick", waitUntilRunning: false });
+    expect(fake.waits).toEqual([HEDGE_AFTER_MS]);
+    expect(fake.deleted).toEqual([]);
   });
 
-  it("a sandbox not running after 9 minutes is no_response, left starting for a retry to find by name", async () => {
+  it("after 90 s creates a second sandbox, answers the one that runs first, and deletes the other", async () => {
     const fake = new Starting();
-    fake.startsInMs = 20 * 60_000;
+    fake.startsInMs = [10 * 60_000, 20_000];
+    const id = await settled(sandboxesOver(fake.client()).create(createOptions("ep-slow")));
+    const [first, second] = fake.ids();
+    expect(id).toBe(second);
+    expect(fake.creates.map((c) => c.displayName)).toEqual(["ep-slow", `ep-slow${HEDGE_SUFFIX}`]);
+    expect(fake.creates[1]).toMatchObject({ waitUntilRunning: false, containerImage: "python:3.12-slim" });
+    expect(fake.deleted).toEqual([first]);
+    // A retry with the same key finds the second by name once the first is gone.
+    expect(await settled(sandboxesOver(fake.client()).findByName("ep-slow"))).toBe(second);
+  });
+
+  it("deletes the second when the first runs before it", async () => {
+    const fake = new Starting();
+    fake.startsInMs = [100_000, 5 * 60_000];
+    const id = await settled(sandboxesOver(fake.client()).create(createOptions("ep-first")));
+    const [first, second] = fake.ids();
+    expect(id).toBe(first);
+    expect(fake.deleted).toEqual([second]);
+  });
+
+  it("waits on the first alone when the second can't be created", async () => {
+    const fake = new Starting();
+    fake.startsInMs = [120_000];
+    fake.refuseSecond = true;
+    expect(await settled(sandboxesOver(fake.client()).create(createOptions("ep-alone")))).toBe(fake.ids()[0]);
+    expect(fake.deleted).toEqual([]);
+  });
+
+  it("is no_response once neither runs within 3 minutes, and deletes both so a retry starts over", async () => {
+    const fake = new Starting();
+    fake.startsInMs = [20 * 60_000];
     const sandboxes = sandboxesOver(fake.client());
-    const error = await sandboxes.create(createOptions("ep-stuck")).catch((caught) => caught);
+    const started = Date.now();
+    const error = await settled(sandboxes.create(createOptions("ep-stuck")));
+    expect(Date.now() - started).toBe(START_WAIT_MS);
     expect(toKind(error).kind).toBe("no_response");
-    expect(toKind(error).message).toMatch(/didn't run within 9 minutes of its creation/);
+    expect(toKind(error).message).toMatch(/didn't run within 3 minutes of its creation; it is deleted/);
+    expect(fake.deleted).toEqual(fake.ids());
+    expect(fake.ids()).toHaveLength(2);
     expect(fake.stopped).toEqual([]);
-    const [id] = fake.sandboxes.keys();
-    // Its 9 minutes are spent, so the retry answers at once rather than waiting another 9.
-    const again = await sandboxes.findByName("ep-stuck").catch((caught) => caught);
-    expect(toKind(again).kind).toBe("no_response");
-    expect(toKind(again).message).toContain(id);
-    expect(fake.waits).toHaveLength(1);
-    // Once it runs, a retry answers it.
-    fake.sandboxes.get(id!)!.status = "running";
-    expect(await sandboxes.findByName("ep-stuck")).toBe(id);
+    expect(await settled(sandboxes.findByName("ep-stuck"))).toBeUndefined();
   });
 
-  it("a retry waits on a sandbox still starting only for what is left of its 9 minutes", async () => {
+  it("a wait that fails otherwise fails the create, and deletes what it made", async () => {
     const fake = new Starting();
-    const id = fake.add("ep-retry", 2 * 60_000, 3 * 60_000);
-    expect(await sandboxesOver(fake.client()).findByName("ep-retry")).toBe(id);
-    expect(fake.waits).toEqual([START_WAIT_MS - 2 * 60_000]);
+    fake.startsInMs = [20 * 60_000];
+    const client = fake.client();
+    const fromId = client.create.bind(client);
+    (client as { create: unknown }).create = async (options: Parameters<typeof fromId>[0]) => {
+      const sandbox = await fromId(options);
+      return { ...sandbox, wait: async () => Promise.reject(sdkError("sandbox failed", { code: "sandbox_failed" })) };
+    };
+    const error = await settled(sandboxesOver(client).create(createOptions("ep-failed")));
+    expect((error as Error).message).toBe("sandbox failed");
+    expect(fake.deleted).toEqual(fake.ids());
   });
 
-  it("a sandbox whose creation CoreWeave's clock puts in the future gets no more than 9 minutes", async () => {
+  it("a retry waits on a sandbox still starting only for what is left of its 3 minutes", async () => {
+    const fake = new Starting();
+    const id = fake.add("ep-retry", 60_000, 60_000);
+    expect(await settled(sandboxesOver(fake.client()).findByName("ep-retry"))).toBe(id);
+    expect(fake.waits).toEqual([START_WAIT_MS - 60_000]);
+  });
+
+  it("a retry of a sandbox still starting past its 3 minutes is no_response at once, and left starting", async () => {
+    const fake = new Starting();
+    const id = fake.add("ep-late", 4 * 60_000, 60_000);
+    const error = await settled(sandboxesOver(fake.client()).findByName("ep-late"));
+    expect(toKind(error).kind).toBe("no_response");
+    expect(toKind(error).message).toContain(id);
+    expect(fake.waits).toEqual([]);
+    // Once it runs, a retry answers it.
+    fake.sandboxes.get(id)!.status = "running";
+    expect(await settled(sandboxesOver(fake.client()).findByName("ep-late"))).toBe(id);
+  });
+
+  it("a sandbox whose creation CoreWeave's clock puts in the future gets no more than 3 minutes", async () => {
     const fake = new Starting();
     fake.add("ep-ahead", -60_000, 20 * 60_000);
-    const error = await sandboxesOver(fake.client()).findByName("ep-ahead").catch((caught) => caught);
+    const error = await settled(sandboxesOver(fake.client()).findByName("ep-ahead"));
     expect(toKind(error).kind).toBe("no_response");
     expect(fake.waits).toEqual([START_WAIT_MS]);
   });
