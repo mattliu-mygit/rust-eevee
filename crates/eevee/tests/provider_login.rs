@@ -440,4 +440,24 @@ fn codexs_login_step_empties_the_refresh_token() {
     assert_eq!(code, Some(3));
     assert!(printed.is_empty(), "{}", String::from_utf8_lossy(&printed));
     assert_eq!(written, None);
+
+    // Any other failure keeps its own status, so it isn't told as a refresh token's: here a
+    // `PATH` without `perl`.
+    let folder = Folder::new("codex-login-no-perl");
+    let bin = folder.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    for tool in ["mkdir", "rm"] {
+        std::os::unix::fs::symlink(Path::new("/bin").join(tool), bin.join(tool)).unwrap();
+    }
+    let output = Command::new("/bin/sh")
+        .args(["-c", Cli::Codex.login_script().unwrap()])
+        .env_clear()
+        .env("PATH", &bin)
+        .env("CODEX_HOME", folder.path().join("codex"))
+        .env("CODEX_AUTH_JSON", "{}")
+        .current_dir(folder.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(127), "{output:?}");
+    assert!(!folder.path().join("codex/auth.json").exists());
 }

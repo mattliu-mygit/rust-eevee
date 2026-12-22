@@ -30,8 +30,8 @@ pub(crate) const CURSOR_HOSTS: [&str; 2] = ["api2.cursor.sh", "api2direct.cursor
 // The scripts rely on `printf` being an `sh` builtin, so the secret is never in a process's argv.
 
 /// Writes Codex's `auth.json` in `$CODEX_HOME` from `CODEX_AUTH_JSON`, with its refresh token
-/// emptied, and exits [`CODEX_LOGIN_KEPT_REFRESH`] without writing it when a `refresh_token` it
-/// can't empty is left.
+/// emptied. It exits [`CODEX_LOGIN_KEPT_REFRESH`] when a `refresh_token` it can't empty is left,
+/// and with `perl`'s or the shell's own status on any other failure, leaving no `auth.json`.
 ///
 /// OpenAI rotates a ChatGPT login's refresh token on each use and refuses one already used
 /// (Codex's `refresh_token_reused`), so a Codex that refreshed in an environment would leave the
@@ -42,10 +42,11 @@ pub(crate) const CURSOR_HOSTS: [&str; 2] = ["api2.cursor.sh", "api2direct.cursor
 /// argv; the redaction runs `perl` too. An API-key login has no refresh token and is written as is.
 pub(crate) const CODEX_LOGIN_SCRIPT: &str = concat!(
     "set -e; umask 077; : \"${CODEX_AUTH_JSON:?}\"; mkdir -p \"$CODEX_HOME\"; ",
+    "trap 'rm -f \"$CODEX_HOME/auth.json\"' EXIT; ",
     "printf %s \"$CODEX_AUTH_JSON\" | perl -0777 -pe '",
     r#"s/"refresh_token"\s*:\s*"(?:[^"\\]|\\.)*"/"refresh_token": ""/g; "#,
     r#"/refresh_token(?!": "")/ and exit 3"#,
-    "' > \"$CODEX_HOME/auth.json\" || { rm -f \"$CODEX_HOME/auth.json\"; exit 3; }",
+    "' > \"$CODEX_HOME/auth.json\"; trap - EXIT",
 );
 
 /// The Codex login step's exit code when the secret's refresh token couldn't be emptied.
