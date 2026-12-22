@@ -169,6 +169,10 @@ fn environment_files_live_in_eevees_config_folder_and_products_report_what_they_
     let e = stores.mark_used("product-a", "snap-1").unwrap_err();
     assert!(e.contains("isn't there yet"), "{e}");
     assert!(!stores.folder().exists());
+    // Once the stores' folder is there, as after a product moved its stores in, the owner's
+    // product makes the rest.
+    std::fs::create_dir_all(stores.folder()).unwrap();
+    stores.mark_used("product-a", "snap-0").unwrap();
     stores.evict().unwrap();
     // What isn't a plain file in usage/, such as a FIFO, is skipped rather than waited on.
     let fifo = stores.folder().join("usage/stuck.json");

@@ -454,14 +454,18 @@ impl Stores {
     /// Changes product's usage file with change, under its flock, writing it whole.
     fn change_usage(&self, product: &str, change: impl FnOnce(&mut Value)) -> Result<(), String> {
         check_product(product)?;
-        // Only the owner's sync or build makes the folders, so a product that runs first, as
-        // another user, can't become their owner.
+        // Only the stores' owner makes their folders, so a product that runs first, as another
+        // user, can't become their owner: the owner's product may once the stores' folder is
+        // there, as after a product moved its stores in, else its first sync or build does.
         let dir = self.folder.join("usage");
         if !dir.is_dir() {
-            return Err(format!(
-                "{} isn't there yet: the stores' owner makes it with its first sync",
-                dir.display()
-            ));
+            if !(self.folder.is_dir() && self.owner()) {
+                return Err(format!(
+                    "{} isn't there yet: the stores' owner makes it with its first sync",
+                    dir.display()
+                ));
+            }
+            self.ready()?;
         }
         let failed = |e: std::io::Error| {
             format!(
