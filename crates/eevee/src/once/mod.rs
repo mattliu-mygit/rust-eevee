@@ -1,4 +1,5 @@
-//! One print-mode run of an agent CLI: [`run_once`].
+//! One print-mode run of an agent CLI: [`run_once`], and [`run_once_on`] for a Codex run whose
+//! effort a shared app-server's model list checks first.
 //!
 //! On this machine eevee first reads the CLI's version (`--version`), refusing one older than
 //! [`Cli::minimum_version`] and warning about one newer than [`Cli::last_tested_version`]
@@ -39,6 +40,7 @@ use crate::events::{AgentInfo, EndReason, Event};
 use crate::home::{RunHome, user_home_in};
 use crate::process::{GRACE, POLL, exited, kill_tree, run_folder, stop, tail, tree};
 use crate::registry::Cli;
+use crate::session::CodexServer;
 use crate::spec::{Agent, Placement, RunSpec, Settings};
 use crate::streams::Stream;
 use crate::streams::claude::ClaudeStream;
@@ -383,6 +385,59 @@ pub fn run_once(
             validator.as_ref(),
         ),
     }
+}
+
+/// [`run_once`] for Codex on this machine, with its effort checked first against the models the
+/// shared app-server `server` offers ([`CodexServer::models`]), since `codex exec` takes an
+/// effort its model doesn't list without an error and has no model list to ask. The check is a
+/// session's ([`crate::session::TurnOptions`]): an effort `model/list` doesn't list for the
+/// spec's model is refused, as is any effort when the list doesn't hold that model or the spec
+/// names none; a list that can't be had fails with its own kind (`Failed` when Codex refuses it,
+/// `Protocol` when it doesn't read), saying the effort couldn't be checked. Nothing runs then. A
+/// spec naming no effort runs as with [`run_once`], asking for no list. `server` should run with
+/// the run's login, whose account the list is for; eevee checks nothing else about it.
+///
+/// Refused for another agent and on a provider, where the run's Codex is the image's: a check
+/// there would start an app-server in the environment, sign it in, and read its list back
+/// through the redaction before every run naming an effort, so [`run_once`] there sends the
+/// effort unchecked.
+pub fn run_once_on(
+    server: &CodexServer,
+    spec: &RunSpec,
+    prompt: &str,
+    cancel: &AtomicBool,
+    events: Option<&mpsc::Sender<Event>>,
+) -> Result<Outcome, Error> {
+    spec.check()?;
+    let Agent::Codex { model, .. } = &spec.agent else {
+        return Err(refused(
+            "run_once_on checks a Codex run's effort on a shared app-server; this spec runs \
+             another agent"
+                .into(),
+        ));
+    };
+    if !matches!(spec.placement, Placement::Local) {
+        return Err(refused(
+            "codex: run_once_on runs only on this machine; on a provider run_once sends the \
+             effort unchecked"
+                .into(),
+        ));
+    }
+    codex::refuse(spec)?;
+    if let Some(effort) = spec.profile.effort {
+        let effort = crate::session::codex_effort(effort);
+        let Some(model) = model else {
+            return Err(refused(format!(
+                "codex: the effort {effort} is checked against the run's model, and the spec \
+                 names none; name the model, or run without an effort"
+            )));
+        };
+        let models = server
+            .models()
+            .map_err(|error| crate::session::codex_unchecked(effort, error))?;
+        crate::session::codex_check_listed(&models, model, effort, "the run's", "run without one")?;
+    }
+    run_once(spec, prompt, cancel, events)
 }
 
 /// [`run_once`] on this machine, once the spec is checked: `claude_line` is Claude's command

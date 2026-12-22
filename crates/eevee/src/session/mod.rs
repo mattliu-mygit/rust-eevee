@@ -98,6 +98,7 @@ mod codex_server;
 mod pause;
 
 pub(crate) use codex::effort_value as codex_effort;
+pub(crate) use codex::{check_listed as codex_check_listed, unchecked as codex_unchecked};
 pub use codex_server::{CodexServer, ModelInfo};
 mod process;
 mod remote;

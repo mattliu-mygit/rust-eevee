@@ -3,7 +3,8 @@
 //! an outcome, a schema answer is written to a file and checked, and a timeout or a cancel ends
 //! the whole process group without touching a kept session. The `codex` here is a stand-in on a
 //! temporary `PATH` that records how it was started and replays a recorded stream. The `none`
-//! command line is pinned against the golden record in `tests/golden.rs`.
+//! command line is pinned against the golden record in `tests/golden.rs`. `run_once_on` checks
+//! the effort against a shared app-server, the stand-in `tests/fixtures/codex-app-server`.
 
 mod support;
 
@@ -17,7 +18,8 @@ use eevee::error::Kind;
 use eevee::events::{
     AgentInfo, EndReason, Event, FileChange, FileChangeKind, StepStatus, ToolCall, ToolKind,
 };
-use eevee::once::{Outcome, Usage, run_once};
+use eevee::once::{Outcome, Usage, run_once, run_once_on};
+use eevee::session::CodexServer;
 use eevee::spec::{
     Additions, Agent, CodexOptions, Effort, Level, Login, Placement, Profile, RunSpec, Settings,
 };
@@ -1690,5 +1692,134 @@ fn a_codex_config_above_the_workdir_in_its_repository_is_refused_with_settings_n
     let error = spec.check().unwrap_err();
     assert_eq!(error.kind, Kind::Refused, "{error}");
     assert!(error.message.contains(".codex/config.toml"), "{error}");
+    assert!(!setup.ran());
+}
+
+/// A shared app-server for `setup`'s runs: the stand-in `tests/fixtures/codex-app-server` as
+/// `codex` on a `bin/` of its own, started in `server-work/`, where it logs what it read, with
+/// `STAND_IN_MODELS` set to `models` when given. Its `model/list` lists the recording's
+/// invented-model with low, medium, high, and xhigh, and stand-in-model.
+fn models_server(setup: &Setup, models: Option<&str>) -> std::sync::Arc<CodexServer> {
+    let bin = setup.path().join("server-bin");
+    bare_stand_in(
+        &bin,
+        "codex",
+        &format!(
+            "if [ \"$1\" = --version ]; then echo 'codex-cli 0.162.1'; exit 0; fi\n\
+             exec python3 '{}' \"$@\"",
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/codex-app-server")
+                .display()
+        ),
+    );
+    // Naming no model, so the stand-in adds only its own, stand-in-model, to the list.
+    let mut spec = setup.spec();
+    if let Agent::Codex { model, .. } = &mut spec.agent {
+        *model = None;
+    }
+    spec.profile.level = Level::Auto;
+    spec.workdir = setup.path().join("server-work");
+    std::fs::create_dir_all(&spec.workdir).unwrap();
+    let path = std::env::var("PATH").unwrap_or_default();
+    spec.additions.env = BTreeMap::from([("PATH".into(), format!("{}:{path}", bin.display()))]);
+    if let Some(models) = models {
+        spec.additions
+            .env
+            .insert("STAND_IN_MODELS".into(), models.into());
+    }
+    CodexServer::start(&spec).unwrap()
+}
+
+/// How many `model/list` requests (pages) the server of [`models_server`] has read.
+fn lists_read(setup: &Setup) -> usize {
+    std::fs::read_to_string(setup.path().join("server-work/agent-log.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|entry| entry["event"] == "read" && entry["message"]["method"] == "model/list")
+        .count()
+}
+
+#[test]
+fn run_once_on_refuses_an_effort_the_shared_app_servers_model_list_doesnt_list() {
+    let setup = Setup::replaying("codex-once-on", "echo.jsonl");
+    let server = models_server(&setup, None);
+    let on = |spec: &RunSpec| run_once_on(&server, spec, "Go.", &AtomicBool::new(false), None);
+    let mut spec = setup.spec();
+    set_model(&mut spec, "invented-model");
+
+    // invented-model lists low to xhigh: codex exec would take max without an error.
+    spec.profile.effort = Some(Effort::Max);
+    let error = on(&spec).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(
+        error.message.contains(
+            "the model invented-model takes the efforts low, medium, high, xhigh, not max"
+        ),
+        "{error}"
+    );
+    assert!(!setup.ran());
+    // The recording's list comes in two pages.
+    assert_eq!(lists_read(&setup), 2);
+
+    // A listed one runs, sent as run_once sends it.
+    spec.profile.effort = Some(Effort::High);
+    on(&spec).unwrap();
+    let line = support::CommandLine::read(&setup.recorded().argv);
+    assert!(
+        line.flags["-c"].contains(&"model_reasoning_effort=\"high\"".to_string()),
+        "{line:?}"
+    );
+    assert_eq!(lists_read(&setup), 4);
+    std::fs::remove_file(setup.record().join("argv")).unwrap();
+
+    // A model the list doesn't hold, or none named, leaves the effort unchecked: refused.
+    set_model(&mut spec, "codex-model");
+    let error = on(&spec).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(
+        error
+            .message
+            .contains("doesn't list the run's model codex-model"),
+        "{error}"
+    );
+    if let Agent::Codex { model, .. } = &mut spec.agent {
+        *model = None;
+    }
+    let error = on(&spec).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("names none"), "{error}");
+    assert!(!setup.ran());
+
+    // No effort: it runs as run_once does, asking for no list.
+    let read = lists_read(&setup);
+    spec.profile.effort = None;
+    on(&spec).unwrap();
+    assert!(setup.ran());
+    assert_eq!(lists_read(&setup), read);
+
+    // Another agent, and a list that can't be had, which says why.
+    let claude = RunSpec {
+        agent: Agent::Claude {
+            model: None,
+            options: Default::default(),
+        },
+        ..spec.clone()
+    };
+    assert_eq!(on(&claude).unwrap_err().kind, Kind::Refused);
+    let setup = Setup::replaying("codex-once-on-refused", "echo.jsonl");
+    let server = models_server(&setup, Some("refuse"));
+    let mut spec = setup.spec();
+    set_model(&mut spec, "invented-model");
+    spec.profile.effort = Some(Effort::High);
+    let error = run_once_on(&server, &spec, "Go.", &AtomicBool::new(false), None).unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+    assert!(
+        error
+            .message
+            .contains("the effort high can't be checked against model/list: "),
+        "{error}"
+    );
+    assert!(error.message.contains("no models today"), "{error}");
     assert!(!setup.ran());
 }

@@ -232,7 +232,8 @@ with its reasoning efforts and default effort, and `server.configured_effort(fol
 effort Codex's config names for a thread there (`config/read`'s `model_reasoning_effort`), or
 none, when the model's default applies. `session.codex_models()` reads the same list from any
 Codex session's app-server: its own, a shared one, or its own in its environment on a provider
-(below).
+(below). `eevee::once::run_once_on(&server, ..)` checks a one-shot Codex run's effort against
+the server's list before it runs (`effort`, under Profiles).
 
 ```rust,no_run
 use eevee::session::{CodexServer, Session};
@@ -371,8 +372,16 @@ What runs where today (anything else is refused):
   list doesn't hold the thread's model; a list that can't be had fails the turn with its own
   error (`Failed` when Codex refuses it, `Protocol` when it doesn't read), saying the effort
   couldn't be checked, and a turn naming no effort still runs. `session.codex_models()` and
-  `server.models()` give a product the same list to offer from. A `run_once` on Codex sends its
-  effort unchecked: `codex exec` has no model list to ask.
+  `server.models()` give a product the same list to offer from. `codex exec` has no model list
+  to ask, so a one-shot Codex run checks its effort only on a shared app-server:
+  `eevee::once::run_once_on(&server, spec, prompt, cancel, events)` reads `server.models()` and
+  refuses, before anything runs, an effort the list doesn't give the spec's model, any effort
+  when the list doesn't hold that model or the spec names none, and fails, as a session's turn
+  does, when the list can't be had; then it runs as `run_once`. The server should sign in with
+  the run's login, whose account the list is for. It runs only on this machine. `run_once` sends
+  its effort unchecked, and so does every run on a provider: a check there would start an
+  app-server in the run's environment, sign it in, and read its list back through the
+  redaction before every run naming an effort.
 - `keep_session`: whether the CLI keeps the session so a later run can resume it.
 
 `web`, `network`, and `folders` are upper bounds: a run never gets more than it asks for, but
