@@ -11,6 +11,9 @@
 //!   starts from one (a hit, a near miss, or a miss), with the pack its checkout takes.
 //! - [`prepare`]: what a product runs in an environment to set up with secrets on standard input
 //!   and replaced in the output, to check none is left, and to make and unpack a store.
+//! - [`runner`]: [`runner::Runner`], which runs those on a provider: the setup environment that
+//!   makes a snapshot, and the sandbox work runs in, with the product's labels, records, stop,
+//!   and room for snapshots through [`runner::Hooks`].
 //!
 //! Everything here blocks; nothing starts an async runtime.
 //!
@@ -39,6 +42,7 @@
 
 pub mod file;
 pub mod prepare;
+pub mod runner;
 pub mod secrets;
 pub mod steps;
 pub mod stores;

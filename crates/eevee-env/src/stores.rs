@@ -4,8 +4,9 @@
 //! A store is built from the default branch's newest commit, X, never from a change's code (a
 //! change's setup could poison what other work starts from): a setup environment of the
 //! environment file's image gets X checked out, runs the store's setup ([`EnvironmentFile::store_setup`]),
-//! and is snapshotted. The product does the build, since it owns the environments; this module
-//! says when one is due ([`Index::due`]), records it ([`Index::change`]), and later finds it.
+//! and is snapshotted ([`build`], through the product's [`crate::runner::Runner`]). This module
+//! says when one is due ([`Index::due`], [`Index::sync`]), records it ([`Index::change`]), and
+//! later finds it; the product decides when and in which process a build runs.
 //!
 //! The **index** is a JSON file at a path the product picks ([`Index::new`]), so two products on
 //! one machine can share it: it records each store's repository, provider, X, recipe
@@ -25,8 +26,10 @@
 //! the newest store, so installs fetch only the difference, and the store itself is never
 //! written. With no store of the recipe, a **miss**: setup from the image.
 //!
-//! Eviction ([`choose`]) keeps the `keep` most recently used stores per repository and a total
-//! size budget across them, never one in use or just used, nor a repository's newest.
+//! Eviction ([`choose`], [`evict`]) keeps the `keep` most recently used stores per repository and
+//! a total size budget across them and the product's other snapshots ([`Kept`]), never one in use
+//! or just used, nor a repository's newest; [`make_room`] frees about a snapshot's size when the
+//! provider has no room for one.
 //!
 //! Git runs on the product's clone ([`Git`]): a blob-less clone works, as lockfiles are compared
 //! by blob ID, which git reads from the commits' folders alone.
@@ -914,6 +917,79 @@ impl Git {
         )
         .map(|_| ())
     }
+
+    /// A tar of a shallow git repository holding commits, each at a depth of 1, as
+    /// `<checkout>/.git`, with the first checked out branch `shallow-0`, made from the clone in
+    /// a folder under scratch, which is removed after: what an environment checks the commits out
+    /// from ([`crate::prepare::Layout::first_checkout`]), since a git bundle can't hold commits
+    /// without their history, which a blob-less clone lacks. The clone must hold the commits'
+    /// contents ([`Git::fetch_contents`]).
+    pub fn shallow(
+        &self,
+        commits: &[&str],
+        scratch: &Path,
+        checkout: &str,
+    ) -> Result<Vec<u8>, String> {
+        let repo = scratch.join("shallow-repo");
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(scratch)
+            .map_err(|e| format!("couldn't make {}: {e}", scratch.display()))?;
+        let made = (|| {
+            let repo_text = repo.display().to_string();
+            let git = |args: &[&str]| -> Result<(), String> {
+                let out = Command::new("git")
+                    .args(args)
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_WORK_TREE")
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(|e| format!("git didn't start: {e}"))?;
+                match out.status.success() {
+                    true => Ok(()),
+                    false => Err(format!(
+                        "git {} failed: {}",
+                        args.join(" "),
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    )),
+                }
+            };
+            git(&["init", "--quiet", "--template=", &repo_text])?;
+            // Protocol v2 fetches a commit by its ID.
+            let source = format!("file://{}", self.clone.display());
+            let refs: Vec<String> = commits
+                .iter()
+                .enumerate()
+                .map(|(n, c)| format!("{c}:refs/heads/shallow-{n}"))
+                .collect();
+            let mut fetch = vec![
+                "-C",
+                &repo_text,
+                "-c",
+                "protocol.version=2",
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--depth=1",
+                &source,
+            ];
+            fetch.extend(refs.iter().map(String::as_str));
+            git(&fetch)?;
+            git(&[
+                "-C",
+                &repo_text,
+                "symbolic-ref",
+                "HEAD",
+                "refs/heads/shallow-0",
+            ])?;
+            let mut tar = tar::Builder::new(Vec::new());
+            tar.follow_symlinks(false);
+            tar.append_dir_all(format!("{checkout}/.git"), repo.join(".git"))
+                .and_then(|()| tar.into_inner())
+                .map_err(|e| format!("couldn't make the repository's tar: {e}"))
+        })();
+        let _ = std::fs::remove_dir_all(&repo);
+        made
+    }
 }
 
 /// A quiet blob-less fetch's arguments, with rest after them; only_named fetches only the objects
@@ -934,6 +1010,358 @@ fn fetch_args<'a>(only_named: bool, rest: &[&'a str]) -> Vec<&'a str> {
     ]);
     args.extend(rest);
     args
+}
+
+/// How a store's last build of a repository ended, as the product recorded it, for
+/// [`Index::sync`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LastBuild {
+    /// The recipe ([`recipe_key`]), the lockfiles' [`digest`], and the invalidated digest it built.
+    pub recipe: String,
+    pub lockfiles: String,
+    pub invalidated: String,
+    pub ok: bool,
+    /// When it ended, in Unix seconds; None while it runs.
+    pub ended_at: Option<i64>,
+    pub error: String,
+}
+
+/// What [`Index::sync`] says of a repository.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Due {
+    /// A store matches the default branch.
+    Fits(Box<Store>),
+    /// The last build of the same state failed less than the retry time ago, with why.
+    Failed(String),
+    /// A build is due, and why.
+    Build(String),
+}
+
+impl Index {
+    /// Whether to build target's store at the default branch's state: a build of a state whose
+    /// last build failed waits retry_after seconds since it ended.
+    pub fn sync(
+        &self,
+        target: Target,
+        branch: &Branch,
+        last: Option<&LastBuild>,
+        now: i64,
+        retry_after: i64,
+    ) -> Due {
+        let why = match self.due(target, branch) {
+            Ok(store) => return Due::Fits(Box::new(store)),
+            Err(why) => why,
+        };
+        let same = |l: &&LastBuild| {
+            !l.ok
+                && Some(l.recipe.as_str()) == recipe_key(target.file).as_deref()
+                && l.lockfiles == digest(&branch.lockfiles)
+                && l.invalidated == branch.invalidated
+                && l.ended_at.is_some_and(|t| now - t < retry_after)
+        };
+        match last.filter(same) {
+            Some(last) => Due::Failed(last.error.clone()),
+            None => Due::Build(why),
+        }
+    }
+}
+
+/// What a store's build is given ([`build`]).
+pub struct Build<'a> {
+    /// Where the work's change files are checked out and its archives kept.
+    pub layout: &'a crate::prepare::Layout,
+    /// The folder, a plain name under the root, the repository's tar goes in, in parts.
+    pub parts: &'a str,
+    /// A folder on the product's machine for the shallow repository.
+    pub scratch: &'a Path,
+    /// The setup environment's idempotency key, lifetime, and deadline.
+    pub key: String,
+    pub lifetime: Duration,
+    pub deadline: Instant,
+    /// How long the checkout may take.
+    pub checkout_limit: Duration,
+    /// A variable the store's setup sees set to 1, so a setup command can install what all work
+    /// needs, such as `EXAMPLE_STORE`.
+    pub variable: Option<&'a str>,
+    /// The file the setup's steps write the settings later steps need to
+    /// ([`crate::Context::settings_file`]).
+    pub settings_file: Option<&'a str>,
+    pub mint: &'a dyn Fn() -> crate::Minted,
+    pub noted: &'a dyn Fn(&str),
+    pub logged: &'a dyn Fn(&str),
+}
+
+/// Why a store's build failed.
+#[derive(Debug)]
+pub enum BuildFailed {
+    /// The environment file names no store, or no setup for it, or git failed.
+    Before(String),
+    /// The setup environment failed.
+    Run(crate::runner::Failure),
+    /// The index couldn't record the store.
+    Index(std::io::Error),
+}
+
+impl std::fmt::Display for BuildFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BuildFailed::Before(why) => write!(f, "{why}"),
+            BuildFailed::Run(failure) => write!(f, "{failure}"),
+            BuildFailed::Index(e) => write!(f, "couldn't record the store in the index: {e}"),
+        }
+    }
+}
+
+/// Builds a store of repo, from the runner's environment file, at the default branch's state
+/// branch, which git, a clone of repo, holds, and records it in index: a setup environment from
+/// the image gets the branch's head checked out at the layout's checkout, from a shallow
+/// repository put in parts, runs the store's setup ([`EnvironmentFile::store_setup`]) with every
+/// project (as [`crate::Changes::Everything`]) and the build's variable set, prunes and archives the
+/// recipe's folders, and is measured and snapshotted (the runner's
+/// [`crate::runner::Runner::prepare`]). The store's setup output is what the setup printed,
+/// empty for nothing.
+pub fn build(
+    runner: &crate::runner::Runner,
+    index: &Index,
+    repo: &str,
+    git: &Git,
+    branch: &Branch,
+    build: Build,
+) -> Result<Store, BuildFailed> {
+    use crate::runner::{Checkout, Command as Run, Prepare, Put};
+    let file = runner.file();
+    let (Some(recipe), Some(key)) = (file.store.as_ref(), recipe_key(file)) else {
+        return Err(BuildFailed::Before(
+            "its environment file names no store".into(),
+        ));
+    };
+    let Some(setup) = file.store_setup() else {
+        return Err(BuildFailed::Before(
+            "its environment file's store names no setup, and the file none either".into(),
+        ));
+    };
+    git.fetch_contents(&branch.head)
+        .map_err(BuildFailed::Before)?;
+    let checkout = build.layout.checkout_name();
+    let tar = git
+        .shallow(&[&branch.head], build.scratch, checkout)
+        .map_err(BuildFailed::Before)?;
+    let command = build
+        .layout
+        .first_checkout(build.parts)
+        .map_err(|e| BuildFailed::Before(e.to_string()))?;
+    let mut context = crate::Context::new(checkout, runner.root())
+        .map_err(|e| BuildFailed::Before(e.to_string()))?;
+    if let Some(settings) = build.settings_file {
+        context = context
+            .settings_file(settings)
+            .map_err(|e| BuildFailed::Before(e.to_string()))?;
+    }
+    let context = context
+        .changes(crate::Changes::Everything)
+        .secrets(file.secret_names());
+    let mut script = setup.script(&context);
+    if let Some(variable) = build.variable {
+        script = format!("{variable}=1; export {variable}\n{script}");
+    }
+    let mut after = Vec::new();
+    if !recipe.archive.is_empty() {
+        if recipe.prune {
+            after.push((
+                Run::sh(crate::prepare::PRUNE, recipe.archive.clone()),
+                "prune the store's folders".to_string(),
+                false,
+            ));
+        }
+        after.push((
+            Run::sh(&build.layout.archive(), recipe.archive.clone()),
+            "archive the store's folders".to_string(),
+            true,
+        ));
+    }
+    let made = runner
+        .prepare(Prepare {
+            from: None,
+            key: build.key,
+            lifetime: build.lifetime,
+            deadline: build.deadline,
+            puts: vec![Put {
+                at: format!("{}/{}", runner.root().trim_end_matches('/'), build.parts),
+                bytes: tar,
+                doing: "put the repository".into(),
+            }],
+            checkout: Some(Checkout {
+                command: Run::sh(&command, [branch.head.as_str(), ""]),
+                doing: "check out the head and the merge base".into(),
+                limit: build.checkout_limit,
+            }),
+            setup: Some((script, build.mint)),
+            after,
+            measure: true,
+            noted: build.noted,
+            logged: build.logged,
+        })
+        .map_err(BuildFailed::Run)?;
+    let now = now();
+    let store = Store {
+        repo: repo.to_string(),
+        provider: runner.name().to_string(),
+        recipe: key,
+        commit: branch.head.clone(),
+        lockfiles: branch.lockfiles.clone(),
+        invalidated: branch.invalidated.clone(),
+        snapshot: made.snapshot.0,
+        path: made.path,
+        image: file.image.clone(),
+        size_bytes: made.bytes.unwrap_or_default(),
+        built_at: now,
+        last_used_at: now,
+        setup_output: made.shown,
+    };
+    index
+        .change(|stores| stores.push(store.clone()))
+        .map_err(BuildFailed::Index)?;
+    Ok(store)
+}
+
+/// A snapshot a product keeps besides its stores, which shares the provider's room with them,
+/// such as one its work keeps for later: [`make_room`] and [`evict`] delete these too.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Kept {
+    pub provider: String,
+    /// Its size, when measured; the largest known counts for it otherwise.
+    pub bytes: Option<u64>,
+    /// When it was last used, in Unix seconds.
+    pub used: i64,
+    /// Whether work uses it now, which spares it.
+    pub in_use: bool,
+    /// Whether it counts against the budget: one that goes on its own soon, such as the snapshot
+    /// of work running now, counts nothing.
+    pub counts: bool,
+}
+
+/// What [`make_room`] and [`evict`] ask the product to delete: a store, or a kept snapshot, by
+/// index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Doomed {
+    Store(usize),
+    Kept(usize),
+}
+
+/// The size counted for a snapshot whose size wasn't measured: the largest known, a store's or
+/// a kept one's, or 0 with none.
+pub fn largest(stores: &[Store], kept: &[Kept]) -> u64 {
+    (stores.iter().map(|s| s.size_bytes))
+        .chain(kept.iter().filter_map(|k| k.bytes))
+        .max()
+        .unwrap_or_default()
+}
+
+/// Makes room for a snapshot of about needed bytes (without needed, the largest known) on
+/// provider, which had none: has delete remove, until they free needed bytes, stores there past
+/// their repository's newest, least recently used first, never one spared; then kept snapshots
+/// there that nothing uses, in the order given. delete says whether it deleted it. Returns how
+/// many delete was asked for.
+pub fn make_room(
+    stores: &[Store],
+    kept: &[Kept],
+    provider: &str,
+    needed: Option<u64>,
+    spared: &Spared,
+    now: i64,
+    delete: &mut dyn FnMut(Doomed) -> bool,
+) -> usize {
+    let needed = needed.unwrap_or_else(|| largest(stores, kept)).max(1);
+    let mut newest: BTreeMap<&str, &Store> = BTreeMap::new();
+    for s in stores.iter().filter(|s| s.provider == provider) {
+        if newest
+            .get(s.repo.as_str())
+            .is_none_or(|n| n.built_at < s.built_at)
+        {
+            newest.insert(&s.repo, s);
+        }
+    }
+    let mut old: Vec<usize> = (0..stores.len())
+        .filter(|&i| {
+            let s = &stores[i];
+            s.provider == provider
+                && !spared.in_use.contains(&s.snapshot)
+                && now - s.used() >= spared.recent
+                && newest.get(s.repo.as_str()).map(|n| &n.snapshot) != Some(&s.snapshot)
+        })
+        .collect();
+    old.sort_by_key(|&i| stores[i].used());
+    let (mut freed, mut asked) = (0u64, 0);
+    for i in old {
+        if freed >= needed {
+            break;
+        }
+        asked += 1;
+        if delete(Doomed::Store(i)) {
+            freed += stores[i].size_bytes.max(1);
+        }
+    }
+    for (i, k) in kept.iter().enumerate() {
+        if freed >= needed {
+            break;
+        }
+        if k.provider != provider || k.in_use {
+            continue;
+        }
+        asked += 1;
+        if delete(Doomed::Kept(i)) {
+            freed += k.bytes.unwrap_or(needed).max(1);
+        }
+    }
+    asked
+}
+
+/// Evicts ([`choose`]) the stores past each repository's policy and, while the rest and the
+/// kept snapshots that count take more than budget bytes, the least recently used across
+/// repositories; then, while still over, kept snapshots that count and nothing uses, in the
+/// order given.
+/// delete deletes each and says whether it did.
+pub fn evict(
+    stores: &[Store],
+    kept: &[Kept],
+    policies: &BTreeMap<String, Policy>,
+    spared: &Spared,
+    budget: u64,
+    now: i64,
+    delete: &mut dyn FnMut(Doomed) -> bool,
+) {
+    let estimate = largest(stores, kept);
+    let in_kept: u64 = kept
+        .iter()
+        .filter(|k| k.counts)
+        .map(|k| k.bytes.unwrap_or(estimate))
+        .sum();
+    let doomed = choose(
+        stores,
+        policies,
+        spared,
+        budget.saturating_sub(in_kept),
+        now,
+    );
+    for &i in &doomed {
+        delete(Doomed::Store(i));
+    }
+    let mut total = in_kept
+        + (0..stores.len())
+            .filter(|i| !doomed.contains(i))
+            .map(|i| stores[i].size_bytes)
+            .sum::<u64>();
+    for (i, k) in kept.iter().enumerate() {
+        if total <= budget {
+            break;
+        }
+        if k.in_use || !k.counts {
+            continue;
+        }
+        if delete(Doomed::Kept(i)) {
+            total = total.saturating_sub(k.bytes.unwrap_or(estimate));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1219,6 +1647,226 @@ mod tests {
             assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
             assert_eq!(std::fs::read_to_string(index.path()).unwrap(), broken);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    fn kept(provider: &str, bytes: Option<u64>, in_use: bool, counts: bool) -> Kept {
+        Kept {
+            provider: provider.into(),
+            bytes,
+            used: 0,
+            in_use,
+            counts,
+        }
+    }
+
+    #[test]
+    fn making_room_deletes_old_stores_then_kept_snapshots_until_enough_is_freed() {
+        let now = 1_000_000;
+        let day = 86400;
+        let stores = vec![
+            sized("a", "k", "a-new", now - day, now - day, 10),
+            sized("a", "k", "a-old", now - 5 * day, now - 5 * day, 10),
+            sized("a", "k", "a-older", now - 9 * day, now - 9 * day, 10),
+            sized("a", "k", "a-used", now - 8 * day, now - 60, 10),
+        ];
+        let others = vec![
+            kept("p", Some(5), false, true),
+            kept("p", Some(5), true, true),
+            kept("q", Some(5), false, true),
+            kept("p", None, false, true),
+        ];
+        let spared = Spared {
+            recent: RECENT_USE,
+            ..Spared::default()
+        };
+        let run = |needed: Option<u64>, failing: &[Doomed]| {
+            let mut asked = vec![];
+            make_room(&stores, &others, "p", needed, &spared, now, &mut |d| {
+                asked.push(d);
+                !failing.contains(&d)
+            });
+            asked
+        };
+        // The oldest first, never the newest or one just used; 10 bytes is enough.
+        assert_eq!(run(Some(10), &[]), [Doomed::Store(2)]);
+        // A failed delete frees nothing, so the next goes too, then kept snapshots on the same
+        // provider that nothing uses, one of unknown size counting as all that is needed.
+        assert_eq!(
+            run(Some(25), &[Doomed::Store(2)]),
+            [
+                Doomed::Store(2),
+                Doomed::Store(1),
+                Doomed::Kept(0),
+                Doomed::Kept(3)
+            ]
+        );
+        // Without needed, the largest snapshot known.
+        assert_eq!(run(None, &[]), [Doomed::Store(2)]);
+    }
+
+    #[test]
+    fn eviction_counts_kept_snapshots_against_the_budget_and_deletes_them_last() {
+        let now = 1_000_000;
+        let day = 86400;
+        let stores = vec![
+            sized("a", "k", "a1", now - 2 * day, now - 2 * day, 10),
+            sized("a", "k", "a2", now - 3 * day, now - 3 * day, 10),
+        ];
+        let policies = BTreeMap::from([(
+            "a".to_string(),
+            Policy {
+                keep: 2,
+                recipe: "k".into(),
+            },
+        )]);
+        let others = vec![
+            kept("p", Some(10), false, true),
+            kept("p", Some(10), true, true),
+            kept("p", Some(100), false, false),
+        ];
+        let spared = Spared {
+            recent: RECENT_USE,
+            ..Spared::default()
+        };
+        let run = |budget: u64| {
+            let mut asked = vec![];
+            evict(
+                &stores,
+                &others,
+                &policies,
+                &spared,
+                budget,
+                now,
+                &mut |d| {
+                    asked.push(d);
+                    true
+                },
+            );
+            asked
+        };
+        // 20 bytes of stores and 20 of kept snapshots that count fit 40.
+        assert_eq!(run(40), []);
+        // Over 30, the older store goes first, then nothing more is needed.
+        assert_eq!(run(30), [Doomed::Store(1)]);
+        // Over 10, a kept snapshot nothing uses goes too, but never the newest store, one in
+        // use, or one that counts nothing.
+        assert_eq!(run(15), [Doomed::Store(1), Doomed::Kept(0)]);
+    }
+
+    #[test]
+    fn a_build_is_due_unless_a_store_fits_or_the_same_state_failed_lately() {
+        let file = EnvironmentFile::parse(
+            r#"{"image": "i", "setup": "make", "store": {"lockfiles": ["go.sum"]}}"#,
+            &Format::default(),
+        )
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("eevee-env-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let index = Index::new(dir.join("index.json"));
+        let target = Target {
+            provider: "p",
+            repo: "o/r",
+            file: &file,
+        };
+        let branch = Branch {
+            head: "h".into(),
+            lockfiles: map(&[("go.sum", "b1")]),
+            invalidated: String::new(),
+        };
+        let failed = LastBuild {
+            recipe: recipe_key(&file).unwrap(),
+            lockfiles: digest(&branch.lockfiles),
+            invalidated: String::new(),
+            ok: false,
+            ended_at: Some(1000),
+            error: "it broke".into(),
+        };
+        let now = 1000 + 3600;
+        assert_eq!(
+            index.sync(target, &branch, Some(&failed), now, 6 * 3600),
+            Due::Failed("it broke".into())
+        );
+        // Past the retry time, or after a change of lockfiles, it builds again.
+        assert!(matches!(
+            index.sync(target, &branch, Some(&failed), now, 3600),
+            Due::Build(_)
+        ));
+        let other = LastBuild {
+            lockfiles: "other".into(),
+            ..failed.clone()
+        };
+        assert!(matches!(
+            index.sync(target, &branch, Some(&other), now, 6 * 3600),
+            Due::Build(_)
+        ));
+        let fits = Store {
+            recipe: recipe_key(&file).unwrap(),
+            ..store(&[("go.sum", "b1")])
+        };
+        index.change(|stores| stores.push(fits.clone())).unwrap();
+        assert_eq!(
+            index.sync(target, &branch, Some(&failed), now, 6 * 3600),
+            Due::Fits(Box::new(fits))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_shallow_repository_checks_out_the_commits_where_the_layout_says() {
+        let dir = std::env::temp_dir().join(format!("eevee-env-shallow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let clone = dir.join("clone");
+        let sh = |cwd: &Path, script: &str| {
+            let out = Command::new("sh")
+                .args(["-c", script])
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        std::fs::create_dir_all(&clone).unwrap();
+        let commit = "git -c user.name=t -c user.email=t@t commit -qm";
+        let revs = sh(
+            &clone,
+            &format!(
+                "git init -q && echo base > a && git add a && {commit} base && echo head > a && {commit} head -a && git rev-parse HEAD HEAD~1"
+            ),
+        );
+        let (head, base) = revs.split_once('\n').unwrap();
+        let tar = Git::new(&clone)
+            .shallow(&[head, base], &dir.join("scratch"), "work")
+            .unwrap();
+        let env = dir.join("env");
+        std::fs::create_dir_all(env.join("parts")).unwrap();
+        std::fs::write(env.join("parts/part-0000"), &tar[..tar.len() / 2]).unwrap();
+        std::fs::write(env.join("parts/part-0001"), &tar[tar.len() / 2..]).unwrap();
+        let layout = crate::prepare::Layout::new("archives", "work", "other", "t").unwrap();
+        assert!(layout.first_checkout("../parts").is_err());
+        let script = layout.first_checkout("parts").unwrap();
+        let out = Command::new("sh")
+            .args(["-c", &script, "sh", head, base])
+            .current_dir(&env)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(env.join("work/a")).unwrap(),
+            "head\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(env.join("other/a")).unwrap(),
+            "base\n"
+        );
+        assert!(!env.join("parts").exists() && !dir.join("scratch/shallow-repo").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

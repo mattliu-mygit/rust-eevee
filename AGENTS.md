@@ -6,7 +6,8 @@ repository holds the agent layer (`crates/eevee`), which runs Claude Code, Codex
 products use to call providers; `crates/eevee-env` (lib `eevee_env`), which reads the
 environment files that say how a repository's environments are made, makes their setup secrets,
 turns their built-in setup steps into a script, keeps the index of dependency stores and decides
-whether work starts from one, and holds the scripts that prepare an environment; the provider contract (`docs/contract.md`,
+whether work starts from one, holds the scripts that prepare an environment, and runs a
+repository's setup environments and sandboxes on a provider for any product (`runner`); the provider contract (`docs/contract.md`,
 validated by `schema/contract-v1.json`); the conformance suite every provider must pass
 (`crates/conformance`); and the providers themselves. A provider is a program the products start
 as `<provider> serve` and speak JSON-RPC 2.0 to over its stdin and stdout, so a job can run in a

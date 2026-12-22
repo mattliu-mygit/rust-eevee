@@ -383,6 +383,9 @@ if [ -d @ARCHIVES@ ]; then
 fi
 [ -z "$checkouts" ] || wait "$checkouts" || { echo "couldn't check out the commits over the store" >&2; exit 1; }"#;
 
+/// The first checkouts in an environment from the image, with the names put in.
+const FIRST_CHECKOUT: &str = r#"cat @PARTS@/part-* | tar -x -p -o -f - && rm -rf @PARTS@ && git -C @CHECKOUT@ checkout -q -f --detach "$1" && { [ -z "$2" ] || { git clone -q --no-checkout @CHECKOUT@ @WORKTREE@ && git -C @WORKTREE@ checkout -q --detach "$2"; }; }"#;
+
 /// Whether name is one plain folder name the scripts can hold unquoted.
 fn plain_name(name: &str) -> bool {
     !name.is_empty()
@@ -416,12 +419,32 @@ impl Layout {
         &self.archives
     }
 
+    /// The folder, under the root, of the store's checkout.
+    pub fn checkout_name(&self) -> &str {
+        &self.checkout
+    }
+
     fn fill(&self, script: &str) -> String {
         script
             .replace("@ARCHIVES@", &self.archives)
             .replace("@CHECKOUT@", &self.checkout)
             .replace("@WORKTREE@", &self.worktree)
             .replace("@TAG@", &self.tag)
+    }
+
+    /// Checks commits out in an environment from the image, run in the root as `sh -c <it> sh
+    /// <commit> [<second commit>]`: joins the parts of a repository's tar in the folder parts,
+    /// under the root, in order (a tar of `<checkout>/.git`, as [`crate::stores::Git::shallow`]
+    /// makes), unpacks it as files of this user's, removes the parts, checks the commit out at the
+    /// checkout, and, given a second commit, clones the checkout to the worktree's folder and
+    /// checks that out there. parts is a plain name, as the layout's.
+    pub fn first_checkout(&self, parts: &str) -> Result<String, Error> {
+        if !plain_name(parts) {
+            return Err(Error::new(format!(
+                "the parts' folder ({parts}) must be a plain folder of letters, digits, and ._-"
+            )));
+        }
+        Ok(self.fill(FIRST_CHECKOUT).replace("@PARTS@", parts))
     }
 
     /// Keeps each folder it is given, under the root, where it runs, as one tar in the archives'

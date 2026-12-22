@@ -1676,11 +1676,14 @@ a container with the real tools and then builds each project with no network.
 ### Dependency stores
 
 A **store** is a provider snapshot of a repository's default branch with its dependencies
-installed, which work on the repository starts from instead of running its own setup. The product
-builds it, as it owns the environments: a setup environment of the file's image gets the default
-branch's newest commit checked out, runs `store.setup` (the file's `setup` when left out, with
-`Changes::Everything`, so `changed` steps install every project), and is snapshotted. Never build
-one from a change's code: everything started from the store would run what the change installed.
+installed, which work on the repository starts from instead of running its own setup.
+`stores::build(runner, index, repo, git, branch, build)` builds one through the product's
+[runner](#running-environments): a setup environment of the file's image gets the default branch's
+newest commit checked out from a shallow repository (`Git::shallow`, `Layout::first_checkout`),
+runs `store.setup` (the file's `setup` when left out, with `Changes::Everything`, so `changed`
+steps install every project, and the build's variable set to 1), prunes and archives
+`store.archive`, and is measured, snapshotted, and recorded in the index. Never build one from a
+change's code: everything started from the store would run what the change installed.
 
 `eevee_env::stores` keeps the rest:
 
@@ -1699,9 +1702,16 @@ one from a change's code: everything started from the store would run what the c
   recipe exists but none fits: the work's setup runs on top of the newest, so installs fetch only
   the difference, in an environment of its own; the store itself is never written. A **miss**
   otherwise, saying why. A hit or near miss records the store as used.
+- `Index::sync(target, branch, last, now, retry_after)` says whether to build: a store fits, the
+  same state's last build failed less than `retry_after` ago, or a build is due and why. The
+  product records each build (`LastBuild`) and decides when and in which process to build.
 - `choose(stores, policies, spared, budget, now)` picks what eviction deletes: past each
   repository's `keep`, least recently used first, then past a size budget across repositories,
   never a store in use or used within `spared.recent` seconds, nor a repository's newest.
+  `evict` runs it and then deletes the product's other snapshots (`Kept`, such as ones its work
+  keeps for later) while the total is over budget; `make_room` frees about a snapshot's size when
+  a provider answers `quota`. Both ask the product to delete each (`Doomed`), since it owns the
+  provider and the records.
 
 ### Preparing an environment
 
@@ -1725,6 +1735,40 @@ snapshots keep:
 Run these commands with the network's dead proxy (`Network::dead_proxy` in `eevee-sandbox`), so a
 request to a host the network doesn't allow, such as a registry's redirect to a host the list
 lacks, fails at once instead of hanging until the tool's own timeout.
+
+### Running environments
+
+`eevee_env::runner::Runner` runs a repository's environments on a provider, for any product:
+`Runner::new(provider, name, file, root, hooks)`.
+
+- `prepare(Prepare)` makes a snapshot: it creates the setup environment from the image or from a
+  snapshot (a store's, to top up a near miss), puts the product's bytes in parts of at most 64 MiB
+  (`Put`), runs its checkout (`Checkout`), reads the image's `PATH`, runs the setup with the
+  secrets the product mints just before it, runs its after commands (archives), checks no secret is
+  left, measures, and snapshots; then the teardown and the delete, however it ended. A create the
+  provider answers `no_response` is tried again with the same idempotency key.
+- `ask(request, what, deadline)` starts creating a sandbox early, before the product knows it will
+  use it; `open(Open, asked)` takes it or creates one (`work_request` builds the request from the
+  file's `work_network` and `work_resources`), then runs the product's checkout and the file's
+  `start` command side by side, the start held running (`Sandbox::held`) so what it starts, such
+  as a database, lasts as long as the sandbox. One that doesn't ready is deleted.
+- `env(id, what)` gives the commands of an environment already open: `run`, `printed`,
+  `put_parts`, `start_held`. `teardown`, `delete`, and `sweep(labels)` end them.
+
+The product says what is its own through `Hooks`: `labels(role)` for each environment (`Setup` or
+`Work`); `created` and `deleted`, to record each environment for a cleanup after a crash;
+`snapshotted`, before the setup environment goes; `stopped`, which cancels what runs at once;
+`make_room`, when the provider has no room for a snapshot; `tore_down`; and `say`, `began`, and
+`took` for its log and timings. Failures come back as `Failure` (stopped, out of time, the
+provider's, a command's exit, secrets left), which the product words.
+
+Design: the runner holds no product concept. A review tool's setup and shared review sandbox,
+and a chat product's task sandbox, use the same calls: the task's sandbox opens from a store hit
+(`open` with the checkout of the task's branch), a near miss (`prepare` from the store's snapshot,
+then `open`), or a full setup (`prepare` from the image); several runs share it through its id
+(`env`, or eevee's `ProviderPlacement::environment`); a task paused and resumed reopens one from
+its saved snapshot with `open`, or keeps using the id it recorded; its labels and cleanup are its
+hooks'. Where the product keeps its records, and when it stops, stay its own.
 
 ## What products keep
 

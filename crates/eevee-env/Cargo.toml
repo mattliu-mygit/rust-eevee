@@ -1,9 +1,13 @@
 [package]
 name = "eevee-env"
-description = "Environment files: the image, setup, secrets, and dependency store a repository's sandboxes are made with, and the setup script its steps turn into"
+description = "Environment files: the image, setup, secrets, and dependency store a repository's sandboxes are made with, and the setup script its steps turn into, and the runner that makes them on a provider"
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
+
+[features]
+# The fake provider's binary, `eevee-env-fake-provider`, which the runner's tests start.
+fake = ["eevee-sandbox/fake"]
 
 [dependencies]
 eevee-sandbox = { path = "../eevee-sandbox" }
@@ -14,3 +18,13 @@ serde_json = "1.0.157"
 regex = "1.13.2"
 # A store's recipe key and lockfile digest, the SHA-256 the index has recorded them by.
 sha2 = "0.10.9"
+# The parts a put carries; the version the workspace already locks.
+tar = { version = "=0.4.46", default-features = false }
+
+[[bin]]
+name = "eevee-env-fake-provider"
+required-features = ["fake"]
+
+[[test]]
+name = "runner"
+required-features = ["fake"]
