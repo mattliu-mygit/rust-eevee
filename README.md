@@ -1042,7 +1042,7 @@ read-only inputs to hold.
 ### Logins
 
 On a provider each CLI signs in from a secret the provider holds. Add these to the provider's
-secret store (for the CoreWeave provider, team secrets of that name in the team it uses):
+secret store (for the CoreWeave provider, W&B user secrets of that name, belonging to the API key's user):
 
 | CLI | Secret | Its value | How the CLI gets it |
 | --- | --- | --- | --- |
@@ -1089,7 +1089,7 @@ that pushes its branch with `gh` or `git`. `ProviderPlacement::secrets` names th
 follow the login's rules:
 
 - Their values never reach eevee. The create request names them with the login's, the provider
-  resolves each from its secret store (for the CoreWeave provider, team secrets of that name),
+  resolves each from its secret store (for the CoreWeave provider, W&B user secrets of that name),
   and every command in the environment gets each as the variable of the same name. eevee's
   commands only name them; they are never in a command's arguments or variables, a file eevee
   puts, or a message.
