@@ -4,9 +4,9 @@
 //!
 //! - **The index** is `<state>/stores/index.json` ([`Stores::index`]), where `<state>` is
 //!   `$EEVEE_STATE`, else `$XDG_STATE_HOME/eevee`, else `~/.local/state/eevee` ([`state_dir`]).
-//!   Beside it: `repos/<owner>-<name>/` holds eevee's clone of each repository (`clone`), its last
-//!   build's record (`build.json`), lock (`build.lock`), output (`build.log`), and setup log
-//!   (`setup.log`); `usage/<product>.json` what each product uses and keeps; and
+//!   Beside it: `repos/<owner>-<name>/` holds eevee's clone of each repository (`clone`, or
+//!   `<owner>-<name>` in the folder `[stores] clones` names), its last build's record
+//!   (`build.json`), lock (`build.lock`), output (`build.log`), and setup log (`setup.log`); `usage/<product>.json` what each product uses and keeps; and
 //!   `requests/<product>.json` the snapshots eviction asks each product to delete.
 //! - **The environment files** are `environments/<owner>/<name>.json` in eevee's config folder
 //!   (beside `config.toml`, or the file `$EEVEE_CONFIG` names), one per repository, shared by every
@@ -20,6 +20,7 @@
 //!   build = "coreweave"                                # the provider stores are built on
 //!   budget_gb = 50                                     # stores and products' kept snapshots, together
 //!   remote = "https://github.com/{repo}.git"           # where eevee clones each repository from
+//!   clones = "/var/cache/eevee-clones"                 # where the clones go, when not in state
 //!   ```
 //!
 //! **Builds** happen only through [`Stores::sync`] (`eevee-env store sync`, which a product or a
@@ -361,10 +362,32 @@ impl Stores {
         Ok(template.replace("{repo}", repo))
     }
 
-    /// The folder of repo's clone and builds.
+    /// The folder of repo's build record, lock, and logs, and of its clone unless
+    /// `[stores] clones` names another folder.
     fn repo_folder(&self, repo: &str) -> Result<PathBuf, String> {
         let (owner, name) = repo_name(repo)?;
         Ok(self.folder.join("repos").join(format!("{owner}-{name}")))
+    }
+
+    /// Where eevee's clone of repo is: `<clones>/<owner>-<name>` when `[stores] clones` names a
+    /// folder, which must be an absolute path, else `clone` in [`Stores::repo_folder`].
+    fn clone_path(&self, repo: &str) -> Result<PathBuf, String> {
+        let Some(clones) = self
+            .config
+            .setting(SECTION, "clones")
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(self.repo_folder(repo)?.join("clone"));
+        };
+        let clones = PathBuf::from(clones);
+        if !clones.is_absolute() {
+            return Err(format!(
+                "[stores] clones must be an absolute path, not `{}`",
+                clones.display()
+            ));
+        }
+        let (owner, name) = repo_name(repo)?;
+        Ok(clones.join(format!("{owner}-{name}")))
     }
 
     /// The stores the index records, each last used when the index or any product says.
@@ -589,15 +612,19 @@ impl Stores {
             .map_err(|e| format!("couldn't write {}: {e}", dir.join("build.json").display()))
     }
 
-    /// eevee's clone of repo, made from `[stores] remote` when there is none: blob-less, as
-    /// lockfiles are compared by blob ID.
+    /// eevee's clone of repo ([`Stores::clone_path`]), made from `[stores] remote` when there is
+    /// none: blob-less, as lockfiles are compared by blob ID.
     fn clone_of(&self, repo: &str) -> Result<PathBuf, String> {
-        let clone = self.repo_folder(repo)?.join("clone");
+        let clone = self.clone_path(repo)?;
         if clone.join(".git").is_dir() {
             return Ok(clone);
         }
         let remote = self.remote(repo)?;
-        let making = clone.with_file_name(format!(".clone.{}", std::process::id()));
+        let making = clone.with_file_name(format!(
+            ".{}.{}",
+            name_of(&clone).unwrap_or_default(),
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&making);
         fs::create_dir_all(clone.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
         let out = std::process::Command::new("git")

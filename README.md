@@ -1943,19 +1943,27 @@ what they keep.
 | --- | --- |
 | The index | `<state>/stores/index.json`; `<state>` is `$EEVEE_STATE`, else `$XDG_STATE_HOME/eevee`, else `~/.local/state/eevee` |
 | A repository's environment file | `environments/<owner>/<name>.json` beside eevee's `config.toml` (or the file `$EEVEE_CONFIG` names), one per repository, shared by every product |
-| eevee's clone of a repository, its last build's record, lock, and logs | `<state>/stores/repos/<owner>-<name>/` |
+| A repository's last build's record, lock, and logs | `<state>/stores/repos/<owner>-<name>/` |
+| eevee's clone of a repository | `<state>/stores/repos/<owner>-<name>/clone`, or `<owner>-<name>` in the folder `[stores] clones` names |
 | What each product uses and keeps | `<state>/stores/usage/<product>.json` |
 | What eviction asks each product to delete | `<state>/stores/requests/<product>.json` |
 
 eevee's config says where stores are built, how much they and the products' kept snapshots may
-take together, and where eevee clones each repository from:
+take together, where eevee clones each repository from, and, optionally, where it keeps the
+clones:
 
 ```toml
 [stores]
 build = "coreweave"
 budget_gb = 50
 remote = "https://github.com/{repo}.git"
+clones = "/var/cache/eevee-clones"   # an absolute path; leave it out to keep clones in <state>
 ```
+
+A clone only holds what eevee can fetch again, so a machine that backs up or snapshots `<state>`
+can keep the clones elsewhere with `clones`, such as a cache folder, while build records, locks,
+and logs stay in `<state>`. eevee clones a repository again whenever its clone is missing, so
+the folder may be emptied at any time no build or sync is running.
 
 The commands:
 

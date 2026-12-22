@@ -341,6 +341,73 @@ fn eevee_env_builds_a_store_syncs_and_evicts_past_keep_and_asks_products_to_dele
     assert_eq!(asked[0].snapshot, "kept-1");
 }
 
+#[test]
+fn clones_go_where_stores_clones_says_and_a_deleted_clone_is_made_again() {
+    let world = World::new("clones");
+    let repo = "example-org/example-repo";
+    world.commit(repo, &[("go.sum", "one\n")]);
+    world.environment(
+        repo,
+        json!({"image": "registry.example.com/tools:1",
+               "setup": "cd head && mkdir -p deps && echo x > deps/x",
+               "store": {"lockfiles": ["go.sum"], "archive": ["head/deps"]}}),
+    );
+    let clones = world.0.join("cache/clones");
+    let config = world.0.join("config/config.toml");
+    std::fs::write(
+        &config,
+        std::fs::read_to_string(&config).unwrap() + &format!("clones = \"{}\"\n", clones.display()),
+    )
+    .unwrap();
+    let clone = clones.join("example-org-example-repo");
+    let repo_folder = world.0.join("state/stores/repos/example-org-example-repo");
+
+    let out = world.eevee_env(&["store", "build", repo]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        clone.join(".git").is_dir(),
+        "no clone at {}",
+        clone.display()
+    );
+    assert!(!repo_folder.join("clone").exists());
+    assert!(repo_folder.join("build.json").is_file());
+    assert_eq!(world.stores().index().read().len(), 1);
+
+    // A deleted clone is made again from the remote, with the commit it now holds.
+    std::fs::remove_dir_all(&clone).unwrap();
+    let second = world.commit(repo, &[("go.sum", "two\n")]);
+    let out = world.eevee_env(&["store", "build", repo]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        text(&out).contains(&format!("built a store of {}", &second[..12])),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(git(&clone, &["rev-parse", "origin/HEAD"]), second);
+    assert!(!repo_folder.join("clone").exists());
+    assert_eq!(
+        std::fs::read_dir(&clones).unwrap().count(),
+        1,
+        "only the clone is left in the clones folder"
+    );
+
+    // A relative path is refused, naming the setting.
+    std::fs::write(
+        &config,
+        std::fs::read_to_string(&config)
+            .unwrap()
+            .replace(&clones.display().to_string(), "relative/clones"),
+    )
+    .unwrap();
+    let out = world.eevee_env(&["store", "build", repo]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out).contains("[stores] clones must be an absolute path"),
+        "{}",
+        text(&out)
+    );
+}
+
 /// The fake provider on the world's state, in this process, as a product starts it.
 fn fake_provider(world: &World) -> Arc<Provider> {
     let env = [
