@@ -22,9 +22,16 @@ sha2 = "0.10.9"
 tar = { version = "=0.4.46", default-features = false }
 
 [[bin]]
+name = "eevee-env"
+
+[[bin]]
 name = "eevee-env-fake-provider"
 required-features = ["fake"]
 
 [[test]]
 name = "runner"
+required-features = ["fake"]
+
+[[test]]
+name = "shared"
 required-features = ["fake"]

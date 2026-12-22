@@ -1774,7 +1774,8 @@ change's code: everything started from the store would run what the change insta
   the difference, in an environment of its own; the store itself is never written. With no store
   of the recipe yet, as after the recipe changed or while its build fails, a near miss starts from
   the newest store of an earlier recipe of the same image, which eviction keeps until one of the
-  recipe is recorded. A **miss** otherwise, saying why. A hit or near miss records the store as used.
+  recipe is recorded. A **miss** otherwise, saying why. The caller records a store it takes as
+  used (`shared::Stores::find` does).
 - `Index::sync(target, branch, last, now, retry_after)` says whether to build: a store fits, the
   same state's last build failed less than `retry_after` ago, or a build is due and why. The
   product records each build (`LastBuild`) and decides when and in which process to build.
@@ -1787,6 +1788,89 @@ change's code: everything started from the store would run what the change insta
   keeps for later) while the total is over budget; `make_room` frees about a snapshot's size when
   a provider answers `quota`. Both ask the product to delete each (`Doomed`), since it owns the
   provider and the records.
+
+### Stores on a machine
+
+`eevee_env::shared::Stores` owns a machine's stores for every product on it, and the
+`eevee-env` command runs them. Products don't build or evict: they find stores, use them, and say
+what they keep.
+
+| What | Where |
+| --- | --- |
+| The index | `<state>/stores/index.json`; `<state>` is `$EEVEE_STATE`, else `$XDG_STATE_HOME/eevee`, else `~/.local/state/eevee` |
+| A repository's environment file | `environments/<owner>/<name>.json` beside eevee's `config.toml` (or the file `$EEVEE_CONFIG` names), one per repository, shared by every product |
+| eevee's clone of a repository, its last build's record, lock, and logs | `<state>/stores/repos/<owner>-<name>/` |
+| What each product uses and keeps | `<state>/stores/usage/<product>.json` |
+| What eviction asks each product to delete | `<state>/stores/requests/<product>.json` |
+
+eevee's config says where stores are built, how much they and the products' kept snapshots may
+take together, and where eevee clones each repository from:
+
+```toml
+[stores]
+build = "coreweave"
+budget_gb = 50
+remote = "https://github.com/{repo}.git"
+```
+
+The commands:
+
+- `eevee-env store sync [--quiet]`, which a product or a timer runs, such as every 15 minutes:
+  for each repository whose file names a `store`, reads the default branch on the remote through
+  eevee's clone and starts a build in a session of its own when one is due, one per repository at
+  a time; a failed build waits 6 hours before the same state builds again. Then it evicts.
+- `eevee-env store build <owner/name>` builds now in this process; `rebuild` starts that in a
+  session of its own; `evict` evicts only; `status [--json]` lists each repository's stores and
+  last build.
+
+A build checks the default branch out at `/workspace/head`, runs the store's setup there with
+`EEVEE_STORE=1` (and the recipe's own `store.variable`, for a setup written to test another
+name), its steps' settings in `/workspace/.eevee-setup-env`, and keeps `store.archive` in
+`/workspace/.eevee-store`; the index records those two names with the store. Its environments
+carry the labels `product=eevee-env`, `job=store`, the repository, and the run, and a build first
+deletes what an earlier build of the repository left. A product that ships eevee-env as a library
+runs the same commands with `eevee_env::cli::run(args, stores, me)`, where `me` is its own
+command line for them, which a sync starts builds with.
+
+Eviction keeps `store.keep` stores per repository and the budget across them, never one in use or
+used in the last 10 minutes, a repository's last good store, or the stores of a repository whose
+file can't be read now; a repository with no file or no `store` loses its stores. While still over
+budget, it asks the products to delete the snapshots they keep, least recently used first.
+
+**A product** uses these calls, with a product name of lowercase letters, digits, and `-`:
+
+- `Stores::environment(repo, format)` reads the repository's file. Every key is common to all
+  products; what a product needs besides, such as another work network or where it puts a second
+  checkout, stays in the product.
+- `Stores::find(product, target, git, head, base, pack_most)` gives a hit, a near miss, or a miss
+  for its work, from its own clone, and records the store as used by it.
+- `shared::open_from(runner, FromStore { store, pack, head, second }, work, deadline, what)` opens
+  a work sandbox from a hit with the runner: the head checked out at `/workspace/head`, where the
+  store's dependencies are, and, with `second`, a commit checked out as a worktree in a folder the
+  product names. `checkout_from` gives the same puts and checkout for a product's own `Open`.
+- `Stores::hold(product, snapshot)` and `release` keep a store from eviction while this process
+  uses it; a hold ends with the process.
+- `Stores::report(product, Report { in_use, kept })` says what its work uses now, which counts for
+  an hour, and the snapshots of its own it keeps on providers, which count against the budget.
+  `Stores::requests(product)` lists those eviction asked it to delete; the product deletes those
+  it no longer needs, since only it knows.
+- `Stores::make_room(provider, needed, report, delete_kept)` frees room at once when the
+  provider has none for a snapshot: old stores (as their owner) and then the product's own kept
+  snapshots, which `delete_kept` deletes.
+
+**Permissions.** Only the user who owns `<state>/stores` writes the index, builds, and evicts:
+its first sync or build makes the folder, and `Index::change` refuses any other user, naming the
+owner. Every user reads the index (mode 0644, folders 0755), so a product running as another
+user finds stores and opens work from them. It writes only its own `usage/<product>.json`:
+`usage/` is mode 1777, like `/tmp`, so any user's product can add its file and none can replace
+another's, and the owner reads each without following a link. A report can only keep stores from
+eviction or count snapshots against the budget, so a false one makes eviction keep more or delete
+sooner, nothing else. To allow fewer writers, make `usage/` before the first sync with the mode
+and group you pick, such as 1770 and a group of the products' users. `requests/` is the owner's;
+every user reads it.
+
+A store recorded before eevee built stores, by a product that built its own, has no `archives`
+or `settings_file`: only that product knows its layout, and `checkout_from` refuses it.
 
 ### Preparing an environment
 

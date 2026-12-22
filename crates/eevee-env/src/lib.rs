@@ -14,6 +14,10 @@
 //! - [`runner`]: [`runner::Runner`], which runs those on a provider: the setup environment that
 //!   makes a snapshot, and the sandbox work runs in, with the product's labels, records, stop,
 //!   and room for snapshots through [`runner::Hooks`].
+//! - [`shared`]: [`shared::Stores`], the stores of one machine, which every product on it shares:
+//!   the index and environment files in eevee's folders, the builds and eviction that
+//!   `eevee-env store sync` runs, and the calls a product makes to find, hold, and report stores.
+//! - [`cli`]: the `eevee-env` command (`eevee-env store status|sync|build|rebuild|evict`).
 //!
 //! Everything here blocks; nothing starts an async runtime.
 //!
@@ -40,10 +44,12 @@
 //! # Ok::<(), eevee_env::Error>(())
 //! ```
 
+pub mod cli;
 pub mod file;
 pub mod prepare;
 pub mod runner;
 pub mod secrets;
+pub mod shared;
 pub mod steps;
 pub mod stores;
 

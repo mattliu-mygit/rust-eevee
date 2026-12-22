@@ -110,11 +110,14 @@ fn a_store_is_due_until_one_matches_and_a_lookup_finds_a_hit_a_near_miss_or_a_mi
         built_at: 1,
         last_used_at: 1,
         setup_output: String::new(),
+        archives: None,
+        settings_file: None,
     };
     index.change(|stores| stores.push(store.clone())).unwrap();
     assert_eq!(index.due(target, &branch).unwrap().snapshot, "snap-x");
 
-    // A change to the app only: a hit, with a pack of what X lacks, and the store marked used.
+    // A change to the app only: a hit, with a pack of what X lacks; the index records no use,
+    // which the product reports (`shared::Stores::find`).
     let work = dir.join("clone");
     git(&work, &["checkout", "-qb", "change"]);
     let head = commit(&work, &[("app/src/a.ts", "changed")], "app change");
@@ -125,7 +128,7 @@ fn a_store_is_due_until_one_matches_and_a_lookup_finds_a_hit_a_near_miss_or_a_mi
         }
         _ => panic!("expected a hit"),
     }
-    assert!(index.read()[0].last_used_at > 1);
+    assert_eq!(index.read()[0].last_used_at, 1);
     // Over the pack's limit, the same change is a near miss saying why.
     match index.lookup(target, &clone, &head, &x, 10) {
         Some(Lookup::Near(_, _, why)) => assert!(why.contains("over the"), "{why}"),
@@ -241,6 +244,8 @@ fn a_fixtures_or_examples_lockfile_neither_makes_a_store_due_nor_rules_one_out()
         built_at: 1,
         last_used_at: 1,
         setup_output: String::new(),
+        archives: None,
+        settings_file: None,
     };
     index.change(|stores| stores.push(store)).unwrap();
     assert_eq!(index.due(target, &branch).unwrap().snapshot, "snap-x");

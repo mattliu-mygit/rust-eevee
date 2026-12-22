@@ -336,10 +336,15 @@ if [ -n "$head" ]; then (
     git -C @CHECKOUT@ index-pack --stdin < "$pack" >/dev/null
   fi
   for c in "$head" "$base"; do
+    [ -n "$c" ] || continue
     grep -qx "$c" @CHECKOUT@/.git/shallow 2>/dev/null || echo "$c" >> @CHECKOUT@/.git/shallow
   done
   git -C @CHECKOUT@ config core.checkStat minimal
   git -C @CHECKOUT@ config core.trustctime false
+  if [ -z "$base" ]; then
+    git -C @CHECKOUT@ checkout -q -f --detach "$head"
+    exit
+  fi
   rm -rf @WORKTREE@
   at=../@WORKTREE@
   if [ -n "$memory" ]; then
@@ -467,10 +472,10 @@ impl Layout {
     /// Checks commits out in an environment made from a store, whose checkout holds a shallow
     /// repository of the store's commit with its dependencies installed beside the files, run in
     /// the root as `sh -c <it> sh <pack> <commit> <second commit> [memory]`. It adds the pack, a
-    /// file or a folder of parts named `part-*`, to the repository; marks the two commits
-    /// shallow, as their history isn't there; and checks the commit out in place, leaving the files
-    /// the setup added that git doesn't track, such as `node_modules`, while it adds the second
-    /// commit as a worktree beside it. Meanwhile it unpacks the folders the store keeps as
+    /// file or a folder of parts named `part-*`, to the repository; marks the commits shallow, as
+    /// their history isn't there; and checks the commit out in place, leaving the files the setup
+    /// added that git doesn't track, such as `node_modules`, while it adds the second commit, when
+    /// given (an empty argument gives none), as a worktree beside it. Meanwhile it unpacks the folders the store keeps as
     /// archives, all at once, into a folder of its own in `/dev/shm` (or `$EEVEE_SHM`), which is
     /// in memory, linked from where they were, when it has room for them with a quarter to spare,
     /// else in place, and has git ignore those in the checkout. With no commit, as from a snapshot

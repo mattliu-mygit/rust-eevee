@@ -6,8 +6,10 @@ repository holds the agent layer (`crates/eevee`), which runs Claude Code, Codex
 products use to call providers; `crates/eevee-env` (lib `eevee_env`), which reads the
 environment files that say how a repository's environments are made, makes their setup secrets,
 turns their built-in setup steps into a script, keeps the index of dependency stores and decides
-whether work starts from one, holds the scripts that prepare an environment, and runs a
-repository's setup environments and sandboxes on a provider for any product (`runner`); the provider contract (`docs/contract.md`,
+whether work starts from one, holds the scripts that prepare an environment, runs a
+repository's setup environments and sandboxes on a provider for any product (`runner`), and owns
+the machine's dependency stores, which every product shares: their index and environment files in
+eevee's folders, their builds and eviction, run by the `eevee-env` command (`shared`, `cli`); the provider contract (`docs/contract.md`,
 validated by `schema/contract-v1.json`); the conformance suite every provider must pass
 (`crates/conformance`); and the providers themselves. A provider is a program the products start
 as `<provider> serve` and speak JSON-RPC 2.0 to over its stdin and stdout, so a job can run in a
@@ -62,6 +64,12 @@ the document, the schema, and the types together.
   characters (`types::label_problem`); anything else is `invalid`. The CoreWeave provider stores
   label `k` = `v` as the tag `k.v`, because CoreWeave tags allow only letters, digits, `.`, `_`,
   and `-`, at most 59 characters.
+- Stores' state: `<state>/stores/`, where `<state>` is `$EEVEE_STATE`, else
+  `$XDG_STATE_HOME/eevee`, else `~/.local/state/eevee`; environment files at
+  `environments/<owner>/<name>.json` beside the config file. Only the user who owns
+  `<state>/stores` writes the index, builds, and evicts; products report what they use in
+  `usage/` (README's "Stores on a machine"). Tests never use the real state or config: they set
+  `EEVEE_STATE` and `EEVEE_CONFIG`.
 - Config file: `~/.config/eevee/config.toml`, or the file `$EEVEE_CONFIG` names; a leftover
   `~/.config/execution-providers/config.toml` with none at the new path, or
   `$EXECUTION_PROVIDERS_CONFIG` without `$EEVEE_CONFIG`, is an error; `default` and any job set

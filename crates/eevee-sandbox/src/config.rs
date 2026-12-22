@@ -193,6 +193,17 @@ impl Config {
         }
     }
 
+    /// The number `key` in `product`'s table, such as `[stores] budget_gb`, or `None` when it
+    /// isn't set; an integer reads as its value.
+    pub fn number(&self, product: &str, key: &str) -> Result<Option<f64>, Error> {
+        match self.section(product)?.and_then(|section| section.get(key)) {
+            None => Ok(None),
+            Some(Value::Float(value)) => Ok(Some(*value)),
+            Some(Value::Integer(value)) => Ok(Some(*value as f64)),
+            Some(_) => Err(self.invalid(format!("{product}.{key} must be a number"))),
+        }
+    }
+
     /// `product`'s table, if there is one.
     fn section(&self, product: &str) -> Result<Option<&Table>, Error> {
         match self.table.get(product) {

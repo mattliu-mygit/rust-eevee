@@ -4,12 +4,12 @@
 //! A store is built from the default branch's newest commit, X, never from a change's code (a
 //! change's setup could poison what other work starts from): a setup environment of the
 //! environment file's image gets X checked out, runs the store's setup ([`EnvironmentFile::store_setup`]),
-//! and is snapshotted ([`build`], through the product's [`crate::runner::Runner`]). This module
-//! says when one is due ([`Index::due`], [`Index::sync`]), records it ([`Index::change`]), and
-//! later finds it; the product decides when and in which process a build runs.
+//! and is snapshotted ([`build`], through a [`crate::runner::Runner`]). This module says when one
+//! is due ([`Index::due`], [`Index::sync`]), records it ([`Index::change`]), and later finds it;
+//! [`crate::shared`] decides when and in which process a build runs.
 //!
-//! The **index** is a JSON file at a path the product picks ([`Index::new`]), so two products on
-//! one machine can share it: it records each store's repository, provider, X, recipe
+//! The **index** is a JSON file at a path the caller picks ([`Index::new`]); the machine's, which
+//! every product on it shares, is [`crate::shared::Stores::index`]'s, whose owner alone writes it: it records each store's repository, provider, X, recipe
 //! ([`recipe_key`]: a hash of the image, the setup, the lockfile globs, and the archives, so a
 //! changed recipe builds again), each lockfile's git blob ID at X, the snapshot, the image's
 //! `PATH`, its size, its setup's output, and when it was built and last used. Every change holds
@@ -40,6 +40,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -60,6 +61,34 @@ pub const PACK_MOST: usize = 48 * 1024 * 1024;
 pub const RECENT_USE: i64 = 10 * 60;
 /// How long a git command may take by default.
 pub const GIT_LIMIT: Duration = Duration::from_secs(5 * 60);
+
+/// The folder a store's snapshot keeps, and every environment's workdir.
+pub const ROOT: &str = "/workspace";
+/// Where under the root a store built by eevee ([`crate::shared`]) holds the default branch's
+/// checkout, with the dependencies its setup installed beside the files.
+pub const CHECKOUT: &str = "head";
+/// Where under the root such a store keeps its archives ([`crate::prepare::Layout::archive`]).
+pub const ARCHIVES: &str = ".eevee-store";
+/// Where under the root such a build puts the repository's tar in parts, removed before the
+/// snapshot.
+pub const PARTS: &str = ".eevee-repo";
+/// The file a store's setup steps write the settings later steps need to
+/// ([`crate::Context::settings_file`]), such as `GOPROXY=file:///workspace/.cache/...`.
+pub const SETTINGS_FILE: &str = "/workspace/.eevee-setup-env";
+/// The variable every store's setup sees set to 1, so a setup command shared with work can
+/// install what all work needs rather than what one change touches.
+pub const VARIABLE: &str = "EEVEE_STORE";
+
+/// Whether a store built by eevee may keep folder, under the root, as an archive: never its
+/// checkout or the checkout's repository, which work checks out over, nor eevee's own folders.
+pub fn archive_allowed(folder: &str) -> bool {
+    folder != CHECKOUT
+        && !folder
+            .strip_prefix(CHECKOUT)
+            .and_then(|rest| rest.strip_prefix("/.git"))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        && !folder.starts_with(".eevee")
+}
 
 /// One store, as the index records it.
 #[derive(Clone, Debug, PartialEq)]
@@ -86,18 +115,34 @@ pub struct Store {
     pub last_used_at: i64,
     /// What the store's setup printed on its standard output.
     pub setup_output: String,
+    /// The folder under the root its archives are in, [`ARCHIVES`] for a store eevee built. None
+    /// for one a product recorded before eevee built stores, whose layout that product knows.
+    pub archives: Option<String>,
+    /// The file its setup's steps wrote their settings to, [`SETTINGS_FILE`] for a store eevee
+    /// built; None as for `archives`.
+    pub settings_file: Option<String>,
 }
 
 impl Store {
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "repo": self.repo, "provider": self.provider, "recipe": self.recipe,
             "commit": self.commit, "lockfiles": self.lockfiles, "invalidated": self.invalidated,
             "snapshot": self.snapshot,
             "path": self.path, "image": self.image, "size_bytes": self.size_bytes,
             "built_at": self.built_at, "last_used_at": self.last_used_at,
             "setup_output": self.setup_output,
-        })
+        });
+        // A store recorded without them is written back without them, unchanged.
+        for (key, value) in [
+            ("archives", &self.archives),
+            ("settings_file", &self.settings_file),
+        ] {
+            if let Some(value) = value {
+                v[key] = json!(value);
+            }
+        }
+        v
     }
 
     pub fn from_json(v: &Value) -> Option<Store> {
@@ -120,6 +165,8 @@ impl Store {
             built_at: v["built_at"].as_i64()?,
             last_used_at: v["last_used_at"].as_i64().unwrap_or_default(),
             setup_output: text("setup_output").unwrap_or_default(),
+            archives: text("archives"),
+            settings_file: text("settings_file"),
         })
     }
 
@@ -236,14 +283,17 @@ impl Index {
     }
 
     /// Changes the stores with change and writes them back, whole (a new file renamed over the
-    /// old), under an exclusive flock on the index's folder, which every change of every product
-    /// sharing the index waits for. An entry it can't read, such as one a newer product wrote, is
+    /// old, which every user may read), under an exclusive flock on the index's folder, which
+    /// every change of every product sharing the index waits for. Only the user who owns the
+    /// folder changes it: anyone else gets `PermissionDenied`, naming the owner, and asks for
+    /// stores and reports what it uses instead ([`crate::shared`]). An entry it can't read, such as one a newer product wrote, is
     /// written back as it was; an index that exists but isn't one it can read, as one cut short or
     /// of another format, is refused, `InvalidData`, rather than written over, which would forget
     /// every store and leave its snapshot unused and never evicted.
     pub fn change<T>(&self, change: impl FnOnce(&mut Vec<Store>) -> T) -> std::io::Result<T> {
         let dir = self.path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir)?;
+        owned(dir)?;
         let _held = lock(dir)?;
         let entries = match std::fs::read(&self.path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -284,7 +334,15 @@ impl Index {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let new = dir.join(format!(".{name}.{}.new", std::process::id()));
-        std::fs::write(&new, text)?;
+        let _ = std::fs::remove_file(&new);
+        // Every user reads the index; only its folder's owner writes it.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&new)?;
+        file.write_all(text.as_bytes())?;
+        drop(file);
         std::fs::rename(&new, &self.path)?;
         Ok(result)
     }
@@ -347,7 +405,8 @@ impl Index {
     }
 
     /// Where work on target's repository at head, branched from base, starts: None when its file
-    /// names no store, else a store, which the index then records as used now, or why none. A
+    /// names no store, else a store, or why none; the caller records a store it takes as used
+    /// ([`crate::shared::Stores::find`] does, for a product). A
     /// hit's pack is at most pack_most bytes; a near miss's has no limit, since its setup
     /// environment takes it in parts.
     pub fn lookup(
@@ -366,14 +425,11 @@ impl Index {
             if let Some(older) = self.earlier_recipe(target) {
                 let found = git.pack(&older.commit, &[head, base]);
                 return Some(match found {
-                    Ok(pack) => {
-                        let _ = self.mark_used(&older.snapshot, now());
-                        Lookup::Near(
-                            Box::new(older),
-                            pack,
-                            "no store of the environment file's recipe is built yet, so the setup runs on top of the newest store of an earlier one".into(),
-                        )
-                    }
+                    Ok(pack) => Lookup::Near(
+                        Box::new(older),
+                        pack,
+                        "no store of the environment file's recipe is built yet, so the setup runs on top of the newest store of an earlier one".into(),
+                    ),
                     Err(why) => Lookup::Miss(why),
                 });
             }
@@ -411,19 +467,7 @@ impl Index {
             let pack = git.pack(&newest.commit, &[head, base])?;
             Ok(Lookup::Near(Box::new(newest), pack, why))
         })();
-        let now = now();
-        Some(match found {
-            Ok(Lookup::Hit(store, pack)) => {
-                let _ = self.mark_used(&store.snapshot, now);
-                Lookup::Hit(store, pack)
-            }
-            Ok(Lookup::Near(store, pack, why)) => {
-                let _ = self.mark_used(&store.snapshot, now);
-                Lookup::Near(store, pack, why)
-            }
-            Ok(miss) => miss,
-            Err(why) => Lookup::Miss(why),
-        })
+        Some(found.unwrap_or_else(Lookup::Miss))
     }
 
     /// Whether target's repository needs a store built at its default branch's state: Ok with
@@ -447,7 +491,7 @@ impl Index {
 }
 
 /// Unix seconds now.
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -486,6 +530,24 @@ fn counted_only(
         })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
+}
+
+/// Ok when this process's user owns folder, else `PermissionDenied` naming the owner.
+fn owned(folder: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let owner = std::fs::metadata(folder)?.uid();
+    // SAFETY: geteuid takes nothing and can't fail.
+    let me = unsafe { libc::geteuid() };
+    if owner == me {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!(
+            "{} belongs to uid {owner}, and only its owner changes the index of stores; uid {me} asks for stores and reports what it uses instead",
+            folder.display()
+        ),
+    ))
 }
 
 /// An exclusive flock on folder, waiting for it.
@@ -1193,9 +1255,6 @@ pub struct Build<'a> {
     pub deadline: Instant,
     /// How long the checkout may take.
     pub checkout_limit: Duration,
-    /// A variable the store's setup sees set to 1, so a setup command can install what all work
-    /// needs, such as `EXAMPLE_STORE`.
-    pub variable: Option<&'a str>,
     /// The file the setup's steps write the settings later steps need to
     /// ([`crate::Context::settings_file`]).
     pub settings_file: Option<&'a str>,
@@ -1229,7 +1288,8 @@ impl std::fmt::Display for BuildFailed {
 /// branch, which git, a clone of repo, holds, and records it in index: a setup environment from
 /// the image gets the branch's head checked out at the layout's checkout, from a shallow
 /// repository put in parts, runs the store's setup ([`EnvironmentFile::store_setup`]) with every
-/// project (as [`crate::Changes::Everything`]) and the build's variable set, prunes and archives the
+/// project (as [`crate::Changes::Everything`]) and [`VARIABLE`] set to 1, with the recipe's own
+/// `variable` if it names one, prunes and archives the
 /// recipe's folders, and is measured and snapshotted (the runner's
 /// [`crate::runner::Runner::prepare`]). The store's setup output is what the setup printed,
 /// empty for nothing.
@@ -1274,7 +1334,7 @@ pub fn build(
         .changes(crate::Changes::Everything)
         .secrets(file.secret_names());
     let mut script = setup.script(&context);
-    if let Some(variable) = build.variable {
+    for variable in recipe.variable.iter().map(String::as_str).chain([VARIABLE]) {
         script = format!("{variable}=1; export {variable}\n{script}");
     }
     let mut after = Vec::new();
@@ -1330,6 +1390,8 @@ pub fn build(
         built_at: now,
         last_used_at: now,
         setup_output: made.shown,
+        archives: Some(build.layout.archives().to_string()),
+        settings_file: build.settings_file.map(str::to_string),
     };
     index
         .change(|stores| stores.push(store.clone()))
@@ -1342,6 +1404,8 @@ pub fn build(
 #[derive(Clone, Debug, PartialEq)]
 pub struct Kept {
     pub provider: String,
+    /// The snapshot's ID on its provider.
+    pub snapshot: String,
     /// Its size, when measured; the largest known counts for it otherwise.
     pub bytes: Option<u64>,
     /// When it was last used, in Unix seconds.
@@ -1351,6 +1415,26 @@ pub struct Kept {
     /// Whether it counts against the budget: one that goes on its own soon, such as the snapshot
     /// of work running now, counts nothing.
     pub counts: bool,
+}
+
+impl Kept {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "provider": self.provider, "snapshot": self.snapshot, "bytes": self.bytes,
+            "used": self.used, "in_use": self.in_use, "counts": self.counts,
+        })
+    }
+
+    pub fn from_json(v: &Value) -> Option<Kept> {
+        Some(Kept {
+            provider: v["provider"].as_str()?.to_string(),
+            snapshot: v["snapshot"].as_str()?.to_string(),
+            bytes: v["bytes"].as_u64(),
+            used: v["used"].as_i64().unwrap_or_default(),
+            in_use: v["in_use"].as_bool().unwrap_or(true),
+            counts: v["counts"].as_bool().unwrap_or(true),
+        })
+    }
 }
 
 /// What [`make_room`] and [`evict`] ask the product to delete: a store, or a kept snapshot, by
@@ -1500,6 +1584,8 @@ mod tests {
             built_at: 0,
             last_used_at: 0,
             setup_output: String::new(),
+            archives: None,
+            settings_file: None,
         }
     }
 
@@ -1815,6 +1901,7 @@ mod tests {
     fn kept(provider: &str, bytes: Option<u64>, in_use: bool, counts: bool) -> Kept {
         Kept {
             provider: provider.into(),
+            snapshot: String::new(),
             bytes,
             used: 0,
             in_use,
