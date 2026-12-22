@@ -2215,7 +2215,8 @@ pub struct ProviderPlacement {
     /// one restore of a snapshot. `None` creates one, as before. Make it with
     /// [`crate::once::environment_request`]'s request, and delete it once its runs end. Its
     /// network, secrets, image, and resources are the request's it was made with, not each run's:
-    /// make one per CLI and per set of hosts. A run there names, in `NO_PROXY`, the hosts that
+    /// make one per CLI and per set of hosts, and give each run there the request's
+    /// [`ProviderPlacement::secrets`], which its redaction replaces. A run there names, in `NO_PROXY`, the hosts that
     /// request allows (README's "Hosts"), so one made with other hosts sends those through a
     /// proxy that refuses them.
     ///
@@ -2318,9 +2319,13 @@ pub struct ProviderPlacement {
     /// Refused before anything is created: a name that isn't a variable name (letters, digits,
     /// and `_`, not starting with a digit), the CLI's own secret, a name given twice, and one
     /// the run's variables set ([`Additions::env`], or eevee's own, such as `HOME` and the dead
-    /// proxy's), which the provider would refuse. In the product's own environment
-    /// ([`ProviderPlacement::environment`]) the secrets are those of the request it was made
-    /// with, as its login is.
+    /// proxy's), which the provider would refuse.
+    ///
+    /// In the product's own environment ([`ProviderPlacement::environment`]) the secrets are
+    /// those of the request it was made with, as its login is, and every command there has them
+    /// whatever a run names. The redaction replaces only the values of the secrets the run names,
+    /// so each run there names every secret that request named: one it leaves out comes back in
+    /// the clear wherever the CLI prints it.
     pub secrets: Vec<String>,
 }
 

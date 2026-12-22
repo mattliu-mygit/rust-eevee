@@ -744,10 +744,13 @@ Each run from a snapshot restores it, which for a large snapshot takes most of a
 product that runs several things in the same checkouts, such as an agent and its own test
 commands, can restore it once: it makes the environment itself, with the request
 `eevee::once::environment_request(&spec, lifetime)` gives (the snapshot, image, and resources,
-the CLI's hosts and the spec's, and the CLI's login secret), names it in the placement's
-`environment`, keeping `from_snapshot`, and deletes it once its runs end. The environment's
-network, secrets, image, and resources are those of the request it was made with, not each
-run's, so make one per CLI and set of hosts.
+the CLI's hosts and the spec's, the CLI's login secret, and the placement's other `secrets`),
+names it in the placement's `environment`, keeping `from_snapshot`, and deletes it once its runs
+end. The environment's network, secrets, image, and resources are those of the request it was
+made with, not each run's, so make one per CLI and set of hosts. Every command there has all of
+its secrets, but a run's redaction replaces only those the run names, so give each run there the
+`secrets` the request was made with: a secret a run leaves out comes back in the clear wherever
+its CLI prints it.
 
 The run then uses that environment. eevee creates nothing and never retries in another
 environment; a provider error before the CLI's command is retried in the same one, where what a
@@ -1092,7 +1095,8 @@ agent can use one, and at a level with tools it can also read and send it anywhe
 reach: name only secrets the agent may hold, and give them the least scope that does the job (a
 token for one repository, say). In the product's own environment
 ([Sharing one environment](#sharing-one-environment)) the secrets are those of the request it
-was made with, as its login is.
+was made with, as its login is, and every command there has them whatever a run names; a run's
+redaction replaces only those it names, so each run there names them all.
 
 ### Hosts
 
