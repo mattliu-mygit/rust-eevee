@@ -1771,8 +1771,10 @@ change's code: everything started from the store would run what the change insta
   differs in the projects the change touches; then the pack of the objects the head and base hold
   that the store's commit lacks, at most `pack_most` bytes. A **near miss** when a store of the
   recipe exists but none fits: the work's setup runs on top of the newest, so installs fetch only
-  the difference, in an environment of its own; the store itself is never written. A **miss**
-  otherwise, saying why. A hit or near miss records the store as used.
+  the difference, in an environment of its own; the store itself is never written. With no store
+  of the recipe yet, as after the recipe changed or while its build fails, a near miss starts from
+  the newest store of an earlier recipe of the same image, which eviction keeps until one of the
+  recipe is recorded. A **miss** otherwise, saying why. A hit or near miss records the store as used.
 - `Index::sync(target, branch, last, now, retry_after)` says whether to build: a store fits, the
   same state's last build failed less than `retry_after` ago, or a build is due and why. The
   product records each build (`LastBuild`) and decides when and in which process to build.

@@ -151,12 +151,32 @@ fn a_store_is_due_until_one_matches_and_a_lookup_finds_a_hit_a_near_miss_or_a_mi
         "files the store's invalidate matches changed on the default branch"
     );
 
-    // Another recipe fits none of the stores.
+    // Another recipe fits none of the stores, so it is due; until one of it is built, work on
+    // the repository tops up the store of the earlier recipe, of the same image.
     let other =
         EnvironmentFile::parse(&FILE.replace("make deps", "make other"), &Format::default())
             .unwrap();
-    let target = Target {
+    let other_target = Target {
         file: &other,
+        ..target
+    };
+    assert_eq!(
+        index.due(other_target, &branch).unwrap_err(),
+        "it has none of its recipe"
+    );
+    match index.lookup(other_target, &clone, &head, &x, PACK_MOST) {
+        Some(Lookup::Near(found, pack, why)) => {
+            assert_eq!(found.snapshot, "snap-x");
+            assert!(pack.starts_with(b"PACK"), "a git pack");
+            assert!(why.contains("of an earlier one"), "{why}");
+        }
+        _ => panic!("expected a near miss"),
+    }
+    // Another image's work can't start from it.
+    let imaged =
+        EnvironmentFile::parse(&FILE.replace("tools:1", "tools:2"), &Format::default()).unwrap();
+    let target = Target {
+        file: &imaged,
         ..target
     };
     match index.lookup(target, &clone, &head, &x, PACK_MOST) {

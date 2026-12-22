@@ -24,7 +24,9 @@
 //! lacks ([`Git::pack`], made from the product's clone; `crate::prepare::Layout::checkout`).
 //! Otherwise, when a store of the recipe exists, a **near miss**: the work's setup runs on top of
 //! the newest store, so installs fetch only the difference, and the store itself is never
-//! written. With no store of the recipe, a **miss**: setup from the image.
+//! written; so, with no store of the recipe yet, from the newest store of an earlier recipe of the
+//! same image, which eviction keeps until one of the recipe is recorded. With neither, a
+//! **miss**: setup from the image.
 //!
 //! Eviction ([`choose`], [`evict`]) keeps the `keep` most recently used stores per repository and
 //! a total size budget across them and the product's other snapshots ([`Kept`]), never one in use
@@ -308,6 +310,23 @@ impl Index {
         stores
     }
 
+    /// The newest store of target's repository on its provider of an earlier recipe with the
+    /// file's image, which [`last_good`] keeps until a store of the recipe now is recorded, so a
+    /// changed recipe, or its build that failed, leaves work a store to top up rather than none.
+    /// Its lockfiles are those its recipe's globs took.
+    fn earlier_recipe(&self, target: Target) -> Option<Store> {
+        let key = recipe_key(target.file)?;
+        self.read()
+            .into_iter()
+            .filter(|s| {
+                s.repo == target.repo
+                    && s.provider == target.provider
+                    && s.recipe != key
+                    && s.image == target.file.image
+            })
+            .max_by_key(|s| s.built_at)
+    }
+
     /// The newest of [`Index::fitting`], which most work starts from.
     pub fn newest(&self, target: Target) -> Option<Store> {
         self.fitting(target).into_iter().next()
@@ -342,6 +361,22 @@ impl Index {
         let recipe = target.file.store.as_ref()?;
         let stores = self.fitting(target);
         if stores.is_empty() {
+            // The store eviction keeps until one of the recipe is recorded ([`last_good`]), of the
+            // same image: the work's setup tops it up, as for a near miss.
+            if let Some(older) = self.earlier_recipe(target) {
+                let found = git.pack(&older.commit, &[head, base]);
+                return Some(match found {
+                    Ok(pack) => {
+                        let _ = self.mark_used(&older.snapshot, now());
+                        Lookup::Near(
+                            Box::new(older),
+                            pack,
+                            "no store of the environment file's recipe is built yet, so the setup runs on top of the newest store of an earlier one".into(),
+                        )
+                    }
+                    Err(why) => Lookup::Miss(why),
+                });
+            }
             let any = self.read().iter().any(|s| s.repo == target.repo);
             return Some(Lookup::Miss(match any {
                 true => {
@@ -473,8 +508,9 @@ fn lock(folder: &Path) -> std::io::Result<Flock> {
 pub enum Lookup {
     /// A store to start from, and the pack its checkouts need.
     Hit(Box<Store>, Vec<u8>),
-    /// No store matches, but one of the recipe exists: the newest, the pack of its checkouts, and
-    /// why none matched. The work's setup tops it up.
+    /// No store matches, but one of the recipe exists, or, with none of it yet, one of an earlier
+    /// recipe of the same image: the newest, the pack of its checkouts, and why none matched. The
+    /// work's setup tops it up.
     Near(Box<Store>, Vec<u8>, String),
     /// No store to start from, and why.
     Miss(String),
@@ -681,8 +717,9 @@ pub fn choose(
 /// Each repository's last good store, by index in stores, which eviction never deletes: its
 /// newest of its recipe now, or, while it has none, its newest of an older recipe, until a build of
 /// the recipe now is recorded. A changed recipe builds again, and a build can fail; work on the
-/// repository keeps the store it had meanwhile rather than none. A repository with no policy has
-/// none: its file names no store, so no replacement comes.
+/// repository meanwhile tops up the store it had, of the same image ([`Index::lookup`]'s near
+/// miss), rather than setting up from the image. A repository with no policy has none: its file
+/// names no store, so no replacement comes.
 pub fn last_good<'a>(
     stores: &'a [Store],
     policies: &BTreeMap<String, Policy>,

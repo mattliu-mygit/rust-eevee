@@ -316,8 +316,6 @@ impl Tool {
     }
 }
 
-/// Whether path is a plain relative path: parts that aren't empty, `.`, or `..`, with no control
-/// characters.
 /// The folders whose lockfiles belong to something vendored or generated, by exact name.
 pub const VENDORED: [&str; 5] = [".git", "node_modules", ".venv", "target", "vendor"];
 /// The names of folders of test data and examples, in any case, whose lockfiles are samples.
@@ -373,6 +371,8 @@ fn find_skipped() -> String {
     tests.join(" -o ")
 }
 
+/// Whether path is a plain relative path: parts that aren't empty, `.`, or `..`, with no control
+/// characters.
 pub(crate) fn plain_relative(path: &str) -> bool {
     !path.starts_with('/')
         && !path.chars().any(char::is_control)
