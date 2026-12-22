@@ -1263,10 +1263,11 @@ pub struct Build<'a> {
     pub logged: &'a dyn Fn(&str),
 }
 
-/// Why a store's build failed.
+/// Why a store's build, or a top-up of one ([`crate::shared::top_up`]), failed.
 #[derive(Debug)]
 pub enum BuildFailed {
-    /// The environment file names no store, or no setup for it, or git failed.
+    /// The environment file names no store, or no setup for it, git failed, or the store's
+    /// layout or the runner's root doesn't fit.
     Before(String),
     /// The setup environment failed.
     Run(crate::runner::Failure),

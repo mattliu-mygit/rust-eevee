@@ -1849,9 +1849,9 @@ change's code: everything started from the store would run what the change insta
   differs in the projects the change touches; then the pack of the objects the head and base hold
   that the store's commit lacks, at most `pack_most` bytes. A **near miss** when a store of the
   recipe exists but none fits: the work's setup runs on top of the newest, so installs fetch only
-  the difference, in an environment of its own; the store itself is never written. With no store
-  of the recipe yet, as after the recipe changed or while its build fails, a near miss starts from
-  the newest store of an earlier recipe of the same image, which eviction keeps until one of the
+  the difference, in an environment of its own (`Stores::prepare`); the store itself is never
+  written. With no store of the recipe yet, as after the recipe changed or while its build fails,
+  a near miss starts from the newest store of an earlier recipe of the same image, which eviction keeps until one of the
   recipe is recorded. A **miss** otherwise, saying why. The caller records a store it takes as
   used (`shared::Stores::find` does).
 - `Index::sync(target, branch, last, now, retry_after)` says whether to build: a store fits, the
@@ -1926,6 +1926,36 @@ budget, it asks the products to delete the snapshots they keep, least recently u
   a work sandbox from a hit with the runner: the head checked out at `/workspace/head`, where the
   store's dependencies are, and, with `second`, a commit checked out as a worktree in a folder the
   product names. `checkout_from` gives the same puts and checkout for a product's own `Open`.
+- `shared::session_from(FromStore { .. }, folder, part)` places an eevee session on a store, for a
+  product whose work is a session, which pauses, so it can't run in an environment the runner
+  opened. It gives a `SessionPlacement { snapshot, mounts, before }` for the session's
+  `ProviderPlacement::from_snapshot`, `mounts`, and `RunSpec::before`: it writes the pack in
+  `folder`, a folder of the product's own, as files `part-0000`, … of at most `part` bytes
+  (`runner::PUT_PART`), replacing any earlier ones; the session mounts the folder at
+  `/workspace/.eevee-store-pack`; and its before command, which runs as root from any folder, joins
+  the parts and checks the head, and the second commit, out over the store's checkout, as
+  `checkout_from`'s does. Keep the folder until the session ends: each environment a session
+  resumes in starts again from the store's snapshot, gets its mounts again from this machine, and
+  runs the before command again, which checks the same commits out over the same files. The
+  agent's work since is the product's to carry ("Pausing and resuming"). eevee puts a session's
+  mounts in one put of at most 64 MiB, so a larger pack can't reach a session this way yet: a
+  hit's is under the lookup's `pack_most`, and a near miss with a larger one is topped up first
+  (below).
+- `Stores::prepare(product, runner, TopUp { from, base, git, key, lifetime, deadline, mint,
+  noted, logged })` tops up a near miss for the product's work, as Whooper's reviews do, with the
+  product's runner (its provider, the repository's file, the root `/workspace`, and its hooks,
+  which label and record the setup environment). A setup environment of its own, from the
+  store's snapshot, gets the pack in parts, checks the change out over the store's checkout,
+  unpacks the store's archives, and runs the file's `setup`, its `changed` steps installing the
+  projects of the files that differ from `base` to the head, with the setup's secrets minted just
+  before (as a build's are), its settings in the store's settings file, and `EEVEE_STORE_COMMIT`
+  set to the store's commit; then it archives the store's folders again, fails when a file holds
+  a setup secret's value, and measures and snapshots it. The store is held meanwhile and never
+  written: the setup environment is a copy, and its snapshot is never recorded as a store. The
+  snapshot (`Topped`) is the product's: work opens from it with `Topped::checkout`, which only
+  unpacks the archives, a session with `Topped::session`; the product reports it as kept
+  (`Topped::kept`) and deletes it when done, or when eviction asks. `shared::top_up` does the same
+  without the hold.
 - `Stores::hold(product, snapshot)` and `release` keep a store from eviction while this process
   uses it; a hold ends with the process.
 - `Stores::report(product, Report { in_use, kept })` says what its work uses now, which counts for
@@ -1951,7 +1981,8 @@ and group you pick, such as 1770 and a group of the products' users. `requests/`
 every user reads it.
 
 A store recorded before eevee built stores, by a product that built its own, has no `archives`
-or `settings_file`: only that product knows its layout, and `checkout_from` refuses it.
+or `settings_file`: only that product knows its layout, and `checkout_from`, `session_from`, and
+`Stores::prepare` refuse it.
 
 ### Preparing an environment
 
@@ -1970,7 +2001,8 @@ snapshots keep:
   are. `PRUNE` and `Layout::archive` drop what no work runs from the `store.archive` folders and
   keep each as one archive, since a provider restores a snapshot file by file; `Layout::checkout`
   checks a change out over the store's checkout from the pack and unpacks the archives into
-  memory when there is room; `Layout::rearchive` archives them again after a near miss's setup.
+  memory when there is room; `Layout::rearchive` archives them again after a near miss's setup
+  (`Stores::prepare`).
 
 Run these commands with the network's dead proxy (`Network::dead_proxy` in `eevee-sandbox`), so a
 request to a host the network doesn't allow, such as a registry's redirect to a host the list
@@ -2004,8 +2036,8 @@ provider's, a command's exit, secrets left), which the product words.
 
 Design: the runner holds no product concept. A review tool's setup and shared review sandbox,
 and a chat product's task sandbox, use the same calls: the task's sandbox opens from a store hit
-(`open` with the checkout of the task's branch), a near miss (`prepare` from the store's snapshot,
-then `open`), or a full setup (`prepare` from the image); several runs share it through its id
+(`open` with the checkout of the task's branch), a near miss (`Stores::prepare`, the runner's
+`prepare` from the store's snapshot, then `open` with `Topped::checkout`), or a full setup (`prepare` from the image); several runs share it through its id
 (`env`, or eevee's `ProviderPlacement::environment`); a task paused and resumed reopens one from
 its saved snapshot with `open`, or keeps using the id it recorded; its labels and cleanup are its
 hooks'. Where the product keeps its records, and when it stops, stay its own.
