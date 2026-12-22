@@ -21,6 +21,7 @@ use eevee::once::{Outcome, Usage, run_once};
 use eevee::spec::{
     Additions, Agent, CodexOptions, Effort, Level, Login, Placement, Profile, RunSpec, Settings,
 };
+use eevee_sandbox::spawn::Spawn;
 use serde_json::{Value, json};
 use support::{
     Folder, Recorded, assert_ends_soon, assert_same_command_line, bare_stand_in, detached_sleeper,
@@ -1153,7 +1154,7 @@ fn the_stream_becomes_events() {
 fn alive(pid: i32) -> bool {
     let out = std::process::Command::new("/bin/ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
+        .output_locked()
         .unwrap();
     let stat = String::from_utf8_lossy(&out.stdout);
     !stat.trim().is_empty() && !stat.trim().starts_with('Z')

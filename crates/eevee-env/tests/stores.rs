@@ -6,6 +6,7 @@ use std::process::Command;
 
 use eevee_env::stores::{Git, Index, Lookup, PACK_MOST, Store, Target, recipe_key};
 use eevee_env::{EnvironmentFile, Format};
+use eevee_sandbox::spawn::Spawn;
 
 fn folder(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("eevee-env-stores-{name}-{}", std::process::id()));
@@ -27,7 +28,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
         ])
         .args(args)
         .current_dir(dir)
-        .output()
+        .output_locked()
         .unwrap();
     assert!(
         out.status.success(),

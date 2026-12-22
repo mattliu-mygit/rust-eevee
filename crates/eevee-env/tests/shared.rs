@@ -15,6 +15,7 @@ use eevee_env::{EnvironmentFile, Format, Minter};
 use eevee_sandbox::client::Provider;
 use eevee_sandbox::config::Config;
 use eevee_sandbox::error::Error as SandboxError;
+use eevee_sandbox::spawn::Spawn;
 use eevee_sandbox::types::{
     CreateRequest, EnvironmentDefinition, EnvironmentId, ExecRequest, Network, SnapshotId,
 };
@@ -84,7 +85,7 @@ impl World {
             .env("EEVEE_STATE", self.0.join("state"))
             .env("FAKE_PROVIDER_STATE", self.0.join("provider"))
             .env("PATH", "/usr/bin:/bin")
-            .output()
+            .output_locked()
             .unwrap()
     }
 }
@@ -101,7 +102,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .args(args)
         .current_dir(dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .output()
+        .output_locked()
         .unwrap();
     assert!(
         out.status.success(),
@@ -187,7 +188,7 @@ fn environment_files_live_in_eevees_config_folder_and_products_report_what_they_
     assert!(
         Command::new("mkfifo")
             .arg(&fifo)
-            .status()
+            .status_locked()
             .unwrap()
             .success()
     );
@@ -499,7 +500,7 @@ fn archived(snapshot: &Path, file: &str) -> String {
     let out = Command::new("sh")
         .args(["-c", DEPS_FILE, "sh", ".eevee-store", file])
         .current_dir(snapshot)
-        .output()
+        .output_locked()
         .unwrap();
     assert!(out.status.success(), "{}", text(&out));
     String::from_utf8_lossy(&out.stdout).into_owned()
@@ -515,7 +516,7 @@ fn product_clone(world: &World, repo: &str) -> Git {
             world.0.join("origin").join(repo).display()
         ))
         .arg(&clone)
-        .output()
+        .output_locked()
         .unwrap();
     assert!(out.status.success(), "{}", text(&out));
     Git::new(clone)

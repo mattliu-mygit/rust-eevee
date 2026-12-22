@@ -46,6 +46,7 @@ use crate::streams::codex::CodexStream;
 use crate::streams::cursor::CursorStream;
 use crate::streams::devin::DevinStream;
 use crate::version::Checked;
+use eevee_sandbox::spawn::Spawn;
 
 pub(crate) mod claude;
 pub(crate) mod codex;
@@ -860,7 +861,7 @@ impl Process {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0)
-            .spawn();
+            .spawn_locked();
         let mut child = match child {
             Ok(child) => child,
             Err(e) => {

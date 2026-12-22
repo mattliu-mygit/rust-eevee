@@ -4,6 +4,7 @@
 
 #![allow(dead_code)]
 
+use eevee_sandbox::spawn::Spawn;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -344,7 +345,7 @@ pub fn assert_ends_soon(pid: i32, what: &str) {
     let running = || {
         let out = std::process::Command::new("/bin/ps")
             .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output()
+            .output_locked()
             .unwrap();
         let stat = String::from_utf8_lossy(&out.stdout);
         !stat.trim().is_empty() && !stat.trim().starts_with('Z')

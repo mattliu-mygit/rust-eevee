@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use eevee_sandbox::client::{Deadlines, Provider};
 use eevee_sandbox::error::{Error, ErrorKind};
+use eevee_sandbox::spawn::Spawn;
 use eevee_sandbox::types::*;
 
 /// A client of a `fake-provider serve` with its own state folder, which it removes when dropped.
@@ -266,7 +267,7 @@ impl Drop for Leftover {
     fn drop(&mut self) {
         let _ = std::process::Command::new("pkill")
             .args(["-KILL", "-f", self.0])
-            .status();
+            .status_locked();
     }
 }
 
@@ -285,7 +286,7 @@ fn a_provider_that_dies_fails_every_pending_and_later_call_with_no_response() {
         std::thread::sleep(Duration::from_millis(500));
         let status = std::process::Command::new("kill")
             .args(["-9", &fake.pid().to_string()])
-            .status()
+            .status_locked()
             .unwrap();
         assert!(status.success());
         let killed = Instant::now();
@@ -837,7 +838,7 @@ fn a_provider_dropped_while_a_write_waits_on_it_still_stops() {
     assert!(took < Duration::from_secs(8), "took {took:?}");
     let alive = std::process::Command::new("/bin/kill")
         .args(["-0", &pid.to_string()])
-        .status()
+        .status_locked()
         .unwrap()
         .success();
     assert!(!alive, "the provider still runs");

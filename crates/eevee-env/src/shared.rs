@@ -83,6 +83,7 @@ use crate::stores::{
     self, ARCHIVES, Build, BuildFailed, CHECKOUT, Doomed, Due, Git, Index, Kept, LastBuild, Lookup,
     PARTS, Policy, ROOT, SETTINGS_FILE, Spared, Store, Target, digest, recipe_key,
 };
+use eevee_sandbox::spawn::Spawn;
 
 /// The variable naming the state folder to use instead of the default one.
 pub const STATE_VARIABLE: &str = "EEVEE_STATE";
@@ -605,7 +606,7 @@ impl Stores {
             .arg(&making)
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(std::process::Stdio::null())
-            .output()
+            .output_locked()
             .map_err(|e| format!("git didn't start: {e}"))?;
         if !out.status.success() {
             let _ = fs::remove_dir_all(&making);
@@ -768,7 +769,7 @@ impl Stores {
             });
         }
         let status = command
-            .status()
+            .status_locked()
             .map_err(|e| format!("couldn't start a build: {e}"))?;
         match status.success() {
             true => Ok(()),
@@ -1945,7 +1946,7 @@ mod tests {
     #[test]
     fn a_process_that_runs_is_alive_and_one_that_ended_is_not() {
         assert!(alive(std::process::id() as i64));
-        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let mut child = std::process::Command::new("true").spawn_locked().unwrap();
         let pid = child.id() as i64;
         child.wait().unwrap();
         assert!(!alive(pid));

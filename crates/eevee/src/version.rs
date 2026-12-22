@@ -33,6 +33,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::error::{Error, Kind};
 use crate::process::{POLL, exited, kill_tree};
 use crate::registry::Cli;
+use eevee_sandbox::spawn::Spawn;
 
 /// The longest `--version` may run.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
@@ -202,7 +203,7 @@ fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
-        .spawn()
+        .spawn_locked()
         .map_err(|e| refused(format!("couldn't start: {e}")))?;
     let pid = child.id();
     let (out_tx, out_rx) = mpsc::channel();

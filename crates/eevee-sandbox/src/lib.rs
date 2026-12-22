@@ -9,4 +9,5 @@ pub mod error;
 pub mod fake;
 pub mod installed;
 pub mod parts;
+pub mod spawn;
 pub mod types;

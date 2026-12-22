@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use eevee_sandbox::error::Error;
+use eevee_sandbox::spawn::Spawn;
 use serde_json::{Value, json};
 
 /// How much of the provider's stderr an error message quotes.
@@ -50,7 +51,7 @@ impl Raw {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_locked()
             .map_err(|e| format!("can't start {program}: {e}"))?;
         let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
         let (sender, lines) = channel();

@@ -19,19 +19,13 @@ use super::environments::Environment;
 use super::server::Output;
 use super::{error, invalid, provider};
 use crate::error::{Error, ErrorKind};
+use crate::spawn::Spawn;
 use crate::types::{EnvironmentId, ExecOutput, ExecRequest, ExecResult, ExecStdin, Stream};
 
 /// How long a stopped command's answer waits for its output to close once its process group is
 /// killed: a process outside the group, such as one another command left running that holds a
 /// copy of its output's pipe, can keep it open for ever.
 const OUTPUT_GRACE: Duration = Duration::from_secs(3);
-
-/// Held while the fake starts a process. On macOS the standard library makes a child's pipes
-/// with `pipe` and then marks them close-on-exec, so a command started by another thread between
-/// the two inherits them: a held command, such as a sandbox's start command waiting on its stdin,
-/// would then keep another command's output open, and that command's answer waiting, until it is
-/// cancelled, which may itself wait on that answer.
-static SPAWNING: Mutex<()> = Mutex::new(());
 
 /// The commands of `exec` requests not yet answered, by request id.
 pub(super) struct Commands {
@@ -61,14 +55,13 @@ impl Reaper {
     /// Starts the reaper. Called as the fake starts, before any command, so no command can
     /// inherit the reaper's stdin and hold it open past the fake's end.
     fn start() -> Reaper {
-        let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
         let reaper = Command::new("/bin/sh")
             .args(["-c", REAPER])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .process_group(0)
-            .spawn();
+            .spawn_locked();
         match reaper {
             Ok(mut reaper) => Reaper(Mutex::new(reaper.stdin.take())),
             Err(e) => {
@@ -315,10 +308,10 @@ fn execute(
         if state.stopped.is_some() {
             return Err(provider("stopped before it started"));
         }
-        let spawned = {
-            let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
-            command.spawn()
-        };
+        // Under the process-wide lock (`crate::spawn`), so a held command, such as a sandbox's
+        // start command waiting on its stdin, can't inherit another command's output and keep that
+        // command's answer waiting until it is cancelled, which may itself wait on that answer.
+        let spawned = command.spawn_locked();
         let child = spawned.map_err(|e| {
             // A `delete` may have trashed the folder and not yet stopped this request.
             if environment.exists() {

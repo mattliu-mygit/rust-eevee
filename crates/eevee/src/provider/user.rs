@@ -301,6 +301,7 @@ pub(crate) fn setup_command(secret: &str, paths: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::provider::redact::stream_command;
+    use eevee_sandbox::spawn::Spawn;
     use std::process::Command;
 
     /// The image the container test runs in, native on both architectures, with `perl`'s core
@@ -311,7 +312,7 @@ mod tests {
     fn docker() -> bool {
         Command::new("docker")
             .args(["image", "inspect", IMAGE])
-            .output()
+            .output_locked()
             .is_ok_and(|out| out.status.success())
     }
 
@@ -373,7 +374,7 @@ exec { $stream[0] } @stream;"#;
             .args(["-e", &format!("STREAM={}", hex(&stream))])
             .args([IMAGE, "sh", "-c", &prepare])
             .stdin(std::process::Stdio::null())
-            .output()
+            .output_locked()
             .unwrap();
         // Everything went to stdout, in order (`exec 2>&1`).
         String::from_utf8_lossy(&out.stdout).into_owned()
@@ -405,7 +406,7 @@ echo "left $left""#;
             .args(["run", "--rm", "--network", "none"])
             .args(["-e", &format!("STOP={STOP_AGENT}")])
             .args([IMAGE, "sh", "-c", leave])
-            .output()
+            .output_locked()
             .unwrap();
         let out = String::from_utf8_lossy(&out.stdout);
         assert!(out.contains("stop exited 0\nleft 0\n"), "{out}");
@@ -441,7 +442,7 @@ exec { $argv[0] } @argv;"#;
             ])
             .args([IMAGE, "sh", "-c", &format!("exec 2>&1; {script}")])
             .stdin(std::process::Stdio::null())
-            .output()
+            .output_locked()
             .unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
@@ -512,7 +513,7 @@ exec { $argv[0] } @argv;"#;
                 .args(["-e", &format!("STOP={}", hex(&stop_user(id)))])
                 .args([IMAGE, "sh", "-c", &format!("exec 2>&1; {script}")])
                 .stdin(std::process::Stdio::null())
-                .output()
+                .output_locked()
                 .unwrap();
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
@@ -549,7 +550,7 @@ done"#;
         for script in [APART_CHECK, AGENT_SETUP] {
             let out = Command::new("sh")
                 .args(["-n", "-c", script])
-                .output()
+                .output_locked()
                 .unwrap();
             assert!(
                 out.status.success(),
@@ -557,24 +558,31 @@ done"#;
                 String::from_utf8_lossy(&out.stderr)
             );
         }
-        if Command::new("id").arg("-u").output().unwrap().stdout != b"0\n" {
+        if Command::new("id").arg("-u").output_locked().unwrap().stdout != b"0\n" {
             let argv = apart_check_among(10002, &[10003]);
-            let out = Command::new(&argv[0]).args(&argv[1..]).output().unwrap();
+            let out = Command::new(&argv[0])
+                .args(&argv[1..])
+                .output_locked()
+                .unwrap();
             assert_eq!(out.status.code(), Some(20));
         }
     }
 
     #[test]
     fn a_stop_run_as_anyone_but_root_stops_nothing() {
-        let uid = String::from_utf8(Command::new("id").arg("-u").output().unwrap().stdout).unwrap();
+        let uid = String::from_utf8(Command::new("id").arg("-u").output_locked().unwrap().stdout)
+            .unwrap();
         let uid: u32 = uid.trim().parse().unwrap();
         if uid == 0 {
             return;
         }
         // A process of this user, as a test run as the user the stop names is, survives.
-        let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+        let mut sleeper = Command::new("sleep").arg("30").spawn_locked().unwrap();
         let argv = stop_user(uid);
-        let out = Command::new(&argv[0]).args(&argv[1..]).output().unwrap();
+        let out = Command::new(&argv[0])
+            .args(&argv[1..])
+            .output_locked()
+            .unwrap();
         assert_eq!(out.status.code(), Some(0));
         assert!(sleeper.try_wait().unwrap().is_none());
         sleeper.kill().unwrap();
@@ -621,7 +629,7 @@ done"#;
             .env("PATH", "bin:/usr/bin:/bin")
             .env("CRED", "credential-value-1234")
             .stdin(std::process::Stdio::null())
-            .output()
+            .output_locked()
             .unwrap();
         std::fs::remove_dir_all(&root).unwrap();
         let out = format!(

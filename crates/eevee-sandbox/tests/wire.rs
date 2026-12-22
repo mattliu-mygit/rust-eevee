@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
+use eevee_sandbox::spawn::Spawn;
 use serde_json::{Value, json};
 
 /// A running `fake-provider serve` with its own state folder.
@@ -40,7 +41,7 @@ impl Session {
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .spawn()
+            .spawn_locked()
             .unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
@@ -658,7 +659,10 @@ fn marked_seconds(seconds: &str) -> String {
 fn assert_none_running(marker: &str) {
     let since = std::time::Instant::now();
     loop {
-        let survivors = Command::new("pgrep").args(["-f", marker]).output().unwrap();
+        let survivors = Command::new("pgrep")
+            .args(["-f", marker])
+            .output_locked()
+            .unwrap();
         if survivors.stdout.is_empty() {
             return;
         }
@@ -918,7 +922,7 @@ fn providers_sharing_a_state_folder_all_start() {
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::piped())
-                    .spawn()
+                    .spawn_locked()
                     .unwrap()
             })
             .collect();

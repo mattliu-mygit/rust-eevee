@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value};
 
 use crate::file::Error;
+use eevee_sandbox::spawn::Spawn;
 
 /// The shortest value a secret made on the product's machine may have: shorter text turns up in
 /// output by chance, so it couldn't be replaced safely.
@@ -465,7 +466,7 @@ fn run(argv: &[String], limit: Duration) -> Result<String, String> {
         .stderr(Stdio::piped())
         .process_group(0);
     let mut child = command
-        .spawn()
+        .spawn_locked()
         .map_err(|e| format!("couldn't start it: {e}"))?;
     let read = |from: Box<dyn Read + Send>| {
         let (send, receive) = mpsc::channel();

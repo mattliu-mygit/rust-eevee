@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use eevee::error::{Kind, Stage};
 use eevee::spec::{Level, Login, Placement};
+use eevee_sandbox::spawn::Spawn;
 use provider::*;
 
 /// A Claude stand-in that reads its prompt, runs `then`, and replays a short answer.
@@ -29,7 +30,7 @@ fn claude_then(then: &str) -> String {
 fn alive(pid: &str) -> bool {
     std::process::Command::new("kill")
         .args(["-0", pid.trim()])
-        .status()
+        .status_locked()
         .unwrap()
         .success()
 }

@@ -50,6 +50,7 @@ use eevee::spec::{
     Additions, Agent, ClaudeOptions, CodexOptions, CursorOptions, DevinOptions, Level, Login,
     Placement, Profile, RunSpec, Settings,
 };
+use eevee_sandbox::spawn::Spawn;
 use serde_json::Value;
 use support::{Folder, assert_same_command_line};
 
@@ -122,7 +123,7 @@ fn install_executable(source: &Path, path: &Path) {
         .args(["-m", "755"])
         .arg(source)
         .arg(path)
-        .status()
+        .status_locked()
         .unwrap();
     assert!(installed.success());
 }
@@ -324,7 +325,7 @@ fn none_profile_matches_the_golden_command_line() {
             ))
             .env(SCENARIO_VAR, index.to_string())
             .env(TMP_VAR, &tmp)
-            .output()
+            .output_locked()
             .unwrap();
         assert!(
             child.status.success(),

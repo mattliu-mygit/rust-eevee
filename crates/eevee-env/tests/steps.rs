@@ -7,6 +7,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use eevee_env::{Changes, Context, EnvironmentFile, Format};
+use eevee_sandbox::spawn::Spawn;
 
 struct Folder(PathBuf);
 
@@ -149,7 +150,7 @@ impl Rig {
             .env("LOG", &log)
             .env("NPM_TOKEN", token)
             .env("OTHER", "other-secret-value")
-            .output()
+            .output_locked()
             .unwrap();
         Ran {
             code: out.status.code().unwrap_or(-1),

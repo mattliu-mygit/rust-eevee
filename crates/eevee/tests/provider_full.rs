@@ -19,6 +19,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use eevee::error::Kind;
 use eevee::events::EndReason;
 use eevee::spec::{Agent, CursorOptions, Level, Login, Mount, Placement, RunSpec, Settings};
+use eevee_sandbox::spawn::Spawn;
 use provider::*;
 use serde_json::{Value, json};
 use support::assert_same_command_line;
@@ -529,7 +530,7 @@ fn read_only_inputs_must_be_the_workdirs_own() {
     std::os::unix::fs::symlink("inputs", world.workdir().join("linked")).unwrap();
     let made = std::process::Command::new("mkfifo")
         .arg(world.workdir().join("pipe"))
-        .status()
+        .status_locked()
         .unwrap();
     assert!(made.success());
     let provider = world.provider();

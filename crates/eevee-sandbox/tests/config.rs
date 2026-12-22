@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use eevee_sandbox::config::{Config, ProviderSpec};
 use eevee_sandbox::error::{Error, ErrorKind};
+use eevee_sandbox::spawn::Spawn;
 use serde_json::json;
 
 /// The design's example config.
@@ -496,7 +497,7 @@ fn run_in_child(test: &str, env: &[(&str, &Path)], remove: &[&str]) {
     for key in remove {
         command.env_remove(key);
     }
-    let output = command.output().unwrap();
+    let output = command.output_locked().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("1 passed"),

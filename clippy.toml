@@ -1,0 +1,7 @@
+# A child must start under eevee_sandbox::spawn's lock, or another child can inherit its pipes
+# (crates/eevee-sandbox/src/spawn.rs says why).
+disallowed-methods = [
+  { path = "std::process::Command::spawn", reason = "use eevee_sandbox::spawn::Spawn::spawn_locked" },
+  { path = "std::process::Command::output", reason = "use eevee_sandbox::spawn::Spawn::output_locked" },
+  { path = "std::process::Command::status", reason = "use eevee_sandbox::spawn::Spawn::status_locked" },
+]
