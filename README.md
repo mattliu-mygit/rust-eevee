@@ -1212,6 +1212,10 @@ user's ids, and must fail to read the check's own `/proc/<pid>/environ` (which h
 provider's secrets, as every command's does), any other user's process's, a file of root's and
 one of the agent user's kept as eevee keeps a login file, and every file under eevee's runs'
 homes (`/tmp/eevee-run-*/home`). `eevee::user::apart_refusal` says why from its exit code.
+A product with several such users side by side, such as one per step of a review, checks each
+with `eevee::user::apart_check_among(id, others)`, the rest as `others`: the user must also fail to
+read a process's variables or a file of any of them. `eevee::user::stop_user(id)`, from root,
+stops every process of one of them, such as what a step's commands left running once it ended.
 
 The redactor's limits are the redaction's, plus one: a value split across two lines passes
 through. And it keeps out a login the agent prints by accident, not one an agent at level `full`

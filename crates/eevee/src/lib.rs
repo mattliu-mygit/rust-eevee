@@ -178,9 +178,13 @@ mod streams;
 /// product needs to run its own commands there as a user of its own, such as the repository's
 /// code beside an agent whose login the environment holds: [`user::as_user`] runs a command as
 /// that user, and [`user::apart_check`], run as root, checks it can't read root's or the agent
-/// user's processes' variables or files ([`user::apart_refusal`] says why when it can).
+/// user's processes' variables or files ([`user::apart_refusal`] says why when it can), or,
+/// with [`user::apart_check_among`], those of the product's other users too; [`user::stop_user`]
+/// stops what such a user left running.
 pub mod user {
-    pub use crate::provider::user::{AGENT_ID, apart_check, apart_refusal, as_user};
+    pub use crate::provider::user::{
+        AGENT_ID, apart_check, apart_check_among, apart_refusal, as_user, stop_user,
+    };
 }
 #[doc(hidden)]
 pub mod timing;

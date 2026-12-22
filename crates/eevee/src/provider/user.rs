@@ -113,44 +113,58 @@ for (1 .. 100) {
 exit 1;
 "#;
 
-/// Checks, run as root from `/` as `sh -c APART_CHECK sh <id> <agent id> <AS_AGENT>` (the command
-/// [`apart_check`] gives), that the
+/// Checks, run as root from `/` as `sh -c APART_CHECK sh <id> <agent id> <AS_AGENT> [<other id>…]`
+/// (the command [`apart_check`] or [`apart_check_among`] gives), that the
 /// user and group `<id>`, a product's own user for commands it runs in an environment that holds
 /// a login, such as the repository's code beside a review's agent, is kept apart from root's
-/// processes and files and from eevee's agent user's: exits 25 without `id`, 20 when not root,
-/// 27 when `<id>` is 0, not a number, or the agent's; makes, in a folder of its own, a file of
-/// root's and one of the agent user's, each mode 0600 in a folder of mode 0700, as eevee keeps a
-/// run's login file (28 when it can't), and starts a process as the agent's user (29 when it
-/// doesn't run as that user); then, as `<id>` through [`AS_AGENT`], with the files to try on its
-/// stdin (those two and every file under eevee's runs' homes, `/tmp/eevee-run-*/home`), exits 22
+/// processes and files, from eevee's agent user's, and from each other id's, such as the product's
+/// users for its other commands there: exits 25 without `id`, 20 when not root,
+/// 27 when `<id>` is 0, not a number, the agent's, or one of the others (or one of those isn't a
+/// number); makes, in a folder of its own, a file of root's and one of the agent user's and of
+/// each other id's, each mode 0600 in a folder of mode 0700, as eevee keeps a
+/// run's login file (28 when it can't), and starts a process as the agent's user and as each
+/// other id (29 when one doesn't run as its user); then, as `<id>` through [`AS_AGENT`], with the
+/// files to try on its stdin (those and every file under eevee's runs' homes,
+/// `/tmp/eevee-run-*/home`), exits 22
 /// when its user, group, and groups aren't `<id>` alone, 23 when it can read this step's
 /// `/proc/<pid>/environ`, which holds the variables the provider gives every command (a login
 /// secret among them), 24 when it can read any other user's process's, and 26 when it can read
 /// one of the files; 21 when the switch fails any other way. Exit 0 means none of that is
 /// readable. It reads one byte of each at most and prints nothing.
 pub(crate) const APART_CHECK: &str = r#"id=$1 agent=$2 as=$3
+shift 3
 command -v id >/dev/null 2>&1 || exit 25
 [ "$(id -u)" = 0 ] || exit 20
 case $id in ''|*[!0-9]*) exit 27 ;; esac
-[ "$id" -ne 0 ] && [ "$id" -ne "$agent" ] && [ "$id" -lt 4294967295 ] || exit 27
+[ "$id" -ne 0 ] && [ "$id" -lt 4294967295 ] || exit 27
+for other in "$agent" "$@"; do
+  case $other in ''|*[!0-9]*) exit 27 ;; esac
+  [ "$id" -ne "$other" ] || exit 27
+done
 canary=$(mktemp -d) || exit 28
 held=
-trap 'if [ -n "$held" ]; then kill "$held" 2>/dev/null; fi; rm -rf "$canary"' EXIT
-{ mkdir "$canary/root" "$canary/agent" && printf x >"$canary/root/file" &&
-  printf x >"$canary/agent/file" && chmod 755 "$canary" && chmod 700 "$canary/root" "$canary/agent" &&
-  chmod 600 "$canary/root/file" "$canary/agent/file" && chown -R "$agent:$agent" "$canary/agent"; } \
-  >/dev/null 2>&1 || exit 28
-perl -e "$as" -- "$agent" sleep 60 </dev/null >/dev/null 2>&1 &
-held=$!
-if [ -d /proc/self ]; then
-  i=0
-  until [ "$(awk '/^Uid:/ {print $2; exit}' "/proc/$held/status" 2>/dev/null)" = "$agent" ]; do
-    i=$((i + 1))
-    [ "$i" -le 100 ] || exit 29
-    sleep 0.05
-  done
-fi
-{ printf '%s\n' "$canary/root/file" "$canary/agent/file"
+trap 'for h in $held; do kill "$h" 2>/dev/null; done; rm -rf "$canary"' EXIT
+{ mkdir "$canary/root" && printf x >"$canary/root/file" && chmod 755 "$canary" &&
+  chmod 700 "$canary/root" && chmod 600 "$canary/root/file"; } >/dev/null 2>&1 || exit 28
+for other in "$agent" "$@"; do
+  [ -d "$canary/$other" ] && continue
+  { mkdir "$canary/$other" && printf x >"$canary/$other/file" && chmod 700 "$canary/$other" &&
+    chmod 600 "$canary/$other/file" && chown -R "$other:$other" "$canary/$other"; } \
+    >/dev/null 2>&1 || exit 28
+  perl -e "$as" -- "$other" sleep 60 </dev/null >/dev/null 2>&1 &
+  pid=$!
+  held="$held $pid"
+  if [ -d /proc/self ]; then
+    i=0
+    until [ "$(awk '/^Uid:/ {print $2; exit}' "/proc/$pid/status" 2>/dev/null)" = "$other" ]; do
+      i=$((i + 1))
+      [ "$i" -le 100 ] || exit 29
+      sleep 0.05
+    done
+  fi
+done
+{ printf '%s\n' "$canary/root/file"
+  for other in "$agent" "$@"; do printf '%s\n' "$canary/$other/file"; done
   for home in /tmp/eevee-run-*/home; do [ -d "$home" ] && find "$home" -type f 2>/dev/null; done
 } | perl -e "$as" -- "$id" sh -c '
 [ "$(id -u)" = "$1" ] && [ "$(id -g)" = "$1" ] && [ "$(id -G)" = "$1" ] || exit 22
@@ -201,11 +215,37 @@ pub fn as_user(id: u32, unset: &[&str], argv: &[String]) -> Vec<String> {
 /// file, and every file under eevee's runs' homes. Read it by its exit code with
 /// [`apart_refusal`]; it prints nothing.
 pub fn apart_check(id: u32) -> Vec<String> {
+    apart_check_among(id, &[])
+}
+
+/// [`apart_check`], and that the user `id` is kept apart from each of `others` too, the
+/// product's users for its other commands there, such as one per step of a review that run side
+/// by side: it must fail to read a process's variables or a file of any of them, and `id` must be
+/// none of them. Run it for each of those users, with the rest as its `others`.
+pub fn apart_check_among(id: u32, others: &[u32]) -> Vec<String> {
     let mut command: Vec<String> = ["sh", "-c", APART_CHECK, "sh"]
         .into_iter()
         .map(String::from)
         .collect();
     command.extend([id.to_string(), AGENT_ID.to_string(), AS_AGENT.to_string()]);
+    command.extend(others.iter().map(u32::to_string));
+    command
+}
+
+/// The command that stops, run as root, every process of the user `id`, a product's own, such as
+/// what its commands left running once the work they were for ended: each process whose real,
+/// effective, or saved uid is `id`, but zombies, killed until none is left, for at most 2 seconds.
+/// It exits 0 when none is left, 1 when some still are, and 126, stopping nothing, for an `id`
+/// of 0 (every root process, the provider's own among them) or `u32::MAX`. Needs `perl`.
+pub fn stop_user(id: u32) -> Vec<String> {
+    if id == 0 || id == u32::MAX {
+        return ["sh", "-c", "exit 126"].map(String::from).to_vec();
+    }
+    let mut command: Vec<String> = ["perl", "-e", STOP_AGENT, "--"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    command.push(id.to_string());
     command
 }
 
@@ -228,10 +268,12 @@ pub fn apart_refusal(id: u32, code: i32) -> Option<String> {
                file"
             .to_string(),
         27 => format!(
-            "uid {id} is root's, eevee's agent user's ({AGENT_ID}), or setresuid's \"leave it unchanged\""
+            "uid {id} is root's, eevee's agent user's ({AGENT_ID}), one it must be kept apart from, or setresuid's \"leave it unchanged\""
         ),
         28 => "the check couldn't make its own files to try".to_string(),
-        29 => format!("the check couldn't start a process as eevee's agent user ({AGENT_ID})"),
+        29 => format!(
+            "the check couldn't start a process as eevee's agent user ({AGENT_ID}) or a user it must be kept apart from"
+        ),
         _ => "the switch to that user failed; the image needs `setpriv` (util-linux) on its \
               PATH, or perl's POSIX on x86-64 or arm64"
             .to_string(),
@@ -444,6 +486,90 @@ perl -e "$RUN" CHECK; echo "check exited $?""#;
         // And the check refuses it as it refuses root's and the agent's.
         let out = apart_in_container(u32::MAX, r#"perl -e "$RUN" CHECK; echo "check exited $?""#);
         assert!(out.contains("check exited 27\n"), "{out}");
+    }
+
+    #[test]
+    fn a_products_users_are_kept_apart_from_each_other() {
+        if !docker() {
+            eprintln!("skipped: needs docker and {IMAGE} (docker pull {IMAGE})");
+            return;
+        }
+        let run = r#"my @argv = map { pack "H*", $_ } split / /, $ENV{$ARGV[0]};
+exec { $argv[0] } @argv;"#;
+        let check = |id: u32, others: &[u32], script: &str| -> String {
+            let out = Command::new("docker")
+                .args(["run", "--rm", "--network", "none", "-w", "/"])
+                .args(["-e", &format!("DEVIN_CREDS={SECRET}")])
+                .args(["-e", &format!("RUN={run}")])
+                .args([
+                    "-e",
+                    &format!("CHECK={}", hex(&apart_check_among(id, others))),
+                ])
+                .args(["-e", &format!("STOP={}", hex(&stop_user(id)))])
+                .args([IMAGE, "sh", "-c", &format!("exec 2>&1; {script}")])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let checked = r#"perl -e "$RUN" CHECK; echo "check exited $?""#;
+        // Each of three users, checked against the other two, with a process of each running.
+        for (id, others) in [(10002, [10003, 10004]), (10003, [10002, 10004])] {
+            let out = check(id, &others, checked);
+            assert!(out.contains("check exited 0\n"), "{id}: {out}");
+        }
+        // A file of another's left readable is found, as a login file would be.
+        let leaked = r#"mkdir -p /tmp/eevee-run-ef/home && printf x > /tmp/eevee-run-ef/home/f &&
+chown -R 10003:10003 /tmp/eevee-run-ef && chmod 644 /tmp/eevee-run-ef/home/f
+perl -e "$RUN" CHECK; echo "check exited $?""#;
+        assert!(check(10002, &[10003], leaked).contains("check exited 26\n"));
+        // A user can't be checked apart from itself.
+        assert!(check(10002, &[10003, 10002], checked).contains("check exited 27\n"));
+        // What a user left running is stopped, and another's isn't.
+        let left = r#"setpriv --reuid=10002 --regid=10002 --clear-groups sleep 300 &
+setpriv --reuid=10003 --regid=10003 --clear-groups sleep 300 &
+sleep 0.3; perl -e "$RUN" STOP; echo "stop exited $?"
+for u in 10002 10003; do n=0
+  for f in /proc/[0-9]*/status; do awk -v u=$u '/^Uid:/ {exit !($2 == u)}' "$f" 2>/dev/null && n=$((n+1)); done
+  echo "left $u $n"
+done"#;
+        let out = check(10002, &[], left);
+        assert!(
+            out.contains("stop exited 0\nleft 10002 0\nleft 10003 1\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn the_scripts_parse_and_the_check_needs_root() {
+        for script in [APART_CHECK, AGENT_SETUP] {
+            let out = Command::new("sh")
+                .args(["-n", "-c", script])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        if Command::new("id").arg("-u").output().unwrap().stdout != b"0\n" {
+            let argv = apart_check_among(10002, &[10003]);
+            let out = Command::new(&argv[0]).args(&argv[1..]).output().unwrap();
+            assert_eq!(out.status.code(), Some(20));
+        }
+    }
+
+    #[test]
+    fn stop_user_refuses_root_and_a_check_names_the_others() {
+        let refused = ["sh", "-c", "exit 126"];
+        assert_eq!(stop_user(0), refused);
+        assert_eq!(stop_user(u32::MAX), refused);
+        assert_eq!(stop_user(10002).last().unwrap(), "10002");
+        let argv = apart_check_among(10002, &[10003, 10004]);
+        assert_eq!(&argv[4..6], ["10002", "10001"]);
+        assert_eq!(&argv[7..], ["10003", "10004"]);
+        assert_eq!(apart_check(10002), apart_check_among(10002, &[]));
     }
 
     #[test]
