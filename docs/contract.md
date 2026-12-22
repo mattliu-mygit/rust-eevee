@@ -26,7 +26,9 @@ Every path in a message is an absolute path inside the environment, such as `/wo
 A provider answers each request within its deadline below, counted from when the client sends it.
 A client stops waiting at the deadline and treats the call as failed with `no_response`, so a
 provider that hangs can't hang the product; a late answer is ignored. `exec` has no such deadline:
-its `timeout_seconds` and `cancel` bound it.
+its `timeout_seconds` and `cancel` bound it, and a client stops waiting for its answer, treating it
+as `no_response`, a while past the 20 seconds a provider has after either (the Rust client: 30
+seconds past the timeout, or after it asks for the cancel).
 
 | Request | Deadline |
 | --- | --- |
@@ -513,7 +515,9 @@ binary from `eevee_sandbox::fake::serve`.
   environment's folder moves to `trash/` and is removed from there, read-only folders a `put`
   made included.
 - Commands run on the Mac as the provider's user, in `root/` plus `cwd`, each in a process group
-  of its own that `cancel`, a timeout, `delete`, and the end of the lifetime kill. Commands see
+  of its own that `cancel`, a timeout, `delete`, and the end of the lifetime kill; a stopped
+  command's answer waits at most 3 seconds more for its output to close, which a process outside
+  the group could hold open. Commands see
   the Mac's paths, not the environment's, so they should use paths relative to their folder; a
   test's stand-in that needs an absolute path finds the environment's `root/` in
   `$FAKE_PROVIDER_ROOT`, which every command gets and a request's `env` can't change.

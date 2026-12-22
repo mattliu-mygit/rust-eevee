@@ -20,7 +20,9 @@
 //! `no_response`. A call waiting for the stdin behind such a message stops at its deadline, and
 //! [`Provider::put_within`]'s and [`Provider::start_within`]'s at their cancel too;
 //! [`Running::cancel`] returns at once and goes out when it can. A provider that closed its
-//! stdin can take no message again, so that closes the connection too.
+//! stdin can take no message again, so that closes the connection too. A command's answer is
+//! waited for only until [`Deadlines::stop`] past its timeout or after its cancel; past that its
+//! call fails with `no_response` and the connection goes on, a late answer ignored.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -66,6 +68,11 @@ pub struct Deadlines {
     pub transfer: Duration,
     /// `delete`, `delete_snapshot`, `list`, and `list_snapshots`: 2 minutes.
     pub cleanup: Duration,
+    /// `exec`, past its command's `timeout_seconds`, and after its `cancel`: 30 seconds, the
+    /// contract's 20 and a margin. Past it, the command's [`Provider::exec`], [`Running::next`],
+    /// and [`Running::wait`] fail with `no_response`, so a provider that never answers a command
+    /// it stopped can't hang its caller.
+    pub stop: Duration,
 }
 
 impl Default for Deadlines {
@@ -75,6 +82,7 @@ impl Default for Deadlines {
             create: Duration::from_secs(600),
             transfer: Duration::from_secs(600),
             cleanup: Duration::from_secs(120),
+            stop: Duration::from_secs(30),
         }
     }
 }
@@ -281,8 +289,10 @@ impl Provider {
     /// Runs a command, passing each chunk of its output to `output` as it arrives, and returns
     /// its exit code. `cancelled` is asked every 200 ms; once it returns true the command is
     /// cancelled, and when the provider has stopped it the call fails with kind `provider` and
-    /// message `cancelled`, unless the provider was lost first (`no_response`). A command with
-    /// `stdin: true` gets an empty stdin; use [`Provider::start`] to write to it.
+    /// message `cancelled`, unless the provider was lost first (`no_response`). A provider that
+    /// doesn't answer within [`Deadlines::stop`] past the command's timeout, or after its
+    /// cancel, fails it with `no_response` too. A command with `stdin: true` gets an empty stdin;
+    /// use [`Provider::start`] to write to it.
     pub fn exec(
         &self,
         id: &EnvironmentId,
@@ -344,6 +354,7 @@ impl Provider {
             until: Instant::now().checked_add(deadline),
             stop: cancelled,
         };
+        let sent = Instant::now();
         let (request_id, events) = match connection.send_within("exec", params, &bound) {
             Ok(sent) => sent,
             Err(_) if cancelled() => return Err(error(ErrorKind::Provider, "cancelled")),
@@ -365,6 +376,12 @@ impl Provider {
             cancelled: AtomicBool::new(false),
             cancel_sent: Arc::new(AtomicBool::new(false)),
             stdin_behind: StdinBehind::default(),
+            timeout_seconds: request.timeout_seconds,
+            timed_out: sent
+                .checked_add(Duration::from_secs(request.timeout_seconds))
+                .and_then(|at| at.checked_add(self.deadlines.stop)),
+            cancelled_at: Mutex::new(None),
+            stop: self.deadlines.stop,
         })
     }
 
@@ -588,6 +605,14 @@ pub struct Running {
     /// The cancel went out, or failed to.
     cancel_sent: Arc<AtomicBool>,
     stdin_behind: StdinBehind,
+    timeout_seconds: u64,
+    /// When the client stops waiting for the answer of a command that ran past its timeout:
+    /// `stop` after it, or never, when that is too far off to add to the clock.
+    timed_out: Option<Instant>,
+    /// When `cancel` was first asked for.
+    cancelled_at: Mutex<Option<Instant>>,
+    /// How long past the timeout, or after the cancel, the client waits for the answer.
+    stop: Duration,
 }
 
 /// Whether a message to a command's stdin that its caller stopped waiting for is still going out
@@ -669,6 +694,10 @@ impl Running {
     /// ([`Running::cancel_sent`]); one that can't, as the provider is gone, leaves the command's
     /// answer to say so. Fails with `no_response` when the connection has already closed.
     pub fn cancel(&self) -> Result<(), Error> {
+        self.cancelled_at
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Instant::now);
         self.cancelled.store(true, Ordering::Relaxed);
         if self.connection.calls.lock().unwrap().closed.is_some() {
             self.cancel_sent.store(true, Ordering::SeqCst);
@@ -715,18 +744,69 @@ impl Running {
         }
     }
 
-    /// Waits up to `timeout`, or for ever when `None`, for the command's next output or answer.
+    /// When the client stops waiting for the command's answer, and why: `stop` past its timeout
+    /// or after its cancel, whichever comes first.
+    fn given_up(&self) -> Option<(Instant, String)> {
+        let timed_out = self.timed_out.map(|at| {
+            (
+                at,
+                format!(
+                    "the provider didn't answer exec within {} seconds past its command's timeout \
+                     of {} seconds",
+                    self.stop.as_secs_f64(),
+                    self.timeout_seconds
+                ),
+            )
+        });
+        let cancelled = (*self.cancelled_at.lock().unwrap())
+            .and_then(|at| at.checked_add(self.stop))
+            .map(|at| {
+                (
+                    at,
+                    format!(
+                        "the provider didn't answer exec within {} seconds of its cancel",
+                        self.stop.as_secs_f64()
+                    ),
+                )
+            });
+        [timed_out, cancelled]
+            .into_iter()
+            .flatten()
+            .min_by_key(|(at, _)| *at)
+    }
+
+    /// Waits up to `timeout`, or up to `CANCEL_POLL` when `None`, for the command's next output
+    /// or answer; past [`Running::given_up`], the answer is `no_response`, and a late one is
+    /// ignored.
     fn receive(&self, timeout: Option<Duration>) -> Received {
         let mut receiving = self.receiving.lock().unwrap();
         if receiving.answer.is_some() {
             return Received::Ended;
         }
-        let event = match timeout {
-            Some(timeout) => receiving.events.recv_timeout(timeout),
-            None => receiving
-                .events
-                .recv()
-                .map_err(|_| RecvTimeoutError::Disconnected),
+        let given_up = self.given_up();
+        let left = given_up
+            .as_ref()
+            .map(|(at, _)| at.saturating_duration_since(Instant::now()));
+        // Another thread may cancel meanwhile, which brings the end nearer, so even a wait for
+        // ever looks again every CANCEL_POLL.
+        let wait = [timeout, left, Some(CANCEL_POLL)]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(CANCEL_POLL);
+        let event = receiving.events.recv_timeout(wait);
+        let event = match (event, given_up) {
+            (Err(RecvTimeoutError::Timeout), Some((at, why))) if Instant::now() >= at => {
+                self.connection
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .waiting
+                    .remove(&self.request_id);
+                receiving.answer = Some(Err(self.connection.lost(&why)));
+                return Received::Ended;
+            }
+            (event, _) => event,
         };
         match event {
             Ok(Event::Output(stream, data)) => Received::Output(stream, data),

@@ -515,6 +515,7 @@ fn calls_the_provider_never_answers_fail_with_no_response_at_their_deadlines() {
         create: Duration::from_millis(300),
         transfer: Duration::from_millis(300),
         cleanup: Duration::from_millis(300),
+        stop: Duration::from_millis(300),
     });
     let id = EnvironmentId("env-1".to_string());
     let started = Instant::now();
@@ -548,6 +549,154 @@ fn the_default_deadlines_are_the_contracts() {
     assert_eq!(deadlines.create, Duration::from_secs(600));
     assert_eq!(deadlines.transfer, Duration::from_secs(600));
     assert_eq!(deadlines.cleanup, Duration::from_secs(120));
+    assert_eq!(deadlines.stop, Duration::from_secs(30));
+}
+
+/// A provider that answers only `initialize` and reads every message after it, with `stop` of
+/// 300 ms.
+fn silent_provider() -> std::sync::Arc<Provider> {
+    std::sync::Arc::new(
+        sh_provider("while read -r line; do :; done\n").with_deadlines(Deadlines {
+            stop: Duration::from_millis(300),
+            ..Deadlines::default()
+        }),
+    )
+}
+
+#[test]
+fn an_exec_the_provider_never_answers_fails_with_no_response_past_its_timeout() {
+    let provider = silent_provider();
+    let (result, took) = within_10s({
+        let provider = std::sync::Arc::clone(&provider);
+        move || {
+            let mut request = command(&["sleep", "60"]);
+            request.timeout_seconds = 1;
+            let id = EnvironmentId("env-1".to_string());
+            provider.exec(&id, &request, &mut |_, _| {}, &|| false)
+        }
+    });
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NoResponse, "{error}");
+    assert!(
+        error.message.contains(
+            "didn't answer exec within 0.3 seconds past its command's timeout of 1 seconds"
+        ),
+        "{error}"
+    );
+    assert!(took >= Duration::from_millis(1300), "took {took:?}");
+    assert!(took < Duration::from_secs(4), "took {took:?}");
+    // Only that call gave up: the connection goes on.
+    assert!(!provider.is_closed());
+}
+
+#[test]
+fn a_cancelled_exec_the_provider_never_answers_fails_with_no_response() {
+    let provider = silent_provider();
+    let (result, took) = within_10s({
+        let provider = std::sync::Arc::clone(&provider);
+        move || {
+            let started = Instant::now();
+            let id = EnvironmentId("env-1".to_string());
+            provider.exec(&id, &command(&["sleep", "60"]), &mut |_, _| {}, &|| {
+                started.elapsed() > Duration::from_millis(200)
+            })
+        }
+    });
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NoResponse, "{error}");
+    assert!(
+        error
+            .message
+            .contains("didn't answer exec within 0.3 seconds of its cancel"),
+        "{error}"
+    );
+    assert!(took < Duration::from_secs(4), "took {took:?}");
+    assert!(!provider.is_closed());
+}
+
+#[test]
+fn a_started_command_cancelled_from_another_thread_stops_waiting_for_its_answer() {
+    // As the runner does: one thread reads the output while another cancels.
+    let provider = silent_provider();
+    let id = EnvironmentId("env-1".to_string());
+    let running = std::sync::Arc::new(provider.start(&id, &command(&["sleep", "60"])).unwrap());
+    let canceller = {
+        let running = std::sync::Arc::clone(&running);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            running.cancel()
+        })
+    };
+    let (result, took) = within_10s({
+        let running = std::sync::Arc::clone(&running);
+        move || {
+            while running.next().is_some() {}
+            running.ended()
+        }
+    });
+    canceller.join().unwrap().unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NoResponse, "{error}");
+    assert!(error.message.contains("of its cancel"), "{error}");
+    assert!(took < Duration::from_secs(4), "took {took:?}");
+}
+
+/// A process outside the command's group holding its output, as a command another thread started
+/// at the same moment can on macOS, by inheriting the output's pipe; it ends once the file
+/// `$1` exists, or after 20 s.
+const ESCAPED: &str = "perl -e 'exit 0 if fork; setpgrp(0, 0); for (1 .. 200) { last if -e $ARGV[0]; select(undef, undef, undef, 0.1) }' \"$1\"";
+
+/// Creates its file when dropped, ending the processes ESCAPED left.
+struct Release(PathBuf);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.0, "");
+    }
+}
+
+fn release() -> Release {
+    Release(std::env::temp_dir().join(format!("fake-provider-release-{}", unique())))
+}
+
+#[test]
+fn a_command_timed_out_while_a_process_outside_its_group_holds_its_output_is_answered() {
+    let fake = std::sync::Arc::new(Fake::start());
+    let id = fake.create(&create_request(&labels())).unwrap();
+    let release = release();
+    let mut request = command(&["sh", "-c", ESCAPED, "sh", &release.0.display().to_string()]);
+    request.timeout_seconds = 1;
+    let (result, took) = within_10s({
+        let fake = std::sync::Arc::clone(&fake);
+        move || run(&fake, &id, &request)
+    });
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::CommandTimeout, "{error}");
+    assert!(took < Duration::from_secs(8), "took {took:?}");
+}
+
+#[test]
+fn a_command_cancelled_while_a_process_outside_its_group_holds_its_output_is_answered() {
+    let fake = std::sync::Arc::new(Fake::start());
+    let id = fake.create(&create_request(&labels())).unwrap();
+    let release = release();
+    let script = format!("{ESCAPED}; sleep 60");
+    let request = command(&["sh", "-c", &script, "sh", &release.0.display().to_string()]);
+    let (result, took) = within_10s({
+        let fake = std::sync::Arc::clone(&fake);
+        move || {
+            let started = Instant::now();
+            fake.exec(&id, &request, &mut |_, _| {}, &|| {
+                started.elapsed() > Duration::from_millis(500)
+            })
+        }
+    });
+    let error = result.unwrap_err();
+    assert_eq!(
+        (error.kind, error.message.as_str()),
+        (ErrorKind::Provider, "cancelled")
+    );
+    assert!(took < Duration::from_secs(8), "took {took:?}");
 }
 
 /// A provider that answers `initialize`, then stops reading its stdin, staying alive.

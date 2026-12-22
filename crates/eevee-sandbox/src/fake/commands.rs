@@ -6,10 +6,11 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -19,6 +20,18 @@ use super::server::Output;
 use super::{error, invalid, provider};
 use crate::error::{Error, ErrorKind};
 use crate::types::{EnvironmentId, ExecOutput, ExecRequest, ExecResult, ExecStdin, Stream};
+
+/// How long a stopped command's answer waits for its output to close once its process group is
+/// killed: a process outside the group, such as one another command left running that holds a
+/// copy of its output's pipe, can keep it open for ever.
+const OUTPUT_GRACE: Duration = Duration::from_secs(3);
+
+/// Held while the fake starts a process. On macOS the standard library makes a child's pipes
+/// with `pipe` and then marks them close-on-exec, so a command started by another thread between
+/// the two inherits them: a held command, such as a sandbox's start command waiting on its stdin,
+/// would then keep another command's output open, and that command's answer waiting, until it is
+/// cancelled, which may itself wait on that answer.
+static SPAWNING: Mutex<()> = Mutex::new(());
 
 /// The commands of `exec` requests not yet answered, by request id.
 pub(super) struct Commands {
@@ -48,6 +61,7 @@ impl Reaper {
     /// Starts the reaper. Called as the fake starts, before any command, so no command can
     /// inherit the reaper's stdin and hold it open past the fake's end.
     fn start() -> Reaper {
+        let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
         let reaper = Command::new("/bin/sh")
             .args(["-c", REAPER])
             .stdin(Stdio::piped())
@@ -301,7 +315,11 @@ fn execute(
         if state.stopped.is_some() {
             return Err(provider("stopped before it started"));
         }
-        let child = command.spawn().map_err(|e| {
+        let spawned = {
+            let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+            command.spawn()
+        };
+        let child = spawned.map_err(|e| {
             // A `delete` may have trashed the folder and not yet stopped this request.
             if environment.exists() {
                 provider(format!("can't start {program} in {cwd:?}: {e}"))
@@ -332,9 +350,22 @@ fn execute(
     }
     let stdout = child.stdout.take().expect("stdout is piped");
     let stderr = child.stderr.take().expect("stderr is piped");
+    let answered = Arc::new(AtomicBool::new(false));
     let readers = [
-        forward(stdout, Stream::Stdout, request_id, output.clone()),
-        forward(stderr, Stream::Stderr, request_id, output.clone()),
+        forward(
+            stdout,
+            Stream::Stdout,
+            request_id,
+            output.clone(),
+            &answered,
+        ),
+        forward(
+            stderr,
+            Stream::Stderr,
+            request_id,
+            output.clone(),
+            &answered,
+        ),
     ];
 
     // The timer stops the command at its timeout or the environment's deadline, whichever comes
@@ -373,24 +404,45 @@ fn execute(
         reaper.note('-', group);
     }
     drop(state);
-    // A process the command left behind can hold its output open; the reader waits for it, or
-    // for the timer to kill it.
-    for reader in readers {
-        let _ = reader.join();
+    // A process the command left behind can hold its output open; the readers wait for it, or
+    // for the timer to kill it. Once the command is stopped, they wait only OUTPUT_GRACE more,
+    // since a process outside its group can hold the output past any kill; what they read after
+    // that is dropped, as the answer has gone.
+    let mut stopped_at = None;
+    while !readers.iter().all(JoinHandle::is_finished) {
+        if running.state.lock().unwrap().stopped.is_some() {
+            let since = *stopped_at.get_or_insert_with(Instant::now);
+            if since.elapsed() >= OUTPUT_GRACE {
+                answered.store(true, Ordering::SeqCst);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !answered.swap(true, Ordering::SeqCst) {
+        for reader in readers {
+            let _ = reader.join();
+        }
     }
     status.map_err(|e| provider(format!("can't wait for {program}: {e}")))
 }
 
-/// Sends everything `pipe` yields as `exec/output` notifications until it closes.
+/// Sends everything `pipe` yields as `exec/output` notifications until it closes, or drops it once
+/// `answered`.
 fn forward(
     mut pipe: impl Read + Send + 'static,
     stream: Stream,
     request_id: u64,
     output: Arc<Output>,
+    answered: &Arc<AtomicBool>,
 ) -> JoinHandle<()> {
+    let answered = answered.clone();
     std::thread::spawn(move || {
         let mut buffer = vec![0; 64 * 1024];
         while let Ok(n @ 1..) = pipe.read(&mut buffer) {
+            if answered.load(Ordering::SeqCst) {
+                continue;
+            }
             output.notify(
                 "exec/output",
                 ExecOutput {
