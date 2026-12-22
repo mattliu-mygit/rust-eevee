@@ -221,7 +221,9 @@ stops on `server.stop()`, or once the product's last `Arc` of it and the last se
 gone. What would stop a session's own app-server (it exits, it breaks the protocol, it doesn't
 end a turn eevee interrupted within the grace) stops the shared one, and every session on it
 fails. `server.models()` lists the models it offers (`model/list`, hidden ones included), each
-with its reasoning efforts and default effort.
+with its reasoning efforts and default effort, and `server.configured_effort(folder)` says the
+effort Codex's config names for a thread there (`config/read`'s `model_reasoning_effort`), or
+none, when the model's default applies.
 
 ```rust,no_run
 use eevee::session::{CodexServer, Session};
@@ -352,7 +354,10 @@ What runs where today (anything else is refused):
   user's MCP servers too, whose tools can reach the network: Claude at `ask`, `auto`, and `full`
   and Codex at every level load them with `settings: user`, so that pair is refused there.
 - `web`: whether its web search and fetch tools are on.
-- `effort`: the model's reasoning effort.
+- `effort`: the model's reasoning effort: `minimal` (Codex only), `low`, `medium`, `high`,
+  `xhigh`, `max`, or `ultra` (Codex only). Codex runs `max` and `ultra` on the models whose
+  efforts list them (`server.models()`); Codex 0.162.1 takes either for any model without an
+  error, so a product that offers them checks the model's list first.
 - `keep_session`: whether the CLI keeps the session so a later run can resume it.
 
 `web`, `network`, and `folders` are upper bounds: a run never gets more than it asks for, but

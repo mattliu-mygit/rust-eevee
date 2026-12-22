@@ -615,6 +615,8 @@ fn the_system_prompt_opens_the_prompt() {
         (Effort::Medium, "medium"),
         (Effort::High, "high"),
         (Effort::XHigh, "xhigh"),
+        (Effort::Max, "max"),
+        (Effort::Ultra, "ultra"),
     ] {
         spec.profile.effort = Some(effort);
         let _ = run(&spec, "Rate it.");
@@ -773,11 +775,6 @@ fn a_setting_codex_cant_enforce_is_refused() {
                 options(s).disabled_mcp_servers = strings(&["chat", "my.chat"]);
             }),
             &["codex", "my.chat"],
-        ),
-        // Codex's highest effort is xhigh.
-        (
-            with(&|s| s.profile.effort = Some(Effort::Max)),
-            &["codex", "effort", "max"],
         ),
         // Everything allowed needs a provider.
         (

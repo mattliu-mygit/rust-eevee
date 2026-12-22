@@ -265,14 +265,18 @@ fn policy(level: Level) -> (&'static str, &'static str) {
     }
 }
 
-/// Codex's `effort` for `effort`; `max` was refused by [`RunSpec::check`].
-fn effort_value(effort: Effort) -> &'static str {
+/// Codex's `effort` for `effort`, by Codex's name. `max` and `ultra` run on the models whose
+/// efforts list them ([`super::ModelInfo::supported_efforts`]); Codex 0.162.1 takes either for
+/// any model without an error, so a product that offers them checks the model's list first.
+pub(crate) fn effort_value(effort: Effort) -> &'static str {
     match effort {
         Effort::Minimal => "minimal",
         Effort::Low => "low",
         Effort::Medium => "medium",
         Effort::High => "high",
-        Effort::XHigh | Effort::Max => "xhigh",
+        Effort::XHigh => "xhigh",
+        Effort::Max => "max",
+        Effort::Ultra => "ultra",
     }
 }
 

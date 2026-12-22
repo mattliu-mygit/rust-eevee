@@ -756,6 +756,11 @@ fn a_setting_claude_cant_enforce_is_refused() {
             with(&|s| s.profile.effort = Some(Effort::Minimal)),
             &["claude", "effort", "minimal"],
         ),
+        // And its highest is max: ultra is Codex's.
+        (
+            with(&|s| s.profile.effort = Some(Effort::Ultra)),
+            &["claude", "effort", "ultra"],
+        ),
         // A spending limit Claude can't hold.
         (
             with(&|s| options(s).budget_usd = Some(-1.0)),

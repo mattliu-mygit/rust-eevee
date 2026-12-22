@@ -94,6 +94,7 @@ mod codex;
 mod codex_server;
 mod pause;
 
+pub(crate) use codex::effort_value as codex_effort;
 pub use codex_server::{CodexServer, ModelInfo};
 mod process;
 mod remote;
@@ -2051,13 +2052,7 @@ fn check_options(wire: Wire, name: &str, options: &TurnOptions) -> Result<(), Er
                 crate::once::claude::effort_value(effort)?;
             }
         }
-        Wire::Codex => {
-            if options.effort == Some(Effort::Max) {
-                return Err(refused(
-                    "codex takes no effort max; its highest is xhigh".into(),
-                ));
-            }
-        }
+        Wire::Codex => {}
         Wire::Acp => {
             if options.effort.is_some() {
                 return Err(refused(format!(

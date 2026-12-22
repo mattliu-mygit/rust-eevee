@@ -43,7 +43,7 @@ use serde_json::{Map, Value, json};
 
 use super::CommandLine;
 use crate::error::{Error, Kind};
-use crate::spec::{Agent, CodexOptions, Effort, Level, Placement, RunSpec, Settings};
+use crate::spec::{Agent, CodexOptions, Level, Placement, RunSpec, Settings};
 
 /// Level `none`'s deny-by-default permission profile: commands may read only the workdir and
 /// the minimal OS runtime paths; `CODEX_HOME` is outside what they may read.
@@ -113,7 +113,10 @@ pub(crate) fn command_line(
     if let Some(effort) = profile.effort {
         config(
             &mut args,
-            format!("model_reasoning_effort=\"{}\"", effort_value(effort)?),
+            format!(
+                "model_reasoning_effort=\"{}\"",
+                crate::session::codex_effort(effort)
+            ),
         );
     }
     let settings_none = profile.settings == Settings::None;
@@ -214,19 +217,6 @@ pub(crate) fn stdin(spec: &RunSpec, prompt: &str) -> String {
         Some(system) => format!("{system}\n\n{prompt}"),
         None => prompt.to_string(),
     }
-}
-
-/// The value Codex's `model_reasoning_effort` takes for `effort`; Codex has no `max`, which
-/// [`crate::spec::RunSpec::check`] refuses.
-fn effort_value(effort: Effort) -> Result<&'static str, Error> {
-    Ok(match effort {
-        Effort::Minimal => "minimal",
-        Effort::Low => "low",
-        Effort::Medium => "medium",
-        Effort::High => "high",
-        Effort::XHigh => "xhigh",
-        Effort::Max => return Err(refused("codex takes no effort max; its highest is xhigh")),
-    })
 }
 
 /// `schema` as Codex's strict structured output takes it: no `uniqueItems` (which the answer's

@@ -1852,12 +1852,21 @@ fn codex_effort_per_turn_sets_the_turn_effort() {
         .map(|m| m["params"]["effort"].clone())
         .collect();
     assert_eq!(efforts, [json!("minimal"), json!("high")]);
-    let max = TurnOptions {
-        effort: Some(Effort::Max),
-        ..TurnOptions::default()
-    };
-    let error = session.turn_with("Hello?", &max).map(|_| ()).unwrap_err();
-    assert_eq!(error.kind, Kind::Refused, "{error}");
+    // Codex's `max` and `ultra` go by Codex's names, for the models whose efforts list them.
+    for (effort, name) in [(Effort::Max, "max"), (Effort::Ultra, "ultra")] {
+        let options = TurnOptions {
+            effort: Some(effort),
+            ..TurnOptions::default()
+        };
+        until(&session.turn_with("Hello?", &options).unwrap(), ended);
+        let sent = setup
+            .read()
+            .iter()
+            .filter(|m| m["method"] == "turn/start")
+            .map(|m| m["params"]["effort"].clone())
+            .next_back();
+        assert_eq!(sent, Some(json!(name)));
+    }
     session.stop().unwrap();
 
     // With no effort in the spec, a turn after one that named an effort must name one: Codex
@@ -2438,6 +2447,41 @@ fn the_shared_app_server_stops_with_its_last_session() {
     assert!(!server.running());
     let error = session.turn("Hello?").map(|_| ()).unwrap_err();
     assert_eq!(error.kind, Kind::Failed, "{error}");
+}
+
+#[test]
+fn configured_effort_reads_only_the_configs_effort_for_a_folder() {
+    let setup = Setup::new("codex-shared-configured-effort");
+    let server = CodexServer::start(&setup.spec()).unwrap();
+    let folder = setup.spec().workdir;
+    assert_eq!(server.configured_effort(&folder).unwrap(), None);
+    let asked: Vec<Value> = setup
+        .read()
+        .into_iter()
+        .filter(|m| m["method"] == "config/read")
+        .map(|m| m["params"].clone())
+        .collect();
+    assert_eq!(
+        asked,
+        [json!({"cwd": folder.display().to_string(), "includeLayers": false})]
+    );
+    for (mode, answer) in [
+        ("ultra", Ok(Some("ultra".to_string()))),
+        ("refuse", Err(Kind::Failed)),
+        ("number", Err(Kind::Protocol)),
+        ("bad-name", Err(Kind::Protocol)),
+    ] {
+        let setup = Setup::new("codex-shared-configured-effort-mode");
+        let mut spec = setup.spec();
+        spec.additions
+            .env
+            .insert("STAND_IN_EFFORT".into(), mode.into());
+        let server = CodexServer::start(&spec).unwrap();
+        let read = server
+            .configured_effort(&spec.workdir)
+            .map_err(|error| error.kind);
+        assert_eq!(read, answer, "{mode}");
+    }
 }
 
 #[test]

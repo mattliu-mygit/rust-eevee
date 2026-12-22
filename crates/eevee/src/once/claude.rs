@@ -224,7 +224,7 @@ fn refuse_project_settings(workdir: &Path) -> Result<(), Error> {
 }
 
 /// The value Claude's `--effort` takes for `effort`; Claude Code 2.1.314 takes all but
-/// `minimal`, which [`crate::spec::RunSpec::check`] refuses.
+/// `minimal` and `ultra`, which [`crate::spec::RunSpec::check`] refuses.
 pub(crate) fn effort_value(effort: Effort) -> Result<&'static str, Error> {
     Ok(match effort {
         Effort::Minimal => {
@@ -235,6 +235,9 @@ pub(crate) fn effort_value(effort: Effort) -> Result<&'static str, Error> {
         Effort::High => "high",
         Effort::XHigh => "xhigh",
         Effort::Max => "max",
+        Effort::Ultra => {
+            return Err(refused("claude takes no effort ultra; its highest is max"));
+        }
     })
 }
 

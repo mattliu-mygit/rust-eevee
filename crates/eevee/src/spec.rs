@@ -1159,6 +1159,11 @@ fn check_claude(profile: &Profile, options: &ClaudeOptions, provider: bool) -> R
             "claude takes no effort minimal; its lowest is low".into(),
         ));
     }
+    if profile.effort == Some(Effort::Ultra) {
+        return Err(refused(
+            "claude takes no effort ultra; its highest is max".into(),
+        ));
+    }
     if profile.level == Level::ReadOnly && profile.settings == Settings::User {
         return Err(refused(
             "claude can't keep read_only with settings: user: the user's allow rules would \
@@ -1316,11 +1321,6 @@ fn check_codex(spec: &RunSpec, options: &CodexOptions) -> Result<(), Error> {
             "codex can't turn off the MCP server {name:?}: only names of letters, digits, - and _ \
              can be turned off"
         )));
-    }
-    if profile.effort == Some(Effort::Max) {
-        return Err(refused(
-            "codex takes no effort max; its highest is xhigh".into(),
-        ));
     }
     if let Some(tokens) = options.context_budget
         && !CONTEXT_BUDGETS.contains(&tokens)
@@ -1999,7 +1999,11 @@ pub enum Effort {
     Medium,
     High,
     XHigh,
+    /// Claude's highest, and Codex's `max` on the models whose efforts list it.
     Max,
+    /// Codex's `ultra`, on the models whose efforts list it ([`crate::session::ModelInfo`]);
+    /// only Codex takes it.
+    Ultra,
 }
 
 /// Claude Code's own options. The default adds nothing to the command line or the environment.

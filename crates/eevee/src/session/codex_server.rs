@@ -36,6 +36,9 @@
 //! runs until [`CodexServer::stop`], or until the last session on it and the product's last
 //! [`Arc`] of it are dropped.
 //!
+//! [`CodexServer::configured_effort`] asks `config/read` for a folder, as the source does for a
+//! turn that keeps Codex's configured effort, and reads only `config.model_reasoning_effort`.
+//!
 //! [`CodexServer::models`] asks `model/list` as the source does, `{includeHidden: true, limit:
 //! 100, cursor}` from a `null` cursor, at most 16 pages, and reads each row as it reads its
 //! model's: `model`, `supportedReasoningEfforts[].reasoningEffort`, `defaultReasoningEffort`,
@@ -84,7 +87,7 @@ pub struct ModelInfo {
     pub display_name: Option<String>,
     /// The reasoning efforts it supports, in Codex's names and order (such as `low`,
     /// `medium`, `high`, `xhigh`); empty when Codex lists none. A turn's [`crate::spec::Effort`]
-    /// goes to Codex by the same names, `xhigh` for `XHigh`.
+    /// goes to Codex by the same names: `xhigh` for `XHigh`, `max` for `Max`, `ultra` for `Ultra`.
     pub supported_efforts: Vec<String>,
     /// The effort Codex uses for it when a turn names none; `None` when Codex says none.
     pub default_effort: Option<String>,
@@ -300,6 +303,31 @@ impl CodexServer {
             }
         }
         Err(unreadable(&format!("more than {MODEL_PAGES} pages")))
+    }
+
+    /// The reasoning effort Codex's config names for a thread in `cwd`
+    /// (`model_reasoning_effort`), as the source reads it for a turn that keeps the provider's
+    /// default: `config/read` with `{cwd, includeLayers: false}`, of whose answer only that key
+    /// is read; `None` when the config names none, so the model's default effort applies
+    /// ([`ModelInfo::default_effort`]). `Protocol` when the answer has no `config` object or the
+    /// key isn't `null` or an effort's name as [`CodexServer::models`] reads one, `Failed` when
+    /// the app-server refuses or has stopped.
+    pub fn configured_effort(&self, cwd: &std::path::Path) -> Result<Option<String>, Error> {
+        let answer = self.call(
+            "config/read",
+            json!({"cwd": cwd.display().to_string(), "includeLayers": false}),
+        )?;
+        let config = answer["config"]
+            .as_object()
+            .ok_or_else(|| protocol("codex's config/read answered without a config".into()))?;
+        match config.get("model_reasoning_effort") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(effort)) if effort_name(effort) => Ok(Some(effort.clone())),
+            Some(_) => Err(protocol(
+                "codex's config/read named a model_reasoning_effort that isn't an effort's name"
+                    .into(),
+            )),
+        }
     }
 
     /// Stops the app-server and everything it started. Every session on it fails as when its

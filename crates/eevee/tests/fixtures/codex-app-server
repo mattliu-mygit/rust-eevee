@@ -53,6 +53,10 @@ request names; STAND_IN_MODELS changes it: "repeat-cursor" names the first page'
 "bad-effort" lists an effort that isn't one, "many-pages" always names a new cursor, and "refuse"
 answers with an error.
 
+`config/read` answers with a config whose `model_reasoning_effort` is STAND_IN_EFFORT, or none
+when it is unset; "refuse" answers with an error, "number" names the effort 3, and "bad-name"
+names "a b", which isn't an effort's name.
+
 It appends what it saw to agent-log.jsonl in its working folder: its start (argv, the folder,
 the environment, its pid), and every message it read.
 """
@@ -510,6 +514,20 @@ def main():
             completed(thread=thread, turn=turn_id)
         elif method == "model/list":
             models(message_in)
+        elif method == "config/read":
+            effort = os.environ.get("STAND_IN_EFFORT")
+            if effort == "refuse":
+                emit({"id": message_in["id"], "error": {"code": -32603,
+                                                        "message": "config unreadable"}})
+            elif effort == "number":
+                answer(message_in, {"config": {"model_reasoning_effort": 3}})
+            elif effort == "bad-name":
+                answer(message_in, {"config": {"model_reasoning_effort": "a b"}})
+            elif effort:
+                answer(message_in, {"config": {"model": "stand-in-model",
+                                               "model_reasoning_effort": effort}, "origins": {}})
+            else:
+                answer(message_in, {"config": {"model": "stand-in-model"}, "origins": {}})
         else:
             emit({"id": message_in["id"], "error": {"code": -32601,
                                                     "message": "unknown method " + method}})
