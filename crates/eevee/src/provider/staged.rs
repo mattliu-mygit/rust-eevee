@@ -95,11 +95,12 @@ pub(crate) struct Steps<'a> {
 }
 
 /// Runs the redaction `redact` (a [`Form::Raw`](super::redact::Form::Raw) command line) through
-/// [`STAGE`] in the folder `folder` (relative to `/`), brings the staged file back in chunks of
-/// at most `chunk` bytes, and returns what the redaction printed, decompressed, reading at most
-/// `limit` bytes of it. The folder is removed on every path, by the staging step when the file
-/// came back inline, else by a step of its own at the end, whose failure is ignored: the folder
-/// then stays, readable only by root, until the environment is deleted.
+/// [`STAGE`] in the folder `<folder>-<n>` (relative to `/`) for its `n`th try, brings the staged
+/// file back in chunks of at most `chunk` bytes, and returns what the redaction printed,
+/// decompressed, reading at most `limit` bytes of it. Every try's folder is removed, by the
+/// staging step when it exited, else by one step at the end, whose failure is ignored; a folder
+/// that step misses, as one a try whose answer was lost makes later, stays, readable only by
+/// root, until the environment is deleted.
 pub(crate) fn fetch(
     redact: Vec<String>,
     folder: &str,
@@ -107,25 +108,31 @@ pub(crate) fn fetch(
     limit: u64,
     steps: Steps<'_>,
 ) -> Result<Vec<u8>, Failed> {
-    let mut stage = vec![
-        "sh".to_string(),
-        "-c".to_string(),
-        STAGE.to_string(),
-        "sh".to_string(),
-        folder.to_string(),
-        chunk.to_string(),
-    ];
-    stage.extend(redact);
     let Steps { run, wait, sleep } = steps;
-    let staged = tried(wait, sleep, || match run(stage.clone()) {
-        Ok((Command::Exited(0), out)) => staged(&out),
-        Ok((command, out)) => Err(Failed::Ended(command, out)),
-        Err((step, error)) => Err(Failed::Provider(step, error)),
+    // Each try stages in a folder of its own: a try whose answer was lost may still be running.
+    let mut folders: Vec<String> = Vec::new();
+    let staged = tried(wait, sleep, || {
+        let folder = format!("{folder}-{}", folders.len() + 1);
+        folders.push(folder.clone());
+        let mut stage: Vec<String> = ["sh", "-c", STAGE, "sh", &folder, &chunk.to_string()]
+            .map(String::from)
+            .to_vec();
+        stage.extend(redact.iter().cloned());
+        match run(stage) {
+            Ok((Command::Exited(0), out)) => staged(&out),
+            Ok((command, out)) => Err(Failed::Ended(command, out)),
+            Err((step, error)) => Err(Failed::Provider(step, error)),
+        }
     });
     let compressed = match staged {
-        Ok(Staged::Inline(bytes)) => bytes,
+        Ok(Staged::Inline(bytes)) => {
+            // The last try removed its own folder.
+            folders.pop();
+            remove(run, &folders);
+            bytes
+        }
         Ok(Staged::Kept { size, sha256 }) => {
-            let file = format!("{folder}/staged");
+            let file = format!("{}/staged", folders[folders.len() - 1]);
             let read = chunks(run, wait, sleep, &file, size, chunk).and_then(|bytes| {
                 match hex(&Sha256::digest(&bytes)) == sha256 {
                     true => Ok(bytes),
@@ -134,14 +141,16 @@ pub(crate) fn fetch(
                     )),
                 }
             });
-            remove(run, folder);
+            remove(run, &folders);
             read?
         }
         Err(failed) => {
-            // A staging step that ended otherwise removed its folder, unless it was stopped.
-            if !matches!(failed, Failed::Ended(Command::Exited(_), _)) {
-                remove(run, folder);
+            // A staging step that exited removed its own folder; one stopped, or whose answer
+            // was lost, may not have.
+            if matches!(failed, Failed::Ended(Command::Exited(_), _)) {
+                folders.pop();
             }
+            remove(run, &folders);
             return Err(failed);
         }
     };
@@ -274,9 +283,14 @@ fn tried<T>(
     }
 }
 
-/// Removes `folder` there, ignoring a failure.
-fn remove(run: &mut Run<'_>, folder: &str) {
-    let _ = run(["rm", "-rf", "--", folder].map(String::from).to_vec());
+/// Removes `folders` there, ignoring a failure.
+fn remove(run: &mut Run<'_>, folders: &[String]) {
+    if folders.is_empty() {
+        return;
+    }
+    let mut argv: Vec<String> = ["rm", "-rf", "--"].map(String::from).to_vec();
+    argv.extend(folders.iter().cloned());
+    let _ = run(argv);
 }
 
 /// `text` in base64, lines split anywhere, decoded.
@@ -575,8 +589,10 @@ mod tests {
             redacted(Form::Raw, &fetched.result.unwrap(), 0, 1).unwrap(),
             whole
         );
-        assert_eq!(fetched.argvs.len(), 2);
-        assert!(fetched.argvs.iter().all(|argv| argv[2] == STAGE));
+        // Then the first try's folder is removed, in case it was still staging.
+        assert_eq!(fetched.argvs.len(), 3);
+        assert!(fetched.argvs[..2].iter().all(|argv| argv[2] == STAGE));
+        assert_eq!(fetched.argvs[2][2..], ["--", "tmp/eevee-save-test-1"]);
         assert_removed(&root);
 
         // The staging step's answer lost once: it runs again, in a folder made afresh.
@@ -600,8 +616,13 @@ mod tests {
             redacted(Form::Raw, &fetched.result.unwrap(), 0, 1).unwrap(),
             whole
         );
-        assert_eq!(fetched.argvs[0], fetched.argvs[1]);
+        assert_eq!(fetched.argvs[0][4], "tmp/eevee-save-test-1");
+        assert_eq!(fetched.argvs[1][4], "tmp/eevee-save-test-2");
         assert_eq!(fetched.argvs[1][2], STAGE);
+        assert_eq!(
+            fetched.argvs.last().unwrap()[2..],
+            ["--", "tmp/eevee-save-test-1", "tmp/eevee-save-test-2"]
+        );
         assert_eq!(offsets(&fetched.argvs), [0, chunk, 2 * chunk]);
         assert_removed(&root);
 
