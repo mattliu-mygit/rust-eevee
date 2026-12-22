@@ -129,6 +129,17 @@ impl Setup {
         }
     }
 
+    /// [`Setup::spec`] with Codex's model `model`, which the stand-in's threads run.
+    fn spec_of_model(&self, model: &str) -> RunSpec {
+        RunSpec {
+            agent: Agent::Codex {
+                model: Some(model.into()),
+                options: CodexOptions::default(),
+            },
+            ..self.spec()
+        }
+    }
+
     /// What the stand-in logged, in order.
     fn log(&self) -> Vec<Value> {
         std::fs::read_to_string(self.workdir().join("agent-log.jsonl"))
@@ -1444,12 +1455,11 @@ fn each_level_and_setting_maps_to_the_app_server_and_its_thread() {
         let (start, read) = setup.last_run();
         let argv = serde_json::from_value(start["argv"].clone()).unwrap();
         let env = serde_json::from_value(start["env"].clone()).unwrap();
-        (
-            argv,
-            env,
-            read[2]["params"].clone(),
-            read[3]["params"].clone(),
-        )
+        // A turn with an effort first asks model/list, which lists it for the thread's model.
+        let turn = (read.iter())
+            .find(|m| m["method"] == "turn/start")
+            .expect("turn/start");
+        (argv, env, read[2]["params"].clone(), turn["params"].clone())
     };
     let strs = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
     let thread = |policy: &str, sandbox: &str| json!({"cwd": cwd, "approvalPolicy": policy, "sandbox": sandbox});
@@ -1891,6 +1901,155 @@ fn codex_effort_per_turn_sets_the_turn_effort() {
     assert_eq!(starts.len(), 2);
     assert_eq!(starts[0].get("effort"), None);
     assert_eq!(starts[1]["effort"], "high");
+}
+
+/// The methods the stand-in read, in order.
+fn methods(setup: &Setup) -> Vec<String> {
+    (setup.read().iter())
+        .filter_map(|m| m["method"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[test]
+fn a_codex_turns_effort_must_be_one_model_list_lists_for_the_threads_model() {
+    // invented-model lists low, medium, high, and xhigh; Codex would take max for it without an
+    // error, so eevee refuses it before turn/start, on its own app-server and on a shared one.
+    let effort = |effort| TurnOptions {
+        effort: Some(effort),
+        ..TurnOptions::default()
+    };
+    let setup = Setup::new("codex-effort-listed");
+    let spec = setup.spec_of_model("invented-model");
+    let session = Session::start(&spec).unwrap();
+    let error = session
+        .turn_with("Hello?", &effort(Effort::Max))
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(
+        error.message.contains(
+            "the model invented-model takes the efforts low, medium, high, xhigh, not max"
+        ),
+        "{error}"
+    );
+    assert!(!methods(&setup).contains(&"turn/start".to_string()));
+    // A listed effort goes, after the list that holds it.
+    until(
+        &session.turn_with("Hello?", &effort(Effort::High)).unwrap(),
+        ended,
+    );
+    let read = methods(&setup);
+    let tail = &read[read.len() - 3..];
+    assert_eq!(tail, ["model/list", "model/list", "turn/start"], "{read:?}");
+    let sent = (setup.read().into_iter())
+        .rfind(|m| m["method"] == "turn/start")
+        .unwrap();
+    assert_eq!(sent["params"]["effort"], "high");
+    // A turn naming none sends none, and asks for no list.
+    let before = methods(&setup).len();
+    let fresh = Setup::new("codex-effort-none");
+    let none = Session::start(&fresh.spec_of_model("invented-model")).unwrap();
+    until(&none.turn("Hello?").unwrap(), ended);
+    assert!(!methods(&fresh).contains(&"model/list".to_string()));
+    assert_eq!(methods(&setup).len(), before);
+    // The spec's effort, sent with a turn naming none, is checked the same way.
+    let spec_max = RunSpec {
+        profile: Profile {
+            effort: Some(Effort::Max),
+            ..spec.profile.clone()
+        },
+        ..spec.clone()
+    };
+    let error = Session::start(&spec_max)
+        .unwrap()
+        .turn("Hello?")
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    session.stop().unwrap();
+
+    // On a shared app-server, the session's list is the server's.
+    let setup = Setup::new("codex-effort-listed-shared");
+    let spec = setup.spec_of_model("invented-model");
+    let server = CodexServer::start(&spec).unwrap();
+    let session = Session::start_on(&server, &spec).unwrap();
+    assert_eq!(session.codex_models().unwrap(), server.models().unwrap());
+    let error = session
+        .turn_with("Hello?", &effort(Effort::Ultra))
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("not ultra"), "{error}");
+    until(
+        &session.turn_with("Hello?", &effort(Effort::Low)).unwrap(),
+        ended,
+    );
+    assert_eq!(
+        (methods(&setup).iter())
+            .filter(|method| *method == "turn/start")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_codex_effort_that_cant_be_checked_says_why_and_a_turn_without_one_runs() {
+    let high = TurnOptions {
+        effort: Some(Effort::High),
+        ..TurnOptions::default()
+    };
+    for (mode, kind, says) in [
+        ("refuse", Kind::Failed, "no models today"),
+        ("bad-effort", Kind::Protocol, "an effort that isn't valid"),
+        (
+            "twice",
+            Kind::Protocol,
+            "lists the model invented-model more than once",
+        ),
+        (
+            "unlisted",
+            Kind::Refused,
+            "doesn't list the thread's model stand-in-model",
+        ),
+    ] {
+        let setup = Setup::new("codex-effort-unchecked");
+        let mut spec = match mode {
+            "twice" => setup.spec_of_model("invented-model"),
+            _ => setup.spec(),
+        };
+        spec.additions
+            .env
+            .insert("STAND_IN_MODELS".into(), mode.into());
+        let session = Session::start(&spec).unwrap();
+        if mode == "refuse" || mode == "bad-effort" {
+            // The list itself says why it can't be had.
+            let error = session.codex_models().unwrap_err();
+            assert_eq!(error.kind, kind, "{mode}: {error}");
+            assert!(error.message.contains("model/list"), "{mode}: {error}");
+        }
+        let error = session.turn_with("Hello?", &high).map(|_| ()).unwrap_err();
+        assert_eq!(error.kind, kind, "{mode}: {error}");
+        assert!(error.message.contains(says), "{mode}: {error}");
+        if mode == "refuse" || mode == "bad-effort" {
+            assert!(
+                error
+                    .message
+                    .contains("the effort high can't be checked against model/list"),
+                "{mode}: {error}"
+            );
+        }
+        assert!(
+            !methods(&setup).contains(&"turn/start".to_string()),
+            "{mode}"
+        );
+        // The product decides: a turn naming no effort runs with Codex's own.
+        let turn = session.turn("Hello?").unwrap();
+        assert_eq!(
+            until(&turn, ended).last(),
+            Some(&end(EndReason::Completed, None)),
+            "{mode}"
+        );
+    }
 }
 
 #[test]
@@ -2487,7 +2646,9 @@ fn configured_effort_reads_only_the_configs_effort_for_a_folder() {
 #[test]
 fn models_lists_what_the_app_server_offers() {
     let setup = Setup::new("codex-shared-models");
-    let server = CodexServer::start(&setup.spec()).unwrap();
+    // A model the recording lists, so the stand-in adds none of its own.
+    let spec = setup.spec_of_model("invented-model");
+    let server = CodexServer::start(&spec).unwrap();
     assert_eq!(server.version().as_deref(), Some("0.162.1"));
     let effort = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
     assert_eq!(
@@ -2525,7 +2686,7 @@ fn models_lists_what_the_app_server_offers() {
         ]
     );
     // Sessions on the server go on beside it.
-    let session = Session::start_on(&server, &setup.spec()).unwrap();
+    let session = Session::start_on(&server, &spec).unwrap();
     let turn = session.turn("Hello?").unwrap();
     until(&turn, ended);
     assert_eq!(server.models().unwrap().len(), 2);

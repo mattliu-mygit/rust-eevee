@@ -9,6 +9,8 @@
 //! → {method: "thread/start", id, params: {cwd, approvalPolicy, sandbox, [ephemeral], [config]}}
 //!   or {method: "thread/resume", id, params: {threadId, cwd, approvalPolicy, sandbox, [config]}}
 //!                                                       ← {id, result: {thread: {id, ...}, ...}}
+//! → {method: "model/list", id, params: {includeHidden: true, limit: 100, cursor}}, each page,
+//!   before a turn that sends an effort         ← {id, result: {data: [...], nextCursor}}
 //! → {method: "turn/start", id, params: {threadId, input: [{type: "text", text}], [effort]}}
 //!                       ← turn/started, then {id, result: {turn: {id}}}, the turn's items, ...,
 //!                         turn/completed {threadId, turn: {id, status, error}}
@@ -52,7 +54,14 @@
 //! one that sent one is refused when the spec names none, a carried session's across its pauses
 //! too; a session resumed by id ([`super::Session::resume`]) can't know what an earlier
 //! session's turns sent, so a product that names efforts per turn names one in the spec too, or
-//! on every turn. A turn's context budget can only be
+//! on every turn. Codex takes an effort its model doesn't list without an error, so before a
+//! turn that sends one eevee reads `model/list` as [`CodexServer::models`] does (the source
+//! reads it before each turn too) and refuses the effort unless the list holds the thread's
+//! model, as `thread/start` or `thread/resume` named it, once, with that effort; a list that
+//! can't be read fails the turn with its error, and a thread whose model Codex didn't name is
+//! `Protocol`. Nothing is sent then, and a turn naming no effort still runs. The same holds on a
+//! shared app-server and on a provider, where [`super::Session::codex_models`] reads the list
+//! from the session's own app-server. A turn's context budget can only be
 //! the thread's own: the source reloads the thread (`thread/unsubscribe`, then `thread/resume`
 //! with the new config) to change it, which waits for a shared app-server here; a new thread's first prompt opens with the system
 //! prompt, as `run_once` gives Codex one. [`CodexOptions::context_budget`] goes in the thread's
@@ -119,7 +128,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::codex_server::CodexServer;
+use super::codex_server::{CodexServer, ModelInfo};
 use super::{
     Answer, Conn, Done, Link, Pending as Waiting, Reader as AnyReader, SETUP_TIMEOUT, Session,
     State, TurnOptions, Wire, check_options, failed, protocol, refused,
@@ -265,9 +274,9 @@ fn policy(level: Level) -> (&'static str, &'static str) {
     }
 }
 
-/// Codex's `effort` for `effort`, by Codex's name. `max` and `ultra` run on the models whose
-/// efforts list them ([`super::ModelInfo::supported_efforts`]); Codex 0.162.1 takes either for
-/// any model without an error, so a product that offers them checks the model's list first.
+/// Codex's `effort` for `effort`, by Codex's name. A session sends it only when the thread's
+/// model lists it ([`super::ModelInfo::supported_efforts`], the module docs say how); `run_once`
+/// sends it unchecked, having no model list to ask.
 pub(crate) fn effort_value(effort: Effort) -> &'static str {
     match effort {
         Effort::Minimal => "minimal",
@@ -421,6 +430,10 @@ fn open_thread(
     };
     let reader = reader(&mut state);
     reader.thread = session.id.clone();
+    reader.model = opened["model"]
+        .as_str()
+        .filter(|model| !model.is_empty() && model.len() <= 256)
+        .map(str::to_string);
     reader.effort = spec.profile.effort.map(effort_value);
     reader.budget = options.context_budget;
     if resume.is_none()
@@ -440,34 +453,22 @@ pub(super) fn turn(
     options: &TurnOptions,
 ) -> Result<(mpsc::Receiver<Event>, Arc<Done>), Error> {
     check_options(Wire::Codex, AGENT, options)?;
+    // Refused for what the session's state refuses first, then for its effort, which takes
+    // Codex's model/list, and once more for the state, which may have changed meanwhile.
+    let (effort, model) = {
+        let mut state = conn.lock();
+        let effort = admit(&mut state, options)?;
+        (effort, reader(&mut state).model.clone())
+    };
+    if let Some(effort) = effort {
+        check_effort(conn, model.as_deref(), effort)?;
+    }
     let (sender, events) = mpsc::channel();
     let done = Arc::new(Done::default());
     let (answered, answer) = mpsc::channel();
     let key = {
         let mut state = conn.lock();
-        if state.stopped {
-            return Err(refused("the session has stopped".into()));
-        }
-        if let Some(why) = &state.closed {
-            return Err(failed(why.clone()));
-        }
-        if state.turn.is_some() {
-            return Err(refused(
-                "a turn is running; interrupt or steer it, or wait for it to end".into(),
-            ));
-        }
-        let effort = options.effort.map(effort_value);
-        let thread = reader(&mut state);
-        if let Some(tokens) = options.context_budget
-            && thread.budget != Some(tokens)
-        {
-            return Err(refused(other_budget(thread.budget)));
-        }
-        let effort = effort.or(thread.effort);
-        if effort.is_none() && thread.sent_effort {
-            return Err(refused(KEPT_EFFORT.into()));
-        }
-        thread.turn_effort = effort;
+        reader(&mut state).turn_effort = admit(&mut state, options)?;
         let text = match reader(&mut state).system.take() {
             Some(system) => format!("{system}\n\n{input}"),
             None => input.to_string(),
@@ -521,6 +522,79 @@ pub(super) fn turn(
     Ok((events, done))
 }
 
+/// What the session's state refuses a turn with `options` for (stopped, closed, a turn
+/// running, another context budget, or no effort after one Codex may keep), else the effort the
+/// turn sends: its own, else the spec's.
+fn admit(state: &mut State, options: &TurnOptions) -> Result<Option<&'static str>, Error> {
+    if state.stopped {
+        return Err(refused("the session has stopped".into()));
+    }
+    if let Some(why) = &state.closed {
+        return Err(failed(why.clone()));
+    }
+    if state.turn.is_some() {
+        return Err(refused(
+            "a turn is running; interrupt or steer it, or wait for it to end".into(),
+        ));
+    }
+    let thread = reader(state);
+    if let Some(tokens) = options.context_budget
+        && thread.budget != Some(tokens)
+    {
+        return Err(refused(other_budget(thread.budget)));
+    }
+    let effort = options.effort.map(effort_value).or(thread.effort);
+    if effort.is_none() && thread.sent_effort {
+        return Err(refused(KEPT_EFFORT.into()));
+    }
+    Ok(effort)
+}
+
+/// Refuses `effort` unless Codex's `model/list` lists it for the thread's model `model`, since
+/// Codex takes an effort its model doesn't list without an error. A list that can't be read
+/// fails with its own error, saying the effort couldn't be checked; a thread whose model Codex
+/// didn't name is `Protocol`; a model the list doesn't hold, or holds twice, is refused.
+fn check_effort(conn: &Conn, model: Option<&str>, effort: &str) -> Result<(), Error> {
+    let Some(model) = model else {
+        return Err(protocol(format!(
+            "codex opened the thread without naming its model, so the effort {effort} can't be \
+             checked against model/list"
+        )));
+    };
+    let models = models(conn).map_err(|error| {
+        Error::new(
+            error.kind,
+            format!(
+                "codex: the effort {effort} can't be checked against model/list: {}",
+                error.message
+            ),
+        )
+    })?;
+    let mut listed = models.iter().filter(|info| info.id == model);
+    match (listed.next(), listed.next()) {
+        (Some(info), None) if info.supported_efforts.iter().any(|known| known == effort) => Ok(()),
+        (Some(info), None) => Err(refused(format!(
+            "codex: the model {model} takes the efforts {}, not {effort}",
+            match info.supported_efforts.join(", ") {
+                none if none.is_empty() => "none listed".to_string(),
+                listed => listed,
+            }
+        ))),
+        (None, _) => Err(refused(format!(
+            "codex: model/list doesn't list the thread's model {model}, so the effort {effort} \
+             can't be checked; send the turn without one"
+        ))),
+        (Some(_), Some(_)) => Err(protocol(format!(
+            "codex's model/list lists the model {model} more than once"
+        ))),
+    }
+}
+
+/// The models the app-server `conn` talks to offers, as [`CodexServer::models`] reads them.
+pub(super) fn models(conn: &Conn) -> Result<Vec<ModelInfo>, Error> {
+    super::codex_server::read_models(|params| call(conn, "model/list", params))
+}
+
 /// Whether the running turn is the one `done` ends.
 fn owns(state: &State, done: &Arc<Done>) -> bool {
     state
@@ -552,6 +626,9 @@ fn reader(state: &mut State) -> &mut Reader {
 pub(crate) struct Reader {
     /// The session's thread.
     thread: String,
+    /// The thread's model, as `thread/start` or `thread/resume` named it; `None` when it named
+    /// none, so no effort can be checked against its model's.
+    model: Option<String>,
     /// The spec's effort, sent with every turn that names none of its own.
     effort: Option<&'static str>,
     /// The effort the running turn's `turn/start` sends.

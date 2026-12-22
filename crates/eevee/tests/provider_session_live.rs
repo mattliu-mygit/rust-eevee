@@ -171,16 +171,7 @@ fn an_acp_session_on_a_provider_matches_the_local_one_turn_for_turn() {
     remote.stop().unwrap();
 
     // The same agent on this machine, at `full` with the user's say-so.
-    let mut local = provider_spec(&world, &provider);
-    local.placement = Placement::Local;
-    local.login = Login::Stored;
-    local.profile.settings = Settings::User;
-    local.allow_full_locally = true;
-    local.additions.env.insert(
-        "PATH".into(),
-        format!("{}:/usr/bin:/bin", world.bin().display()),
-    );
-    let session = Session::start(&local).unwrap();
+    let session = Session::start(&local_of(&world, &provider_spec(&world, &provider))).unwrap();
     let here: Vec<Vec<Event>> = ["Look around.", "approve it", "Again."]
         .iter()
         .map(|prompt| run_turn(&session, prompt))
@@ -795,16 +786,7 @@ fn a_codex_session_on_a_provider_matches_the_recorded_protocol() {
     let read: Vec<Value> = logged(&world, "read");
 
     // The same app-server on this machine, at `full` with the user's say-so.
-    let mut local = spec.clone();
-    local.placement = Placement::Local;
-    local.login = Login::Stored;
-    local.profile.settings = Settings::User;
-    local.allow_full_locally = true;
-    local.additions.env.insert(
-        "PATH".into(),
-        format!("{}:/usr/bin:/bin", world.bin().display()),
-    );
-    let session = Session::start(&local).unwrap();
+    let session = Session::start(&local_of(&world, &spec)).unwrap();
     let here: Vec<Vec<Event>> = prompts.iter().map(|p| run_turn(&session, p)).collect();
     session.stop().unwrap();
     assert_eq!(there, here);
@@ -2046,6 +2028,167 @@ fn a_codex_turn_naming_no_effort_after_one_that_did_is_refused_across_a_pause() 
     assert!(world.environments().is_empty());
     assert_eq!(world.sent("create").len(), 1);
     session.stop().unwrap();
+}
+
+/// `spec` run on this machine instead: the same stand-ins, at `full` with the user's say-so.
+fn local_of(world: &World, spec: &RunSpec) -> RunSpec {
+    let mut local = spec.clone();
+    local.placement = Placement::Local;
+    local.login = Login::Stored;
+    local.profile.settings = Settings::User;
+    local.allow_full_locally = true;
+    local.additions.env.insert(
+        "PATH".into(),
+        format!("{}:/usr/bin:/bin", world.bin().display()),
+    );
+    local
+}
+
+/// Codex running `model`, whose efforts the stand-in's model/list says.
+fn codex_of(model: &str) -> Agent {
+    match codex() {
+        Agent::Codex { options, .. } => Agent::Codex {
+            model: Some(model.into()),
+            options,
+        },
+        _ => unreachable!("codex() is Codex"),
+    }
+}
+
+#[test]
+fn a_codex_session_on_a_provider_lists_its_models_and_checks_efforts_as_on_this_machine() {
+    let world = cli_world("session-live-codex-models");
+    let provider = world.provider();
+    let mut spec = provider_spec(&world, &provider);
+    // It lists low, medium, high, and xhigh.
+    spec.agent = codex_of("invented-model");
+    let remote = Session::start(&spec).unwrap();
+    let there = remote.codex_models().unwrap();
+    let local = Session::start(&local_of(&world, &spec)).unwrap();
+    assert_eq!(there, local.codex_models().unwrap());
+    local.stop().unwrap();
+    let listed = there
+        .iter()
+        .find(|model| model.id == "invented-model")
+        .unwrap();
+    assert_eq!(listed.supported_efforts, ["low", "medium", "high", "xhigh"]);
+    assert_eq!(listed.default_effort.as_deref(), Some("medium"));
+
+    // An effort the thread's model doesn't list is refused before the turn, there as here.
+    let max = TurnOptions {
+        effort: Some(Effort::Max),
+        ..TurnOptions::default()
+    };
+    let error = remote.turn_with("Hello?", &max).map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(
+        error
+            .message
+            .contains("the model invented-model takes the efforts"),
+        "{error}"
+    );
+    let starts = || {
+        (logged(&world, "read").iter())
+            .filter(|entry| entry["message"]["method"] == "turn/start")
+            .count()
+    };
+    assert_eq!(starts(), 0);
+    // A listed one goes.
+    let high = TurnOptions {
+        effort: Some(Effort::High),
+        ..TurnOptions::default()
+    };
+    let ended = events(&remote.turn_with("Hello?", &high).unwrap());
+    assert!(
+        matches!(
+            ended.last(),
+            Some(Event::TurnEnded {
+                reason: EndReason::Completed,
+                ..
+            })
+        ),
+        "{ended:?}"
+    );
+    let sent = (logged(&world, "read").into_iter())
+        .rfind(|entry| entry["message"]["method"] == "turn/start")
+        .unwrap();
+    assert_eq!(sent["message"]["params"]["effort"], "high");
+    remote.stop().unwrap();
+    world.assert_no_secret();
+    assert!(world.environments().is_empty());
+}
+
+#[test]
+fn a_codex_model_list_a_provider_session_cant_have_is_reported_and_no_effort_goes() {
+    let world = cli_world("session-live-codex-no-models");
+    let provider = world.provider();
+    let mut spec = provider_spec(&world, &provider);
+    spec.agent = codex();
+    spec.additions
+        .env
+        .insert("STAND_IN_MODELS".into(), "refuse".into());
+    let session = Session::start(&spec).unwrap();
+    let error = session.codex_models().unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+    assert!(
+        error.message.contains("model/list failed: no models today"),
+        "{error}"
+    );
+    let high = TurnOptions {
+        effort: Some(Effort::High),
+        ..TurnOptions::default()
+    };
+    let error = session.turn_with("Hello?", &high).map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+    assert!(
+        error
+            .message
+            .contains("the effort high can't be checked against model/list"),
+        "{error}"
+    );
+    assert!(
+        !(logged(&world, "read").iter()).any(|entry| entry["message"]["method"] == "turn/start")
+    );
+    // The product decides: a turn naming no effort runs.
+    let ended = events(&session.turn("Hello?").unwrap());
+    assert!(
+        matches!(
+            ended.last(),
+            Some(Event::TurnEnded {
+                reason: EndReason::Completed,
+                ..
+            })
+        ),
+        "{ended:?}"
+    );
+    session.stop().unwrap();
+    world.assert_no_secret();
+}
+
+#[test]
+fn a_paused_codex_session_resumes_for_its_model_list_and_its_next_turn_says_so() {
+    let world = cli_world("session-live-codex-models-pause");
+    let provider = world.provider();
+    let mut spec = carried_spec(&world, &provider, Duration::from_secs(1));
+    spec.agent = codex();
+    let session = Session::start(&spec).unwrap();
+    let before = session.codex_models().unwrap();
+    events(&session.turn("Hello?").unwrap());
+    until("the pause", || world.environments().is_empty());
+    assert_eq!(session.codex_models().unwrap(), before);
+    assert_eq!(world.sent("create").len(), 2);
+    let resumed = events(&session.turn("Again?").unwrap());
+    assert_eq!(
+        statuses(&resumed)[..2],
+        [
+            "resuming: starting the environment",
+            "resumed from the checkpoint after turn 1"
+        ]
+    );
+    assert_eq!(world.sent("create").len(), 2);
+    session.stop().unwrap();
+    assert!(world.environments().is_empty());
+    world.assert_no_secret();
 }
 
 /// A snapshot holding `repo/file`, and an environment the product made from it with

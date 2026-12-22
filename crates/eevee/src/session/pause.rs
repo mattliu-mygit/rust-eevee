@@ -12,7 +12,9 @@
 //! archive restored, the agent opening the session again (`session/load`, `thread/resume`, or
 //! Claude's `--resume`), its transcript going on in the same files. That turn's events start
 //! with `resuming: starting the environment` and `resumed from the checkpoint after turn <n>`;
-//! `turn` returns once the agent is back, which takes as long as a session's start.
+//! `turn` returns once the agent is back, which takes as long as a session's start. A Codex
+//! session's [`super::Session::codex_models`] resumes it the same way, its statuses kept for the
+//! next turn's events to start with.
 //!
 //! After each turn eevee saves the session to the archive while the agent runs (a checkpoint),
 //! so an environment lost mid-turn (the provider's error ends the turn), or between turns, or an
@@ -101,6 +103,9 @@ struct Carried {
     tried: u32,
     /// When the session last did something: opened, resumed, or ran a turn.
     active: Instant,
+    /// The statuses of a resume no turn has reported yet, such as one for
+    /// [`super::Session::codex_models`], which the next turn's events start with.
+    said: Vec<String>,
 }
 
 /// Opens the carried session `spec` and starts looking after it.
@@ -138,6 +143,7 @@ pub(super) fn open(spec: &RunSpec) -> Result<Session, Error> {
             exit_saved: false,
             tried: 0,
             active: Instant::now(),
+            said: Vec::new(),
         }),
         stopped: AtomicBool::new(false),
         sent_effort: AtomicBool::new(false),
@@ -308,47 +314,17 @@ impl Pausable {
             return Err(refused(super::codex::other_budget(codex.context_budget)));
         }
         let _gate = self.gate();
-        if self.stopped.load(Ordering::SeqCst) {
-            return Err(refused("the session has stopped".into()));
-        }
-        // An environment the provider ended takes no turn, nor one whose agent has exited, once
-        // the archive holds every turn that ended in it with the agent still running.
-        let (link, ended, exited) = {
-            let state = self.lock();
-            let exited = (state.link.as_ref()).is_some_and(|link| link.exited() && !link.busy());
-            (state.link.clone(), lost(&state), exited)
-        };
-        let gone = ended || exited && self.resumable_after_exit();
-        // What a send to an agent that exited, in the environment that holds the only copy of its
-        // latest turns, fails with.
-        let kept = |error: Error| match exited && !gone {
-            true => Error::new(
-                error.kind,
-                format!(
-                    "{}; its environment holds what no archive does, so it stays: stop the \
-                     session to save it",
-                    error.message
-                ),
-            ),
-            false => error,
-        };
         let mut said = Vec::new();
-        let (link, (events, done)) = match link {
-            Some(link) if !gone || link.busy() => match link.turn(input, options) {
-                // The environment went between turns: the turn resumes, as after a lost turn.
-                Err(error) if matches!(error.kind, Kind::Sandbox(_)) => {
-                    let link = self.resume_from(Some(link), &mut said)?;
-                    let started = link.turn(input, options)?;
-                    (link, started)
-                }
-                started => (link, started.map_err(kept)?),
-            },
-            stale => {
-                let link = self.resume_from(stale, &mut said)?;
-                let started = link.turn(input, options)?;
-                (link, started)
+        let started = self.on_link(&mut said, |link| link.turn(input, options));
+        let (link, (events, done)) = match started {
+            Ok(started) => started,
+            Err(error) => {
+                // A resume this turn made still goes first in the next turn's events.
+                self.lock().said.extend(said);
+                return Err(error);
             }
         };
+        let said = [std::mem::take(&mut self.lock().said), said].concat();
         if options.effort.is_some() {
             self.sent_effort.store(true, Ordering::SeqCst);
         }
@@ -376,6 +352,76 @@ impl Pausable {
             }
         });
         Ok((ahead, done))
+    }
+
+    /// The models its Codex app-server offers ([`super::Session::codex_models`]), resuming the
+    /// session first when it is paused, as a turn would; the resume's statuses go first in the
+    /// next turn's events.
+    pub(super) fn codex_models(&self) -> Result<Vec<super::ModelInfo>, Error> {
+        if super::wire_of(&self.spec).0 != super::Wire::Codex {
+            return Err(refused(
+                "model/list is Codex's: this session runs another agent".into(),
+            ));
+        }
+        let _gate = self.gate();
+        let mut said = Vec::new();
+        let models = self.on_link(&mut said, Link::codex_models);
+        self.lock().said.extend(said);
+        models.map(|(_, models)| models)
+    }
+
+    /// Does `act` on what the session runs on, the gate held: on the agent running now, or on
+    /// one it resumes first when it is paused, its environment was lost, or its agent exited
+    /// once the archive holds every turn that ended in that environment; and resumes once when
+    /// `act` finds the environment gone. The resume's statuses go in `said`.
+    fn on_link<T>(
+        &self,
+        said: &mut Vec<String>,
+        act: impl Fn(&Link) -> Result<T, Error>,
+    ) -> Result<(Link, T), Error> {
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(refused("the session has stopped".into()));
+        }
+        // An environment the provider ended takes no turn, nor one whose agent has exited, once
+        // the archive holds every turn that ended in it with the agent still running.
+        let (link, ended, exited) = {
+            let state = self.lock();
+            let exited = (state.link.as_ref()).is_some_and(|link| link.exited() && !link.busy());
+            (state.link.clone(), lost(&state), exited)
+        };
+        let gone = ended || exited && self.resumable_after_exit();
+        // What a send to an agent that exited, in the environment that holds the only copy of its
+        // latest turns, fails with.
+        let kept = |error: Error| match exited && !gone {
+            true => Error::new(
+                error.kind,
+                format!(
+                    "{}; its environment holds what no archive does, so it stays: stop the \
+                     session to save it",
+                    error.message
+                ),
+            ),
+            false => error,
+        };
+        match link {
+            Some(link) if !gone || link.busy() => match act(&link) {
+                // The environment went between turns: it resumes, as after a lost turn.
+                Err(error) if matches!(error.kind, Kind::Sandbox(_)) => {
+                    let link = self.resume_from(Some(link), said)?;
+                    let acted = act(&link)?;
+                    Ok((link, acted))
+                }
+                acted => {
+                    let acted = acted.map_err(kept)?;
+                    Ok((link, acted))
+                }
+            },
+            stale => {
+                let link = self.resume_from(stale, said)?;
+                let acted = act(&link)?;
+                Ok((link, acted))
+            }
+        }
     }
 
     /// Whether a session whose agent exited, in an environment that is still there, can resume

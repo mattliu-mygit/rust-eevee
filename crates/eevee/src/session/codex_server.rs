@@ -44,7 +44,9 @@
 //! model's: `model`, `supportedReasoningEfforts[].reasoningEffort`, `defaultReasoningEffort`,
 //! with the source's bounds (at most 100 rows a page, 32 efforts a model, each effort 1 to 64
 //! letters, digits, `_`, or `-` and named once, a model's id 1 to 256 bytes, a cursor 1 to 1024
-//! bytes never seen before): anything else is `Protocol`, never a partial list.
+//! bytes never seen before): anything else is `Protocol`, never a partial list. A session reads
+//! its app-server's list the same way ([`super::Session::codex_models`]), on this machine or on
+//! a provider, and checks a turn's effort against it (`session/codex.rs`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
@@ -87,7 +89,8 @@ pub struct ModelInfo {
     pub display_name: Option<String>,
     /// The reasoning efforts it supports, in Codex's names and order (such as `low`,
     /// `medium`, `high`, `xhigh`); empty when Codex lists none. A turn's [`crate::spec::Effort`]
-    /// goes to Codex by the same names: `xhigh` for `XHigh`, `max` for `Max`, `ultra` for `Ultra`.
+    /// goes to Codex by the same names: `xhigh` for `XHigh`, `max` for `Max`, `ultra` for `Ultra`;
+    /// a session refuses one its thread's model doesn't list here.
     pub supported_efforts: Vec<String>,
     /// The effort Codex uses for it when a turn names none; `None` when Codex says none.
     pub default_effort: Option<String>,
@@ -276,33 +279,7 @@ impl CodexServer {
     /// (the module docs say how it is read); `Protocol` when a page doesn't read, `Failed`
     /// when the app-server refuses or has stopped.
     pub fn models(&self) -> Result<Vec<ModelInfo>, Error> {
-        let mut models = Vec::new();
-        let mut cursors: Vec<String> = Vec::new();
-        let mut cursor: Option<String> = None;
-        for _ in 0..MODEL_PAGES {
-            let page = self.call(
-                "model/list",
-                json!({"includeHidden": true, "limit": MODEL_PAGE, "cursor": cursor}),
-            )?;
-            let rows = page["data"]
-                .as_array()
-                .filter(|rows| rows.len() <= MODEL_PAGE)
-                .ok_or_else(|| unreadable("a page without data, or with too many models"))?;
-            for row in rows {
-                models.push(model_info(row)?);
-            }
-            match page.get("nextCursor") {
-                None | Some(Value::Null) => return Ok(models),
-                Some(Value::String(next))
-                    if !next.is_empty() && next.len() <= 1024 && !cursors.contains(next) =>
-                {
-                    cursors.push(next.clone());
-                    cursor = Some(next.clone());
-                }
-                Some(_) => return Err(unreadable("a cursor that is invalid or came before")),
-            }
-        }
-        Err(unreadable(&format!("more than {MODEL_PAGES} pages")))
+        read_models(|params| self.call("model/list", params))
     }
 
     /// The reasoning effort Codex's config names for a thread in `cwd`
@@ -946,6 +923,38 @@ fn line_of(message: &Value) -> Vec<u8> {
     let mut line = message.to_string().into_bytes();
     line.push(b'\n');
     line
+}
+
+/// The models an app-server offers, its `model/list` pages asked through `call` (the module docs
+/// say how they are read), for [`CodexServer::models`] and a session's own app-server
+/// ([`super::Session::codex_models`]).
+pub(super) fn read_models(
+    mut call: impl FnMut(Value) -> Result<Value, Error>,
+) -> Result<Vec<ModelInfo>, Error> {
+    let mut models = Vec::new();
+    let mut cursors: Vec<String> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MODEL_PAGES {
+        let page = call(json!({"includeHidden": true, "limit": MODEL_PAGE, "cursor": cursor}))?;
+        let rows = page["data"]
+            .as_array()
+            .filter(|rows| rows.len() <= MODEL_PAGE)
+            .ok_or_else(|| unreadable("a page without data, or with too many models"))?;
+        for row in rows {
+            models.push(model_info(row)?);
+        }
+        match page.get("nextCursor") {
+            None | Some(Value::Null) => return Ok(models),
+            Some(Value::String(next))
+                if !next.is_empty() && next.len() <= 1024 && !cursors.contains(next) =>
+            {
+                cursors.push(next.clone());
+                cursor = Some(next.clone());
+            }
+            Some(_) => return Err(unreadable("a cursor that is invalid or came before")),
+        }
+    }
+    Err(unreadable(&format!("more than {MODEL_PAGES} pages")))
 }
 
 /// One row of `model/list`, read as the source reads its model's.

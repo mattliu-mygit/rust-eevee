@@ -159,13 +159,16 @@ pub enum Answer {
 /// | CLI    | `effort`                             | `context_budget`                         |
 /// | ------ | ------------------------------------ | ---------------------------------------- |
 /// | Claude | the turn's Claude runs with it       | the turn's Claude runs with it           |
-/// | Codex  | `turn/start`'s `effort`              | only the thread's own (the spec's)       |
+/// | Codex  | `turn/start`'s `effort`, if listed   | only the thread's own (the spec's)       |
 /// | ACP    | refused: the model's name carries it | refused: the agent compacts on its own  |
 ///
 /// What a CLI can't take for one turn is refused (`Refused`) before anything is sent. Claude's
 /// turn also refuses an effort or a context budget its settings don't apply
 /// ([`Session::claude_settings`]); Codex's, a turn naming no effort after a turn that named one
-/// when the spec names none, since Codex may keep the last turn's.
+/// when the spec names none, since Codex may keep the last turn's, and an effort (the turn's,
+/// else the spec's) that `model/list` doesn't list for the thread's model
+/// ([`Session::codex_models`]), since Codex would take it without an error; a list that can't
+/// be read fails such a turn with its own error, saying so.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TurnOptions {
     /// The model's reasoning effort, instead of the spec's `profile.effort`.
@@ -359,6 +362,20 @@ impl Session {
         }
     }
 
+    /// On Codex, the models the session's app-server offers, hidden ones included, as
+    /// [`CodexServer::models`] reads them: on this machine, on a shared app-server, or in the
+    /// session's environment on a provider, where each session runs its own app-server and
+    /// signs in with its own login. A paused carried session resumes first, as its next turn
+    /// would, and that turn's events start with the resume's statuses. `Protocol` when a page
+    /// doesn't read, `Failed` when the app-server refuses or has stopped, so a product can say
+    /// that the list couldn't be had and decide what to offer; refused on another CLI. A turn's
+    /// effort is checked against the same list ([`TurnOptions`]).
+    pub fn codex_models(&self) -> Result<Vec<ModelInfo>, Error> {
+        self.link
+            .codex_models()
+            .map_err(|error| error.with_transcript(&self.transcript))
+    }
+
     /// Sends `input` as the next turn's prompt. A new session's first prompt opens with the
     /// spec's system prompt. Refused while another turn runs or after the session stopped;
     /// `Failed` once an ACP agent or Codex has exited, but in a carried session that can resume
@@ -462,6 +479,17 @@ impl Link {
         conn.prompt(&mut state, blocks, sender, Arc::clone(&done));
         drop(state);
         Ok((events, done))
+    }
+
+    /// The models the Codex app-server it runs on offers ([`Session::codex_models`]).
+    fn codex_models(&self) -> Result<Vec<ModelInfo>, Error> {
+        match self {
+            Link::Agent(conn) if conn.wire == Wire::Codex => codex::models(conn),
+            Link::Carried(carried) => carried.codex_models(),
+            _ => Err(refused(
+                "model/list is Codex's: this session runs another agent".into(),
+            )),
+        }
     }
 
     /// Whether the agent it runs on has exited or was stopped, so it takes no more turns. Never

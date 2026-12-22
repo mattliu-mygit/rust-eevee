@@ -2003,8 +2003,8 @@ pub enum Effort {
     XHigh,
     /// Claude's highest, and Codex's `max` on the models whose efforts list it.
     Max,
-    /// Codex's `ultra`, on the models whose efforts list it ([`crate::session::ModelInfo`]);
-    /// only Codex takes it.
+    /// Codex's `ultra`, on the models whose efforts list it ([`crate::session::ModelInfo`],
+    /// which a Codex session checks); only Codex takes it.
     Ultra,
 }
 

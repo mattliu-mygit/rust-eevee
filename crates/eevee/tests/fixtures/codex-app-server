@@ -48,10 +48,15 @@ client's answers to its own requests. What a turn does depends on its text:
 - "fail": ends the turn failed with an error.
 - anything else: reasoning, a streamed message, a command, a file change, token usage, done.
 
+A thread's model, which `thread/start` and `thread/resume` name, is the one its `-c model=<JSON
+string>` names, as Codex's config takes it, else "stand-in-model".
+
 `model/list` answers from tests/fixtures/codex-app/model_list.jsonl, the page whose `cursor` the
-request names; STAND_IN_MODELS changes it: "repeat-cursor" names the first page's cursor again,
-"bad-effort" lists an effort that isn't one, "many-pages" always names a new cursor, and "refuse"
-answers with an error.
+request names; its last page also lists the thread's model, with every effort eevee names, when
+the recording doesn't list it. STAND_IN_MODELS changes it: "repeat-cursor" names the first page's
+cursor again, "bad-effort" lists an effort that isn't one, "many-pages" always names a new
+cursor, "unlisted" leaves the thread's model out, "twice" lists the recording's first model twice,
+and "refuse" answers with an error.
 
 `config/read` answers with a config whose `model_reasoning_effort` is STAND_IN_EFFORT, or none
 when it is unset; "refuse" answers with an error, "number" names the effort 3, and "bad-name"
@@ -77,6 +82,10 @@ TURNS = 0
 THREADS = 0
 # Parked turns, by thread: (turn, deaf).
 PARKED = {}
+# The threads' model, as `-c model=` names it.
+MODEL = next((json.loads(value[len("model="):]) for flag, value in zip(args, args[1:])
+              if flag == "-c" and value.startswith("model=")), "stand-in-model")
+EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
 
 
 def log(entry):
@@ -453,6 +462,14 @@ def models(request):
         result["nextCursor"] = "page-%d" % len(read_log_cursors())
     elif mode == "bad-effort":
         result["data"][0]["supportedReasoningEfforts"].append({"reasoningEffort": "a b"})
+    elif mode == "twice":
+        result["data"] = result["data"] + [pages[0]["result"]["data"][0]]
+    listed = [row["model"] for p in pages for row in p["result"]["data"]]
+    if result["nextCursor"] is None and MODEL not in listed and mode != "unlisted":
+        result["data"] = result["data"] + [{
+            "id": MODEL, "model": MODEL, "displayName": "Stand-in Model", "hidden": False,
+            "isDefault": False, "defaultReasoningEffort": "medium",
+            "supportedReasoningEfforts": [{"reasoningEffort": e} for e in EFFORTS]}]
     answer(request, result)
 
 
@@ -476,7 +493,7 @@ def main():
             THREAD = "thread-%d" % THREADS
             answer(message_in, {"thread": {"id": THREAD, "sessionId": "session-" + THREAD,
                                            "status": {"type": "idle"}, "turns": []},
-                                "model": "stand-in-model", "cwd": os.getcwd()})
+                                "model": MODEL, "cwd": os.getcwd()})
         elif method == "thread/resume":
             THREAD = message_in["params"]["threadId"]
             if THREAD == "missing-thread":
@@ -485,7 +502,7 @@ def main():
                 continue
             answer(message_in, {"thread": {"id": THREAD, "sessionId": "session-" + THREAD,
                                            "status": {"type": "idle"}, "turns": []},
-                                "model": "stand-in-model", "cwd": os.getcwd()})
+                                "model": MODEL, "cwd": os.getcwd()})
         elif method == "turn/start":
             turn(message_in)
         elif method == "turn/interrupt":

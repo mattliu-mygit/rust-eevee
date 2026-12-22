@@ -223,7 +223,9 @@ end a turn eevee interrupted within the grace) stops the shared one, and every s
 fails. `server.models()` lists the models it offers (`model/list`, hidden ones included), each
 with its reasoning efforts and default effort, and `server.configured_effort(folder)` says the
 effort Codex's config names for a thread there (`config/read`'s `model_reasoning_effort`), or
-none, when the model's default applies.
+none, when the model's default applies. `session.codex_models()` reads the same list from any
+Codex session's app-server: its own, a shared one, or its own in its environment on a provider
+(below).
 
 ```rust,no_run
 use eevee::session::{CodexServer, Session};
@@ -355,9 +357,15 @@ What runs where today (anything else is refused):
   and Codex at every level load them with `settings: user`, so that pair is refused there.
 - `web`: whether its web search and fetch tools are on.
 - `effort`: the model's reasoning effort: `minimal` (Codex only), `low`, `medium`, `high`,
-  `xhigh`, `max`, or `ultra` (Codex only). Codex runs `max` and `ultra` on the models whose
-  efforts list them (`server.models()`); Codex 0.162.1 takes either for any model without an
-  error, so a product that offers them checks the model's list first.
+  `xhigh`, `max`, or `ultra` (Codex only). Codex 0.162.1 takes any of them for any model
+  without an error, so a Codex session checks the effort a turn sends (the turn's, else the
+  spec's) against `model/list` first, on this machine and on a provider alike: an effort the
+  thread's model doesn't list is refused (`Refused`) before the turn, as is any effort when the
+  list doesn't hold the thread's model; a list that can't be had fails the turn with its own
+  error (`Failed` when Codex refuses it, `Protocol` when it doesn't read), saying the effort
+  couldn't be checked, and a turn naming no effort still runs. `session.codex_models()` and
+  `server.models()` give a product the same list to offer from. A `run_once` on Codex sends its
+  effort unchecked: `codex exec` has no model list to ask.
 - `keep_session`: whether the CLI keeps the session so a later run can resume it.
 
 `web`, `network`, and `folders` are upper bounds: a run never gets more than it asks for, but
@@ -1275,7 +1283,11 @@ command whose stdin stays open for the session's messages and answers:
   run's at a level with tools, for the session's life.
 - Codex: `codex app-server` with the settings it gets on this machine, for the session's life,
   in its own home (`CODEX_HOME`, holding the login file), its thread's `cwd` the folder it
-  started in there.
+  started in there. A shared app-server (`CodexServer`) runs only on this machine, so a product
+  reads a session's models from the session there: `session.codex_models()` asks its own
+  app-server, signed in with the session's login, and a turn's effort is checked against that
+  list as on this machine. A paused carried session resumes for it, as for a turn, and its next
+  turn's events start with the resume's statuses.
 - Claude: a `claude` per turn, as on this machine (`--session-id`, then `--resume`), each in the
   session's one environment; once a turn has ended, every process of the agent's user there is
   stopped (below), so nothing Claude left running reaches the next turn. When that stop fails,
