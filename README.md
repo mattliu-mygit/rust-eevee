@@ -946,6 +946,19 @@ where it names a folder) and what their folders hold.
 `RunSpec::check` refuses session carry for Cursor, without `keep_session: true`, and with
 `resume` but no `restore`.
 
+To move a conversation between this machine and a provider, `eevee::archive::pack_session(cli,
+home, session_id, save)` packs one local session into such an archive, and
+`eevee::archive::unpack_session(cli, archive, home, session_id)` writes one session from one back
+into a local home, `home` being `HOME` for Claude and Devin and `CODEX_HOME` for Codex. Both take
+only that session's files: Claude's `<id>.jsonl` and `<id>/` in each project folder, and Codex's
+rollout of that id; an unpack leaves the archive's other files out, as a provider run's agent
+could have written anything in its home, such as a project's memory. Devin keeps every session
+in one database, so packing one Devin session is refused, and so is unpacking into a home that
+already has that database; Cursor's are refused too. An unpack makes the restore's checks,
+follows no link below `home`, checks every path before it writes any, and replaces a session
+file already there whole. A session keeps its paths as they were, a Claude session its project
+folder's name.
+
 ### Socket bridges
 
 `Additions::sockets` lets the CLI reach Unix sockets of this machine from a provider's

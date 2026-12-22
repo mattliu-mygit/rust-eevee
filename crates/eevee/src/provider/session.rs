@@ -113,7 +113,7 @@ pub(crate) fn put_size(files: &[SessionFile]) -> u64 {
 
 /// What a file of `size` bytes at `path` takes of a tar: its header and its contents padded to
 /// 512 bytes, and a long name's own header and blocks.
-fn entry_size(path: &Path, size: u64) -> u64 {
+pub(crate) fn entry_size(path: &Path, size: u64) -> u64 {
     let blocks = |bytes: u64| bytes.div_ceil(512) * 512;
     let name = path.as_os_str().len() as u64;
     let long = if name > 100 {
