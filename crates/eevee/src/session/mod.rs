@@ -68,6 +68,18 @@
 //! A session there that carries its session (`ProviderPlacement::session`) pauses when idle,
 //! deleting its environment, and resumes at its next turn (`session/pause.rs`).
 //!
+//! A session without carry may instead run in the product's own environment
+//! (`ProviderPlacement::environment`), as a `run_once` there does: nothing is created or
+//! deleted, it never pauses, and it is set up there as a run's is (its own run folder, the login
+//! written, the agent's own user readied, the start checks; services are refused, as for a run).
+//! [`Session::finish`] stops the agent, stops every process of the agent's user there, runs the
+//! spec's after commands as that user, and reads the placement's `outputs` back once, through
+//! the redaction, into [`Finished::outputs`], as `run_once`'s come back in
+//! [`crate::once::Outcome::outputs`]; then the run's folder and the outputs the session made are
+//! removed and the environment is left to the product. [`Session::stop`], or dropping the
+//! session, ends it the same way but runs no after commands and reads nothing back. The agent's
+//! user owns the snapshot's folder from then on, as its setup gave it the folder.
+//!
 //! With `settings: user` the agent runs in the user's home with the user's own config. Devin's
 //! [`crate::spec::DevinOptions::allow`] and `deny` rules, when given, go in a copy of the user's
 //! config (`--config`), as in `run_once`, and its `sessions_dir` moves its session store. A
@@ -159,11 +171,32 @@ pub struct TurnOptions {
     pub context_budget: Option<u32>,
 }
 
+/// What a session's [`Session::finish`] brought back.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Finished {
+    /// In the product's own environment (`crate::spec::ProviderPlacement::environment`), each of
+    /// [`crate::spec::ProviderPlacement::outputs`] there once the agent stopped and the after
+    /// commands ran, by its path there: its contents as the redaction printed them, the login
+    /// replaced, as [`crate::once::Outcome::outputs`]. A file that isn't there is absent. Empty
+    /// elsewhere: a carried session's come back at each save, into
+    /// [`crate::spec::SessionCarry::outputs`].
+    pub outputs: BTreeMap<PathBuf, Vec<u8>>,
+    /// On a provider, the `env_path` of each socket bridge ([`crate::spec::SocketBridge`]) that
+    /// broke before the session finished, in the spec's order, as
+    /// [`crate::once::Outcome::bridges_failed`]: a relay that ended, or broke the bridges'
+    /// protocol, ends every bridge at once, so each is listed then. Empty on this machine, when
+    /// none broke, and while a carried session is paused.
+    pub bridges_failed: Vec<String>,
+}
+
 /// A running agent and its session. Dropping it stops the agent ([`Session::stop`]).
 pub struct Session {
     link: Link,
     id: String,
     transcript: Transcript,
+    /// Whether it runs in the product's own environment on a provider
+    /// (`ProviderPlacement::environment`), whose outputs come back at [`Session::finish`].
+    in_product_environment: bool,
     /// How the last turn handed out ends, so the next turn can wait for a dropped one.
     last_turn: Mutex<Option<Arc<Done>>>,
     /// Set once its link was taken ([`Session::into_link`]): dropping it then stops nothing.
@@ -378,6 +411,7 @@ impl Session {
             transcript,
             last_turn: Mutex::default(),
             detached: false,
+            in_product_environment: false,
         }
     }
 
@@ -461,6 +495,51 @@ impl Session {
         }
     }
 
+    /// Stops the session as [`Session::stop`] does and says what its end brought back. In the
+    /// product's own environment on a provider (`ProviderPlacement::environment`), once the
+    /// agent has stopped, it stops every process of the agent's user there, runs the spec's
+    /// after commands as that user, within the spec's `timeout`, and reads the placement's
+    /// outputs through the redaction into [`Finished::outputs`]; then the run's folder goes and
+    /// the environment stays the product's. Anywhere on a provider it lists the socket bridges
+    /// that broke ([`Finished::bridges_failed`]). An after command that fails or runs past its
+    /// time, or a redaction that fails, fails it, as in a `run_once`: the session has stopped
+    /// all the same. In the product's environment, refused (`Refused`) once the session has
+    /// stopped, whose outputs it can no longer read.
+    pub fn finish(&self) -> Result<Finished, Error> {
+        let remote = self.link.remote();
+        let Some(remote) = remote.filter(|_| self.in_product_environment) else {
+            if self.in_product_environment {
+                return Err(refused(
+                    "the session has stopped, and its outputs went with the run's folder: \
+                     Session::finish reads them only while the session runs"
+                        .into(),
+                ));
+            }
+            let bridges_failed = (self.link.remote())
+                .and_then(|remote| remote.finish().ok())
+                .map(|finished| finished.bridges_failed)
+                .unwrap_or_default();
+            self.stop()?;
+            return Ok(Finished {
+                outputs: BTreeMap::new(),
+                bridges_failed,
+            });
+        };
+        // The environment stays while this holds it: the agent stops, then its outputs come back.
+        self.link.halt();
+        let finished = remote.finish();
+        let notes = remote.notes();
+        // The last holder: the run's folder goes, and what that notes goes in the record.
+        drop(remote);
+        if let Some(conn) = self.link.conn() {
+            let mut state = conn.lock();
+            for text in notes.take() {
+                state.write(&Event::Status { text });
+            }
+        }
+        finished.map_err(|error| error.with_transcript(&self.transcript))
+    }
+
     fn halt(&self) {
         if !self.detached {
             self.link.halt();
@@ -475,7 +554,12 @@ impl Session {
             refuse(spec)?;
             return pause::open(spec);
         }
-        Session::open_in(spec, None)
+        let mut session = Session::open_in(spec, None)?;
+        session.in_product_environment = matches!(
+            &spec.placement,
+            Placement::Provider(placement) if placement.environment.is_some()
+        );
+        Ok(session)
     }
 
     /// Opens `spec`'s session, its transcript going on in `resumed` when given.

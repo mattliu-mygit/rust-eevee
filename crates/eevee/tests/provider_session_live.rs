@@ -1708,6 +1708,9 @@ fn after_commands_and_outputs_a_session_cant_bring_back_are_refused() {
     // Without session carry, nothing saves.
     let mut uncarried = provider_spec(&world, &provider);
     uncarried.after = vec!["true".into()];
+    // Nor outputs alone, outside the product's own environment.
+    let mut uncarried_outputs = provider_spec(&world, &provider);
+    placement(&mut uncarried_outputs).outputs = vec!["/out/edits.txt".into()];
     // Outputs with no folder to come back into, one that isn't there, and two of one name.
     let mut no_folder = saving_spec(&world, &provider, Duration::from_secs(60), &[]);
     placement(&mut no_folder).session.as_mut().unwrap().outputs = None;
@@ -1720,6 +1723,7 @@ fn after_commands_and_outputs_a_session_cant_bring_back_are_refused() {
     placement(&mut cased).outputs = vec!["/out/a/Notes.md".into(), "/out/b/notes.md".into()];
     for (spec, says) in [
         (uncarried, "need session carry"),
+        (uncarried_outputs, "need session carry"),
         (no_folder, "names no folder"),
         (missing, "it isn't a folder"),
         (twice, "two of the session's outputs are named edits.txt"),
@@ -1766,4 +1770,177 @@ fn a_codex_turn_naming_no_effort_after_one_that_did_is_refused_across_a_pause() 
     assert!(world.environments().is_empty());
     assert_eq!(world.sent("create").len(), 1);
     session.stop().unwrap();
+}
+
+/// A snapshot holding `repo/file`, and an environment the product made from it with
+/// `once::environment_request`'s request, which `spec`'s placement then names; returns both.
+fn products_environment(
+    world: &World,
+    provider: &std::sync::Arc<eevee_sandbox::client::Provider>,
+    spec: &mut RunSpec,
+) -> (String, String) {
+    use eevee_sandbox::types::{
+        CreateRequest, EnvironmentDefinition, EnvironmentId, Network, Resources, SnapshotId,
+    };
+    let setup = provider
+        .create(&CreateRequest {
+            definition: EnvironmentDefinition {
+                image: IMAGE.into(),
+                install: Some("mkdir -p repo && echo hi >repo/file".into()),
+                workdir: eevee::spec::SNAPSHOT_FOLDER.into(),
+                resources: Resources {
+                    cpu: "1".into(),
+                    memory: "1Gi".into(),
+                },
+                lifetime_seconds: 600,
+                network: Network::Off,
+                secrets: Vec::new(),
+                services: None,
+            },
+            labels: BTreeMap::new(),
+            idempotency_key: format!("setup-{}", world.path().display()),
+            from_snapshot: None,
+        })
+        .unwrap();
+    let SnapshotId(snapshot) = provider.snapshot(&setup).unwrap();
+    provider.delete(&setup).unwrap();
+    placement(spec).from_snapshot = Some(snapshot.clone());
+    let request = eevee::once::environment_request(spec, Duration::from_secs(900)).unwrap();
+    let EnvironmentId(id) = provider.create(&request).unwrap();
+    placement(spec).environment = Some(id.clone());
+    (snapshot, id)
+}
+
+/// Deletes the product's environment and snapshot, as the product does once its steps end.
+fn delete_products_environment(
+    provider: &eevee_sandbox::client::Provider,
+    (snapshot, id): (String, String),
+) {
+    use eevee_sandbox::types::{EnvironmentId, SnapshotId};
+    provider.delete(&EnvironmentId(id)).unwrap();
+    provider.delete_snapshot(&SnapshotId(snapshot)).unwrap();
+}
+
+/// The fake's root of environment `id`.
+fn env_root(world: &World, id: &str) -> std::path::PathBuf {
+    world.path().join("state/envs").join(id).join("root")
+}
+
+/// The run folders left in environment `id`.
+fn run_folders(world: &World, id: &str) -> Vec<String> {
+    std::fs::read_dir(env_root(world, id).join("tmp"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("eevee-run-"))
+        .collect()
+}
+
+/// How many times every process of the agent's user was stopped there.
+fn agent_sweeps(world: &World) -> usize {
+    (world.sent("exec").iter())
+        .filter(|exec| exec["argv"][0] == "perl" && exec["argv"][4] == "10001")
+        .count()
+}
+
+#[test]
+fn a_session_in_the_products_environment_streams_and_brings_its_outputs_back_at_its_finish() {
+    for (agent, secret) in [(devin(), DEVIN_TOKEN), (claude(), CLAUDE_SECRET)] {
+        let name = match agent {
+            Agent::Devin { .. } => "session-live-product-devin",
+            _ => "session-live-product-claude",
+        };
+        let world = cli_world(name);
+        let provider = world.provider();
+        let mut spec = provider_spec(&world, &provider);
+        spec.profile.keep_session = matches!(agent, Agent::Claude { .. });
+        spec.agent = agent;
+        let made = products_environment(&world, &provider, &mut spec);
+        let id = made.1.clone();
+        placement(&mut spec).outputs = vec!["/out/review.txt".into(), "/out/missing.txt".into()];
+        // The after command, as the agent's user, copies what the agent left, the login among it.
+        spec.after = vec![
+            "mkdir -p \"$FAKE_PROVIDER_ROOT/out\" && \
+             { echo \"after as $(id -u)\"; cat \"$FAKE_PROVIDER_ROOT/left\"; } \
+             >\"$FAKE_PROVIDER_ROOT/out/review.txt\""
+                .into(),
+        ];
+        let (created, deleted) = (world.sent("create").len(), world.sent("delete").len());
+        let session = Session::start(&spec).unwrap();
+        // The turn's messages stream back as the agent says them, before any finish.
+        let events = run_turn(&session, "Look around.");
+        assert!(
+            events.iter().any(|e| matches!(e, Event::Message { .. })),
+            "{events:?}"
+        );
+        assert_eq!(world.environments(), vec![id.clone()]);
+        assert_eq!(run_folders(&world, &id).len(), 1);
+        std::fs::write(
+            env_root(&world, &id).join("left"),
+            format!("token {secret}\n"),
+        )
+        .unwrap();
+
+        let finished = session.finish().unwrap();
+        let review = finished
+            .outputs
+            .get(std::path::Path::new("/out/review.txt"))
+            .map(|bytes| String::from_utf8(bytes.clone()).unwrap());
+        assert_eq!(
+            review.as_deref(),
+            Some("after as 10001\ntoken [redacted]\n"),
+            "{finished:?}"
+        );
+        assert_eq!(finished.outputs.len(), 1, "{finished:?}");
+        assert!(finished.bridges_failed.is_empty());
+        // Nothing was created or deleted: the environment stays the product's, without the
+        // session's folder and the output it made, and with what the agent's user left stopped.
+        assert_eq!(world.sent("create").len(), created);
+        assert_eq!(world.sent("delete").len(), deleted);
+        assert_eq!(world.environments(), vec![id.clone()]);
+        assert!(run_folders(&world, &id).is_empty());
+        assert!(!env_root(&world, &id).join("out/review.txt").exists());
+        assert!(env_root(&world, &id).join("workspace/repo/file").is_file());
+        assert!(agent_sweeps(&world) >= 1);
+        // Its outputs came back once.
+        let error = session.finish().unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+        world.assert_no_secret();
+        delete_products_environment(&provider, made);
+    }
+}
+
+#[test]
+fn a_session_stopped_in_the_products_environment_leaves_it_and_reads_nothing_back() {
+    let world = world("session-live-product-stop");
+    let provider = world.provider();
+    let mut spec = provider_spec(&world, &provider);
+    let made = products_environment(&world, &provider, &mut spec);
+    let id = made.1.clone();
+    placement(&mut spec).outputs = vec!["/out/review.txt".into()];
+    spec.after = vec!["echo ran >>\"$FAKE_PROVIDER_ROOT/after-ran\"".into()];
+    // An output an earlier step left outside the snapshot's folder refuses the session, rather
+    // than come back as its own.
+    let root = env_root(&world, &id);
+    std::fs::create_dir_all(root.join("out")).unwrap();
+    std::fs::write(root.join("out/review.txt"), "stale").unwrap();
+    let error = Session::start(&spec).map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("/out/review.txt"), "{error}");
+    std::fs::remove_file(root.join("out/review.txt")).unwrap();
+
+    let deleted = world.sent("delete").len();
+    let session = Session::start(&spec).unwrap();
+    run_turn(&session, "Look around.");
+    session.stop().unwrap();
+    assert_eq!(world.environments(), vec![id.clone()]);
+    assert_eq!(world.sent("delete").len(), deleted);
+    assert!(run_folders(&world, &id).is_empty());
+    assert!(!root.join("after-ran").exists());
+    let error = session.finish().unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("stopped"), "{error}");
+    world.assert_no_secret();
+    delete_products_environment(&provider, made);
 }

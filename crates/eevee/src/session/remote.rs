@@ -83,6 +83,12 @@ impl Remote {
         self.environment().save_session()
     }
 
+    /// Ends the session's use of the environment once its agent was stopped
+    /// ([`SessionEnvironment::finish`]): in the product's own, its after commands and outputs.
+    pub(crate) fn finish(&self) -> Result<super::Finished, Error> {
+        self.environment().finish()
+    }
+
     /// When the environment's lifetime ends; `None` when it doesn't.
     pub(crate) fn ends(&self) -> Option<Instant> {
         self.environment().ends()

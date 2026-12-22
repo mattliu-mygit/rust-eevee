@@ -109,9 +109,9 @@ Where each mapping came from, and what pins it:
 | `full` on a provider (`run_once`), with read-only inputs | Devin: the experiment calls' tool-using steps on a provider (dangerous mode, output to files read back redacted, read-only folders by tar modes); Claude's and Codex's everything-allowed flags are the CLIs' own | `tests/provider_full.rs` |
 | `run_once` on a provider: secret logins, hosts, redaction, retries, and cleanup | the experiment calls' secret mode, login preambles, and in-environment redaction | `tests/provider_login.rs`, `tests/provider_run.rs`, and `src/provider/redact.rs`'s unit tests |
 | Runs from a snapshot, before commands, services, after commands, session carry, and socket bridges on a provider | new in eevee, for a review tool's agent steps and ask conversations on a provider | `tests/provider_snapshot.rs`, `tests/provider_services.rs`, `tests/provider_after.rs`, `tests/provider_session.rs`, `tests/provider_bridge.rs` |
-| Runs in the product's own environment (`ProviderPlacement::environment`, `once::environment_request`) | new in eevee, for a review tool that restores its snapshot once per review | `tests/provider_shared.rs` |
+| Runs in the product's own environment (`ProviderPlacement::environment`, `once::environment_request`), and sessions there without carry, which never pause and bring their after commands' outputs back once at `Session::finish` | new in eevee, for a review tool that restores its snapshot once per review, and streams its agent step's tool calls live | `tests/provider_shared.rs` |
 | ACP sessions (Devin, Cursor, custom agents) | an experiment-planning chat's ACP client | `tests/session_acp.rs` with `tests/fixtures/acp-agent` |
-| Sessions on a provider (Devin, Claude, Codex): the line redactor, the agent's own user, pausing to session carry (`src/session/pause.rs`), and a carried session's after commands and outputs at each save | new in eevee, for a review tool's ask conversations on a provider | `tests/provider_session_live.rs`, `src/provider/redact.rs`'s and `src/provider/user.rs`'s unit tests (the latter in a Linux container when `docker` has `debian:bookworm-slim`) |
+| Sessions on a provider (Devin, Claude, Codex): the line redactor, the agent's own user, pausing to session carry (`src/session/pause.rs`), a carried session's after commands and outputs at each save, and `Session::finish`'s `bridges_failed` | new in eevee, for a review tool's ask conversations on a provider | `tests/provider_session_live.rs`, `src/provider/redact.rs`'s and `src/provider/user.rs`'s unit tests (the latter in a Linux container when `docker` has `debian:bookworm-slim`) |
 | Claude sessions | a desktop chat app's Claude adapter (stream-json control protocol) | `tests/session_claude.rs` with `tests/fixtures/claude-session` |
 | Codex sessions, and one app-server shared by many (`CodexServer`) with its model list | the desktop chat app's `codex app-server` adapter | `tests/session_codex.rs` with `tests/fixtures/codex-app-server` and the recorded protocol in `tests/fixtures/codex-app/` |
 | Streams read into events | each CLI's recorded streams in `tests/fixtures/{claude,codex,cursor,devin}/` | `tests/once_*.rs`, `tests/session_claude.rs` |
@@ -252,8 +252,8 @@ change to `src/provider/` (`README.md`'s "Running on a provider" says why for us
   A delete the provider can't answer is sent as an `Event::Status`, never dropped silently: the
   environment then lives to its lifetime, or until a product's sweep by its labels. The one
   exception is the product's own environment (`ProviderPlacement::environment`), which the product
-  made and deletes: the guard removes only the run's folder and outputs there, and what a run's
-  CLI left running stays, so a later run there can't rely on its start check's view of the
+  made and deletes: the guard removes only the run's folder and outputs there (a session's end
+  first stops every process of its agent's user there), and what a run's CLI left running stays, so a later run there can't rely on its start check's view of the
   snapshot's folder; the README says to share one only between runs the product trusts alike.
   Its hosts and login secret are those of the `once::environment_request` it was made with, not
   each run's, so the product makes one per CLI and set of hosts.

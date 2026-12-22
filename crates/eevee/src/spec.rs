@@ -567,7 +567,8 @@ fn check_placement(spec: &RunSpec) -> Result<(), Error> {
                     return Err(refused(
                         "placement.environment can't carry a session (placement.session): a \
                          carried run's folder is the same in every run, so two in one \
-                         environment would share it"
+                         environment would share it, and a carried session pauses by deleting \
+                         its environment"
                             .into(),
                     ));
                 }
@@ -2190,7 +2191,10 @@ pub struct ProviderPlacement {
     /// folder there fails the run. [`RunSpec::check`] refuses a path that isn't absolute, holds
     /// `..`, is in the run's folder (`/tmp/eevee-run-…`), that a mount puts, or that is a folder
     /// above a mount. A session with session carry reads them back at each save, into
-    /// [`SessionCarry::outputs`]; one without carry refuses them.
+    /// [`SessionCarry::outputs`]; one without carry reads them back once, at
+    /// [`crate::session::Session::finish`], into [`crate::session::Finished::outputs`], in the
+    /// product's own environment ([`ProviderPlacement::environment`]), and refuses them
+    /// elsewhere.
     pub outputs: Vec<PathBuf>,
     /// A snapshot (`eevee_sandbox`'s `snapshot`) the environment is created from: the provider
     /// restores its files into [`SNAPSHOT_FOLDER`], the environment's workdir, so the snapshot
@@ -2226,9 +2230,15 @@ pub struct ProviderPlacement {
     ///   own file, and comes back as the run's output);
     /// - a mount would go over a file or folder already there;
     /// - [`RunSpec::check`]: there is no `from_snapshot`, a session is carried (`session`), whose
-    ///   folder is the same in every run, a mount is in the snapshot's folder, or there are
-    ///   `services`, which only an environment's delete stops; a session
-    ///   ([`crate::session::Session`]), which pauses by deleting its environment, refuses one.
+    ///   folder is the same in every run and which pauses by deleting its environment, a mount is
+    ///   in the snapshot's folder, or there are `services`, which only an environment's delete
+    ///   stops.
+    ///
+    /// A [`crate::session::Session`] without carry may run there too: it never pauses, its
+    /// after commands run and its outputs come back once, at
+    /// [`crate::session::Session::finish`], and its end stops every process of its agent's user
+    /// (uid 10001) there, so sessions and runs there take turns too. Its setup gives that user
+    /// the snapshot's folder, which it keeps owning afterwards.
     ///
     /// What stays: what the CLI left running, as what the product's own commands start, until the
     /// product deletes the environment, which can change the snapshot's folder after a later run's

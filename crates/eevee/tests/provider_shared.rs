@@ -310,17 +310,15 @@ fn an_environment_without_its_snapshot_or_for_a_session_is_refused() {
     let error = eevee::once::environment_request(&spec, Duration::from_secs(60)).unwrap_err();
     assert_eq!(error.kind, Kind::Refused);
 
-    let Placement::Provider(placement) = &mut spec.placement else {
-        unreachable!()
-    };
-    placement.from_snapshot = Some("snap-1".into());
-    spec.profile.keep_session = true;
-    let error = match eevee::session::Session::start(&spec) {
+    // A session that carries its session pauses by deleting its environment, so it can't use
+    // the product's (one without carry can: `tests/provider_session_live.rs`).
+    let error = match eevee::session::Session::start(&carried) {
         Err(error) => error,
-        Ok(_) => panic!("a session in the product's environment started"),
+        Ok(_) => panic!("a carried session in the product's environment started"),
     };
     assert_eq!(error.kind, Kind::Refused, "{}", error.message);
     assert!(error.message.contains("pauses"), "{}", error.message);
+    assert!(world.sent("create").is_empty());
 }
 
 #[test]

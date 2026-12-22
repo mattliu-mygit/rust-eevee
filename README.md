@@ -755,9 +755,12 @@ The run is refused when:
   and comes back as the run's output);
 - a mount would go over a file or folder already there;
 - `RunSpec::check`: there is no `from_snapshot`, a session is carried (`session`), whose run
-  folder is the same in every run, a mount is in the snapshot's folder, or there are `services`,
-  which only an environment's delete stops (start them there before its runs). A session can't
-  use one either: it pauses by deleting its environment.
+  folder is the same in every run and which pauses by deleting its environment, a mount is in
+  the snapshot's folder, or there are `services`, which only an environment's delete stops
+  (start them there before its runs).
+
+A session without carry may use one too ([In the product's own
+environment](#in-the-products-own-environment)).
 
 What stays: everything else, the snapshot's folder included, which the runs share, so give each
 its own copy of what it changes; and what a run's CLI left running, which can change the
@@ -1218,6 +1221,59 @@ A provider that ends the agent's command itself, such as one that refuses it wit
 whose process dies, fails the session with its own error (`Kind::Sandbox`), not as the agent's
 exit; it isn't retried, as the agent may have started.
 
+`Session::finish` stops the session as `Session::stop` does and returns a `session::Finished`:
+`bridges_failed` lists, as `Outcome::bridges_failed` does, the `env_path` of every socket bridge
+once their relay had ended before the finish, and `outputs` is empty but in the product's own
+environment (below).
+
+#### In the product's own environment
+
+A session without session carry may run in the product's own environment
+(`ProviderPlacement::environment`, [Sharing one environment](#sharing-one-environment)), so a
+step that needs its agent's tool calls live, such as a review's agent step, runs in the same
+restore of the snapshot as the product's other steps. It is set up there as a run there is: no
+environment is created, the run's folder is one of its own (`/tmp/eevee-run-<random>`), the login
+is written, the files and mounts are put, the bridges start, the before commands run, the start
+folder is checked, the agent's user is readied (giving it the snapshot's folder, which it owns
+from then on), and its output streams back through the line redactor, as above. Services are
+refused, as for a run there. It never pauses, since a pause deletes its environment: with
+session carry it is refused.
+
+`Session::finish` is how it ends: it stops the agent, stops every process of the agent's user
+there (so sessions there take turns, as runs do), runs the spec's after commands as the agent's
+user, within the spec's `timeout`, then reads the placement's `outputs` once, through the
+redaction, as a run's (`REDACT_SCRIPT`, only the listed files, each a plain file or missing), into
+`Finished::outputs` by path, a missing one absent. An after command that fails or runs out of
+time, or a redaction that fails, makes `finish` return that error; the session has stopped all
+the same. Then eevee removes the run's folder, the login's file with it, and the outputs the
+session made, and leaves the environment to the product, never deleting it. `Session::stop`, or
+dropping the session, ends it the same way but runs no after commands and reads nothing back, and
+a `finish` after it is refused. An output already there outside the snapshot's folder refuses the
+session, as it does a run.
+
+```rust,no_run
+# fn example(
+#     spec: &mut eevee::spec::RunSpec,
+#     placement: &mut eevee::spec::ProviderPlacement,
+#     environment: String,
+# ) -> Result<(), eevee::error::Error> {
+placement.environment = Some(environment); // made from once::environment_request's request
+placement.outputs = vec!["/out/findings.json".into()];
+spec.after = vec!["./scripts/collect-findings > /out/findings.json".into()];
+spec.placement = eevee::spec::Placement::Provider(placement.clone());
+let session = eevee::session::Session::start(spec)?;
+let turn = session.turn("Review the change.")?;
+for event in turn.events() {
+    // tool calls, live
+#   let _ = event;
+}
+let finished = session.finish()?;
+let findings = finished.outputs.get(std::path::Path::new("/out/findings.json"));
+# let _ = findings;
+# Ok(())
+# }
+```
+
 #### Pausing and resuming
 
 A session with session carry (`ProviderPlacement::session`, with `keep_session: true`) doesn't
@@ -1292,8 +1348,8 @@ ignores case (as macOS's do) holds `Notes.md` and `notes.md` as one file; and th
 exist.
 
 Refused there for now: Cursor (whose session needs `settings: user`) and custom ACP agents;
-`outputs` and after commands without session carry, and outputs without
-`SessionCarry::outputs`; a carried session that doesn't keep its session; and, as for a run,
+`outputs` and after commands without session carry outside the product's own environment, and
+outputs without `SessionCarry::outputs`; a carried session that doesn't keep its session; and, as for a run,
 `settings: user`, `resume` without session carry, and `keep_session` without it but Claude's.
 
 ### Retries
