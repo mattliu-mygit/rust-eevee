@@ -28,8 +28,9 @@
 //!
 //! Eviction ([`choose`], [`evict`]) keeps the `keep` most recently used stores per repository and
 //! a total size budget across them and the product's other snapshots ([`Kept`]), never one in use
-//! or just used, nor a repository's newest; [`make_room`] frees about a snapshot's size when the
-//! provider has no room for one.
+//! or just used, nor a repository's last good store ([`last_good`]): its newest, which stays until
+//! its replacement is built and recorded, however the replacement's build ends; [`make_room`]
+//! frees about a snapshot's size when the provider has no room for one.
 //!
 //! Git runs on the product's clone ([`Git`]): a blob-less clone works, as lockfiles are compared
 //! by blob ID, which git reads from the commits' folders alone.
@@ -585,7 +586,7 @@ pub struct Spared {
 /// The stores to delete, by index in stores: a repository's beyond its keep, least recently used
 /// first, and those of an old recipe or a repository with no policy; then, while the rest take
 /// more than budget bytes, the least recently used across repositories. Never one spared, nor a
-/// repository's newest of its recipe.
+/// repository's last good store ([`last_good`]), which stays until its replacement is recorded.
 pub fn choose(
     stores: &[Store],
     policies: &BTreeMap<String, Policy>,
@@ -598,16 +599,7 @@ pub fn choose(
             || now - s.used() < spared.recent
             || spared.unknown.contains(&s.repo)
     };
-    let mut newest: BTreeMap<&str, usize> = BTreeMap::new();
-    for (i, s) in stores.iter().enumerate() {
-        if policies.get(&s.repo).is_some_and(|p| p.recipe == s.recipe)
-            && newest
-                .get(s.repo.as_str())
-                .is_none_or(|&j| stores[j].built_at < s.built_at)
-        {
-            newest.insert(&s.repo, i);
-        }
-    }
+    let newest = last_good(stores, policies);
     let mut order: Vec<usize> = (0..stores.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(stores[i].used()));
     let mut doomed = BTreeSet::new();
@@ -615,13 +607,14 @@ pub fn choose(
     for &i in &order {
         let s = &stores[i];
         let current = policies.get(&s.repo).filter(|p| p.recipe == s.recipe);
+        let last = newest.get(s.repo.as_str()) == Some(&i);
         let keep = match current {
             Some(p) => {
                 let n = kept.entry(&s.repo).or_default();
                 *n += 1;
-                *n <= p.keep || newest.get(s.repo.as_str()) == Some(&i)
+                *n <= p.keep || last
             }
-            None => false,
+            None => last,
         };
         if !keep && !is_spared(s) {
             doomed.insert(i);
@@ -643,6 +636,31 @@ pub fn choose(
         total = total.saturating_sub(s.size_bytes);
     }
     doomed.into_iter().collect()
+}
+
+/// Each repository's last good store, by index in stores, which eviction never deletes: its
+/// newest of its recipe now, or, while it has none, its newest of an older recipe, until a build of
+/// the recipe now is recorded. A changed recipe builds again, and a build can fail; work on the
+/// repository keeps the store it had meanwhile rather than none. A repository with no policy has
+/// none: its file names no store, so no replacement comes.
+pub fn last_good<'a>(
+    stores: &'a [Store],
+    policies: &BTreeMap<String, Policy>,
+) -> BTreeMap<&'a str, usize> {
+    let mut newest: BTreeMap<&str, (bool, usize)> = BTreeMap::new();
+    for (i, s) in stores.iter().enumerate() {
+        let Some(policy) = policies.get(&s.repo) else {
+            continue;
+        };
+        let current = policy.recipe == s.recipe;
+        let better = newest
+            .get(s.repo.as_str())
+            .is_none_or(|&(was, j)| (current, s.built_at) > (was, stores[j].built_at));
+        if better {
+            newest.insert(&s.repo, (current, i));
+        }
+    }
+    newest.into_iter().map(|(repo, (_, i))| (repo, i)).collect()
 }
 
 /// git on a product's clone of the repository, a blob-less one or not.
@@ -1612,6 +1630,56 @@ mod tests {
         };
         assert_eq!(kept(100), ["a1", "a4"]);
         assert_eq!(kept(3), ["a1", "a2", "a4"]);
+    }
+
+    #[test]
+    fn a_changed_recipe_keeps_the_last_good_store_until_a_store_of_the_new_one_is_recorded() {
+        let now = 1_000_000;
+        let day = 86400;
+        // The recipe changed to "new": a build of it started, and may fail.
+        let mut stores = vec![
+            sized("a", "old", "a1", now - 3 * day, now - 3 * day, 5),
+            sized("a", "old", "a2", now - 2 * day, now - 2 * day, 5),
+            sized("b", "k", "b1", now - 4 * day, now - 4 * day, 5),
+        ];
+        let policies = BTreeMap::from([
+            (
+                "a".to_string(),
+                Policy {
+                    keep: 2,
+                    recipe: "new".into(),
+                },
+            ),
+            (
+                "b".to_string(),
+                Policy {
+                    keep: 2,
+                    recipe: "k".into(),
+                },
+            ),
+        ]);
+        let spared = Spared {
+            recent: RECENT_USE,
+            ..Spared::default()
+        };
+        let picked = |stores: &[Store], budget: u64| -> Vec<String> {
+            choose(stores, &policies, &spared, budget, now)
+                .into_iter()
+                .map(|i| stores[i].snapshot.clone())
+                .collect()
+        };
+        // The older one of the old recipe goes; the newest stays, however small the budget.
+        assert_eq!(picked(&stores, 100), ["a1"]);
+        assert_eq!(picked(&stores, 0), ["a1"]);
+        assert_eq!(last_good(&stores, &policies).get("a"), Some(&1));
+        // Once a store of the new recipe is recorded, it is the last good one, and the old go.
+        stores.push(sized("a", "new", "a3", now - day, now - day, 5));
+        assert_eq!(picked(&stores, 100), ["a1", "a2"]);
+        assert_eq!(last_good(&stores, &policies).get("a"), Some(&3));
+        // A store of the recipe now counts as good even when an older recipe's was built later.
+        stores[3].built_at = now - 5 * day;
+        assert_eq!(last_good(&stores, &policies).get("a"), Some(&3));
+        assert_eq!(picked(&stores, 100), ["a1", "a2"]);
     }
 
     #[test]

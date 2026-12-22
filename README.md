@@ -1768,7 +1768,9 @@ change's code: everything started from the store would run what the change insta
   product records each build (`LastBuild`) and decides when and in which process to build.
 - `choose(stores, policies, spared, budget, now)` picks what eviction deletes: past each
   repository's `keep`, least recently used first, then past a size budget across repositories,
-  never a store in use or used within `spared.recent` seconds, nor a repository's newest.
+  never a store in use or used within `spared.recent` seconds, nor a repository's last good store
+  (`last_good`): its newest of the recipe now, or, while none of it is recorded, its newest of an
+  older recipe, so a changed recipe whose build fails leaves the repository the store it had.
   `evict` runs it and then deletes the product's other snapshots (`Kept`, such as ones its work
   keeps for later) while the total is over budget; `make_room` frees about a snapshot's size when
   a provider answers `quota`. Both ask the product to delete each (`Doomed`), since it owns the
