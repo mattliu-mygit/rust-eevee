@@ -1809,9 +1809,9 @@ the product's machine, and each setup mints a fresh, short-lived token from it. 
 - A `run` step runs its bash where the setup runs, with every setup secret, and its standard
   output passes through; one that fails stops the setup with its exit code.
 - `Tool::for_lockfile` names the tool a lockfile's project takes, and `Tool::hosts` the public
-  registry hosts its install reaches, for `setup_network`: a product writing a starter file for a
-  repository lists these from its lockfiles. A private registry, and any host it redirects
-  downloads to, goes in the list too.
+  registry hosts its install reaches, for `setup_network`: a starter file for a repository lists
+  these from its lockfiles (`eevee_env::starter`, below). A private registry, and any host it
+  redirects downloads to, goes in the list too.
 
 A string `setup` runs unchanged. A steps script writes its bash to a temporary file and runs
 it, and it lists each changed folder once, so for a large change it is long: a product runs it
@@ -1897,6 +1897,10 @@ The commands:
   for each repository whose file names a `store`, reads the default branch on the remote through
   eevee's clone and starts a build in a session of its own when one is due, one per repository at
   a time; a failed build waits 6 hours before the same state builds again. Then it evicts.
+- `eevee-env env init <owner/name> [--image <reference>]` writes the repository's starter
+  environment file (below) from the lockfiles on its default branch's newest commit, through
+  eevee's clone of it, naming the image, or a placeholder to replace without `--image`. It never
+  writes over a file there, and writes none for a branch with no lockfile a step installs from.
 - `eevee-env store build <owner/name>` builds now in this process; `rebuild` starts that in a
   session of its own; `evict` evicts only; `status [--json]` lists each repository's stores and
   last build.
@@ -1983,6 +1987,31 @@ every user reads it.
 A store recorded before eevee built stores, by a product that built its own, has no `archives`
 or `settings_file`: only that product knows its layout, and `checkout_from`, `session_from`, and
 `Stores::prepare` refuse it.
+
+### Starter environment files
+
+`eevee_env::starter` writes a repository's first environment file for the user to check, from
+the files on its default branch: `starter(files, image, repo, writer)` gives a `Starter` (the
+file's JSON as written, the `EnvironmentFile` products read, and the ecosystems found), and
+`Starter::write_new(path)` writes it, never over a file there. `files_at(git, commit)` lists a
+commit's files from a clone, a blob-less one too, and `default_branch_files(git)` those of the
+default branch as the clone last fetched it.
+
+- Each ecosystem whose lockfiles it finds (`Tool::for_lockfile`), outside the skipped folders,
+  gets a step (`{"uses": "<tool>"}`, installing the projects a change touches), and its public
+  registry hosts in `setup_network`.
+- The store takes a lockfile glob of each name found (`**/go.sum` for Go), keeps `.cache` and each
+  JavaScript project's `node_modules` and Python project's `.venv` as archives, pruned, and keeps 2.
+- `work_network` is off. A branch with no such lockfile gets a file with only the image.
+- The image is the caller's: a product passes its default image, or `IMAGE_PLACEHOLDER` for the
+  user to replace.
+- The `generated` key holds a note naming who wrote the file and what to check, and one saying a
+  private registry's host and token are for the user to add, which no lockfile shows. Products
+  read the file without it (`read_environment`'s `generated` says it was there) and, while it is
+  there, say the file is unchecked, such as when its setup fails; deleting it says the user
+  checked the file.
+
+`eevee-env env init <owner/name>` runs these on eevee's clone (above).
 
 ### Preparing an environment
 

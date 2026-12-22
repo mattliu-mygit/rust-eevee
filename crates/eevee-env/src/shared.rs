@@ -43,6 +43,8 @@
 //! ([`Stores::report`]), which eviction counts against the budget; and deletes those eviction asks
 //! it to ([`Stores::requests`]), since only it knows whether its work still needs one. A product
 //! that has no room for a snapshot frees some at once with [`Stores::make_room`].
+//! [`Stores::init_environment`] (`eevee-env env init`) writes a repository's starter environment
+//! file ([`crate::starter`]) where they all read it.
 //!
 //! **Permissions.** Only the user who owns `<state>/stores` writes the index, builds, and evicts:
 //! the first [`Stores::sync`] or build makes the folder, and any other user's call that would write
@@ -1089,6 +1091,55 @@ impl Stores {
             lines.push("left the stores to their owner, who alone deletes them".into());
         }
         lines
+    }
+
+    /// Writes repo's starter environment file ([`crate::starter`]) where products read it
+    /// ([`Stores::environment_path`]), from the lockfiles on its default branch's newest commit,
+    /// which eevee's clone of it fetches from `[stores] remote`, naming image, else
+    /// [`crate::starter::IMAGE_PLACEHOLDER`]: what `eevee-env env init` runs. It never writes
+    /// over a file there, and writes none when the branch holds no lockfile a setup step installs
+    /// from. Returns what to tell the user.
+    pub fn init_environment(&self, repo: &str, image: Option<&str>) -> Result<Vec<String>, String> {
+        let path = self.environment_path(repo)?;
+        if path.exists() {
+            return Err(format!(
+                "{} exists already; env init writes a new file only, so move it aside first to start over",
+                path.display()
+            ));
+        }
+        self.ready()?;
+        let git = Git::new(self.clone_of(repo)?).stop_when(stopping);
+        let head = git
+            .default_head()
+            .map_err(|why| format!("{repo}: couldn't read its default branch: {why}"))?;
+        let files = crate::starter::files_at(&git, &head)?;
+        let made = crate::starter::starter(
+            &files,
+            image.unwrap_or(crate::starter::IMAGE_PLACEHOLDER),
+            repo,
+            "eevee-env",
+        );
+        if made.tools.is_empty() {
+            let names: Vec<&str> = crate::Tool::ALL
+                .iter()
+                .flat_map(|t| t.lockfiles().iter().copied())
+                .collect();
+            return Err(format!(
+                "{repo}: found no lockfile a setup step installs from on its default branch ({}), so there is nothing to start the file from",
+                names.join(", ")
+            ));
+        }
+        made.write_new(&path)?;
+        Ok(vec![
+            format!("Wrote {}.", path.display()),
+            format!(
+                "{}add any private registry's host to setup_network and its token to setup_secrets, then delete its generated key.",
+                match image {
+                    Some(_) => "Check it, ",
+                    None => "Name your image in it (`image`), ",
+                }
+            ),
+        ])
     }
 
     /// The lines `eevee-env store status` prints: each repository with stores or a recipe, its
