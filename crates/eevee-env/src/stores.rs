@@ -1039,7 +1039,9 @@ pub enum Due {
 
 impl Index {
     /// Whether to build target's store at the default branch's state: a build of a state whose
-    /// last build failed waits retry_after seconds since it ended.
+    /// last build failed waits retry_after seconds since it ended. last is the last build that
+    /// ended; whether one runs now is the product's to know, such as by a lock the build holds,
+    /// and a running one is no reason to build.
     pub fn sync(
         &self,
         target: Target,
@@ -1192,7 +1194,7 @@ pub fn build(
             }],
             checkout: Some(Checkout {
                 command: Run::sh(&command, [branch.head.as_str(), ""]),
-                doing: "check out the head and the merge base".into(),
+                doing: "check out the store's commit".into(),
                 limit: build.checkout_limit,
             }),
             setup: Some((script, build.mint)),

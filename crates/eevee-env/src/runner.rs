@@ -334,7 +334,9 @@ pub struct Prepared {
 
 /// A work environment's request ([`Runner::work_request`]).
 pub struct Work {
-    pub from: SnapshotId,
+    /// The snapshot it starts from, such as a store's; the image's alone when None, as for a
+    /// repository with no store, whose checkout and setup the product runs in it.
+    pub from: Option<SnapshotId>,
     /// The hosts it reaches besides the file's `work_network`.
     pub hosts: Vec<String>,
     /// The provider's secrets it holds, such as an agent's login.
@@ -368,7 +370,7 @@ pub struct Open {
 /// A sandbox [`Runner::ask`] asked for: the snapshot it is from, when it was asked for, and the
 /// thread creating it.
 pub struct Asked {
-    pub from: SnapshotId,
+    pub from: Option<SnapshotId>,
     pub since: Instant,
     creating: JoinHandle<Result<EnvironmentId, String>>,
 }
@@ -831,7 +833,7 @@ impl Runner {
         env.run(
             &command,
             deadline,
-            "look for setup secrets left in /workspace",
+            &format!("look for setup secrets left in {}", self.root),
             &mut |stream, data| {
                 if stream == Stream::Stdout {
                     out.extend_from_slice(data)
@@ -880,7 +882,7 @@ impl Runner {
             },
             labels: self.hooks.labels(Role::Work),
             idempotency_key: work.key,
-            from_snapshot: Some(work.from),
+            from_snapshot: work.from,
         }
     }
 
@@ -889,10 +891,7 @@ impl Runner {
     pub fn ask(self: &Arc<Self>, request: CreateRequest, what: &str, deadline: Instant) -> Asked {
         let what = what.to_string();
         let runner = Arc::clone(self);
-        let from = request
-            .from_snapshot
-            .clone()
-            .unwrap_or(SnapshotId(String::new()));
+        let from = request.from_snapshot.clone();
         let since = Instant::now();
         let creating = std::thread::spawn(move || {
             runner.hooks.began("sandbox_asked");
@@ -915,7 +914,7 @@ impl Runner {
     pub fn open(self: &Arc<Self>, open: Open, asked: Option<Asked>) -> Opening {
         let runner = Arc::clone(self);
         let asked = match asked {
-            Some(asked) if Some(&asked.from) == open.request.from_snapshot.as_ref() => Some(asked),
+            Some(asked) if asked.from == open.request.from_snapshot => Some(asked),
             Some(asked) => {
                 let _ = asked.discard(self);
                 None
@@ -1137,7 +1136,7 @@ impl Env<'_> {
         self.run(
             &Command::new(vec!["du".into(), "-sk".into(), ".".into()]),
             deadline,
-            "measure /workspace",
+            &format!("measure {}", self.runner.root),
             &mut |stream, data| {
                 if stream == Stream::Stdout {
                     out.extend_from_slice(data)
@@ -1243,31 +1242,51 @@ impl Env<'_> {
                     runner.name
                 )
             })?;
-        let mut printed = Vec::new();
-        loop {
-            if runner.hooks.stopped() {
-                let _ = running.cancel();
-                return Err(format!(
-                    "the repo's start command didn't end in {}",
-                    self.what
-                ));
-            }
-            match running.next() {
-                Some((Stream::Stdout, data)) => {
-                    printed.extend_from_slice(&data);
-                    if String::from_utf8_lossy(&printed).contains(STARTED) {
-                        return Ok(running);
+        // A stop cancels the command from a thread of its own, as next waits for output, which
+        // the start command sends to a file until it ends.
+        let started = AtomicBool::new(false);
+        let ended = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !started.load(Ordering::SeqCst) {
+                    if runner.hooks.stopped() {
+                        let _ = running.cancel();
+                        return;
                     }
+                    std::thread::sleep(Duration::from_millis(100));
                 }
-                Some((_, data)) => printed.extend_from_slice(&data),
-                None => {
-                    let code = running.ended().unwrap_or(-1);
-                    return Err(format!(
-                        "the repo's start command exited {code} in {}: {}",
-                        self.what,
-                        String::from_utf8_lossy(&printed).trim()
-                    ));
+            });
+            let mut printed = Vec::new();
+            let ended = loop {
+                match running.next() {
+                    Some((Stream::Stdout, data)) => {
+                        printed.extend_from_slice(&data);
+                        if String::from_utf8_lossy(&printed).contains(STARTED) {
+                            break None;
+                        }
+                    }
+                    Some((_, data)) => printed.extend_from_slice(&data),
+                    None => break Some(printed),
                 }
+            };
+            started.store(true, Ordering::SeqCst);
+            ended
+        });
+        if runner.hooks.stopped() {
+            let _ = running.cancel();
+            return Err(format!(
+                "the repo's start command didn't end in {}: stopped",
+                self.what
+            ));
+        }
+        match ended {
+            None => Ok(running),
+            Some(printed) => {
+                let code = running.ended().unwrap_or(-1);
+                Err(format!(
+                    "the repo's start command exited {code} in {}: {}",
+                    self.what,
+                    String::from_utf8_lossy(&printed).trim()
+                ))
             }
         }
     }

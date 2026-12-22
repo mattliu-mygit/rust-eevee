@@ -375,7 +375,7 @@ fn snapshot(runner: &Runner) -> SnapshotId {
 fn open(runner: &Runner, from: SnapshotId, checkout: &str) -> Open {
     Open {
         request: runner.work_request(Work {
-            from,
+            from: Some(from),
             hosts: vec!["api.example.com".into()],
             secrets: vec![],
             lifetime: Duration::from_secs(600),
@@ -564,4 +564,30 @@ fn a_store_builds_from_a_commit_with_its_setup_and_archives_and_goes_in_the_inde
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&tar.stdout), "store=1\n");
     assert_eq!(hooks.count("deleted"), 1);
+}
+
+#[test]
+fn a_stop_while_a_held_start_command_runs_ends_the_open_and_deletes_the_sandbox() {
+    let world = World::new("stop-start");
+    let (runner, hooks) = runner(
+        &world,
+        json!([]),
+        file(r#"{"image": "registry.example.com/tools:1", "start": "sleep 60"}"#),
+    );
+    let from = snapshot(&runner);
+    let stopper = hooks.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        stopper.stop.store(true, Ordering::SeqCst);
+    });
+    let started = Instant::now();
+    let mut open = open(&runner, from, "true");
+    open.puts.clear();
+    let opened = runner.open(open, None).wait();
+    assert_eq!(
+        opened.err().as_deref(),
+        Some("the repo's start command didn't end in the sandbox: stopped")
+    );
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert!(runner.provider().list(&job()).unwrap().is_empty());
 }
