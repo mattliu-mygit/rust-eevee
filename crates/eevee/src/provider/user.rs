@@ -90,9 +90,12 @@ exit 0
 /// whose real, effective, or saved uid (`Uid:` in its `status`, which a process can't hide as it
 /// can its `/proc` folder's owner, by turning off dumping) is that user's, but zombies, until
 /// none is left, for at most 2 seconds, then exits 0, or 1 when some are still left. Without
-/// `/proc` (this machine's fake provider) it finds none.
+/// `/proc` (this machine's fake provider) it finds none. Run as any user but root, as a fake
+/// provider's commands run, it stops nothing and exits 0: there it could kill only processes of
+/// its own user, which are then its own and its callers', such as a test's run as that user.
 pub(crate) const STOP_AGENT: &str = r#"use strict;
 my ($id) = @ARGV;
+exit 0 if $> != 0;
 opendir(my $proc, '/proc') or exit 0;
 for (1 .. 100) {
   rewinddir $proc;
@@ -236,7 +239,8 @@ pub fn apart_check_among(id: u32, others: &[u32]) -> Vec<String> {
 /// what its commands left running once the work they were for ended: each process whose real,
 /// effective, or saved uid is `id`, but zombies, killed until none is left, for at most 2 seconds.
 /// It exits 0 when none is left, 1 when some still are, and 126, stopping nothing, for an `id`
-/// of 0 (every root process, the provider's own among them) or `u32::MAX`. Needs `perl`.
+/// of 0 (every root process, the provider's own among them) or `u32::MAX`. Run as any other user,
+/// as on a fake provider, it stops nothing and exits 0. Needs `perl`.
 pub fn stop_user(id: u32) -> Vec<String> {
     if id == 0 || id == u32::MAX {
         return ["sh", "-c", "exit 126"].map(String::from).to_vec();
@@ -558,6 +562,23 @@ done"#;
             let out = Command::new(&argv[0]).args(&argv[1..]).output().unwrap();
             assert_eq!(out.status.code(), Some(20));
         }
+    }
+
+    #[test]
+    fn a_stop_run_as_anyone_but_root_stops_nothing() {
+        let uid = String::from_utf8(Command::new("id").arg("-u").output().unwrap().stdout).unwrap();
+        let uid: u32 = uid.trim().parse().unwrap();
+        if uid == 0 {
+            return;
+        }
+        // A process of this user, as a test run as the user the stop names is, survives.
+        let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+        let argv = stop_user(uid);
+        let out = Command::new(&argv[0]).args(&argv[1..]).output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert!(sleeper.try_wait().unwrap().is_none());
+        sleeper.kill().unwrap();
+        let _ = sleeper.wait();
     }
 
     #[test]
