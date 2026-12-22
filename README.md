@@ -630,8 +630,12 @@ refusing a provider that doesn't speak contract version 1, are the product's.
   [Levels on a provider](#levels-on-a-provider)).
 - `mounts`: files and folders of this machine put at absolute paths in the environment, outside
   the workdir, such as inputs a prompt names by absolute path: `Mount { local, at, read_only }`.
-  They go in a second put, at `/`, after the run's own files, a folder's contents as the
+  They go as one tar of at most 256 MiB, after the run's own files, in parts of at most 64 MiB
+  (one put each) that one of eevee's steps joins and unpacks at `/` with the image's `cat` and
+  `tar`, keeping each entry's mode, as a provider's put does: a folder's contents as the
   workdir's (links kept as links), and with `read_only` by the same modes as `read_only` inputs.
+  256 MiB bounds what eevee holds in memory while the run sets up, and what a session puts again
+  in each environment it resumes in; anything larger belongs in a snapshot.
   Folders above `at` that don't exist are made with the provider's default mode. `RunSpec::check`
   refuses an `at` that isn't a plain absolute path (no `..`), that is `/`, `/tmp`, or in a run's
   folder (`/tmp/eevee-run-…`); two mounts where one is at or under the other; and a `local` that
@@ -666,7 +670,7 @@ of it still ends soon after the run would have. Before anything is created, eeve
 - on a provider without a network allowlist, or, for every CLI but Devin (which reads its prompt
   from a file), one that can't give a command stdin;
 - whose files are over the contract's 64 MiB for one `put` as a tar, which in practice means the
-  workdir is too large, or whose mounts are, which go in a put of their own;
+  workdir is too large, or whose mounts are over 256 MiB as a tar;
 - that asks for `settings: user`: the user's settings exist only on this machine;
 - that asks for `keep_session` or `resume` without `session`: the environment and any session in
   it are deleted when the run ends (see [Session carry](#session-carry));
@@ -2016,8 +2020,8 @@ budget, it asks the products to delete the snapshots they keep, least recently u
   resumes in starts again from the store's snapshot, gets its mounts again from this machine, and
   runs the before command again, which checks the same commits out over the same files. The
   agent's work since is the product's to carry ("Pausing and resuming"). eevee puts a session's
-  mounts in one put of at most 64 MiB, so a larger pack can't reach a session this way yet: a
-  hit's is under the lookup's `pack_most`, and a near miss with a larger one is topped up first
+  mounts in parts, up to 256 MiB together, so a hit's pack, which the lookup's `pack_most` bounds,
+  reaches a session this way when `pack_most` is up to that; a near miss is topped up first
   (below).
 - `Stores::prepare(product, runner, TopUp { from, base, git, key, lifetime, deadline, mint,
   noted, logged })` tops up a near miss for the product's work, as Whooper's reviews do, with the

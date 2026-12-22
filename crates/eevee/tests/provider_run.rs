@@ -1435,7 +1435,9 @@ fn a_huge_workdir_or_mount_is_refused_before_it_is_read() {
         let error = run(&spec, "Go.").0.unwrap_err();
         let held = peak_memory_mib() - before;
         assert_eq!(error.kind, Kind::Refused, "{error}");
-        assert!(error.message.contains("64 MiB"), "{error}");
+        // The run's files take one put; the mounts, in parts, up to 256 MiB.
+        let limit = if mounted { "256 MiB" } else { "64 MiB" };
+        assert!(error.message.contains(limit), "{error}");
         assert!(world.sent("create").is_empty());
         assert!(held < 128, "mounted {mounted}: the refusal held {held} MiB");
         assert!(

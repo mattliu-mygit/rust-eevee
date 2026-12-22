@@ -624,15 +624,35 @@ fn a_provider_changes_only_the_refusals_a_fresh_environment_answers() {
     assert!(world.sent("create").is_empty());
 }
 
-/// Each entry's path and permission bits, and each file's text, in the tar of the put at `/`
-/// that carries the placement's mounts.
-fn mounts_tar(world: &World) -> (BTreeMap<String, u32>, BTreeMap<String, String>) {
+/// The placement's mounts' tar, joined from the parts put after the run's files at the run's
+/// `mount-parts/`, each a tar of the file `part-NNNN`, in order.
+fn mounts_joined(world: &World) -> Vec<u8> {
     let puts = world.sent("put");
-    assert_eq!(puts.len(), 2, "the run's files, then its mounts");
-    assert_eq!(puts[1]["path"], "/");
-    let tar = BASE64
-        .decode(puts[1]["tar_base64"].as_str().unwrap())
-        .unwrap();
+    assert!(puts.len() >= 2, "the run's files, then its mounts");
+    let mut joined = Vec::new();
+    for (n, put) in puts[1..].iter().enumerate() {
+        let path = put["path"].as_str().unwrap();
+        assert!(
+            path.starts_with("/tmp/eevee-run-") && path.ends_with("/mount-parts"),
+            "{path}"
+        );
+        let tar = BASE64.decode(put["tar_base64"].as_str().unwrap()).unwrap();
+        let mut entries = tar::Archive::new(tar.as_slice());
+        let mut entries = entries.entries().unwrap();
+        let mut part = entries.next().unwrap().unwrap();
+        assert_eq!(
+            part.path().unwrap().display().to_string(),
+            format!("part-{n:04}")
+        );
+        std::io::Read::read_to_end(&mut part, &mut joined).unwrap();
+    }
+    joined
+}
+
+/// Each entry's path and permission bits, and each file's text, in the tar of the placement's
+/// mounts ([`mounts_joined`]).
+fn mounts_tar(world: &World) -> (BTreeMap<String, u32>, BTreeMap<String, String>) {
+    let tar = mounts_joined(world);
     let mut modes = BTreeMap::new();
     let mut texts = BTreeMap::new();
     for entry in tar::Archive::new(tar.as_slice()).entries().unwrap() {
@@ -742,6 +762,70 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"checked"
         assert!(!exec["argv"].to_string().contains("chmod"), "{exec}");
     }
     assert!(world.sent("get").is_empty());
+    assert!(world.environments().is_empty());
+}
+
+#[test]
+fn a_mount_over_one_puts_64_mib_arrives_whole() {
+    let world = World::new("full-mounts-large");
+    // 65 MiB that differ from byte to byte, so a part lost, cut, or out of order shows.
+    let data = world.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let bytes: Vec<u8> = (0..65 * 1024 * 1024u32)
+        .map(|i| (i % 251) as u8 ^ (i >> 16) as u8)
+        .collect();
+    std::fs::write(data.join("pack.bin"), &bytes).unwrap();
+    let sum = |path: &std::path::Path| {
+        let out = std::process::Command::new("cksum")
+            .arg(path)
+            .output_locked()
+            .unwrap();
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .split(' ')
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    world.stand_in(
+        "claude",
+        r#"cat >/dev/null
+root="${FAKE_PROVIDER_ROOT:?}"
+{
+  cksum "$root/data/pack/pack.bin" | cut -d' ' -f1-2
+  ls -d "$root"/tmp/eevee-run-*/mount-parts 2>/dev/null || echo "no parts left"
+} >"$dir/seen"
+printf '{"type":"result","subtype":"success","is_error":false,"result":"checked","session_id":"s1"}\n'
+"#,
+    );
+    let provider = world.provider();
+    let mut spec = full(&world, claude(), &provider);
+    with_mounts(
+        &mut spec,
+        vec![mount(&data, "/data/pack", true)],
+        Vec::new(),
+    );
+    let outcome = run(&spec, "Check.").0.unwrap();
+    assert_eq!(outcome.answer, "checked");
+    assert_eq!(
+        std::fs::read_to_string(world.path().join("seen")).unwrap(),
+        format!("{}\nno parts left\n", sum(&data.join("pack.bin")))
+    );
+    // In two parts, each within one put's 64 MiB, which join into the mounts' tar.
+    let puts = world.sent("put");
+    assert_eq!(puts.len(), 3, "the run's files, then the mounts' two parts");
+    for put in &puts {
+        let tar = BASE64.decode(put["tar_base64"].as_str().unwrap()).unwrap();
+        assert!(tar.len() <= 64 * 1024 * 1024, "{}", tar.len());
+    }
+    let tar = mounts_joined(&world);
+    let mut archive = tar::Archive::new(tar.as_slice());
+    let mut entry = (archive.entries().unwrap().map(Result::unwrap))
+        .find(|entry| entry.path().unwrap().ends_with("pack.bin"))
+        .unwrap();
+    let mut arrived = Vec::new();
+    std::io::Read::read_to_end(&mut entry, &mut arrived).unwrap();
+    assert!(arrived == bytes, "the mount's file arrived changed");
     assert!(world.environments().is_empty());
 }
 

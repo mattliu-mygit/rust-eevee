@@ -1365,10 +1365,11 @@ pub struct SessionPlacement {
 /// out over the same files, as the start did; the agent's work since, which that environment
 /// lacks, is the product's to carry (README's "Pausing and resuming").
 ///
-/// eevee puts a session's mounts in one put, which carries at most 64 MiB, so today a pack
-/// larger than that can't reach a session this way: a lookup's `pack_most` keeps a hit's under
-/// it, and a near miss whose pack is larger is topped up ([`Stores::prepare`]), whose setup
-/// environment takes any pack in parts, and the session starts from [`Topped::session`].
+/// eevee puts a session's mounts in parts, up to 256 MiB together, so a hit's pack, which a
+/// lookup's `pack_most` bounds, reaches a session this way when `pack_most` is up to that; a
+/// larger mount is refused when the session starts. A near miss is topped up
+/// ([`Stores::prepare`]), whose setup environment takes any pack in parts, and the session
+/// starts from [`Topped::session`].
 pub fn session_from(
     from: FromStore,
     folder: &Path,
