@@ -29,8 +29,17 @@
 //! beside it, then renamed over it), and refuses Devin's database where one is already, which
 //! holds every other local Devin session.
 //!
-//! A session moves with its files' paths as they were: a Claude session keeps its project
-//! folder's name (named after the folder it ran in), and a Codex rollout its date folders.
+//! Claude keeps a session in a project folder named after the folder it runs in
+//! (`.claude/projects/<name>`, every character of the folder's path but ASCII letters and digits
+//! made `-`), so both take where the session runs next ([`RunsIn`]): [`RunsIn::Provider`] for a
+//! provider run that carries it, which starts in the placement's `start_in` or else in the
+//! carried run's own workdir, the same in every run; [`RunsIn::Local`] for a folder on this
+//! machine; or [`RunsIn::Same`], where it ran. Its files then go in that folder's project
+//! folder, so a product moving a conversation never needs to know where a provider run starts.
+//! A session whose files are in more than one project folder, none of them that one, is refused,
+//! as eevee can't tell which is the conversation; one already in it takes only that one's. Codex
+//! and Devin keep their sessions by id alone, so a Codex rollout keeps its date folders and
+//! Devin's database its place, wherever the session runs.
 
 use std::fs::File;
 use std::io::Read;
@@ -41,20 +50,175 @@ use crate::error::{Error, Kind};
 use crate::provider::session::{self, SESSION_LIMIT, SessionFile, entry_size};
 use crate::registry::{Cli, SessionPath};
 
+/// Where a session that [`pack_session`] or [`unpack_session`] moves runs next, which names the
+/// project folder Claude keeps it in. Codex and Devin keep their sessions by id alone, so it
+/// moves none of their files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunsIn<'a> {
+    /// Where it ran: every file keeps its path.
+    Same,
+    /// A provider run that carries the session ([`crate::spec::SessionCarry`]): in its
+    /// placement's `start_in` ([`crate::spec::ProviderPlacement::start_in`]) when it has one,
+    /// else in the carried run's own workdir, which eevee keeps the same in every run. Give
+    /// every run of the conversation the same `start_in`.
+    Provider { start_in: Option<&'a Path> },
+    /// A folder on this machine, such as the workdir of the session that resumes it there.
+    /// Claude names its project folder after the folder's real path, which eevee resolves, so
+    /// the folder must exist.
+    Local(&'a Path),
+}
+
+impl RunsIn<'_> {
+    /// The name of Claude's project folder where the session runs; `None` for [`RunsIn::Same`].
+    fn claude_project(self) -> Result<Option<String>, Error> {
+        let folder = match self {
+            RunsIn::Same => return Ok(None),
+            RunsIn::Provider {
+                start_in: Some(start),
+            } => start.to_path_buf(),
+            RunsIn::Provider { start_in: None } => crate::provider::run::carried_workdir(),
+            RunsIn::Local(folder) => folder.canonicalize().map_err(|e| {
+                Error::new(
+                    Kind::Failed,
+                    format!(
+                        "can't find the folder the session runs in, {}: {e}",
+                        folder.display()
+                    ),
+                )
+            })?,
+        };
+        claude_project(&folder).map(Some)
+    }
+}
+
+/// The longest project folder name Claude gives as the folder's path alone; a longer one it
+/// cuts and ends with a hash of the path.
+const CLAUDE_PROJECT_LIMIT: usize = 200;
+
+/// The name Claude Code gives the project folder of a session that runs in `folder`, a plain
+/// absolute path: each UTF-16 unit of the path that isn't an ASCII letter or digit becomes `-`.
+/// Refused for a path that isn't plain and absolute or isn't UTF-8, and for a name past
+/// [`CLAUDE_PROJECT_LIMIT`] characters, which Claude ends with a hash eevee doesn't make.
+fn claude_project(folder: &Path) -> Result<String, Error> {
+    let mut parts = folder.components();
+    let plain = parts.next() == Some(Component::RootDir)
+        && parts.all(|part| matches!(part, Component::Normal(_)));
+    let text = match (plain, folder.to_str()) {
+        (true, Some(text)) => text,
+        _ => {
+            return Err(refused(format!(
+                "claude's session can't move to {:?}: the folder it runs in must be a plain \
+                 absolute path, in UTF-8, without `..`",
+                folder.display().to_string()
+            )));
+        }
+    };
+    let mut name = String::new();
+    for c in text.chars() {
+        match c.is_ascii_alphanumeric() {
+            true => name.push(c),
+            false => name.extend(std::iter::repeat_n('-', c.len_utf16())),
+        }
+    }
+    if name.len() > CLAUDE_PROJECT_LIMIT {
+        return Err(refused(format!(
+            "claude's session can't move to {text}: Claude names the project folder of a path \
+             that long with a hash eevee doesn't make (over {CLAUDE_PROJECT_LIMIT} characters)"
+        )));
+    }
+    Ok(name)
+}
+
+/// Claude's session `id`, its entries `entries` (paths relative to the home), moved into the
+/// project folder `project`: those of the one project folder holding it, or of `project` when
+/// several do, renamed to `project`; refused when several do and `project` isn't one.
+fn into_project(
+    entries: Vec<SessionFile>,
+    project: &str,
+    id: &str,
+) -> Result<Vec<SessionFile>, Error> {
+    let projects = Path::new(".claude/projects");
+    let project_of = |path: &Path| -> Option<std::ffi::OsString> {
+        let rest = path.strip_prefix(projects).ok()?;
+        rest.components()
+            .next()
+            .map(|part| part.as_os_str().to_owned())
+    };
+    let mut held: Vec<std::ffi::OsString> = (entries.iter())
+        .filter_map(|(path, _)| project_of(path))
+        .collect();
+    held.sort();
+    held.dedup();
+    let chosen = match held.as_slice() {
+        [] => return Ok(entries),
+        [one] => one.clone(),
+        many if many.iter().any(|held| held == project) => project.into(),
+        many => {
+            let names: Vec<String> = (many.iter())
+                .map(|held| projects.join(held).display().to_string())
+                .collect();
+            return Err(refused(format!(
+                "claude's session {id} is in several project folders ({}), none of them \
+                 {}, so eevee can't tell which to move there",
+                names.join(", "),
+                projects.join(project).display()
+            )));
+        }
+    };
+    let to = projects.join(project);
+    Ok((entries.into_iter())
+        .filter_map(|(path, contents)| match project_of(&path) {
+            None => Some((path, contents)),
+            Some(held) if held == chosen => {
+                let rest = path
+                    .strip_prefix(projects.join(&held))
+                    .expect("the path is in its project folder");
+                // Joining an empty path would end the folder's own path in `/`.
+                let path = match rest.as_os_str().is_empty() {
+                    true => to.clone(),
+                    false => to.join(rest),
+                };
+                Some((path, contents))
+            }
+            Some(_) => None,
+        })
+        .collect())
+}
+
+/// `entries`, `cli`'s session `id`, moved to where it runs next, `runs_in`.
+fn moved(
+    cli: Cli,
+    entries: Vec<SessionFile>,
+    runs_in: RunsIn,
+    id: &str,
+) -> Result<Vec<SessionFile>, Error> {
+    match (cli, runs_in.claude_project()?) {
+        (Cli::Claude, Some(project)) => into_project(entries, &project, id),
+        _ => Ok(entries),
+    }
+}
+
 /// Packs `cli`'s session `session_id` in `home` into an archive at `save`, written whole (into
-/// a file beside it, renamed over it), and returns the paths it holds, relative to `home`.
-/// `Refused` for a CLI whose one session eevee can't take alone (Devin, Cursor), an id that
-/// isn't a plain name (letters, digits, `-`, and `_`), a link on the way, or files over 256 MiB
-/// as a tar; `Failed` when the session isn't there or can't be read or written.
+/// a file beside it, renamed over it), for it to run next where `runs_in` says, and returns the
+/// paths it holds, relative to the home it is restored into: Claude's in the project folder
+/// named after that folder ([`RunsIn`]). `Refused` for a CLI whose one session eevee can't take
+/// alone (Devin, Cursor), an id that isn't a plain name (letters, digits, `-`, and `_`), a link
+/// on the way, files over 256 MiB as a tar, a folder Claude's project folder can't be named
+/// after, or a Claude session in several project folders, none of them that one; `Failed` when
+/// the session isn't there, the local folder `runs_in` names is missing, or something can't be
+/// read or written.
 pub fn pack_session(
     cli: Cli,
     home: &Path,
     session_id: &str,
     save: &Path,
+    runs_in: RunsIn,
 ) -> Result<Vec<PathBuf>, Error> {
     let name = cli.binary();
     let paths = known(cli)?;
     plain_id(cli, session_id)?;
+    // Checked before anything is read.
+    runs_in.claude_project()?;
     let roots = match cli {
         Cli::Claude => claude_roots(home, session_id)?,
         Cli::Codex => codex_roots(home, session_id)?,
@@ -99,13 +263,16 @@ pub fn pack_session(
         .map(|folder| (folder, None))
         .collect();
     entries.extend(packing.files);
+    let entries = moved(cli, entries, runs_in, session_id)?;
     session::save(save, &entries, now_seconds())?;
     Ok(entries.into_iter().map(|(path, _)| path).collect())
 }
 
 /// Unpacks `cli`'s session `session_id` from the archive `archive` into `home`, `cli`'s home,
-/// and returns the paths it wrote, relative to `home`: each of the session's folders, made when
-/// missing, and each of its files, replacing one already there whole. It writes only that
+/// for it to run next where `runs_in` says, and returns the paths it wrote, relative to `home`:
+/// each of the session's folders, made when missing, and each of its files, replacing one
+/// already there whole, Claude's in the project folder named after that folder ([`RunsIn`],
+/// refused as for [`pack_session`]). It writes only that
 /// session's files, as [`pack_session`] would take them, and leaves out the archive's others:
 /// a provider run's agent can write anything in its home, such as another session's
 /// transcript or a project's memory, which Claude would load in later sessions here. Devin's
@@ -121,11 +288,17 @@ pub fn unpack_session(
     archive: &Path,
     home: &Path,
     session_id: &str,
+    runs_in: RunsIn,
 ) -> Result<Vec<PathBuf>, Error> {
     let name = cli.binary();
     plain_id(cli, session_id)?;
     let entries = session::restore(cli, archive)?;
-    let entries = of_session(cli, session_id, entries);
+    let entries = moved(
+        cli,
+        of_session(cli, session_id, entries),
+        runs_in,
+        session_id,
+    )?;
     if !entries.iter().any(|(_, contents)| contents.is_some()) {
         return Err(Error::new(
             Kind::Failed,

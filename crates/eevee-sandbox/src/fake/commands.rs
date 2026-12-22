@@ -1,10 +1,11 @@
 //! Running `exec` commands on the Mac, each in a process group of its own so that `cancel`, a
-//! timeout, `delete`, or the end of the environment's lifetime stops everything it started.
+//! timeout, `delete`, or the end of the environment's lifetime stops everything it started, and
+//! the fake's own end does too, however it ends (`Reaper`).
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -20,9 +21,55 @@ use crate::error::{Error, ErrorKind};
 use crate::types::{EnvironmentId, ExecOutput, ExecRequest, ExecResult, ExecStdin, Stream};
 
 /// The commands of `exec` requests not yet answered, by request id.
-#[derive(Default)]
 pub(super) struct Commands {
     running: Mutex<HashMap<u64, Arc<Running>>>,
+    reaper: Reaper,
+}
+
+/// Kills, once the fake's process has ended, every running command's process group it noted:
+/// `sh` reading `+<group>` and `-<group>` lines on its stdin, whose end comes when the fake's
+/// process does, even by a SIGKILL, which would otherwise leave each command, in a group of its
+/// own, running with no parent to stop it, such as a service's loop held running until cancelled.
+/// It runs in a group of its own too, so a kill of the fake's group spares it.
+const REAPER: &str = r#"gs=
+while read -r op g; do
+  case $op in
+    +) gs="$gs $g" ;;
+    -) n=; for h in $gs; do [ "$h" = "$g" ] || n="$n $h"; done; gs=$n ;;
+  esac
+done
+for g in $gs; do kill -s KILL -- "-$g" 2>/dev/null; done
+"#;
+
+/// The reaper's stdin, or None when it couldn't start, when commands go on without it.
+struct Reaper(Mutex<Option<ChildStdin>>);
+
+impl Reaper {
+    /// Starts the reaper. Called as the fake starts, before any command, so no command can
+    /// inherit the reaper's stdin and hold it open past the fake's end.
+    fn start() -> Reaper {
+        let reaper = Command::new("/bin/sh")
+            .args(["-c", REAPER])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn();
+        match reaper {
+            Ok(mut reaper) => Reaper(Mutex::new(reaper.stdin.take())),
+            Err(e) => {
+                eprintln!("fake-provider: can't start the reaper of its commands: {e}");
+                Reaper(Mutex::new(None))
+            }
+        }
+    }
+
+    /// Notes the group `+` or forgets it `-`.
+    fn note(&self, op: char, group: i32) {
+        if let Some(stdin) = self.0.lock().unwrap().as_mut() {
+            let _ = writeln!(stdin, "{op} {group}").and_then(|()| stdin.flush());
+        }
+    }
 }
 
 /// An `exec` request's command, from when its request is read until it is answered, so an
@@ -58,6 +105,13 @@ pub(super) enum Stop {
 }
 
 impl Commands {
+    pub(super) fn new() -> Commands {
+        Commands {
+            running: Mutex::default(),
+            reaper: Reaper::start(),
+        }
+    }
+
     /// Notes `exec` request `request_id` as it is read, before it runs on a thread of its own.
     pub(super) fn register(&self, request_id: u64) {
         let (feed, fed) = channel();
@@ -92,7 +146,14 @@ impl Commands {
             self.register(request_id);
             self.find(request_id).unwrap()
         });
-        let status = execute(&running, request_id, environment, request, output);
+        let status = execute(
+            &running,
+            request_id,
+            environment,
+            request,
+            output,
+            &self.reaper,
+        );
         match self.finish(request_id) {
             Some(Stop::Cancelled) => Err(provider("cancelled")),
             Some(Stop::TimedOut) => Err(error(
@@ -196,6 +257,7 @@ fn execute(
     environment: &Environment,
     request: &ExecRequest,
     output: &Arc<Output>,
+    reaper: &Reaper,
 ) -> Result<ExitStatus, Error> {
     let Some((program, args)) = request.argv.split_first() else {
         return Err(invalid("argv is empty"));
@@ -251,6 +313,7 @@ fn execute(
             }
         })?;
         state.group = Some(child.id() as i32);
+        reaper.note('+', child.id() as i32);
         child
     };
 
@@ -305,6 +368,9 @@ fn execute(
     let state = running.state.lock().unwrap();
     if let (Some(_), Some(group)) = (state.stopped, state.group) {
         kill(group);
+    }
+    if let Some(group) = state.group {
+        reaper.note('-', group);
     }
     drop(state);
     // A process the command left behind can hold its output open; the reader waits for it, or

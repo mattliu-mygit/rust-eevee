@@ -20,9 +20,10 @@ use eevee::events::Event;
 use eevee::once::{Outcome, run_once};
 use eevee::spec::{
     Additions, Agent, ClaudeOptions, CodexOptions, DevinOptions, Level, Login, Placement, Profile,
-    ProviderPlacement, RunSpec, Settings,
+    ProviderPlacement, RunSpec, SNAPSHOT_FOLDER, Settings,
 };
 use eevee_sandbox::client::Provider;
+use eevee_sandbox::types::{CreateRequest, EnvironmentDefinition, Network, Resources, SnapshotId};
 use serde_json::{Value, json};
 
 use crate::support::{Folder, stand_in};
@@ -475,4 +476,32 @@ pub fn hermetic(name: &str) -> bool {
         String::from_utf8_lossy(&child.stderr)
     );
     false
+}
+
+/// Makes a setup environment whose `install` fills the snapshot's folder, snapshots it, and
+/// deletes it: the snapshot's id.
+pub fn snapshot_of(provider: &Provider, install: &str) -> String {
+    let setup = provider
+        .create(&CreateRequest {
+            definition: EnvironmentDefinition {
+                image: IMAGE.into(),
+                install: Some(install.into()),
+                workdir: SNAPSHOT_FOLDER.into(),
+                resources: Resources {
+                    cpu: "1".into(),
+                    memory: "1Gi".into(),
+                },
+                lifetime_seconds: 600,
+                network: Network::Off,
+                secrets: Vec::new(),
+                services: None,
+            },
+            labels: BTreeMap::from([("team".to_string(), "agents".to_string())]),
+            idempotency_key: format!("setup-{}", install.len()),
+            from_snapshot: None,
+        })
+        .unwrap();
+    let SnapshotId(snapshot) = provider.snapshot(&setup).unwrap();
+    provider.delete(&setup).unwrap();
+    snapshot
 }

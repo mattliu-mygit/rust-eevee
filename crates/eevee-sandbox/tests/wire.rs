@@ -672,6 +672,21 @@ fn assert_none_running(marker: &str) {
 }
 
 #[test]
+fn a_killed_provider_leaves_none_of_its_commands_running() {
+    let mut session = Session::start();
+    let env = session.create(definition());
+    // A held loop, as eevee's services keep, and one in a group of its own would be left alone,
+    // with no parent to stop them, by a fake killed with SIGKILL.
+    let marker = format!("held-7731-{}", std::process::id());
+    let script = format!(": {marker}; echo started; while :; do sleep 1; done");
+    session.send("exec", exec_params(&env, &["sh", "-c", &script]));
+    assert_eq!(session.next_line()["method"], "exec/output");
+    session.child.kill().unwrap();
+    session.child.wait().unwrap();
+    assert_none_running(&marker);
+}
+
+#[test]
 fn delete_stops_a_command_that_keeps_writing_files() {
     let mut session = Session::start();
     let env = session.create(definition());

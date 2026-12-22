@@ -62,7 +62,8 @@
 //!
 //! A run that carries its session (`ProviderPlacement::session`) puts its files at
 //! `/tmp/eevee-run-session` ([`SESSION_ROOT`]) in every run, so the paths a session records
-//! are the same in the next; the restored archive's files, read and checked here before
+//! are the same in the next (a product moving a local session there names its workdir with
+//! `crate::archive::RunsIn::Provider`, never the path); the restored archive's files, read and checked here before
 //! anything is created (`super::session`), go in the run's home after the run's other files and
 //! mounts: as a tar of their own, put in parts of at most 64 MiB at `session-parts/` in the
 //! run's folder ([`eevee_sandbox::parts`]), which one of eevee's steps joins and unpacks
@@ -412,15 +413,17 @@ exit 0
 
 /// The project config a CLI at `level` would load from the folder it starts in or a folder
 /// above it, and that would loosen a run with `settings: none`, as the local checks name it:
-/// Claude's project settings, which its safe mode at `none` doesn't load; Codex's project
-/// config; Devin's own folder below `full`, and at `none` the other tools' files it imports,
-/// which its config at the levels with tools turns off; and Cursor's. Devin at `full` already
-/// runs every call but those the run's deny rules name, which a project's allow rules don't
-/// override, so its `.devin/` loads there: its hooks and MCP servers start, as the
-/// repository's own code would.
-fn project_names(cli: Cli, level: Level) -> Vec<&'static str> {
+/// Claude's project settings, which `run_once` at a level with tools loads
+/// (`--setting-sources project`), but neither its safe mode at `none` nor a session
+/// (`session`, `--setting-sources=`, which loads no settings files); Codex's project config;
+/// Devin's own folder below `full`, and at `none` the other tools' files it imports, which its
+/// config at the levels with tools turns off; and Cursor's. Devin at `full` already runs every
+/// call but those the run's deny rules name, which a project's allow rules don't override, so
+/// its `.devin/` loads there: its hooks and MCP servers start, as the repository's own code
+/// would. Codex's and Devin's sessions load what their runs do.
+fn project_names(cli: Cli, level: Level, session: bool) -> Vec<&'static str> {
     match cli {
-        Cli::Claude if level == Level::None => Vec::new(),
+        Cli::Claude if level == Level::None || session => Vec::new(),
         Cli::Claude => vec![".claude/settings.json", ".claude/settings.local.json"],
         Cli::Codex => vec![".codex/config.toml"],
         Cli::Devin if level == Level::Full => Vec::new(),
@@ -583,6 +586,7 @@ fn run_staged(
         lifetime,
         after_as_agent: false,
         existing: placement.environment.clone().map(EnvironmentId),
+        agent_session: false,
     };
     let mut attempt = 0;
     // When the run's setup time is up: its setup timeout from now, moved on by each wait between
@@ -887,6 +891,7 @@ impl SessionEnvironment {
             lifetime,
             after_as_agent: false,
             existing: placement.environment.clone().map(EnvironmentId),
+            agent_session: true,
         };
         let created_at = Instant::now();
         let mut attempt = 0;
@@ -1112,6 +1117,7 @@ impl SessionEnvironment {
             lifetime: self.lifetime,
             after_as_agent: true,
             existing: None,
+            agent_session: true,
         }
     }
 
@@ -1646,6 +1652,13 @@ const SESSION_ROOT: &str = "session";
 const RESTORE_SESSION: &str =
     r#"[ -f "$1/part-0000" ] && cat "$1"/part-* | tar -x -p -o -f - -C "$2" && rm -rf "$1""#;
 
+/// The workdir of a run that carries its session ([`SESSION_ROOT`]'s `work/`), the same in every
+/// run: where its CLI starts unless the placement's `start_in` names a folder of the snapshot
+/// (`crate::archive::RunsIn::Provider`).
+pub(crate) fn carried_workdir() -> PathBuf {
+    PathBuf::from(format!("{ROOT_PREFIX}{SESSION_ROOT}")).join("work")
+}
+
 impl Layout {
     /// A run's layout: at a random folder, or with `carry` at [`SESSION_ROOT`].
     fn new(carry: bool) -> Result<Layout, Error> {
@@ -1860,6 +1873,9 @@ struct Job<'a, 'c> {
     /// The product's environment the run uses instead of creating one
     /// ([`ProviderPlacement::environment`]).
     existing: Option<EnvironmentId>,
+    /// Whether the CLI runs as a session's agent ([`SessionEnvironment::open`]) rather than as
+    /// `run_once`'s, which for Claude changes what loads ([`project_names`]).
+    agent_session: bool,
 }
 
 /// Why an attempt has no outcome.
@@ -3151,7 +3167,15 @@ impl<'c> Job<'_, 'c> {
             return Err(Ok(Ended::TimedOut));
         }
         let level = self.spec.profile.level;
-        let names = project_names(self.cli, level);
+        // A Claude session loads no settings files with only eevee's own flags; flags of the
+        // product's own could load them after all, so such a session is checked as a run.
+        let session = self.agent_session
+            && self.spec.profile.settings == Settings::None
+            && match &self.spec.agent {
+                Agent::Claude { options, .. } => options.extra_args_unchecked.is_empty(),
+                _ => false,
+            };
+        let names = project_names(self.cli, level, session);
         let empty = top.is_some() && needs_empty(self.cli, level);
         let mut argv = ["sh", "-c", START_CHECK, "sh"].map(String::from).to_vec();
         argv.extend([
@@ -4041,24 +4065,66 @@ mod tests {
     fn the_start_check_looks_for_devins_own_config_only_below_full() {
         // At full Devin runs every call but those the deny rules name, which nothing in
         // `.devin/` overrides, and its config turns the other tools' imports off.
-        assert!(project_names(Cli::Devin, Level::Full).is_empty());
+        assert!(project_names(Cli::Devin, Level::Full, false).is_empty());
         for level in [Level::ReadOnly, Level::Auto, Level::Ask] {
-            assert_eq!(project_names(Cli::Devin, level), [".devin"], "{level:?}");
+            assert_eq!(
+                project_names(Cli::Devin, level, false),
+                [".devin"],
+                "{level:?}"
+            );
         }
-        let none = project_names(Cli::Devin, Level::None);
+        let none = project_names(Cli::Devin, Level::None, false);
         assert!(
             none.contains(&".devin") && none.contains(&".mcp.json"),
             "{none:?}"
         );
         // The other CLIs' lists don't change at full.
         assert_eq!(
-            project_names(Cli::Codex, Level::Full),
+            project_names(Cli::Codex, Level::Full, false),
             [".codex/config.toml"]
         );
         assert_eq!(
-            project_names(Cli::Claude, Level::Full),
+            project_names(Cli::Claude, Level::Full, false),
             [".claude/settings.json", ".claude/settings.local.json"]
         );
+    }
+
+    #[test]
+    fn a_carried_runs_workdir_is_the_one_archives_move_sessions_to() {
+        let layout = Layout::new(true).unwrap();
+        assert_eq!(layout.workdir(), carried_workdir());
+        assert_eq!(carried_workdir(), Path::new("/tmp/eevee-run-session/work"));
+    }
+
+    #[test]
+    fn the_start_check_looks_for_claudes_settings_only_where_they_load() {
+        // run_once at a level with tools loads the project's settings
+        // (`--setting-sources project`); a session (`--setting-sources=`) and safe mode don't.
+        for level in [Level::ReadOnly, Level::Auto, Level::Full] {
+            assert_eq!(
+                project_names(Cli::Claude, level, false),
+                [".claude/settings.json", ".claude/settings.local.json"],
+                "{level:?}"
+            );
+        }
+        assert!(project_names(Cli::Claude, Level::None, false).is_empty());
+        for level in [Level::Ask, Level::Auto, Level::Full] {
+            assert!(
+                project_names(Cli::Claude, level, true).is_empty(),
+                "{level:?}"
+            );
+        }
+        // Codex's and Devin's sessions load what their runs do.
+        for level in [Level::Ask, Level::Auto, Level::Full] {
+            assert_eq!(
+                project_names(Cli::Codex, level, true),
+                project_names(Cli::Codex, level, false)
+            );
+            assert_eq!(
+                project_names(Cli::Devin, level, true),
+                project_names(Cli::Devin, level, false)
+            );
+        }
     }
 
     #[test]

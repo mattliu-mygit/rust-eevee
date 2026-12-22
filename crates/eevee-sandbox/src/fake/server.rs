@@ -28,7 +28,7 @@ use crate::types::*;
 pub fn serve(state: &Path) -> io::Result<()> {
     let provider = Arc::new(Provider {
         store: Store::open(state)?,
-        commands: Commands::default(),
+        commands: Commands::new(),
         output: Arc::new(Output(Mutex::new(io::stdout()))),
         contract_versions: contract_versions()?,
         capabilities: capabilities()?,

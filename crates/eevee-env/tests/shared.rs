@@ -1,15 +1,23 @@
 //! The machine's stores ([`eevee_env::shared`]): environment files in eevee's config folder, what
 //! products report, and `eevee-env store` building, syncing, and evicting on the fake provider.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use eevee_env::Format;
-use eevee_env::shared::{Report, Stores};
-use eevee_env::stores::{Kept, Store};
+use eevee_env::runner::{Failure, Hooks, Labels, Role, Runner};
+use eevee_env::shared::{FromStore, Mount, Report, SessionPlacement, Stores, TopUp, session_from};
+use eevee_env::stores::{BuildFailed, Git, Kept, Lookup, PACK_MOST, ROOT, Store, Target};
+use eevee_env::{EnvironmentFile, Format, Minter};
+use eevee_sandbox::client::Provider;
 use eevee_sandbox::config::Config;
+use eevee_sandbox::error::Error as SandboxError;
+use eevee_sandbox::types::{
+    CreateRequest, EnvironmentDefinition, EnvironmentId, ExecRequest, Network, SnapshotId,
+};
 use serde_json::{Value, json};
 
 /// A folder of the test's own: eevee's config, its state, an origin repository, and the fake
@@ -335,4 +343,486 @@ fn eevee_env_builds_a_store_syncs_and_evicts_past_keep_and_asks_products_to_dele
     let asked = world.stores().requests("product-a");
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].snapshot, "kept-1");
+}
+
+/// The fake provider on the world's state, in this process, as a product starts it.
+fn fake_provider(world: &World) -> Arc<Provider> {
+    let env = [
+        (
+            "FAKE_PROVIDER_STATE".to_string(),
+            world.0.join("provider").display().to_string(),
+        ),
+        ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+    ];
+    Arc::new(
+        Provider::spawn(
+            &[env!("CARGO_BIN_EXE_eevee-env-fake-provider").to_string()],
+            &json!({}),
+            &env,
+        )
+        .unwrap(),
+    )
+}
+
+/// A product's hooks, which record what the runner says.
+#[derive(Default)]
+struct ProductHooks(Mutex<Vec<String>>);
+
+impl ProductHooks {
+    fn said(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl Hooks for ProductHooks {
+    fn labels(&self, role: Role) -> Labels {
+        Labels::from([
+            ("product".to_string(), "product-a".to_string()),
+            ("role".to_string(), format!("{role:?}").to_lowercase()),
+        ])
+    }
+
+    fn stopped(&self) -> bool {
+        false
+    }
+
+    fn created(&self, id: &EnvironmentId, role: Role) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("created {} {role:?}", id.0));
+    }
+
+    fn deleted(&self, id: &EnvironmentId, result: Result<(), &SandboxError>) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("deleted {} {}", id.0, result.is_ok()));
+    }
+
+    fn say(&self, line: &str) {
+        self.0.lock().unwrap().push(line.to_string());
+    }
+}
+
+/// A session's environment, as eevee makes one on the fake from placement: created from its
+/// snapshot, its mounts put, and its before commands run, in the order eevee runs them. The fake
+/// runs commands on this machine, so the before commands' `cd /workspace` goes to the
+/// environment's `/workspace` instead. Returns the environment's root folder here.
+fn session_environment(
+    world: &World,
+    provider: &Provider,
+    placement: &SessionPlacement,
+    key: &str,
+) -> PathBuf {
+    let request = CreateRequest {
+        definition: EnvironmentDefinition {
+            image: "i".into(),
+            install: None,
+            workdir: ROOT.into(),
+            resources: eevee_env::file::default_resources(),
+            lifetime_seconds: 600,
+            network: Network::Off,
+            secrets: vec![],
+            services: None,
+        },
+        labels: BTreeMap::from([("product".to_string(), "product-a".to_string())]),
+        idempotency_key: key.into(),
+        from_snapshot: Some(SnapshotId(placement.snapshot.clone())),
+    };
+    let id = provider.create(&request).unwrap();
+    for mount in &placement.mounts {
+        let mut tar = tar::Builder::new(Vec::new());
+        tar.append_dir_all("", &mount.local).unwrap();
+        provider
+            .put(&id, mount.at.to_str().unwrap(), &tar.into_inner().unwrap())
+            .unwrap();
+    }
+    for before in &placement.before {
+        let line = before.replace("cd '/workspace'", "cd \"$FAKE_PROVIDER_ROOT/workspace\"");
+        assert_ne!(&line, before, "{before}");
+        let mut printed = Vec::new();
+        let code = provider
+            .exec(
+                &id,
+                &ExecRequest {
+                    argv: vec!["sh".into(), "-c".into(), line],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_seconds: 120,
+                    stdin: false,
+                },
+                &mut |_, data| printed.extend_from_slice(data),
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&printed));
+    }
+    world
+        .0
+        .join("provider/envs")
+        .join(&id.0)
+        .join("root/workspace")
+}
+
+/// Every file under folder with its contents, by path, to tell whether anything changed.
+fn tree(folder: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(dir) = folders.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            let name = path.strip_prefix(folder).unwrap().display().to_string();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                folders.push(path);
+            } else if kind.is_symlink() {
+                found.insert(
+                    name,
+                    std::fs::read_link(&path)
+                        .unwrap()
+                        .display()
+                        .to_string()
+                        .into_bytes(),
+                );
+            } else {
+                found.insert(name, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    found
+}
+
+/// A file of an archive in a snapshot's `.eevee-store`.
+fn archived(snapshot: &Path, archive: &str, file: &str) -> String {
+    let out = Command::new("tar")
+        .args(["-xOf", archive, file])
+        .current_dir(snapshot)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The product's blob-less clone of repo's origin, with every branch.
+fn product_clone(world: &World, repo: &str) -> Git {
+    let clone = world.0.join("product-clone");
+    let out = Command::new("git")
+        .args(["clone", "-q", "--filter=blob:none", "--no-checkout"])
+        .arg(format!(
+            "file://{}",
+            world.0.join("origin").join(repo).display()
+        ))
+        .arg(&clone)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    Git::new(clone)
+}
+
+#[test]
+fn a_session_from_a_store_checks_the_change_out_from_mounted_parts_again_on_each_resume() {
+    let world = World::new("session");
+    let repo = "example-org/example-repo";
+    let first = world.commit(repo, &[("go.sum", "one\n")]);
+    world.environment(
+        repo,
+        json!({"image": "i", "setup": "cd head && mkdir -p deps && cat go.sum > deps/lock",
+               "store": {"lockfiles": ["go.sum"], "archive": ["head/deps"]}}),
+    );
+    let out = world.eevee_env(&["store", "build", repo]);
+    assert!(out.status.success(), "{}", text(&out));
+    // A change that adds a file of 40 KB, which no lockfile names: a hit, whose pack goes in
+    // parts of 4 KiB.
+    let origin = world.0.join("origin").join(repo);
+    git(&origin, &["checkout", "-qb", "change"]);
+    let mut n: u64 = 7;
+    let big: String = (0..40_000)
+        .map(|_| {
+            n = n
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            char::from(b'a' + (n >> 59) as u8 % 26)
+        })
+        .collect();
+    let head = world.commit(repo, &[("app.txt", &big)]);
+    let clone = product_clone(&world, repo);
+    let stores = world.stores();
+    let env = stores
+        .environment(repo, &Format::default())
+        .unwrap()
+        .unwrap();
+    let target = Target {
+        provider: "fake",
+        repo,
+        file: &env.file,
+    };
+    let Some(Lookup::Hit(store, pack)) =
+        stores.find("product-a", target, &clone, &head, &first, PACK_MOST)
+    else {
+        panic!("a change of no lockfile is a hit");
+    };
+    assert!(pack.len() > 3 * 4096, "{}", pack.len());
+    let folder = world.0.join("product/pack");
+    let placement = session_from(
+        FromStore {
+            store: &store,
+            pack: pack.clone(),
+            head: &head,
+            second: Some((&first, "base")),
+        },
+        &folder,
+        4096,
+    )
+    .unwrap();
+    assert_eq!(placement.snapshot, store.snapshot);
+    assert_eq!(
+        placement.mounts,
+        [Mount {
+            local: folder.clone(),
+            at: "/workspace/.eevee-store-pack".into()
+        }]
+    );
+    let parts = |f: &Path| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(f)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let written = parts(&folder);
+    assert_eq!(written.len(), pack.len().div_ceil(4096));
+    assert_eq!(written[0], "part-0000");
+
+    // The session starts: its before command joins the parts and checks the change out over the
+    // store's checkout, with the base beside it and the store's archives unpacked.
+    let provider = fake_provider(&world);
+    let check = |root: &Path| {
+        assert_eq!(
+            std::fs::read_to_string(root.join("head/app.txt")).unwrap(),
+            big
+        );
+        assert_eq!(git(&root.join("head"), &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&root.join("base"), &["rev-parse", "HEAD"]), first);
+        assert_eq!(
+            std::fs::read_to_string(root.join("head/deps/lock")).unwrap(),
+            "one\n"
+        );
+        assert!(!root.join(".eevee-store-pack").exists());
+    };
+    check(&session_environment(
+        &world,
+        &provider,
+        &placement,
+        "session-1",
+    ));
+    // A resume makes a new environment from the same snapshot, puts the mounts again from this
+    // machine, and runs the before command again: the same checkouts.
+    check(&session_environment(
+        &world,
+        &provider,
+        &placement,
+        "session-2",
+    ));
+
+    // Placed again in the same folder, as after the product restarted, with larger parts: the
+    // earlier parts are gone, so none follows the new pack's.
+    let again = session_from(
+        FromStore {
+            store: &store,
+            pack: pack.clone(),
+            head: &head,
+            second: None,
+        },
+        &folder,
+        1 << 20,
+    )
+    .unwrap();
+    assert_eq!(parts(&folder), ["part-0000"]);
+    let root = session_environment(&world, &provider, &again, "session-3");
+    assert_eq!(git(&root.join("head"), &["rev-parse", "HEAD"]), head);
+    assert!(!root.join("base").exists());
+    // An empty pack, as for work at the store's own commit, mounts nothing.
+    let none = session_from(
+        FromStore {
+            store: &store,
+            pack: vec![],
+            head: &first,
+            second: None,
+        },
+        &folder,
+        4096,
+    )
+    .unwrap();
+    assert!(none.mounts.is_empty() && parts(&folder).is_empty());
+    let root = session_environment(&world, &provider, &none, "session-4");
+    assert_eq!(git(&root.join("head"), &["rev-parse", "HEAD"]), first);
+}
+
+#[test]
+fn a_near_miss_tops_up_a_copy_of_the_store_with_the_changes_dependencies_and_leaves_the_store() {
+    let world = World::new("top-up");
+    let repo = "example-org/example-repo";
+    let first = world.commit(repo, &[("go.sum", "one\n")]);
+    let file = json!({"image": "i",
+        "setup": "cd head && mkdir -p deps && cat go.sum > deps/lock && echo \"commit=${EEVEE_STORE_COMMIT:-none} store=${EEVEE_STORE:-0}\" > deps/how && echo \"token $SETUP_TOKEN\"",
+        "setup_secrets": [{"name": "SETUP_TOKEN", "command": ["printf", "token-value-0123456789"]}],
+        "store": {"lockfiles": ["go.sum"], "archive": ["head/deps"]}});
+    world.environment(repo, file.clone());
+    let out = world.eevee_env(&["store", "build", repo]);
+    assert!(out.status.success(), "{}", text(&out));
+    let stores = world.stores();
+    let built = stores.index().read();
+    let store_files = world.0.join("provider/snapshots").join(&built[0].snapshot);
+    assert_eq!(
+        archived(&store_files, ".eevee-store/1.tar", "deps/how"),
+        "commit=none store=1\n"
+    );
+    let before = tree(&store_files);
+
+    // A change of the lockfile: a near miss.
+    let origin = world.0.join("origin").join(repo);
+    git(&origin, &["checkout", "-qb", "change"]);
+    let head = world.commit(repo, &[("go.sum", "two\n")]);
+    let clone = product_clone(&world, repo);
+    let env = stores
+        .environment(repo, &Format::default())
+        .unwrap()
+        .unwrap();
+    let target = Target {
+        provider: "fake",
+        repo,
+        file: &env.file,
+    };
+    let Some(Lookup::Near(store, pack, why)) =
+        stores.find("product-a", target, &clone, &head, &first, PACK_MOST)
+    else {
+        panic!("a changed lockfile is a near miss");
+    };
+    assert!(why.contains("go.sum changed"), "{why}");
+
+    let provider = fake_provider(&world);
+    let hooks = Arc::new(ProductHooks::default());
+    let runner = Runner::new(
+        provider.clone(),
+        "fake",
+        env.file.clone(),
+        ROOT,
+        hooks.clone(),
+    );
+    let log = Mutex::new(String::new());
+    let mint = || Minter::default().mint(&env.file.setup_secrets).minted;
+    let noted = |_: &str| {};
+    let logged = |text: &str| *log.lock().unwrap() = text.to_string();
+    let top = |key: &str, pack: Vec<u8>| TopUp {
+        from: FromStore {
+            store: &store,
+            pack,
+            head: &head,
+            second: Some((&first, "base")),
+        },
+        base: &first,
+        git: &clone,
+        key: key.into(),
+        lifetime: Duration::from_secs(600),
+        deadline: Instant::now() + Duration::from_secs(120),
+        mint: &mint,
+        noted: &noted,
+        logged: &logged,
+    };
+    let topped = stores
+        .prepare("product-a", &runner, top("top-up-1", pack.clone()))
+        .unwrap();
+    assert_eq!(topped.store, store.snapshot);
+    assert_ne!(topped.snapshot, store.snapshot);
+    assert!(topped.bytes.is_some_and(|b| b > 0));
+    // The snapshot holds the change checked out, the base beside it, and the change's lockfile
+    // installed by the file's setup, which saw the store's commit and isn't a store's build, its
+    // folders kept as archives again.
+    let files = world.0.join("provider/snapshots").join(&topped.snapshot);
+    assert_eq!(
+        std::fs::read_to_string(files.join("head/go.sum")).unwrap(),
+        "two\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(files.join("base/go.sum")).unwrap(),
+        "one\n"
+    );
+    assert_eq!(archived(&files, ".eevee-store/1.tar", "deps/lock"), "two\n");
+    assert_eq!(
+        archived(&files, ".eevee-store/1.tar", "deps/how"),
+        format!("commit={first} store=0\n")
+    );
+    assert!(!files.join("head/deps").exists() && !files.join(".eevee-store-pack").exists());
+    // As in a build, the setup's log has its secret replaced.
+    let logged = log.lock().unwrap().clone();
+    assert!(
+        logged.contains("token [setup secret SETUP_TOKEN]"),
+        "{logged}"
+    );
+    assert!(!logged.contains("token-value-0123456789"), "{logged}");
+    // The store is untouched, the index records no other store, and the product's hold ended.
+    assert_eq!(tree(&store_files), before);
+    let index = stores.index().read();
+    assert_eq!(index.len(), 1);
+    assert_eq!(index[0].snapshot, store.snapshot);
+    let usage: Value = serde_json::from_str(
+        &std::fs::read_to_string(stores.folder().join("usage/product-a.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(usage["held"], json!([]));
+    // The setup environment was the product's, labelled by its hooks, and is gone.
+    let said = hooks.said();
+    assert!(said.iter().any(|l| l.ends_with(" Setup")), "{said:?}");
+    assert!(
+        said.iter()
+            .any(|l| l.starts_with("deleted ") && l.ends_with(" true")),
+        "{said:?}"
+    );
+    // The product keeps the snapshot.
+    let kept = topped.kept(5, true);
+    assert_eq!(
+        (kept.snapshot.as_str(), kept.provider.as_str()),
+        (topped.snapshot.as_str(), "fake")
+    );
+    assert!(kept.counts && kept.in_use && kept.bytes == topped.bytes);
+
+    // A session from it only unpacks the archives: the change and its dependencies are there.
+    let placement = topped.session();
+    assert_eq!(placement.snapshot, topped.snapshot);
+    assert!(placement.mounts.is_empty());
+    let root = session_environment(&world, &provider, &placement, "topped-session");
+    assert_eq!(
+        std::fs::read_to_string(root.join("head/deps/lock")).unwrap(),
+        "two\n"
+    );
+    assert_eq!(git(&root.join("head"), &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&root.join("base"), &["rev-parse", "HEAD"]), first);
+
+    // A setup that leaves a secret's value in a file fails, naming it, and makes no snapshot.
+    let mut leaky = file.clone();
+    leaky["setup"] = json!("printf '%s' \"$SETUP_TOKEN\" > head/leaked");
+    let leaky = EnvironmentFile::parse(&leaky.to_string(), &Format::default()).unwrap();
+    let runner = Runner::new(provider.clone(), "fake", leaky, ROOT, hooks.clone());
+    let snapshots = std::fs::read_dir(world.0.join("provider/snapshots"))
+        .unwrap()
+        .count();
+    match stores.prepare("product-a", &runner, top("top-up-2", pack)) {
+        Err(BuildFailed::Run(Failure::SecretsLeft(found))) => {
+            assert_eq!(
+                found,
+                [("SETUP_TOKEN".to_string(), "head/leaked".to_string())]
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_dir(world.0.join("provider/snapshots"))
+            .unwrap()
+            .count(),
+        snapshots
+    );
+    assert_eq!(tree(&store_files), before);
 }

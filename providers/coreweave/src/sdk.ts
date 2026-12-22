@@ -12,13 +12,24 @@ import { NOTHING_AT_PATH, extractArgv, packArgv, removeTarArgv } from "./scripts
 
 /**
  * How long a sandbox has to reach `running`, counted from its creation, across every `create` that
- * waits on it: 9 minutes, under the contract's 10-minute `create` deadline, so the answer reaches
- * the client before it gives up. The SDK's own default, 60 s, is too short to restore a large
+ * waits on it: 3 minutes. Most sandboxes run within about 30 s; one still starting after
+ * `HEDGE_AFTER_MS` gets a second sandbox beside it (`create`), and past these 3 minutes the
+ * provider answers `no_response`, so a product's retry starts over rather than waiting on a
+ * sandbox CoreWeave may never start. The SDK's own default, 60 s, is too short to restore a large
  * snapshot or pull a large image. Counting from the creation rather than from each call means a
  * product's retries of a `no_response` add no more waiting, so its own setup budget still bounds
  * them.
  */
-export const START_WAIT_MS = 9 * 60 * 1000;
+export const START_WAIT_MS = 3 * 60 * 1000;
+
+/**
+ * How long `create` waits for its sandbox before it creates a second one, named with
+ * `HEDGE_SUFFIX`, from the same options, and answers whichever runs first, deleting the other.
+ */
+export const HEDGE_AFTER_MS = 90 * 1000;
+
+/** What a second sandbox's name adds to the first's. */
+export const HEDGE_SUFFIX = "-2";
 
 /** An egress rule: one HTTPS host, or anywhere. */
 export type EgressRule = { dnsName: string } | { any: true };
@@ -82,13 +93,16 @@ export interface Sandboxes {
   /** Succeeds when the key works. */
   check(): Promise<void>;
   /**
-   * Creates a sandbox, waits until it runs, and returns its id. One that isn't running
-   * `START_WAIT_MS` after its creation is `no_response`, and is left starting for `findByName`.
+   * Creates a sandbox, waits until it runs, and returns its id. One still starting after
+   * `HEDGE_AFTER_MS` gets a second beside it, and the first of the two to run is answered, the
+   * other deleted. When neither runs within `START_WAIT_MS` of the first's creation, both are
+   * deleted and the create is `no_response`.
    */
   create(options: CreateOptions): Promise<string>;
   /**
-   * The id of the active sandbox named `displayName`, waiting until it runs, or `undefined`. One
-   * still starting `START_WAIT_MS` after its creation is `no_response`.
+   * The id of the active sandbox named `displayName`, or else its second (`HEDGE_SUFFIX`), waiting
+   * until it runs, or `undefined`. One still starting `START_WAIT_MS` after its creation is
+   * `no_response`.
    */
   findByName(displayName: string): Promise<string | undefined>;
   describe(id: string): Promise<Described>;
@@ -152,24 +166,30 @@ function takeOutput(command: object, onOutput: ExecOptions["onOutput"]): boolean
 }
 
 /**
- * Waits until `sandbox` runs, until `deadline` (in ms since the epoch). Past it the sandbox is
- * `no_response` and left as it is, starting, so a `create` with the same key finds it by name; the
- * caller's own cleanup, by its labels, or its lifetime ends it if none does.
+ * Waits until `sandbox` runs, until `deadline` (in ms since the epoch): true once it runs, false
+ * when the deadline passed first. Any other failure of the wait is thrown.
  */
-async function running(sandbox: Sandbox, deadline: number): Promise<void> {
+async function runsBy(sandbox: Sandbox, deadline: number): Promise<boolean> {
   const left = deadline - Date.now();
+  if (left <= 0) return false;
   try {
-    if (left > 0) {
-      await sandbox.wait({ timeoutMs: left });
-      return;
-    }
+    await sandbox.wait({ timeoutMs: left });
+    return true;
   } catch (error) {
     if ((error as { code?: unknown }).code !== "timeout_error") throw error;
+    return false;
   }
-  throw new ContractError(
+}
+
+/** What a sandbox's wait in `create` fails with when it didn't run in time. */
+const LATE = Symbol("late");
+
+/** The `no_response` of a sandbox that didn't run within `START_WAIT_MS` of its creation. */
+function notRunning(ids: string[], left: string): ContractError {
+  return new ContractError(
     "no_response",
-    `sandbox ${sandbox.sandboxId} didn't run within ${START_WAIT_MS / 60_000} minutes of its creation; ` +
-      "it is left starting, and a create with the same idempotency key answers it once it runs",
+    `sandbox ${ids.join(" and its second, ")} didn't run within ${START_WAIT_MS / 60_000} minutes of ` +
+      `its creation; ${left}`,
   );
 }
 
@@ -192,15 +212,58 @@ class CoreWeave implements Sandboxes {
 
   async create(options: CreateOptions): Promise<string> {
     const deadline = Date.now() + START_WAIT_MS;
-    // Waiting here rather than in the SDK's `create`, which stops a sandbox whose wait runs out:
-    // a retry with the same key then finds it by name instead of starting over.
-    const sandbox = await this.client.create({ ...options, waitUntilRunning: false });
-    this.handles.set(sandbox.sandboxId, sandbox);
-    await running(sandbox, deadline);
-    return sandbox.sandboxId;
+    // Waiting here rather than in the SDK's `create`, which stops a sandbox whose wait runs out.
+    const first = await this.client.create({ ...options, waitUntilRunning: false });
+    this.handles.set(first.sandboxId, first);
+    const made = [first];
+    let kept: string | undefined;
+    try {
+      if (await runsBy(first, Math.min(deadline, Date.now() + HEDGE_AFTER_MS))) {
+        kept = first.sandboxId;
+        return kept;
+      }
+      // A sandbox CoreWeave is slow to start often stays so; a second one most often runs sooner.
+      try {
+        const second = await this.client.create({
+          ...options,
+          displayName: `${options.displayName}${HEDGE_SUFFIX}`,
+          waitUntilRunning: false,
+        });
+        this.handles.set(second.sandboxId, second);
+        made.push(second);
+      } catch {
+        // Without a second, the first alone may still run.
+      }
+      const won = await Promise.any(
+        made.map(async (sandbox) => {
+          if (!(await runsBy(sandbox, deadline))) throw LATE;
+          return sandbox.sandboxId;
+        }),
+      ).catch((error: unknown) => {
+        const errors = error instanceof AggregateError ? error.errors : [error];
+        const other = errors.find((e) => e !== LATE);
+        throw other ??
+          notRunning(
+            made.map((sandbox) => sandbox.sandboxId),
+            "it is deleted, so a create with the same idempotency key starts over",
+          );
+      });
+      kept = won;
+      return kept;
+    } finally {
+      // Every sandbox but the one answered is deleted, whatever ended the wait.
+      for (const sandbox of made) {
+        if (sandbox.sandboxId !== kept) await this.delete(sandbox.sandboxId).catch(() => {});
+      }
+    }
   }
 
   async findByName(displayName: string): Promise<string | undefined> {
+    return (await this.named(displayName)) ?? (await this.named(`${displayName}${HEDGE_SUFFIX}`));
+  }
+
+  /** `findByName` of one name. */
+  private async named(displayName: string): Promise<string | undefined> {
     let found;
     try {
       found = await this.client.get(displayName);
@@ -211,10 +274,15 @@ class CoreWeave implements Sandboxes {
     if (TERMINAL.has(found.status)) return undefined;
     const sandbox = await this.sandbox(found.sandboxId);
     if (found.status !== "running") {
-      // `createdAt` comes from CoreWeave's clock; never wait past this call's own 9 minutes.
+      // `createdAt` comes from CoreWeave's clock; never wait past this call's own minutes.
       const now = Date.now();
       const created = Math.min(found.createdAt?.getTime() ?? now, now);
-      await running(sandbox, created + START_WAIT_MS);
+      if (!(await runsBy(sandbox, created + START_WAIT_MS))) {
+        throw notRunning(
+          [found.sandboxId],
+          "it is left starting, and a create with the same idempotency key answers it once it runs",
+        );
+      }
     }
     return found.sandboxId;
   }

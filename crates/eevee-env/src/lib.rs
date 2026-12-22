@@ -17,7 +17,10 @@
 //! - [`shared`]: [`shared::Stores`], the stores of one machine, which every product on it shares:
 //!   the index and environment files in eevee's folders, the builds and eviction that
 //!   `eevee-env store sync` runs, and the calls a product makes to find, hold, and report stores.
-//! - [`cli`]: the `eevee-env` command (`eevee-env store status|sync|build|rebuild|evict`).
+//! - [`starter`]: a repository's starter environment file, from the lockfiles on its default
+//!   branch, which a product writes for a repository that has none.
+//! - [`cli`]: the `eevee-env` command (`eevee-env store status|sync|build|rebuild|evict`, and
+//!   `eevee-env env init`).
 //!
 //! Everything here blocks; nothing starts an async runtime.
 //!
@@ -50,6 +53,7 @@ pub mod prepare;
 pub mod runner;
 pub mod secrets;
 pub mod shared;
+pub mod starter;
 pub mod steps;
 pub mod stores;
 

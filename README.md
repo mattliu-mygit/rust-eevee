@@ -725,8 +725,11 @@ folder in the environment, reading only the check's exit code, and refuses the r
   link;
 - the start folder or a folder above it, up to `/workspace`, holds project config the CLI loads
   at the run's level that would loosen the run, or a link on the way to it: Claude's
-  `.claude/settings.json` and `.claude/settings.local.json` at the levels with tools (its safe
-  mode at `none` loads neither), Codex's `.codex/config.toml`, and Devin's `.devin/` below
+  `.claude/settings.json` and `.claude/settings.local.json` for a `run_once` at the levels with
+  tools (its safe mode at `none` loads neither, and a session, `--setting-sources=`, loads no
+  settings files, so a checkout that commits them can host one; a session with
+  `extra_args_unchecked`, which could load them after all, is checked as a run), Codex's
+  `.codex/config.toml`, a session's too, and Devin's `.devin/` below
   `full` (at the levels with tools its config imports no other tool's files, so a checkout's
   `.mcp.json` or `.claude/` doesn't stop it; at `full` its own `.devin/` loads, as "Levels on a
   provider" says);
@@ -976,17 +979,36 @@ where it names a folder) and what their folders hold.
 `resume` but no `restore`.
 
 To move a conversation between this machine and a provider, `eevee::archive::pack_session(cli,
-home, session_id, save)` packs one local session into such an archive, and
-`eevee::archive::unpack_session(cli, archive, home, session_id)` writes one session from one back
-into a local home, `home` being `HOME` for Claude and Devin and `CODEX_HOME` for Codex. Both take
-only that session's files: Claude's `<id>.jsonl` and `<id>/` in each project folder, and Codex's
+home, session_id, save, runs_in)` packs one local session into such an archive, and
+`eevee::archive::unpack_session(cli, archive, home, session_id, runs_in)` writes one session from
+one back into a local home, `home` being `HOME` for Claude and Devin and `CODEX_HOME` for Codex.
+`runs_in` (`eevee::archive::RunsIn`) says where the session runs next, since Claude keeps a
+session in a project folder named after the folder it runs in (`.claude/projects/<name>`, every
+character of the folder's path but ASCII letters and digits made `-`), and both put Claude's
+files in that folder's project folder:
+
+- `RunsIn::Provider { start_in }` for a provider run that carries it: the placement's
+  `start_in`, or with `None` the carried run's own workdir, which eevee keeps the same in every
+  run, so a product never needs to know that path. Pack with it to move a conversation there.
+- `RunsIn::Local(workdir)` for a folder on this machine, such as the workdir of the session
+  that resumes it here; Claude names its project folder after the folder's real path, which
+  eevee resolves, so it must exist. Unpack with it to move a conversation back.
+- `RunsIn::Same` keeps every path as it was.
+
+A Claude session whose files are in more than one project folder moves only those of the
+destination's project folder when that is one of them, and is refused otherwise, since eevee
+can't tell which is the conversation. A move is refused too to a folder that isn't a plain
+absolute path, or whose project folder name would pass 200 characters, which Claude cuts and
+ends with a hash eevee doesn't make. Codex and Devin keep their sessions by id, so `runs_in`
+moves none of their files.
+
+Both take only that session's files: Claude's `<id>.jsonl` and `<id>/` in each project folder, and Codex's
 rollout of that id; an unpack leaves the archive's other files out, as a provider run's agent
 could have written anything in its home, such as a project's memory. Devin keeps every session
 in one database, so packing one Devin session is refused, and so is unpacking into a home that
 already has that database; Cursor's are refused too. An unpack makes the restore's checks,
 follows no link below `home`, checks every path before it writes any, and replaces a session
-file already there whole. A session keeps its paths as they were, a Claude session its project
-folder's name.
+file already there whole.
 
 ### Socket bridges
 
@@ -1553,7 +1575,8 @@ A provider's environment holds only what eevee puts, so it is where the levels w
   `settings: none`, which loads no MCP server (`--strict-mcp-config`).
 - The workdir checks read the local workdir, whose contents are what eevee puts: Devin's own
   `.devin/` config below `full` and Claude's `.claude/settings.json` and
-  `.claude/settings.local.json` are still refused where they would load, and Devin's `none` and
+  `.claude/settings.local.json` are still refused where they would load (a Claude `run_once` at
+  a level with tools; never a Claude session, which loads no settings files), and Devin's `none` and
   `read_only` still need an empty workdir.
 - Devin at `full`, a `run_once` or a session, runs in a workdir or start folder holding the
   repository's own `.devin/`, which
@@ -1833,9 +1856,9 @@ the product's machine, and each setup mints a fresh, short-lived token from it. 
 - A `run` step runs its bash where the setup runs, with every setup secret, and its standard
   output passes through; one that fails stops the setup with its exit code.
 - `Tool::for_lockfile` names the tool a lockfile's project takes, and `Tool::hosts` the public
-  registry hosts its install reaches, for `setup_network`: a product writing a starter file for a
-  repository lists these from its lockfiles. A private registry, and any host it redirects
-  downloads to, goes in the list too.
+  registry hosts its install reaches, for `setup_network`: a starter file for a repository lists
+  these from its lockfiles (`eevee_env::starter`, below). A private registry, and any host it
+  redirects downloads to, goes in the list too.
 
 A string `setup` runs unchanged. A steps script writes its bash to a temporary file and runs
 it, and it lists each changed folder once, so for a large change it is long: a product runs it
@@ -1873,9 +1896,9 @@ change's code: everything started from the store would run what the change insta
   differs in the projects the change touches; then the pack of the objects the head and base hold
   that the store's commit lacks, at most `pack_most` bytes. A **near miss** when a store of the
   recipe exists but none fits: the work's setup runs on top of the newest, so installs fetch only
-  the difference, in an environment of its own; the store itself is never written. With no store
-  of the recipe yet, as after the recipe changed or while its build fails, a near miss starts from
-  the newest store of an earlier recipe of the same image, which eviction keeps until one of the
+  the difference, in an environment of its own (`Stores::prepare`); the store itself is never
+  written. With no store of the recipe yet, as after the recipe changed or while its build fails,
+  a near miss starts from the newest store of an earlier recipe of the same image, which eviction keeps until one of the
   recipe is recorded. A **miss** otherwise, saying why. The caller records a store it takes as
   used (`shared::Stores::find` does).
 - `Index::sync(target, branch, last, now, retry_after)` says whether to build: a store fits, the
@@ -1921,6 +1944,10 @@ The commands:
   for each repository whose file names a `store`, reads the default branch on the remote through
   eevee's clone and starts a build in a session of its own when one is due, one per repository at
   a time; a failed build waits 6 hours before the same state builds again. Then it evicts.
+- `eevee-env env init <owner/name> [--image <reference>]` writes the repository's starter
+  environment file (below) from the lockfiles on its default branch's newest commit, through
+  eevee's clone of it, naming the image, or a placeholder to replace without `--image`. It never
+  writes over a file there, and writes none for a branch with no lockfile a step installs from.
 - `eevee-env store build <owner/name>` builds now in this process; `rebuild` starts that in a
   session of its own; `evict` evicts only; `status [--json]` lists each repository's stores and
   last build.
@@ -1950,6 +1977,36 @@ budget, it asks the products to delete the snapshots they keep, least recently u
   a work sandbox from a hit with the runner: the head checked out at `/workspace/head`, where the
   store's dependencies are, and, with `second`, a commit checked out as a worktree in a folder the
   product names. `checkout_from` gives the same puts and checkout for a product's own `Open`.
+- `shared::session_from(FromStore { .. }, folder, part)` places an eevee session on a store, for a
+  product whose work is a session, which pauses, so it can't run in an environment the runner
+  opened. It gives a `SessionPlacement { snapshot, mounts, before }` for the session's
+  `ProviderPlacement::from_snapshot`, `mounts`, and `RunSpec::before`: it writes the pack in
+  `folder`, a folder of the product's own, as files `part-0000`, … of at most `part` bytes
+  (`runner::PUT_PART`), replacing any earlier ones; the session mounts the folder at
+  `/workspace/.eevee-store-pack`; and its before command, which runs as root from any folder, joins
+  the parts and checks the head, and the second commit, out over the store's checkout, as
+  `checkout_from`'s does. Keep the folder until the session ends: each environment a session
+  resumes in starts again from the store's snapshot, gets its mounts again from this machine, and
+  runs the before command again, which checks the same commits out over the same files. The
+  agent's work since is the product's to carry ("Pausing and resuming"). eevee puts a session's
+  mounts in one put of at most 64 MiB, so a larger pack can't reach a session this way yet: a
+  hit's is under the lookup's `pack_most`, and a near miss with a larger one is topped up first
+  (below).
+- `Stores::prepare(product, runner, TopUp { from, base, git, key, lifetime, deadline, mint,
+  noted, logged })` tops up a near miss for the product's work, as Whooper's reviews do, with the
+  product's runner (its provider, the repository's file, the root `/workspace`, and its hooks,
+  which label and record the setup environment). A setup environment of its own, from the
+  store's snapshot, gets the pack in parts, checks the change out over the store's checkout,
+  unpacks the store's archives, and runs the file's `setup`, its `changed` steps installing the
+  projects of the files that differ from `base` to the head, with the setup's secrets minted just
+  before (as a build's are), its settings in the store's settings file, and `EEVEE_STORE_COMMIT`
+  set to the store's commit; then it archives the store's folders again, fails when a file holds
+  a setup secret's value, and measures and snapshots it. The store is held meanwhile and never
+  written: the setup environment is a copy, and its snapshot is never recorded as a store. The
+  snapshot (`Topped`) is the product's: work opens from it with `Topped::checkout`, which only
+  unpacks the archives, a session with `Topped::session`; the product reports it as kept
+  (`Topped::kept`) and deletes it when done, or when eviction asks. `shared::top_up` does the same
+  without the hold.
 - `Stores::hold(product, snapshot)` and `release` keep a store from eviction while this process
   uses it; a hold ends with the process.
 - `Stores::report(product, Report { in_use, kept })` says what its work uses now, which counts for
@@ -1975,7 +2032,33 @@ and group you pick, such as 1770 and a group of the products' users. `requests/`
 every user reads it.
 
 A store recorded before eevee built stores, by a product that built its own, has no `archives`
-or `settings_file`: only that product knows its layout, and `checkout_from` refuses it.
+or `settings_file`: only that product knows its layout, and `checkout_from`, `session_from`, and
+`Stores::prepare` refuse it.
+
+### Starter environment files
+
+`eevee_env::starter` writes a repository's first environment file for the user to check, from
+the files on its default branch: `starter(files, image, repo, writer)` gives a `Starter` (the
+file's JSON as written, the `EnvironmentFile` products read, and the ecosystems found), and
+`Starter::write_new(path)` writes it, never over a file there. `files_at(git, commit)` lists a
+commit's files from a clone, a blob-less one too, and `default_branch_files(git)` those of the
+default branch as the clone last fetched it.
+
+- Each ecosystem whose lockfiles it finds (`Tool::for_lockfile`), outside the skipped folders,
+  gets a step (`{"uses": "<tool>"}`, installing the projects a change touches), and its public
+  registry hosts in `setup_network`.
+- The store takes a lockfile glob of each name found (`**/go.sum` for Go), keeps `.cache` and each
+  JavaScript project's `node_modules` and Python project's `.venv` as archives, pruned, and keeps 2.
+- `work_network` is off. A branch with no such lockfile gets a file with only the image.
+- The image is the caller's: a product passes its default image, or `IMAGE_PLACEHOLDER` for the
+  user to replace.
+- The `generated` key holds a note naming who wrote the file and what to check, and one saying a
+  private registry's host and token are for the user to add, which no lockfile shows. Products
+  read the file without it (`read_environment`'s `generated` says it was there) and, while it is
+  there, say the file is unchecked, such as when its setup fails; deleting it says the user
+  checked the file.
+
+`eevee-env env init <owner/name>` runs these on eevee's clone (above).
 
 ### Preparing an environment
 
@@ -1994,7 +2077,8 @@ snapshots keep:
   are. `PRUNE` and `Layout::archive` drop what no work runs from the `store.archive` folders and
   keep each as one archive, since a provider restores a snapshot file by file; `Layout::checkout`
   checks a change out over the store's checkout from the pack and unpacks the archives into
-  memory when there is room; `Layout::rearchive` archives them again after a near miss's setup.
+  memory when there is room; `Layout::rearchive` archives them again after a near miss's setup
+  (`Stores::prepare`).
 
 Run these commands with the network's dead proxy (`Network::dead_proxy` in `eevee-sandbox`), so a
 request to a host the network doesn't allow, such as a registry's redirect to a host the list
@@ -2028,8 +2112,8 @@ provider's, a command's exit, secrets left), which the product words.
 
 Design: the runner holds no product concept. A review tool's setup and shared review sandbox,
 and a chat product's task sandbox, use the same calls: the task's sandbox opens from a store hit
-(`open` with the checkout of the task's branch), a near miss (`prepare` from the store's snapshot,
-then `open`), or a full setup (`prepare` from the image); several runs share it through its id
+(`open` with the checkout of the task's branch), a near miss (`Stores::prepare`, the runner's
+`prepare` from the store's snapshot, then `open` with `Topped::checkout`), or a full setup (`prepare` from the image); several runs share it through its id
 (`env`, or eevee's `ProviderPlacement::environment`); a task paused and resumed reopens one from
 its saved snapshot with `open`, or keeps using the id it recorded; its labels and cleanup are its
 hooks'. Where the product keeps its records, and when it stops, stay its own.

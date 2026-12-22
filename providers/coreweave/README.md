@@ -159,17 +159,22 @@ keys must be too.
 
 ### Waiting for a sandbox to run
 
-`create` answers once the sandbox is `running`, and gives it 9 minutes from its creation to get
-there, under the contract's 10-minute deadline for `create`, so the answer reaches the client
-before it gives up. The SDK's own wait, 60 seconds, was too short to restore a large snapshot,
-such as one holding two checkouts of a big repository, or to pull a large image the first time.
-The provider creates with `waitUntilRunning: false` and waits itself, because the SDK's `create`
-stops a sandbox whose wait runs out. A sandbox still starting after its 9 minutes is `no_response`
-and is left starting: a retry with the same key finds it by name and answers it once it runs. The
-9 minutes count from the sandbox's creation, not from each call, so a retry waits only for what is
-left of them, and a product's retries of a `no_response` add no more than its waits between them.
-A sandbox that no retry claims runs until the product deletes it by its labels or its lifetime
-ends.
+`create` answers once the sandbox is `running`, and gives it 3 minutes from its creation to get
+there. Most sandboxes run within about 30 seconds, but now and then CoreWeave leaves one starting
+for many minutes while a new one would run at once; the SDK's own wait, 60 seconds, is too short to
+restore a large snapshot, such as one holding two checkouts of a big repository, or to pull a large
+image the first time. So a sandbox still starting after 90 seconds gets a second one beside it, from
+the same options and named with `-2` after the first's name, and `create` answers whichever runs
+first and deletes the other; a second CoreWeave refuses to create is skipped, and the first waited
+on alone. The provider creates with `waitUntilRunning: false` and waits itself, because the SDK's
+`create` stops a sandbox whose wait runs out. When neither runs within the 3 minutes, or a wait
+fails otherwise, `create` deletes both and answers `no_response` (or the wait's error), so a retry
+with the same key starts over. A retry that finds a sandbox by the key's name, or else by its `-2`
+name, still starting, as one a provider process that ended left, waits only for what is left of its
+3 minutes, counted from its creation, so a product's retries add no more than its waits between
+them; one still starting after them is `no_response` and left starting, for a later retry to answer
+once it runs. A sandbox that no retry claims runs until the product deletes it by its labels or its
+lifetime ends.
 
 ### Commands
 
