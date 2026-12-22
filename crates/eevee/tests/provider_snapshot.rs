@@ -387,34 +387,6 @@ fn before_commands_and_snapshots_are_refused_where_they_cant_run() {
     assert!(world.sent("create").is_empty());
 }
 
-/// Makes a setup environment whose `install` fills the snapshot's folder, snapshots it, and
-/// deletes it: the snapshot's id.
-fn snapshot_of(provider: &eevee_sandbox::client::Provider, install: &str) -> String {
-    let setup = provider
-        .create(&CreateRequest {
-            definition: EnvironmentDefinition {
-                image: IMAGE.into(),
-                install: Some(install.into()),
-                workdir: SNAPSHOT_FOLDER.into(),
-                resources: Resources {
-                    cpu: "1".into(),
-                    memory: "1Gi".into(),
-                },
-                lifetime_seconds: 600,
-                network: Network::Off,
-                secrets: Vec::new(),
-                services: None,
-            },
-            labels: BTreeMap::from([("team".to_string(), "agents".to_string())]),
-            idempotency_key: format!("setup-{}", install.len()),
-            from_snapshot: None,
-        })
-        .unwrap();
-    let SnapshotId(snapshot) = provider.snapshot(&setup).unwrap();
-    provider.delete(&setup).unwrap();
-    snapshot
-}
-
 /// A Codex stand-in that notes where it started, relative to the environment's root, and
 /// answers in its `-o` file.
 const CODEX_NOTING: &str = r#"cat >/dev/null

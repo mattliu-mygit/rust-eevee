@@ -20,6 +20,7 @@ use eevee::spec::{
     Agent, CursorOptions, Effort, Level, Login, Mount, Placement, RunSpec, SessionCarry, Settings,
 };
 use eevee_sandbox::error::ErrorKind;
+use eevee_sandbox::types::SnapshotId;
 use provider::*;
 use serde_json::{Value, json};
 
@@ -677,6 +678,108 @@ fn a_claude_session_on_a_provider_needs_keep_session_and_no_carry_to_keep_it() {
     assert_eq!(error.kind, Kind::Refused, "{error}");
     assert!(error.message.contains("session carry"), "{error}");
     assert!(world.sent("create").is_empty());
+}
+
+#[test]
+fn a_claude_session_on_a_provider_starts_where_the_project_has_settings_of_its_own() {
+    // A Claude session with settings off loads no settings files (`--setting-sources=`), so a
+    // checkout's own `.claude/settings.json` and `.claude/settings.local.json`, in the snapshot
+    // where it starts or left by a before command in its own workdir, don't keep it from
+    // starting, as on this machine.
+    let settings = "mkdir -p .claude && echo {} >.claude/settings.json && \
+                    echo {} >.claude/settings.local.json";
+    for from in ["snapshot", "before"] {
+        let world = cli_world(&format!("session-live-claude-settings-{from}"));
+        let provider = world.provider();
+        let mut spec = provider_spec(&world, &provider);
+        spec.agent = claude();
+        spec.profile.level = Level::Ask;
+        spec.profile.keep_session = true;
+        let snapshot = match from {
+            "snapshot" => {
+                let snapshot = snapshot_of(
+                    &provider,
+                    &format!("mkdir -p repo && cd repo && {settings}"),
+                );
+                placement(&mut spec).from_snapshot = Some(snapshot.clone());
+                placement(&mut spec).start_in = Some("/workspace/repo".into());
+                Some(snapshot)
+            }
+            _ => {
+                spec.before = vec![settings.into()];
+                None
+            }
+        };
+        let session = Session::start(&spec).unwrap_or_else(|e| panic!("{from}: {e}"));
+        let events = run_turn(&session, "Hello?");
+        assert!(
+            matches!(
+                events.last(),
+                Some(Event::TurnEnded {
+                    reason: EndReason::Completed,
+                    ..
+                })
+            ),
+            "{from}: {events:?}"
+        );
+        session.stop().unwrap();
+        let argvs = agent_argvs(&world);
+        assert_eq!(argvs.len(), 1, "{from}: {argvs:?}");
+        assert!(
+            argvs[0].contains(&"--setting-sources=".to_string()),
+            "{from}: {argvs:?}"
+        );
+        world.assert_no_secret();
+        assert!(world.environments().is_empty(), "{from}");
+        if let Some(snapshot) = snapshot {
+            provider.delete_snapshot(&SnapshotId(snapshot)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_session_is_refused_where_project_config_it_loads_waits() {
+    // Fail closed: what a session would still load is refused where it starts, before its
+    // agent does. A Claude session given flags of the product's own
+    // (`extra_args_unchecked`), which could load the project's settings after all; Codex's
+    // project config, which an isolated home doesn't turn off; and Devin's `.devin/` below
+    // `full`.
+    let mut unchecked = claude();
+    if let Agent::Claude { options, .. } = &mut unchecked {
+        options.extra_args_unchecked = vec!["--setting-sources=project".into()];
+    }
+    for (name, agent, install, why) in [
+        (
+            "claude-unchecked",
+            unchecked,
+            "mkdir -p repo/.claude && echo {} >repo/.claude/settings.json",
+            ".claude/settings.json",
+        ),
+        (
+            "codex",
+            codex(),
+            "mkdir -p repo/.codex && echo x >repo/.codex/config.toml",
+            ".codex/config.toml",
+        ),
+        ("devin", devin(), "mkdir -p repo/.devin", ".devin"),
+    ] {
+        let world = cli_world(&format!("session-live-refused-{name}"));
+        let provider = world.provider();
+        let mut spec = provider_spec(&world, &provider);
+        spec.agent = agent;
+        spec.profile.level = Level::Ask;
+        spec.profile.keep_session = name.starts_with("claude");
+        let snapshot = snapshot_of(&provider, install);
+        placement(&mut spec).from_snapshot = Some(snapshot.clone());
+        placement(&mut spec).start_in = Some("/workspace/repo".into());
+        let error = Session::start(&spec).map(|_| ()).unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{name}: {error}");
+        assert!(error.message.contains(why), "{name}: {error}");
+        assert!(agent_argvs(&world).is_empty(), "{name}: the agent started");
+        assert!(world.environments().is_empty(), "{name}");
+        world.assert_no_secret();
+        provider.delete_snapshot(&SnapshotId(snapshot)).unwrap();
+    }
 }
 
 #[test]

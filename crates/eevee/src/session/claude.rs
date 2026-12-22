@@ -37,11 +37,13 @@
 //! `settings: none` is the source's form: no setting sources (`--setting-sources=`) and only
 //! the spec's MCP servers (`--strict-mcp-config --mcp-config <json>`), so it loads no settings
 //! files, a workdir's own `.claude/settings.json` included, and starts in any workdir (unlike
-//! `run_once`'s `--setting-sources project`); `settings: user` loads the user's settings, with
-//! the spec's MCP servers added. Effort goes in `CLAUDE_CODE_EFFORT_LEVEL`, as the source sets
-//! it (`--effort` can persist as the user's preference), and [`ClaudeOptions::context_budget`]
-//! in `--settings` and the environment, as the source sets them; the other shared settings and
-//! [`ClaudeOptions`] map as in `run_once`.
+//! `run_once`'s `--setting-sources project`), on a provider too, where the start check
+//! (`provider::run`'s `START_CHECK`) looks for none of Claude's settings unless the spec has
+//! `extra_args_unchecked`, which could load them after all; `settings: user` loads the user's
+//! settings, with the spec's MCP servers added. Effort goes in `CLAUDE_CODE_EFFORT_LEVEL`, as
+//! the source sets it (`--effort` can persist as the user's preference), and
+//! [`ClaudeOptions::context_budget`] in `--settings` and the environment, as the source sets
+//! them; the other shared settings and [`ClaudeOptions`] map as in `run_once`.
 //!
 //! Each `can_use_tool` prompt becomes an [`Event::ApprovalRequested`] offering `allow` (allowing
 //! the call's input as it was) and `deny`, its operation the tool, its scope the file the input

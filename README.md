@@ -725,8 +725,11 @@ folder in the environment, reading only the check's exit code, and refuses the r
   link;
 - the start folder or a folder above it, up to `/workspace`, holds project config the CLI loads
   at the run's level that would loosen the run, or a link on the way to it: Claude's
-  `.claude/settings.json` and `.claude/settings.local.json` at the levels with tools (its safe
-  mode at `none` loads neither), Codex's `.codex/config.toml`, and Devin's `.devin/` below
+  `.claude/settings.json` and `.claude/settings.local.json` for a `run_once` at the levels with
+  tools (its safe mode at `none` loads neither, and a session, `--setting-sources=`, loads no
+  settings files, so a checkout that commits them can host one; a session with
+  `extra_args_unchecked`, which could load them after all, is checked as a run), Codex's
+  `.codex/config.toml`, a session's too, and Devin's `.devin/` below
   `full` (at the levels with tools its config imports no other tool's files, so a checkout's
   `.mcp.json` or `.claude/` doesn't stop it; at `full` its own `.devin/` loads, as "Levels on a
   provider" says);
@@ -1529,7 +1532,8 @@ A provider's environment holds only what eevee puts, so it is where the levels w
   `settings: none`, which loads no MCP server (`--strict-mcp-config`).
 - The workdir checks read the local workdir, whose contents are what eevee puts: Devin's own
   `.devin/` config below `full` and Claude's `.claude/settings.json` and
-  `.claude/settings.local.json` are still refused where they would load, and Devin's `none` and
+  `.claude/settings.local.json` are still refused where they would load (a Claude `run_once` at
+  a level with tools; never a Claude session, which loads no settings files), and Devin's `none` and
   `read_only` still need an empty workdir.
 - Devin at `full`, a `run_once` or a session, runs in a workdir or start folder holding the
   repository's own `.devin/`, which

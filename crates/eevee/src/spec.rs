@@ -2279,9 +2279,10 @@ pub struct ProviderPlacement {
     /// the start folder is missing or isn't a plain folder, when any folder from it up to
     /// [`SNAPSHOT_FOLDER`] is a link, when project config the CLI loads at the run's level and
     /// that would loosen the run is in any of them (Claude's `.claude/settings.json` and
-    /// `.claude/settings.local.json` at the levels with tools, Codex's `.codex/config.toml`,
-    /// Devin's `.devin/` below `full`, which at the levels with tools imports no other tool's
-    /// config), or when Devin's answer file is there already. Devin at `full` starts in a
+    /// `.claude/settings.local.json` for a `run_once` at the levels with tools, never for a
+    /// session, which loads no settings files, unless it has `extra_args_unchecked`; Codex's
+    /// `.codex/config.toml`; Devin's `.devin/` below `full`, which at the levels with tools
+    /// imports no other tool's config), or when Devin's answer file is there already. Devin at `full` starts in a
     /// checkout holding its own `.devin/`, which loads: it already runs every call but those the
     /// run's deny rules name, which a project's allow rules don't override, so the repository's
     /// hooks and MCP servers start as its scripts would, and one that needs a host the
