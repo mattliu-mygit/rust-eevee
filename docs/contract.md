@@ -526,4 +526,6 @@ binary from `eevee_sandbox::fake::serve`.
   2592000, and no CPU or memory limit. `FAKE_PROVIDER_CONTRACT_VERSIONS`, a JSON list, and
   `FAKE_PROVIDER_CAPABILITIES`, a JSON object of the fields to change, override them, and a
   request needing a capability set to `false` fails with `unsupported`.
-- When its stdin closes, it stops every running command and exits.
+- When its stdin closes, it stops every running command and exits. When it ends any other way,
+  even killed with SIGKILL, a process of its own that it starts first, in a group of its own, kills
+  the groups of the commands still running, which would otherwise be left with no parent.
