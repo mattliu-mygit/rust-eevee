@@ -267,12 +267,7 @@ fn eevee_env_builds_a_store_syncs_and_evicts_past_keep_and_asks_products_to_dele
     );
     assert_eq!(built[0].setup_output, "one");
     let files = world.0.join("provider/snapshots").join(&built[0].snapshot);
-    let tar = Command::new("tar")
-        .args(["-xOf", ".eevee-store/1.tar", "deps/x"])
-        .current_dir(&files)
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&tar.stdout), "1 1\n");
+    assert_eq!(archived(&files, "head/deps/x"), "1 1\n");
     let status = world.eevee_env(&["store", "status", "--json"]);
     let status: Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(status["repos"][0]["last_build"]["ok"], true);
@@ -493,10 +488,16 @@ fn tree(folder: &Path) -> BTreeMap<String, Vec<u8>> {
     found
 }
 
-/// A file of an archive in a snapshot's `.eevee-store`.
-fn archived(snapshot: &Path, archive: &str, file: &str) -> String {
-    let out = Command::new("tar")
-        .args(["-xOf", archive, file])
+/// Prints a file of the store's archive in the folder `$1`, run as `sh -c DEPS_FILE sh <folder>
+/// <file>`.
+const DEPS_FILE: &str = "if [ -f \"$1/deps.tar.zst\" ]; then zstd -dc < \"$1/deps.tar.zst\"; \
+                         else gzip -dc < \"$1/deps.tar.gz\"; fi | tar -xOf - \"$2\"";
+
+/// A file of the store's archive in a snapshot's `.eevee-store`: `deps.tar.zst`, or
+/// `deps.tar.gz` where the fake provider's commands found no zstd on their `PATH`.
+fn archived(snapshot: &Path, file: &str) -> String {
+    let out = Command::new("sh")
+        .args(["-c", DEPS_FILE, "sh", ".eevee-store", file])
         .current_dir(snapshot)
         .output()
         .unwrap();
@@ -677,7 +678,7 @@ fn a_near_miss_tops_up_a_copy_of_the_store_with_the_changes_dependencies_and_lea
     let built = stores.index().read();
     let store_files = world.0.join("provider/snapshots").join(&built[0].snapshot);
     assert_eq!(
-        archived(&store_files, ".eevee-store/1.tar", "deps/how"),
+        archived(&store_files, "head/deps/how"),
         "commit=none store=1\n"
     );
     let before = tree(&store_files);
@@ -750,9 +751,9 @@ fn a_near_miss_tops_up_a_copy_of_the_store_with_the_changes_dependencies_and_lea
         std::fs::read_to_string(files.join("base/go.sum")).unwrap(),
         "one\n"
     );
-    assert_eq!(archived(&files, ".eevee-store/1.tar", "deps/lock"), "two\n");
+    assert_eq!(archived(&files, "head/deps/lock"), "two\n");
     assert_eq!(
-        archived(&files, ".eevee-store/1.tar", "deps/how"),
+        archived(&files, "head/deps/how"),
         format!("commit={first} store=0\n")
     );
     assert!(!files.join("head/deps").exists() && !files.join(".eevee-store-pack").exists());

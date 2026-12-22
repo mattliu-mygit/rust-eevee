@@ -14,8 +14,9 @@
 //! - [`SECRETS_LEFT`] lists the files under the root that hold a setup secret's value, which the
 //!   snapshot would give everything started from it.
 //! - [`Layout::archive`], [`PRUNE`], [`Layout::rearchive`], and [`Layout::checkout`] keep a
-//!   store's many-file folders as one archive each and unpack them, into memory when there is room,
-//!   and check commits out over a store's checkout from a pack ([`crate::stores::Git::pack`]).
+//!   store's many-file folders as one compressed archive and unpack them, into memory when there
+//!   is room, and check commits out over a store's checkout from a pack
+//!   ([`crate::stores::Git::pack`]).
 //!
 //! Commands there should run with the network's dead proxy
 //! ([`eevee_sandbox::types::Network::dead_proxy`]), so a request to a host the network doesn't
@@ -282,35 +283,70 @@ pub struct Layout {
     tag: String,
 }
 
+/// Packs each group of folders the archives' folder names in a `<group>.path` file, a folder
+/// under the root on each line, from where the group is: in place, or where [`CHECKOUT`]
+/// unpacked it in memory, which its folders link to. Each group becomes one tar of its folders
+/// from the root, compressed with zstd (`-3 --long=27`) when the environment has it, else with
+/// gzip, `<group>.tar.zst` or `<group>.tar.gz`; `<group>.kib` notes the folders' size, the room
+/// a checkout needs in memory. It then removes the folders and their links, all groups at once.
+/// A group none of whose folders is there is left as it was; one whose folders are there in part
+/// keeps only those.
+///
+/// zstd's level 3 with a 128 MiB window took a Rust store's 2.2 GB `target` folder to 442 MB in
+/// 2.2 s on 4 cores, and back in 1.2 s on one; gzip's default took 584 MB in 54 s and 8 s back,
+/// and zstd's level 19 took 314 MB in 111 s. The window fits zstd's default limit when
+/// unpacking, so no flag is needed there.
+const PACK: &str = r#"if command -v zstd >/dev/null 2>&1; then z=zst; else z=gz; fi
+root=$PWD packs=
+for f in @ARCHIVES@/*.path; do
+  [ -f "$f" ] || continue
+  (
+    n=$root/${f%.path} at=.
+    while IFS= read -r p; do
+      [ -L "$p" ] || continue
+      d=$(readlink "$p")
+      case $d in
+        */"$p") at=${d%/"$p"} ;;
+        *) echo "the store's $p links to $d, not to where its archive was unpacked" >&2; exit 1 ;;
+      esac
+    done < "$f"
+    set --
+    while IFS= read -r p; do
+      if [ -e "$at/$p" ]; then set -- "$@" "$p"; fi
+    done < "$f"
+    [ "$#" -gt 0 ] || exit 0
+    cd "$at"
+    du -sk "$@" | awk '{s += $1} END {print s + 0}' > "$n.kib"
+    s=$( { { tar -cf - "$@" 3>&-; echo "$?" >&3; } |
+      if [ "$z" = zst ]; then zstd -q -T0 -3 --long=27 -c; else gzip -c; fi > "$n.tar.$z.new" 3>&- || echo failed >&3; } 3>&1 )
+    [ "$s" = 0 ]
+    mv "$n.tar.$z.new" "$n.tar.$z"
+    rm -rf "$@"
+    cd "$root"
+    while IFS= read -r p; do
+      if [ -L "$p" ]; then rm "$p"; fi
+    done < "$f"
+    printf '%s\n' "$@" > "$f"
+    for o in "$n.tar" "$n.tar.gz" "$n.tar.zst"; do
+      if [ "$o" != "$n.tar.$z" ]; then rm -f "$o"; fi
+    done
+  ) &
+  packs="$packs $!"
+done
+for t in $packs; do wait "$t" || { echo "couldn't archive the store's folders" >&2; exit 1; }; done"#;
+
 /// The store's archives as [`Layout::archive`] keeps them, with the names put in.
 const ARCHIVE: &str = r#"set -e
 rm -rf @ARCHIVES@
 mkdir @ARCHIVES@
-n=0
 for p; do
-  n=$((n + 1))
   [ -e "$p" ] || continue
-  tar -cf "@ARCHIVES@/$n.tar" -C "$(dirname "$p")" "$(basename "$p")"
-  rm -rf "$p"
-  printf '%s\n' "$p" > "@ARCHIVES@/$n.path"
-done"#;
+  printf '%s\n' "$p" >> @ARCHIVES@/deps.path
+done
+@PACK@"#;
 
 const REARCHIVE: &str = r#"set -e
-tars=
-for f in @ARCHIVES@/*.path; do
-  [ -f "$f" ] || continue
-  n=${f%.path}; p=$(cat "$f")
-  if [ -L "$p" ]; then
-    d=$(readlink "$p")
-    { tar -cf "$n.tar.new" -C "$(dirname "$d")" "$(basename "$d")" && rm "$p" && rm -rf "$d" && mv "$n.tar.new" "$n.tar"; } &
-  elif [ -e "$p" ]; then
-    { tar -cf "$n.tar.new" -C "$(dirname "$p")" "$(basename "$p")" && rm -rf "$p" && mv "$n.tar.new" "$n.tar"; } &
-  else
-    continue
-  fi
-  tars="$tars $!"
-done
-for t in $tars; do wait "$t" || { echo "couldn't archive the topped-up folders again" >&2; exit 1; }; done"#;
+@PACK@"#;
 
 const CHECKOUT: &str = r#"set -e
 pack=$1 head=$2 base=$3 memory=$4
@@ -318,9 +354,28 @@ shm=${EEVEE_SHM:-/dev/shm}
 free=$(df -Pk "$shm" 2>/dev/null | awk 'NR == 2 {print $4}')
 free=${free:-0}
 to=
+# unpack <archive> <folder> <its .path file>: a store's archive into folder, failing when the
+# archive or its compression is damaged, which the decompressor finds by its checksum after tar
+# has read every file, so tar's input is read to its end. A plain tar is a store's from before
+# archives were compressed, one folder each, its entries under the folder's parent.
+unpack() {
+  case $1 in
+    *.tar) p=$(cat "$3"); mkdir -p "$2/$(dirname "$p")"; tar -xf "$1" -C "$2/$(dirname "$p")" ;;
+    *) mkdir -p "$2"
+      case $1 in *.zst) d='zstd -q -d -c' ;; *) d='gzip -d -c' ;; esac
+      s=$( { { $d < "$1" 3>&-; echo "$?" >&3; } | { tar -xf - -C "$2" && cat > /dev/null; } 3>&- >&2; } 3>&1 ) &&
+        [ "$s" = 0 ] ;;
+  esac
+}
 if [ -d @ARCHIVES@ ]; then
-  need=$(du -sk @ARCHIVES@ | cut -f1)
-  if [ "$free" -gt $((need + need / 4)) ]; then
+  need=0
+  for f in @ARCHIVES@/*.path; do
+    [ -f "$f" ] || continue
+    n=${f%.path}
+    if [ -f "$n.kib" ]; then k=$(cat "$n.kib"); else k=$(du -sk "$n.tar" 2>/dev/null | cut -f1); fi
+    need=$((need + ${k:-0}))
+  done
+  if [ "$need" -gt 0 ] && [ "$free" -gt $((need + need / 4)) ]; then
     to=$(mktemp -d "$shm/@TAG@-store.XXXXXX" 2>/dev/null) || to=
     # Every user there reads the folders, as where they were.
     [ -z "$to" ] || chmod 755 "$to" || to=
@@ -366,24 +421,32 @@ elif [ -f @WORKTREE@/.git ] && [ -d @CHECKOUT@/.git/worktrees/@WORKTREE@ ]; then
 fi
 if [ -d @ARCHIVES@ ]; then
   unpacks=
-  for t in @ARCHIVES@/*.tar; do
-    [ -f "$t" ] || continue
-    n=${t%.tar}; p=$(cat "$n.path")
-    rm -rf "$p"
-    if [ -n "$to" ]; then
-      d="$to/${n##*/}"; mkdir -p "$d"
-      { tar -xf "$t" -C "$d" && ln -s "$d/${p##*/}" "$p"; } &
-    else
-      tar -xf "$t" -C "$(dirname "$p")" &
-    fi
+  for f in @ARCHIVES@/*.path; do
+    [ -f "$f" ] || continue
+    n=${f%.path} t=
+    for x in "$n.tar.zst" "$n.tar.gz" "$n.tar"; do
+      if [ -f "$x" ]; then t=$x; break; fi
+    done
+    [ -n "$t" ] || { echo "the store's archive of $(cat "$f") is missing" >&2; exit 1; }
+    case $t in *.zst) command -v zstd >/dev/null 2>&1 ||
+      { echo "the store's archives are compressed with zstd, which this environment lacks" >&2; exit 1; } ;; esac
+    at=.
+    [ -z "$to" ] || at=$to/${n##*/}
+    while IFS= read -r p; do
+      rm -rf "$p"
+      case $p in @CHECKOUT@/*) mkdir -p @CHECKOUT@/.git/info; echo "/${p#@CHECKOUT@/}" >> @CHECKOUT@/.git/info/exclude ;; esac
+    done < "$f"
+    { unpack "$t" "$at" "$f" && if [ "$at" != . ]; then
+      while IFS= read -r p; do ln -s "$at/$p" "$p"; done < "$f"
+    fi; } &
     unpacks="$unpacks $!"
-    case $p in @CHECKOUT@/*) mkdir -p @CHECKOUT@/.git/info; echo "/${p#@CHECKOUT@/}" >> @CHECKOUT@/.git/info/exclude ;; esac
   done
   for u in $unpacks; do wait "$u" || { echo "couldn't unpack the store's archives" >&2; exit 1; }; done
-  for t in @ARCHIVES@/*.path; do
-    [ -f "$t" ] || continue
-    p=$(cat "$t")
-    [ -e "$p" ] || { echo "couldn't unpack the store's $p" >&2; exit 1; }
+  for f in @ARCHIVES@/*.path; do
+    [ -f "$f" ] || continue
+    while IFS= read -r p; do
+      [ -e "$p" ] || { echo "couldn't unpack the store's $p" >&2; exit 1; }
+    done < "$f"
   done
 fi
 [ -z "$checkouts" ] || wait "$checkouts" || { echo "couldn't check out the commits over the store" >&2; exit 1; }"#;
@@ -431,6 +494,7 @@ impl Layout {
 
     fn fill(&self, script: &str) -> String {
         script
+            .replace("@PACK@", PACK)
             .replace("@ARCHIVES@", &self.archives)
             .replace("@CHECKOUT@", &self.checkout)
             .replace("@WORKTREE@", &self.worktree)
@@ -452,19 +516,22 @@ impl Layout {
         Ok(self.fill(FIRST_CHECKOUT).replace("@PARTS@", parts))
     }
 
-    /// Keeps each folder it is given, under the root, where it runs, as one tar in the archives'
-    /// folder, beside a file naming the folder, and removes the folder, after a store's setup: a
+    /// Keeps the folders it is given, under the root, where it runs, as one compressed tar in the
+    /// archives' folder ([`PACK`]'s group `deps`), and removes them, after a store's setup: a
     /// provider restores a snapshot file by file, so a `node_modules` folder of 300,000 files took
-    /// CoreWeave minutes, where one archive of the same bytes took seconds. Run as `sh -c <it> sh
-    /// <folder>...`.
+    /// CoreWeave minutes, where one archive of the same bytes took seconds, and stores it at full
+    /// size, so the compression is the snapshot's (a Rust store's 248 MB of folders took 86 MB).
+    /// One tar keeps a file hardlinked into two of the folders once, as pnpm links its store's
+    /// files into `node_modules`. Run as `sh -c <it> sh <folder>...`.
     pub fn archive(&self) -> String {
         self.fill(ARCHIVE)
     }
 
-    /// After a setup topped up a store's dependencies (a near miss), keeps each folder the store
-    /// keeps as an archive as one again, run in the root: from where [`Layout::checkout`] unpacked
-    /// it, in memory or in place, replacing the store's own tar in this environment's copy, and
-    /// removes the folder, all at once, so the next snapshot restores as quickly as the store's.
+    /// After a setup topped up a store's dependencies (a near miss), keeps each group of folders
+    /// the store keeps as an archive as one again, run in the root: from where
+    /// [`Layout::checkout`] unpacked it, in memory or in place, replacing the store's own archive
+    /// in this environment's copy with a compressed one ([`PACK`]), and removes the folders, all
+    /// at once, so the next snapshot restores as quickly as the store's.
     pub fn rearchive(&self) -> String {
         self.fill(REARCHIVE)
     }
@@ -475,10 +542,14 @@ impl Layout {
     /// file or a folder of parts named `part-*`, to the repository; marks the commits shallow, as
     /// their history isn't there; and checks the commit out in place, leaving the files the setup
     /// added that git doesn't track, such as `node_modules`, while it adds the second commit, when
-    /// given (an empty argument gives none), as a worktree beside it. Meanwhile it unpacks the folders the store keeps as
-    /// archives, all at once, into a folder of its own in `/dev/shm` (or `$EEVEE_SHM`), which is
-    /// in memory, linked from where they were, when it has room for them with a quarter to spare,
-    /// else in place, and has git ignore those in the checkout. With no commit, as from a snapshot
+    /// given (an empty argument gives none), as a worktree beside it. Meanwhile it unpacks the
+    /// folders the store keeps as archives, each archive streamed through its decompressor into
+    /// tar, all at once, into a folder of its own in `/dev/shm` (or `$EEVEE_SHM`), which is in
+    /// memory, linked from where they were, when it has room for them with a quarter to spare,
+    /// else in place, and has git ignore those in the checkout. It fails, naming the archives,
+    /// when one is damaged or its decompressor fails or is missing. A store's archives from
+    /// before they were compressed, a plain `<n>.tar` of one folder from its parent, unpack the
+    /// same way, so those stores work until they are rebuilt. With no commit, as from a snapshot
     /// that holds the checkouts already, it only unpacks, and points the worktree and the
     /// repository at each other where this environment's root is, which a provider may put
     /// elsewhere than the snapshot's.

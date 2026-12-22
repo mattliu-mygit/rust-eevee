@@ -1702,7 +1702,7 @@ everything specific lives in the user's own environment files.
 | `setup_network`, `work_network` | `{"mode": "off"}` (the default), `{"mode": "open"}`, or `{"mode": "allow", "hosts": [...]}`. **Work environments**, made from the setup's snapshot, reach only the hosts `work_network` lists besides what the product adds, so it can't be `open`. |
 | `start`, `teardown` | Commands run in each work environment before the work, and in each environment just before the product deletes it. |
 | `resources`, `work_resources` | CPUs and memory as Kubernetes quantities: each environment's (8 CPUs and 16 GiB by default), and the environment a product's work steps share (16 CPUs and 32 GiB, or `resources`' where that is more). |
-| `store` | How the repository's dependency stores are made: a snapshot of the default branch after `store.setup` (the file's `setup` when left out) ran there, rebuilt when a file `lockfiles` matches changes, `keep` (2) of them kept; a change to a file `invalidate` matches rules a store out as a hit; `archive` names folders under the workdir kept as one archive each; `prune` drops what no work runs from them. |
+| `store` | How the repository's dependency stores are made: a snapshot of the default branch after `store.setup` (the file's `setup` when left out) ran there, rebuilt when a file `lockfiles` matches changes, `keep` (2) of them kept; a change to a file `invalidate` matches rules a store out as a hit; `archive` names folders under the workdir kept together as one compressed archive, unpacked into memory when there is room (not a build cache such as Cargo's `target`: see [Preparing an environment](#preparing-an-environment)); `prune` drops what no work runs from them. |
 
 `EnvironmentFile::read` refuses a key it doesn't know and says what each key must be. A product
 that shipped files before this crate, under its own names for the work environments' keys, reads
@@ -2087,10 +2087,40 @@ snapshots keep:
   give everything started from it; refuse to snapshot then.
 - `Layout::new(archives, checkout, worktree, tag)` names where a store's archives and checkouts
   are. `PRUNE` and `Layout::archive` drop what no work runs from the `store.archive` folders and
-  keep each as one archive, since a provider restores a snapshot file by file; `Layout::checkout`
+  keep them as one tar, since a provider restores a snapshot file by file; `Layout::checkout`
   checks a change out over the store's checkout from the pack and unpacks the archives into
   memory when there is room; `Layout::rearchive` archives them again after a near miss's setup
   (`Stores::prepare`).
+
+**The archives' format.** A provider such as CoreWeave stores a snapshot at full size, so the
+archive is compressed: zstd at level 3 with a 128 MiB window (`zstd -3 --long=27`) when the image
+has `zstd`, else gzip, as `<archives>/deps.tar.zst` or `.tar.gz`, beside `deps.path`, the folders
+it holds, and `deps.kib`, their size, the room a checkout needs in memory. A checkout streams the
+archive through its decompressor into `tar`, with no copy, and fails, naming the archives, when
+the archive is damaged (the decompressor checks its checksum after `tar` has every file) or the
+image lacks `zstd`. The folders share one tar so a file hardlinked into two of them, as pnpm links
+its store's files into `node_modules`, is stored and unpacked once. A store archived before this,
+a plain `<n>.tar` of each folder from its parent, checks out as before, and a near miss archives
+it again compressed; its recipe key is unchanged, so it stays a hit until its lockfiles change.
+
+Measured on CoreWeave in an environment from a Rust repository's store (4 CPUs), with the
+`whooper-review-oss:2` image, which has gzip but no `zstd` CLI (libzstd measured through a small
+program):
+
+| Archived | Plain | zstd -3 --long | gzip -6 | Unpack into memory (plain, zstd, gzip) |
+| --- | --- | --- | --- | --- |
+| `.cargo`, `.npm`, `node_modules` (3,651 files) | 248 MB | 86 MB | 94 MB | 0.07 s, 0.19 s, 0.97 s |
+
+zstd compresses about 8% smaller than gzip and decompresses 5 to 7 times faster (1.2 s against
+8 s for 2.2 GB), so add `zstd` to an image whose stores are large.
+
+Don't archive a build cache such as Cargo's `target`. In that store, `head/target` held 2.2 GB in
+7,126 files after the test executables were deleted; zstd took it to 442 MB, but unpacking it on
+the environment's disk took 22 to 28 s, plain, zstd, or gzip alike, the disk being the limit,
+while the snapshot restored all of its 7.9 GB, environment start included, in 38 s. Unpacked into
+memory, where it took 1.7 s, it takes the memory a build then fills, and a session's agent, which
+runs as a user of its own, can't write to it (`/dev/shm` isn't the snapshot's folder, which the
+agent is given). Delete what work rebuilds instead, such as test executables.
 
 Run these commands with the network's dead proxy (`Network::dead_proxy` in `eevee-sandbox`), so a
 request to a host the network doesn't allow, such as a registry's redirect to a host the list

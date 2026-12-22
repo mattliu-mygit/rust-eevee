@@ -1,5 +1,5 @@
 //! The scripts a product runs in its environments (`eevee_env::prepare`), run here with this
-//! machine's `sh`, `perl`, `git`, and `tar`.
+//! machine's `sh`, `perl`, `git`, `tar`, `gzip`, and `zstd`.
 
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -52,6 +52,76 @@ fn sh(dir: &Path, script: &str, args: &[&str], env: &[(&str, &Path)]) -> String 
     let (code, out, err) = run(dir, &argv, b"", env);
     assert_eq!(code, 0, "{script}: {err}");
     out.trim().to_string()
+}
+
+/// The entries of a store's compressed archive, one `tar -tv` line each.
+fn listing(dir: &Path, archive: &str) -> String {
+    let decompress = if archive.ends_with(".zst") {
+        "zstd -dc"
+    } else {
+        "gzip -dc"
+    };
+    sh(
+        dir,
+        &format!("{decompress} < {archive} | tar -tvf -"),
+        &[],
+        &[],
+    )
+}
+
+/// A `PATH` of every command on this one but zstd, as links in a folder of dir, for a store's
+/// scripts in an environment without it.
+fn path_without_zstd(dir: &Path) -> std::ffi::OsString {
+    let bin = dir.join("no-zstd-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for folder in std::env::split_paths(&std::env::var_os("PATH").unwrap()) {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name != "zstd" && !bin.join(&name).exists() {
+                let _ = std::os::unix::fs::symlink(entry.path(), bin.join(&name));
+            }
+        }
+    }
+    bin.into_os_string()
+}
+
+/// A repository at head with the store's commit checked out and the head's commit beside it,
+/// which it prints; what the test adds after stays untracked.
+fn store_repo(dir: &Path) -> String {
+    let commit = "git -c user.name=t -c user.email=t@t commit -qm";
+    sh(
+        dir,
+        &format!(
+            "git init -q head && cd head && echo store > a && git add a && {commit} store && \
+             echo head > a && {commit} head -a && git rev-parse HEAD && git checkout -q HEAD~1"
+        ),
+        &[],
+        &[],
+    )
+}
+
+/// Runs script as sh does in dir, with the variables env, and returns whether it succeeded and
+/// its standard error.
+fn try_sh(
+    dir: &Path,
+    script: &str,
+    args: &[&str],
+    env: &[(&str, &std::ffi::OsStr)],
+) -> (bool, String) {
+    let out = Command::new("sh")
+        .args(["-c", script, "sh"])
+        .args(args)
+        .current_dir(dir)
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
 }
 
 fn minted(pairs: &[(&str, &str)]) -> Minted {
@@ -221,9 +291,9 @@ fn a_store_archives_its_folders_and_a_checkout_over_it_unpacks_them_into_memory(
     assert!(!dir.join("head/node_modules/p/__tests__").exists());
     sh(&dir, &layout.archive(), &["head/node_modules"], &[]);
     assert!(!dir.join("head/node_modules").exists());
-    assert!(dir.join(".store/1.tar").is_file());
+    assert!(dir.join(".store/deps.tar.zst").is_file());
     assert_eq!(
-        std::fs::read_to_string(dir.join(".store/1.path")).unwrap(),
+        std::fs::read_to_string(dir.join(".store/deps.path")).unwrap(),
         "head/node_modules\n"
     );
     sh(
@@ -259,7 +329,7 @@ fn a_store_archives_its_folders_and_a_checkout_over_it_unpacks_them_into_memory(
     std::fs::write(dir.join("head/node_modules/p/new.js"), "new\n").unwrap();
     sh(&dir, &layout.rearchive(), &[], &[]);
     assert!(!dir.join("head/node_modules").exists() && !deps.exists());
-    let listed = sh(&dir, "tar -tf .store/1.tar", &[], &[]);
+    let listed = listing(&dir, ".store/deps.tar.zst");
     assert!(listed.contains("node_modules/p/new.js"), "{listed}");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&shm);
@@ -307,4 +377,191 @@ fn a_checkout_over_a_store_of_the_head_alone_makes_no_worktree() {
     );
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&shm);
+}
+
+#[test]
+fn an_environment_without_zstd_gets_gzip_archives_and_unpacks_them_in_place_without_room() {
+    let dir = folder("gzip");
+    let layout = Layout::new(".store", "head", "base", "eevee").unwrap();
+    let head = store_repo(&dir);
+    std::fs::create_dir_all(dir.join(".cache/a")).unwrap();
+    std::fs::write(dir.join(".cache/a/f"), "cached\n").unwrap();
+    let path = path_without_zstd(&dir);
+    let env = [("PATH", path.as_os_str())];
+    let (ok, err) = try_sh(&dir, &layout.archive(), &[".cache", "head/missing"], &env);
+    assert!(ok, "{err}");
+    assert!(dir.join(".store/deps.tar.gz").is_file() && !dir.join(".cache").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".store/deps.path")).unwrap(),
+        ".cache\n"
+    );
+    assert!(listing(&dir, ".store/deps.tar.gz").contains(".cache/a/f"));
+    // No room in memory: the folder comes back where it was.
+    let none = dir.join("no-shm");
+    let env = [("PATH", path.as_os_str()), ("EEVEE_SHM", none.as_os_str())];
+    let (ok, err) = try_sh(&dir, &layout.checkout(), &["none", &head, ""], &env);
+    assert!(ok, "{err}");
+    assert!(!dir.join(".cache").is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".cache/a/f")).unwrap(),
+        "cached\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_store_archived_before_compression_still_checks_out_and_is_archived_again_compressed() {
+    let dir = folder("plain");
+    let shm = folder("plain-shm");
+    let layout = Layout::new(".store", "head", "base", "eevee").unwrap();
+    let head = store_repo(&dir);
+    // A store's archives as eevee kept them before: one plain tar each, of the folder from its
+    // parent, beside the folder's path.
+    sh(
+        &dir,
+        "mkdir -p head/node_modules/p .cargo/registry .store && echo pad > head/node_modules/p/index.js && \
+         echo crate > .cargo/registry/c && tar -cf .store/1.tar -C head node_modules && \
+         printf 'head/node_modules\\n' > .store/1.path && tar -cf .store/2.tar .cargo && \
+         printf '.cargo\\n' > .store/2.path && rm -rf head/node_modules .cargo",
+        &[],
+        &[],
+    );
+    sh(
+        &dir,
+        &layout.checkout(),
+        &["none", &head, "", "memory"],
+        &[("EEVEE_SHM", &shm)],
+    );
+    let deps = std::fs::read_link(dir.join("head/node_modules")).unwrap();
+    assert!(deps.starts_with(&shm), "{deps:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("head/node_modules/p/index.js")).unwrap(),
+        "pad\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".cargo/registry/c")).unwrap(),
+        "crate\n"
+    );
+    assert_eq!(sh(&dir, "git -C head status --porcelain", &[], &[]), "");
+    // Archived again, each becomes a compressed tar of its folder from the root.
+    sh(&dir, &layout.rearchive(), &[], &[]);
+    assert!(!dir.join("head/node_modules").exists() && !deps.exists());
+    assert!(!dir.join(".store/1.tar").exists());
+    assert!(listing(&dir, ".store/1.tar.zst").contains("head/node_modules/p/index.js"));
+    assert!(listing(&dir, ".store/2.tar.zst").contains(".cargo/registry/c"));
+    // And checks out again, in place this time.
+    let none = dir.join("no-shm");
+    sh(
+        &dir,
+        &layout.checkout(),
+        &["none", "", ""],
+        &[("EEVEE_SHM", &none)],
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("head/node_modules/p/index.js")).unwrap(),
+        "pad\n"
+    );
+    assert!(!dir.join("head/node_modules").is_symlink());
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&shm);
+}
+
+#[test]
+fn folders_that_share_hardlinks_are_archived_together_and_unpacked_with_the_links() {
+    let dir = folder("links");
+    let shm = folder("links-shm");
+    let layout = Layout::new(".store", "head", "base", "eevee").unwrap();
+    let head = store_repo(&dir);
+    // A package manager's store and the node_modules it links its files into.
+    sh(
+        &dir,
+        "mkdir -p .pnpm-store/v10 head/node_modules/p && head -c 1048576 /dev/urandom > .pnpm-store/v10/blob && \
+         ln .pnpm-store/v10/blob head/node_modules/p/index.js",
+        &[],
+        &[],
+    );
+    sh(
+        &dir,
+        &layout.archive(),
+        &[".pnpm-store", "head/node_modules"],
+        &[],
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".store/deps.path")).unwrap(),
+        ".pnpm-store\nhead/node_modules\n"
+    );
+    // The file's bytes are in the archive once: 1 MiB of random bytes don't compress.
+    let bytes = std::fs::metadata(dir.join(".store/deps.tar.zst"))
+        .unwrap()
+        .len();
+    assert!(bytes < 3 * 1024 * 1024 / 2, "{bytes}");
+    let kib: u64 = std::fs::read_to_string(dir.join(".store/deps.kib"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!((1024..1536).contains(&kib), "{kib}");
+    sh(
+        &dir,
+        &layout.checkout(),
+        &["none", &head, "", "memory"],
+        &[("EEVEE_SHM", &shm)],
+    );
+    use std::os::unix::fs::MetadataExt;
+    let blob = std::fs::metadata(dir.join(".pnpm-store/v10/blob")).unwrap();
+    let linked = std::fs::metadata(dir.join("head/node_modules/p/index.js")).unwrap();
+    assert_eq!((blob.ino(), blob.nlink()), (linked.ino(), 2));
+    assert!(
+        std::fs::read_link(dir.join(".pnpm-store"))
+            .unwrap()
+            .starts_with(&shm)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&shm);
+}
+
+#[test]
+fn a_damaged_archive_fails_the_checkout() {
+    for (name, path) in [("zst", None), ("gz", Some(()))] {
+        let dir = folder(&format!("damaged-{name}"));
+        let layout = Layout::new(".store", "head", "base", "eevee").unwrap();
+        let head = store_repo(&dir);
+        sh(
+            &dir,
+            "mkdir -p .cache && head -c 262144 /dev/urandom > .cache/blob",
+            &[],
+            &[],
+        );
+        let no_zstd = path_without_zstd(&dir);
+        let mut env: Vec<(&str, &std::ffi::OsStr)> = vec![];
+        if path.is_some() {
+            env.push(("PATH", no_zstd.as_os_str()));
+        }
+        let (ok, err) = try_sh(&dir, &layout.archive(), &[".cache"], &env);
+        assert!(ok, "{err}");
+        // A changed byte of the checksum at the end, which only the decompressor checks, after
+        // tar has every file; and the end cut off.
+        let archive = dir.join(format!(".store/deps.tar.{name}"));
+        let mut bytes = std::fs::read(&archive).unwrap();
+        let checksum = bytes.len() - if name == "zst" { 1 } else { 8 };
+        bytes[checksum] ^= 0xff;
+        std::fs::write(&archive, &bytes).unwrap();
+        let (ok, err) = try_sh(&dir, &layout.checkout(), &["none", &head, ""], &env);
+        assert!(
+            !ok,
+            "{name}: an archive whose checksum is wrong checked out"
+        );
+        assert!(
+            err.contains("couldn't unpack the store's archives"),
+            "{name}: {err}"
+        );
+        std::fs::write(&archive, &bytes[..bytes.len() - 64]).unwrap();
+        let (ok, err) = try_sh(&dir, &layout.checkout(), &["none", &head, ""], &env);
+        assert!(!ok, "{name}: a damaged archive checked out");
+        assert!(
+            err.contains("couldn't unpack the store's archives"),
+            "{name}: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

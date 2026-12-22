@@ -556,8 +556,12 @@ fn a_store_builds_from_a_commit_with_its_setup_and_archives_and_goes_in_the_inde
         "mod\n"
     );
     assert!(!files.join("repo/deps").exists() && !files.join(".parts").exists());
-    let tar = std::process::Command::new("tar")
-        .args(["-xOf", "archives/1.tar", "deps/x"])
+    let tar = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "if [ -f archives/deps.tar.zst ]; then zstd -dc < archives/deps.tar.zst; \
+             else gzip -dc < archives/deps.tar.gz; fi | tar -xOf - repo/deps/x",
+        ])
         .current_dir(&files)
         .output()
         .unwrap();

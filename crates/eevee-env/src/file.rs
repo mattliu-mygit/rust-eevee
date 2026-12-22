@@ -30,7 +30,8 @@
 //! made: a snapshot of the default branch after `store.setup` (the file's `setup` when left out)
 //! ran there, rebuilt when a file `lockfiles` matches changes, at most `keep` (2) of them kept;
 //! a change to a file `invalidate` matches rules a store out as a hit; `archive` names folders
-//! under the workdir kept as one archive each, and `prune` drops from them what no work runs.
+//! under the workdir kept together as one compressed archive, and `prune` drops from them what no
+//! work runs.
 //!
 //! A product that already shipped files under its own names for the work environments' keys reads
 //! them with a [`Format`] naming those keys, so its files parse unchanged.
@@ -147,7 +148,8 @@ pub struct StoreRecipe {
     /// migrations the setup applied.
     pub invalidate: Vec<String>,
     /// Folders under the workdir that the setup fills with many small files, such as
-    /// `node_modules`, kept as one archive each, since a provider restores a snapshot file by file.
+    /// `node_modules`, kept together as one compressed archive
+    /// ([`crate::prepare::Layout::archive`]), since a provider restores a snapshot file by file.
     pub archive: Vec<String>,
     /// Whether the build drops from the archived folders what no work runs: source maps,
     /// packages' own tests, and other platforms' binaries.
