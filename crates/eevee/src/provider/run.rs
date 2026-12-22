@@ -541,6 +541,8 @@ fn run_staged(
     let mounts = pack_mounts(placement)?;
     let lifetime = lifetime_seconds(spec, placement.setup_timeout);
     let mut request = create_request(spec, placement, cli, &layout, lifetime)?;
+    let env = environment(spec, cli, &layout, &line, &request.definition.network);
+    secrets_clash(&env, placement, cli)?;
     let folder = run_folder(spec, cli.binary())?;
     let transcript = transcript(cli, &folder);
 
@@ -552,7 +554,7 @@ fn run_staged(
         provider,
         cli,
         layout: &layout,
-        env: environment(spec, cli, &layout, &line, &request.definition.network),
+        env,
         line: &line,
         tar,
         session,
@@ -852,12 +854,14 @@ impl SessionEnvironment {
             &CommandLine::default(),
             &request.definition.network,
         );
+        let job_env = environment(spec, cli, &layout, &line, &request.definition.network);
+        secrets_clash(&job_env, placement, cli)?;
         let job = Job {
             spec,
             provider,
             cli,
             layout: &layout,
-            env: environment(spec, cli, &layout, &line, &request.definition.network),
+            env: job_env,
             line: &line,
             tar,
             session,
@@ -963,7 +967,7 @@ impl SessionEnvironment {
         env.extend(line.env.clone());
         let command = ExecRequest {
             argv: stream_command(
-                cli.secret(),
+                &redacted_secrets(cli, &self.spec),
                 cli.login_script().is_some(),
                 &login_file,
                 &path_text(&self.start),
@@ -1365,6 +1369,7 @@ fn refuse(spec: &RunSpec, placement: &ProviderPlacement, cli: Cli) -> Result<(),
             cli.secret()
         )));
     }
+    refuse_secrets(spec, placement, cli)?;
     let capabilities = provider.capabilities();
     if !capabilities.network_allowlist {
         return Err(refused(format!(
@@ -1399,6 +1404,84 @@ fn refuse(spec: &RunSpec, placement: &ProviderPlacement, cli: Cli) -> Result<(),
         ));
     }
     Ok(())
+}
+
+/// Refuses the placement's other secrets (`ProviderPlacement::secrets`) that the provider couldn't
+/// give, or that would take a variable the run sets: a name that isn't a variable's, the CLI's
+/// own login, a name given twice, and one `additions.env` sets. [`secrets_clash`] refuses those
+/// eevee's own variables set, once they are known.
+fn refuse_secrets(spec: &RunSpec, placement: &ProviderPlacement, cli: Cli) -> Result<(), Error> {
+    let name = cli.binary();
+    let mut seen = std::collections::BTreeSet::new();
+    for secret in &placement.secrets {
+        if !variable_name(secret) {
+            return Err(refused(format!(
+                "placement.secrets: {secret:?} isn't a variable name (letters, digits, and `_`, \
+                 not starting with a digit), which the provider gives it as"
+            )));
+        }
+        if secret == cli.secret() {
+            return Err(refused(format!(
+                "placement.secrets names {secret}, {name}'s login secret, which the run names \
+                 already"
+            )));
+        }
+        if !seen.insert(secret.as_str()) {
+            return Err(refused(format!("placement.secrets names {secret} twice")));
+        }
+        if spec.additions.env.contains_key(secret) {
+            return Err(refused(format!(
+                "additions.env sets {secret}, which the provider sets from the secret \
+                 placement.secrets names"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a secret of the placement's (`ProviderPlacement::secrets`) that one of the CLI's
+/// variables there, `env`, would set, such as `HOME` or the dead proxy's: the provider refuses a
+/// command's variable that names a secret.
+fn secrets_clash(
+    env: &BTreeMap<String, String>,
+    placement: &ProviderPlacement,
+    cli: Cli,
+) -> Result<(), Error> {
+    match placement
+        .secrets
+        .iter()
+        .find(|secret| env.contains_key(*secret))
+    {
+        Some(secret) => Err(refused(format!(
+            "placement.secrets names {secret}, a variable eevee sets for {}'s commands there",
+            cli.binary()
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Whether `name` is a variable's name: ASCII letters, digits, and `_`, not starting with a
+/// digit.
+fn variable_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The secrets whose values the redaction replaces, as its `<secret>` argument takes them: the
+/// CLI's login, then the placement's other secrets (`ProviderPlacement::secrets`), each after a
+/// comma. Only names: the values stay in the environment.
+fn redacted_secrets(cli: Cli, spec: &RunSpec) -> String {
+    let mut names = cli.secret().to_string();
+    if let Placement::Provider(placement) = &spec.placement {
+        for secret in &placement.secrets {
+            names.push(',');
+            names.push_str(secret);
+        }
+    }
+    names
 }
 
 /// How long the run's environment may live: its setup timeout and its timeout, each in whole
@@ -1453,11 +1536,13 @@ pub(crate) fn environment_request(
     cli: Cli,
     lifetime: u64,
 ) -> Result<CreateRequest, Error> {
+    refuse_secrets(spec, placement, cli)?;
     create_request(spec, placement, cli, &Layout::new(false)?, lifetime)
 }
 
 /// The create request: the placement's image and resources, the CLI's hosts (Devin's from the
-/// user's own login, which names its servers) and the spec's, the CLI's secret, and the caller's
+/// user's own login, which names its servers) and the spec's, the CLI's secret and the
+/// placement's others, and the caller's
 /// labels with `job` when they have none; living `lifetime` seconds.
 fn create_request(
     spec: &RunSpec,
@@ -1493,7 +1578,9 @@ fn create_request(
             },
             lifetime_seconds: lifetime,
             network: Network::Allow { hosts },
-            secrets: vec![cli.secret().to_string()],
+            secrets: std::iter::once(cli.secret().to_string())
+                .chain(placement.secrets.iter().cloned())
+                .collect(),
             services: None,
         },
         labels,
@@ -3245,7 +3332,8 @@ impl<'c> Job<'_, 'c> {
             .login_file(self.cli)
             .map(|file| path_text(&file))
             .unwrap_or_default();
-        let argv = redact_command(self.cli.secret(), &login, &tree_names, &names);
+        let secrets = redacted_secrets(self.cli, self.spec);
+        let argv = redact_command(&secrets, &login, &tree_names, &names);
         let stdout = Arc::new(Mutex::new(Vec::new()));
         // Its own minute, which the run's timeout doesn't cut short: the CLI's output comes
         // only through it.

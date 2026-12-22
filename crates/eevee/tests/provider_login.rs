@@ -147,6 +147,7 @@ fn placement(provider: &Arc<Provider>, labels: &[(&str, &str)]) -> Placement {
         start_in: None,
         session: None,
         idle: None,
+        secrets: Vec::new(),
     })
 }
 

@@ -49,6 +49,8 @@ pub const CODEX_TOKENS: [&str; 4] = [
 pub const CODEX_REFRESHED: &str = "refreshed-access-token-3456";
 /// Devin's API key in its login.
 pub const DEVIN_TOKEN: &str = "devin-api-key-secret-7777";
+/// A secret besides the logins (`ProviderPlacement::secrets`), as the provider holds it.
+pub const GH_SECRET: &str = "gh-token-secret-value-4242";
 
 /// Codex's login, the text of its `auth.json`.
 pub fn codex_secret() -> String {
@@ -70,11 +72,16 @@ pub fn devin_secret() -> String {
     format!("devin_api_key = \"{DEVIN_TOKEN}\"\napi_server_url = \"https://devin.example.com\"\n")
 }
 
-/// Every secret value and token the tests' logins hold, none of which may reach eevee.
+/// Every secret value and token the tests' logins hold, and the other secret's, none of which
+/// may reach eevee.
 pub fn secrets() -> Vec<String> {
     let mut all = vec![CLAUDE_SECRET.to_string(), codex_secret(), devin_secret()];
     all.extend(CODEX_TOKENS.map(String::from));
-    all.extend([CODEX_REFRESHED.to_string(), DEVIN_TOKEN.to_string()]);
+    all.extend([
+        CODEX_REFRESHED.to_string(),
+        DEVIN_TOKEN.to_string(),
+        GH_SECRET.to_string(),
+    ]);
     all
 }
 
@@ -172,6 +179,7 @@ impl World {
                 "FAKE_PROVIDER_SECRET_CURSOR_API_KEY",
                 "cursor-api-key-secret-5555".to_string(),
             ),
+            ("FAKE_PROVIDER_SECRET_GH_TOKEN", GH_SECRET.to_string()),
         ]
         .into_iter()
         .map(|(key, value)| (key.to_string(), value))
@@ -212,6 +220,7 @@ impl World {
                 start_in: None,
                 session: None,
                 idle: None,
+                secrets: Vec::new(),
             }),
             login: Login::Secret,
             additions: Additions::default(),

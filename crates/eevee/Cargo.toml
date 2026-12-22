@@ -45,6 +45,10 @@ name = "provider_after"
 required-features = ["fake"]
 
 [[test]]
+name = "provider_secrets"
+required-features = ["fake"]
+
+[[test]]
 name = "provider_session"
 required-features = ["fake"]
 

@@ -255,9 +255,10 @@ pub struct Usage {
 /// The create request of the environment a [`run_once`] of `spec` would make, which a product
 /// makes itself and names in [`crate::spec::ProviderPlacement::environment`] to share one
 /// environment between runs and its own commands: from the placement's snapshot, image, and
-/// resources, reaching the CLI's hosts and the spec's, with the CLI's login secret and the
-/// placement's labels, living `lifetime`. Refused for a spec [`RunSpec::check`] refuses, one not
-/// on a provider, and one without `from_snapshot`.
+/// resources, reaching the CLI's hosts and the spec's, with the CLI's login secret, the
+/// placement's other secrets, and its labels, living `lifetime`. Refused for a spec
+/// [`RunSpec::check`] refuses, one not on a provider, one without `from_snapshot`, and secrets
+/// a run would refuse.
 pub fn environment_request(
     spec: &RunSpec,
     lifetime: std::time::Duration,

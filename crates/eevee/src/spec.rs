@@ -1378,8 +1378,10 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
             ));
         }
         // A provider's environment is fresh: it holds none of the user's files, only the
-        // workdir eevee puts, whose own config is refused below as here, but at full.
-        (Level::ReadOnly | Level::Auto | Level::Full, Settings::None)
+        // workdir eevee puts, whose own config is refused below as here, but at full. At ask,
+        // which only a session runs, Devin's permission requests come back over its stream
+        // there for the user to answer, as on this machine.
+        (Level::ReadOnly | Level::Ask | Level::Auto | Level::Full, Settings::None)
             if matches!(spec.placement, Placement::Provider(_)) => {}
         (Level::ReadOnly | Level::Auto | Level::Ask | Level::Full, Settings::None) => {
             return Err(refused(format!(
@@ -2298,6 +2300,28 @@ pub struct ProviderPlacement {
     /// its turn `timeout` and 5 minutes of its environment's lifetime is left. Unused without
     /// `session`, and by `run_once`.
     pub idle: Option<Duration>,
+    /// Names of more provider secrets the environment gets besides the CLI's login
+    /// ([`crate::registry::Cli::secret`]), such as `GH_TOKEN` for an agent that pushes its
+    /// branch; empty for none. The create request names them with the login and the provider
+    /// resolves each, so their values never reach eevee: not in a command's arguments or
+    /// variables, a file eevee puts, or a message. A name the provider can't resolve fails the
+    /// create (`invalid`, naming it), and the run fails with nothing left behind.
+    ///
+    /// Every command there gets them as variables of the same names, as the provider gives
+    /// every command its secrets: the CLI, at every level, and the before commands, services,
+    /// and after commands, which run without only the login's. The redaction and a session's
+    /// line redactor replace their values as they do the login's in everything they read back:
+    /// the CLI's output, a session's stream, the outputs, and the commands' logs; and a carried
+    /// session holding one fails its save, as one holding the login does. The redaction's limits are the login's: a value under 8
+    /// characters, or one written in another form, passes.
+    ///
+    /// Refused before anything is created: a name that isn't a variable name (letters, digits,
+    /// and `_`, not starting with a digit), the CLI's own secret, a name given twice, and one
+    /// the run's variables set ([`Additions::env`], or eevee's own, such as `HOME` and the dead
+    /// proxy's), which the provider would refuse. In the product's own environment
+    /// ([`ProviderPlacement::environment`]) the secrets are those of the request it was made
+    /// with, as its login is.
+    pub secrets: Vec<String>,
 }
 
 /// The usual [`ProviderPlacement::idle`]: 15 minutes.
@@ -2378,7 +2402,7 @@ pub struct Mount {
 
 /// Two placements are equal when they name the same started provider (the same `Arc`) and the
 /// same image, labels, resources, read-only inputs, mounts, outputs, snapshot, environment, setup
-/// timeout, start folder, session carry, and idle time.
+/// timeout, start folder, session carry, idle time, and secrets.
 impl PartialEq for ProviderPlacement {
     fn eq(&self, other: &ProviderPlacement) -> bool {
         Arc::ptr_eq(&self.provider, &other.provider)
@@ -2395,6 +2419,7 @@ impl PartialEq for ProviderPlacement {
             && self.start_in == other.start_in
             && self.session == other.session
             && self.idle == other.idle
+            && self.secrets == other.secrets
     }
 }
 
@@ -2418,6 +2443,7 @@ impl fmt::Debug for ProviderPlacement {
             .field("start_in", &self.start_in)
             .field("session", &self.session)
             .field("idle", &self.idle)
+            .field("secrets", &self.secrets)
             .finish()
     }
 }
