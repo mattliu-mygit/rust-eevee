@@ -10,6 +10,8 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
+use super::session::SESSION_LIMIT;
+
 /// The most the redaction reads of one file: 64 MiB.
 pub(crate) const REDACT_LIMIT: usize = 64 * 1024 * 1024;
 
@@ -54,8 +56,10 @@ for my $secret (keys %found) {
 }
 
 /// Reads files in an environment and prints them without the login the environment was given.
-/// Run from `/` as `perl -e REDACT_SCRIPT -- <limit> <secret> <login file> <n> <trees> <files>`:
-/// `<limit>` is the most it reads of one file, and of one tree ([`REDACT_LIMIT`]), `<secret>`
+/// Run from `/` as `perl -e REDACT_SCRIPT -- <limit> <tree limit> <secret> <login file> <n>
+/// <trees> <files>`: `<limit>` is the most it reads of one file ([`REDACT_LIMIT`]), `<tree
+/// limit>` the most it reads of the trees together, and so of any file in them
+/// ([`SESSION_LIMIT`]), `<secret>`
 /// names the variable holding the login (the provider's secret, which eevee's own steps get),
 /// `<login file>` is where the login was written, relative to `/` (empty for none), read now in
 /// case the CLI refreshed it, `<n>` is how many trees follow, and each tree and file is a path
@@ -82,19 +86,20 @@ for my $secret (keys %found) {
 /// path>`) and file (`entry <base64 of its path> <base64 of its contents>`) in it, the tree's
 /// own path first, folders before what they hold, names in byte order; a missing tree prints
 /// `tree 0`. Each path is the one it read, relative to `/`. Every file is opened as above, once;
-/// a link or anything but a plain file or folder in a tree makes it exit 1, trees whose files
-/// together pass the limit make it exit 2 having printed only `too-large <size> <tree>`, the
-/// tree it was reading, and
+/// a link or anything but a plain file or folder in a tree makes it exit 1, a file in a tree
+/// over the tree limit makes it exit 2 as a file over the limit does, trees whose files
+/// together pass the tree limit make it exit 2 having printed only `too-large <size> <tree>`,
+/// the tree it was reading, and
 /// any value it would replace, in a path or a file of a tree, makes it exit 3 having printed
 /// nothing: a tree comes back whole without the login, or not at all.
 pub(crate) const REDACT_SCRIPT: &str = concat!(
     r#"use strict;
 use Fcntl qw(O_RDONLY O_NOFOLLOW O_NONBLOCK);
 use Errno qw(ENOENT);
-my ($limit, $name, $login, $count, @files) = @ARGV;
+my ($limit, $tree_limit, $name, $login, $count, @files) = @ARGV;
 my @trees = splice(@files, 0, $count);
 sub slurp {
-  my ($path) = @_;
+  my ($path, $max) = @_;
   my $in;
   if (!sysopen($in, $path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) {
     exit 1 unless $! == ENOENT;
@@ -104,11 +109,11 @@ sub slurp {
   binmode $in;
   my $content = "";
   while (1) {
-    my $read = read($in, $content, $limit + 1 - length($content), length($content));
+    my $read = read($in, $content, $max + 1 - length($content), length($content));
     exit 1 unless defined $read;
-    last if $read == 0 || length($content) > $limit;
+    last if $read == 0 || length($content) > $max;
   }
-  if (length($content) > $limit) {
+  if (length($content) > $max) {
     my $size = -s $in;
     $size = length($content) if !defined $size || $size < length($content);
     binmode STDOUT;
@@ -120,7 +125,7 @@ sub slurp {
 }
 my @texts = grep { defined && length } ($ENV{$name});
 if (length $login) {
-  my $text = slurp($login);
+  my $text = slurp($login, $limit);
   push @texts, $text if defined $text && length $text;
 }
 "#,
@@ -151,10 +156,10 @@ sub walk {
     return;
   }
   exit 1 unless -f _;
-  my $content = slurp($path);
+  my $content = slurp($path, $tree_limit);
   return unless defined $content;
   $$total += length $content;
-  if ($$total > $limit) {
+  if ($$total > $tree_limit) {
     binmode STDOUT;
     print "too-large $$total $tree\n";
     exit 2;
@@ -164,7 +169,7 @@ sub walk {
 }
 my $out = "";
 for my $file (@files) {
-  my $content = slurp($file);
+  my $content = slurp($file, $limit);
   if (!defined $content) {
     $out .= "missing\n";
     next;
@@ -173,13 +178,14 @@ for my $file (@files) {
   $out .= "file " . base64($content) . "\n";
 }
 my $total = 0;
+my @out = ($out);
 for my $tree (@trees) {
   my @entries;
   walk($tree, $tree, \@entries, \$total);
-  $out .= "tree " . scalar(@entries) . "\n" . join("", @entries);
+  push @out, "tree " . scalar(@entries) . "\n", @entries;
 }
 binmode STDOUT;
-print $out;
+print @out;
 "#
 );
 
@@ -193,11 +199,38 @@ pub(crate) fn redact_command(
     trees: &[&str],
     files: &[&str],
 ) -> Vec<String> {
-    let limit = REDACT_LIMIT.to_string();
-    let mut command: Vec<String> = ["perl", "-e", REDACT_SCRIPT, "--", &limit, secret]
-        .into_iter()
-        .map(String::from)
-        .collect();
+    redact_within(
+        REDACT_LIMIT,
+        SESSION_LIMIT,
+        secret,
+        login_file,
+        trees,
+        files,
+    )
+}
+
+/// [`redact_command`] reading at most `limit` of a file and `tree_limit` of the trees.
+fn redact_within(
+    limit: usize,
+    tree_limit: u64,
+    secret: &str,
+    login_file: &str,
+    trees: &[&str],
+    files: &[&str],
+) -> Vec<String> {
+    let (limit, tree_limit) = (limit.to_string(), tree_limit.to_string());
+    let mut command: Vec<String> = [
+        "perl",
+        "-e",
+        REDACT_SCRIPT,
+        "--",
+        &limit,
+        &tree_limit,
+        secret,
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     command.push(login_file.trim_start_matches('/').to_string());
     command.push(trees.len().to_string());
     command
@@ -667,19 +700,40 @@ mod tests {
         assert_eq!((code, stdout.as_slice()), (3, &b""[..]));
         std::fs::remove_file(root.join(format!("sessions/{secret}"))).unwrap();
 
-        // So does a link, or files over the limit together.
+        // So does a link.
         std::os::unix::fs::symlink(root.join("out.txt"), root.join("sessions/link")).unwrap();
         let (code, stdout) = redact_trees(&root, secret, "", &["sessions"], &[]);
         assert_eq!((code, stdout.as_slice()), (1, &b""[..]));
         std::fs::remove_file(root.join("sessions/link")).unwrap();
-        let big = std::fs::File::create(root.join("sessions/big")).unwrap();
-        big.set_len(REDACT_LIMIT as u64 - 10).unwrap();
-        let (code, stdout) = redact_trees(&root, secret, "", &["sessions"], &[]);
+
+        // A file in a tree may pass the limit of a file, up to the trees' limit: here 16 bytes
+        // of a file, and 1 KiB, 128 bytes, or 64 bytes of the trees.
+        std::fs::write(root.join("sessions/big"), [b'x'; 100]).unwrap();
+        let limited = |tree_limit: u64| {
+            let command = redact_within(16, tree_limit, "CRED", "", &["sessions"], &[]);
+            let output = Command::new(&command[0])
+                .args(&command[1..])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("CRED", secret)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(output.stderr.is_empty(), "{output:?}");
+            (output.status.code().unwrap(), output.stdout)
+        };
+        let (code, stdout) = limited(1024);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stdout));
+        let (_, trees) = redacted(&stdout, 0, 1).unwrap();
+        assert_eq!(trees[0][4], entry("sessions/big", Some(&[b'x'; 100])));
+        // Files over the trees' limit together: 30, 3, and 100 bytes.
+        let (code, stdout) = limited(128);
         assert_eq!(code, 2);
-        assert_eq!(
-            too_large(&stdout),
-            Some((REDACT_LIMIT as u64 + 23, "sessions".into()))
-        );
+        assert_eq!(too_large(&stdout), Some((133, "sessions".into())));
+        // One file over it.
+        let (code, stdout) = limited(64);
+        assert_eq!(code, 2);
+        assert_eq!(too_large(&stdout), Some((100, "sessions/big".into())));
         let _ = std::fs::remove_dir_all(&root);
     }
 

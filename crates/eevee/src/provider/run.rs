@@ -62,16 +62,19 @@
 //!
 //! A run that carries its session (`ProviderPlacement::session`) puts its files at
 //! `/tmp/eevee-run-session` ([`SESSION_ROOT`]) in every run, so the paths a session records
-//! are the same in the next; the restored archive's files go in the run's home with the
-//! run's other files, after the login step, read and checked here before anything is created
-//! (`super::session`). Once the CLI has exited, after the after commands, the redaction reads
+//! are the same in the next; the restored archive's files, read and checked here before
+//! anything is created (`super::session`), go in the run's home after the run's other files and
+//! mounts: as a tar of their own, put in parts of at most 64 MiB at `session-parts/` in the
+//! run's folder ([`eevee_sandbox::parts`]), which one of eevee's steps joins and unpacks
+//! ([`RESTORE_SESSION`]), so a session isn't bound by one put's 64 MiB. Once the CLI has exited, after the after commands, the redaction reads
 //! the CLI's session paths (`Cli::session_paths`) whole, with the output files: a session
 //! holding a value it would replace fails the run, as one the next run couldn't restore does
 //! (`session::SESSION_LIMIT`), and the archive is written before the answer is checked.
 //!
-//! eevee's own steps (the login, the CLI's wrapper, the redaction) run from `/` with paths
-//! relative to it, so a provider that runs commands outside the environment's own `/`, as the
-//! fake does, still keeps them inside the environment; only the CLI gets absolute paths.
+//! eevee's own steps (the login, the session's unpacking, the CLI's wrapper, the redaction)
+//! run from `/` with paths relative to it, so a provider that runs commands outside the
+//! environment's own `/`, as the fake does, still keeps them inside the environment; only the
+//! CLI gets absolute paths.
 //!
 //! Codex and Devin read their login from the file the login step wrote, so their CLI runs with
 //! the secret's variable unset, at every level (Devin's `none` through `sh -c 'unset "$1" &&
@@ -139,7 +142,7 @@
 //!
 //! A run whose setup timeout plus its timeout plus 5 minutes is over the provider's longest
 //! lifetime is refused, as is
-//! one whose files are over the contract's 64 MiB for one `put`.
+//! one whose files, a restored session's aside, are over the contract's 64 MiB for one `put`.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -532,7 +535,9 @@ fn run_staged(
         )?,
         _ => unreachable!("every other agent was refused before"),
     };
-    let tar = layout.pack(spec, placement, cli, &line, &restored)?;
+    let tar = layout.pack(spec, placement, cli, &line)?;
+    let session = layout.pack_session(&restored)?;
+    drop(restored);
     let mounts = pack_mounts(placement)?;
     let lifetime = lifetime_seconds(spec, placement.setup_timeout);
     let mut request = create_request(spec, placement, cli, &layout, lifetime)?;
@@ -550,6 +555,7 @@ fn run_staged(
         env: environment(spec, cli, &layout, &line, &request.definition.network),
         line: &line,
         tar,
+        session,
         mounts,
         outputs: placement
             .outputs
@@ -832,7 +838,9 @@ impl SessionEnvironment {
         let layout = Layout::new(placement.session.is_some())?;
         let start = (placement.start_in.clone()).unwrap_or_else(|| layout.workdir());
         let line = line(&layout.home(cli))?;
-        let tar = layout.pack(spec, placement, cli, &line, &restored)?;
+        let tar = layout.pack(spec, placement, cli, &line)?;
+        let session = layout.pack_session(&restored)?;
+        drop(restored);
         let mounts = pack_mounts(placement)?;
         let lifetime = capabilities.max_lifetime_seconds;
         let mut request = create_request(spec, placement, cli, &layout, lifetime)?;
@@ -852,6 +860,7 @@ impl SessionEnvironment {
             env: environment(spec, cli, &layout, &line, &request.definition.network),
             line: &line,
             tar,
+            session,
             mounts,
             // In the product's environment, so the outputs it makes go at its end, and one an
             // earlier run left refuses it, as for a run there.
@@ -1081,6 +1090,7 @@ impl SessionEnvironment {
             env: self.env.clone(),
             line,
             tar: Vec::new(),
+            session: None,
             mounts: None,
             outputs: Vec::new(),
             folder: &self.folder,
@@ -1535,6 +1545,16 @@ struct Layout {
 /// other run's folder is there.
 const SESSION_ROOT: &str = "session";
 
+/// Unpacks a restored session's tar, put in parts at `$1` ([`Layout::session_parts`]), at the
+/// run's root `$2`, both relative to `/`, where it runs, keeping each entry's mode, then removes
+/// the parts. Run as `sh -c RESTORE_SESSION sh <parts> <root>`; exits non-zero, having unpacked
+/// what it could, when the first part is missing or `tar` fails, as it does on a stream cut
+/// short. The tar is eevee's
+/// own, of files [`session::restore`] checked here: only folders and plain files under the CLI's
+/// session paths.
+const RESTORE_SESSION: &str =
+    r#"[ -f "$1/part-0000" ] && cat "$1"/part-* | tar -x -p -o -f - -C "$2" && rm -rf "$1""#;
+
 impl Layout {
     /// A run's layout: at a random folder, or with `carry` at [`SESSION_ROOT`].
     fn new(carry: bool) -> Result<Layout, Error> {
@@ -1587,28 +1607,20 @@ impl Layout {
     /// A tar of the run's files, to put at the root: the local workdir's contents as `work/`, the
     /// placement's read-only inputs among them by their modes ([`full::append_workdir`]), the
     /// run's folder and home, and the files the CLI's command line names, each at its path
-    /// relative to the root, and the `restored` session's files in the run's home. Links are
-    /// kept as links, never followed. Refused once it would pass the contract's 64 MiB for one
-    /// put, before the file that would pass it is read.
+    /// relative to the root. Links are kept as links, never followed. Refused once it would
+    /// pass the contract's 64 MiB for one put, before the file that would pass it is read. A
+    /// restored session goes in a tar of its own ([`Layout::pack_session`]).
     fn pack(
         &self,
         spec: &RunSpec,
         placement: &ProviderPlacement,
         cli: Cli,
         line: &CommandLine,
-        restored: &[SessionFile],
     ) -> Result<Vec<u8>, Error> {
         let too_large = |size: u64| {
-            let session = match restored.is_empty() {
-                true => String::new(),
-                false => format!(
-                    " with the restored session's {} bytes",
-                    session::put_size(restored)
-                ),
-            };
             refused(format!(
                 "the run's files are at least {size} bytes as a tar, over the contract's limit \
-                 of 64 MiB ({PUT_LIMIT} bytes) for one put: the workdir {} is too large to put{session}",
+                 of 64 MiB ({PUT_LIMIT} bytes) for one put: the workdir {} is too large to put",
                 spec.workdir.display()
             ))
         };
@@ -1628,20 +1640,7 @@ impl Layout {
             .map_err(failed)?;
         let mut folders = vec![self.folder(), self.home_root(), self.home(cli)];
         let mut files = Vec::new();
-        let restored: Vec<(PathBuf, &Vec<u8>)> = (restored.iter())
-            .filter_map(|(path, contents)| {
-                let path = self.home_root().join(path);
-                match contents {
-                    Some(contents) => Some((path, contents)),
-                    None => {
-                        folders.push(path);
-                        None
-                    }
-                }
-            })
-            .collect();
-        let named = (line.files.iter()).map(|(path, contents)| (path, contents));
-        for (path, contents) in named.chain(restored.iter().map(|(path, c)| (path, *c))) {
+        for (path, contents) in &line.files {
             let relative = path.strip_prefix(&self.root).map_err(|_| {
                 Error::new(
                     Kind::Failed,
@@ -1660,7 +1659,7 @@ impl Layout {
             }
             files.push((relative.to_path_buf(), contents));
         }
-        // Each folder's own folders above it, up to the root, such as a restored session's.
+        // Each folder's own folders above it, up to the root.
         let above: Vec<PathBuf> = (folders.iter())
             .flat_map(|folder| {
                 (folder.ancestors().skip(1)).take_while(|ancestor| {
@@ -1699,6 +1698,29 @@ impl Layout {
         }
         Ok(tar)
     }
+
+    /// The tar of the `restored` session's files in the run's home, relative to the root, or
+    /// `None` without any: put in parts, as it may pass one put's 64 MiB, and unpacked there
+    /// ([`RESTORE_SESSION`]).
+    fn pack_session(&self, restored: &[SessionFile]) -> Result<Option<Vec<u8>>, Error> {
+        if restored.is_empty() {
+            return Ok(None);
+        }
+        let home = self.home_root();
+        let home = home.strip_prefix(&self.root).expect("under the root");
+        let tar = session::put_tar(restored, home, now_seconds()).map_err(|e| {
+            Error::new(
+                Kind::Failed,
+                format!("can't pack the restored session for the provider: {e}"),
+            )
+        })?;
+        Ok(Some(tar))
+    }
+
+    /// Where the restored session's parts go before they are unpacked: a folder of the run's.
+    fn session_parts(&self) -> PathBuf {
+        self.root.join("session-parts")
+    }
 }
 
 /// What every attempt of one run shares; its environment holds its cancel, `'c`, once open.
@@ -1712,6 +1734,9 @@ struct Job<'a, 'c> {
     env: BTreeMap<String, String>,
     line: &'a CommandLine,
     tar: Vec<u8>,
+    /// The tar of the restored session's files ([`session::put_tar`]), put in parts after the
+    /// run's files and mounts and unpacked at the root ([`RESTORE_SESSION`]); `None` without any.
+    session: Option<Vec<u8>>,
     /// The tar of the placement's mounts, put at `/` after the run's files.
     mounts: Option<Vec<u8>>,
     /// The placement's own outputs, besides the command line's.
@@ -2488,6 +2513,9 @@ impl<'c> Job<'_, 'c> {
                 Err(error) => return Err(Err(provider_failure(doing)(error))),
             }
         }
+        if let Some(session) = &self.session {
+            self.restore_session(id, session, deadline)?;
+        }
         if self.cancelled() {
             return Err(Ok(Ended::Cancelled));
         }
@@ -2526,8 +2554,8 @@ impl<'c> Job<'_, 'c> {
 
     /// The session's files the redaction read in `trees`, by their paths relative to the run's
     /// home, as an archive holds them: only the CLI's session paths and what their folders
-    /// hold, taking at most [`session::SESSION_LIMIT`] of the next run's put, else the run
-    /// fails, as the next run couldn't restore them.
+    /// hold, taking at most [`session::SESSION_LIMIT`] as a tar, else the run fails, as the
+    /// next run couldn't restore them.
     fn session_files(&self, trees: Vec<Vec<TreeEntry>>) -> Result<Vec<SessionFile>, Failure> {
         let name = self.cli.binary();
         let fail = |why: String| {
@@ -2565,8 +2593,7 @@ impl<'c> Job<'_, 'c> {
         let size = session::put_size(&files);
         if size > session::SESSION_LIMIT {
             return Err(fail(format!(
-                "takes {size} bytes as a tar, over the {} bytes (56 MiB) a session may take of \
-                 the next run's put, whose limit is 64 MiB",
+                "takes {size} bytes as a tar, over the {} bytes (256 MiB) its archive may hold",
                 session::SESSION_LIMIT
             )));
         }
@@ -2916,6 +2943,83 @@ impl<'c> Job<'_, 'c> {
         Ok(services)
     }
 
+    /// Puts the restored session's tar in environment `id` in parts, at the run's
+    /// [`Layout::session_parts`], each put waiting as long as the run's other puts, then
+    /// unpacks it at the root ([`RESTORE_SESSION`], one of eevee's steps). `Err(Ok(..))` is how
+    /// the run ended meanwhile.
+    fn restore_session(
+        &self,
+        id: &EnvironmentId,
+        session: &[u8],
+        deadline: Option<Instant>,
+    ) -> Result<(), Result<Ended, Failure>> {
+        let late = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        if self.cancelled() {
+            return Err(Ok(Ended::Cancelled));
+        }
+        let parts = self.layout.session_parts();
+        let wait = || {
+            let wait = self.provider.deadlines().transfer;
+            match deadline {
+                Some(deadline) => wait.min(deadline.saturating_duration_since(Instant::now())),
+                None => wait,
+            }
+        };
+        let put = eevee_sandbox::parts::put_parts(
+            self.provider,
+            id,
+            &path_text(&parts),
+            session,
+            eevee_sandbox::parts::PUT_PART,
+            &wait,
+            &|| self.cancelled(),
+        );
+        match put {
+            Ok(()) => {}
+            Err(_) if self.cancelled() => return Err(Ok(Ended::Cancelled)),
+            Err(_) if late() => return Err(Ok(Ended::TimedOut)),
+            Err(error) => {
+                return Err(Err(Failure::Provider {
+                    doing: "put the restored session".into(),
+                    error,
+                    exited: None,
+                    cli_started: false,
+                }));
+            }
+        }
+        let mut argv = ["sh", "-c", RESTORE_SESSION, "sh"]
+            .map(String::from)
+            .to_vec();
+        argv.extend([relative(&parts), relative(&self.layout.root)]);
+        let failed = |why: String| {
+            Err(Err(Failure::Final(Error::new(
+                Kind::Failed,
+                format!(
+                    "{}'s restored session couldn't be unpacked there: {why}",
+                    self.cli.binary()
+                ),
+            ))))
+        };
+        // Its output is dropped unread: the files are eevee's own, checked before the put.
+        match self.step(id, argv, BTreeMap::new(), deadline, |_, _| {}) {
+            Ok(Command::Exited(0)) => Ok(()),
+            Ok(Command::Exited(code)) => failed(format!(
+                "the step exited {code}; the image needs `cat` and `tar`"
+            )),
+            Ok(Command::TimedOut) if late() => Err(Ok(Ended::TimedOut)),
+            Ok(Command::TimedOut) => {
+                failed(format!("the step ran past {} seconds", step_seconds()))
+            }
+            Ok(Command::Cancelled) => Err(Ok(Ended::Cancelled)),
+            Err((step, error)) => Err(Err(Failure::Provider {
+                doing: format!("{step} the step that unpacks the restored session"),
+                error,
+                exited: None,
+                cli_started: false,
+            })),
+        }
+    }
+
     /// Checks, in environment `id`, what eevee can't see from here ([`START_CHECK`]): when the
     /// CLI starts in the snapshot, the start folder and the folders above it up to the
     /// snapshot's; after before commands, which may have changed the run's own workdir, that
@@ -3190,8 +3294,9 @@ impl<'c> Job<'_, 'c> {
             {
                 let (size, path) = too_large(&printed()).expect("matched above");
                 return session(format!(
-                    "at /{path} holds {size} bytes, over the {REDACT_LIMIT} bytes (64 MiB) its \
-                     archive may hold"
+                    "at /{path} holds {size} bytes, over the {} bytes (256 MiB) its archive may \
+                     hold",
+                    session::SESSION_LIMIT
                 ));
             }
             Ok(Command::Exited(2)) => {
@@ -3467,7 +3572,7 @@ impl<'c> Job<'_, 'c> {
         )
     }
 
-    /// One of eevee's own steps, the login or the redaction, in environment `id`: `argv` from
+    /// One of eevee's own steps, such as the login or the redaction, in environment `id`: `argv` from
     /// `/` with `env`, for its minute or until `deadline`, whichever comes first, eevee
     /// stopping waiting then.
     fn step(

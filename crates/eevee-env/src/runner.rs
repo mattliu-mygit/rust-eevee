@@ -49,9 +49,7 @@ use crate::secrets::Minted;
 /// An environment's labels.
 pub type Labels = BTreeMap<String, String>;
 
-/// The most one put carries: the contract's 64 MiB for one put's tar, less room for the tar that
-/// wraps each part (its header, padding, and end).
-pub const PUT_PART: usize = 64 * 1024 * 1024 - 64 * 1024;
+pub use eevee_sandbox::parts::{PUT_PART, part_tar};
 /// The waits before each retry of a create the provider answered `no_response`, as CoreWeave does
 /// when a sandbox didn't reach running in time or its API was briefly unavailable. A retry sends
 /// the same idempotency key, so it gets back the environment the failed create made, if any.
@@ -257,17 +255,6 @@ impl Command {
         }
         self
     }
-}
-
-/// The tar of part n of bytes, as the file `part-NNNN`, which sorts in order.
-pub fn part_tar(n: usize, part: &[u8]) -> std::io::Result<Vec<u8>> {
-    let mut header = tar::Header::new_gnu();
-    header.set_size(part.len() as u64);
-    header.set_mode(0o600);
-    header.set_cksum();
-    let mut tar = tar::Builder::new(Vec::new());
-    tar.append_data(&mut header, format!("part-{n:04}"), part)?;
-    tar.into_inner()
 }
 
 /// Bytes to put in an environment at folder `at`, in parts named `part-NNNN`, which sort in
@@ -1113,21 +1100,16 @@ impl Env<'_> {
         doing: &str,
     ) -> Result<(), Failure> {
         let runner = self.runner;
-        let stopped = || runner.stopping(deadline);
-        for (n, part) in bytes.chunks(runner.part).enumerate() {
-            let tar = part_tar(n, part).map_err(|e| Failure::Local(e.to_string()))?;
-            runner
-                .provider
-                .put_within(
-                    &self.id,
-                    at,
-                    &tar,
-                    deadline.saturating_duration_since(Instant::now()),
-                    &stopped,
-                )
-                .map_err(|e| self.failed(e, deadline, doing))?;
-        }
-        Ok(())
+        eevee_sandbox::parts::put_parts(
+            &runner.provider,
+            &self.id,
+            at,
+            bytes,
+            runner.part,
+            &|| deadline.saturating_duration_since(Instant::now()),
+            &|| runner.stopping(deadline),
+        )
+        .map_err(|e| self.failed(e, deadline, doing))
     }
 
     /// The root's size in bytes, as `du -sk` gives it.
@@ -1299,16 +1281,5 @@ fn ended(e: &Failure) -> String {
         Failure::Provider { error, .. } => error.to_string(),
         Failure::Time { .. } => "command_timeout: it ran past its time".into(),
         e => e.to_string(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_whole_part_and_its_tar_fit_one_puts_64_mib() {
-        let tar = part_tar(0, &vec![0; PUT_PART]).unwrap();
-        assert!(tar.len() <= 64 * 1024 * 1024, "{}", tar.len());
     }
 }

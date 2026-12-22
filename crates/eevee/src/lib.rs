@@ -162,6 +162,7 @@
 //! # }
 //! ```
 
+pub mod archive;
 pub mod atif;
 pub mod env;
 pub mod error;

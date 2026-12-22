@@ -935,14 +935,29 @@ would replace anywhere in it, in a file or a name, fails the run with `Kind::Unr
 `Stage::Readback`, saying the session holds the login, and no archive is written. That also
 fails a session that merely mentions a token-like value of the login, such as a host Devin's
 login names. A link or anything but a plain file or folder in the session fails it the same
-way, and so does a session the next run couldn't restore: one whose files pass 64 MiB, or that
-would take more than 56 MiB of the next run's put as a tar, leaving the rest of the contract's
-64 MiB for the run's own files and workdir. A restored archive past that is refused, as is one
+way, and so does a session the next run couldn't restore: one over 256 MiB as a tar, which the
+redaction reads back whole and eevee holds in memory at each save and restore. The next run puts
+a restored session in parts of its own, after the run's files and mounts, each within the
+contract's 64 MiB for one `put`, and one of eevee's steps joins and unpacks them in the run's
+home with the image's `cat` and `tar`. A restored archive past that is refused, as is one
 holding anything but the CLI's session paths (a file where the table names a file, a folder
 where it names a folder) and what their folders hold.
 
 `RunSpec::check` refuses session carry for Cursor, without `keep_session: true`, and with
 `resume` but no `restore`.
+
+To move a conversation between this machine and a provider, `eevee::archive::pack_session(cli,
+home, session_id, save)` packs one local session into such an archive, and
+`eevee::archive::unpack_session(cli, archive, home, session_id)` writes one session from one back
+into a local home, `home` being `HOME` for Claude and Devin and `CODEX_HOME` for Codex. Both take
+only that session's files: Claude's `<id>.jsonl` and `<id>/` in each project folder, and Codex's
+rollout of that id; an unpack leaves the archive's other files out, as a provider run's agent
+could have written anything in its home, such as a project's memory. Devin keeps every session
+in one database, so packing one Devin session is refused, and so is unpacking into a home that
+already has that database; Cursor's are refused too. An unpack makes the restore's checks,
+follows no link below `home`, checks every path before it writes any, and replaces a session
+file already there whole. A session keeps its paths as they were, a Claude session its project
+folder's name.
 
 ### Socket bridges
 
@@ -1000,7 +1015,8 @@ holds:
 - `perl` with its core modules `Fcntl` and `Errno`: the redaction step is a Perl script, and a run
   whose redaction can't run fails; Devin's `reject` hook runs the same `perl`, with `Cwd`;
 - a writable `/tmp`, and whatever the provider itself needs (the CoreWeave provider unpacks puts
-  with `tar` and stops commands through `setsid -w`; its README says more).
+  with `tar` and stops commands through `setsid -w`; its README says more);
+- for a run that restores a carried session, `cat` and `tar`, which unpack it.
 
 For runs (`run_once`), run the image's commands as a user other than root: root ignores the
 modes that make read-only inputs read-only, and Claude Code refuses
@@ -1128,8 +1144,9 @@ cancelled run reads nothing back; a run that timed out keeps its timeout when th
 too.
 
 Each of those is also replaced with every `/` escaped as `\/`, as some JSON writers do. The
-redaction reads at most 64 MiB of a file, the login file included, so what eevee holds stays
-bounded: a larger file fails the run, naming the file and its size.
+redaction reads at most 64 MiB of a file, the login file included, and at most 256 MiB of a
+carried session, so what eevee holds stays bounded: a larger file fails the run, naming the file
+and its size.
 
 Its limits: a login written in another form (base64, URL-encoded, or split across lines) and
 values under 8 characters pass through. Redaction keeps the login

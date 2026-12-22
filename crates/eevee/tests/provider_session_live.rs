@@ -759,12 +759,14 @@ fn carried_spec(
 
 /// Waits until `ready` holds, for at most 20 s.
 fn until(what: &str, ready: impl Fn() -> bool) {
+    until_within(what, Duration::from_secs(20), ready)
+}
+
+/// Waits until `ready` holds, for at most `limit`.
+fn until_within(what: &str, limit: Duration, ready: impl Fn() -> bool) {
     let since = std::time::Instant::now();
     while !ready() {
-        assert!(
-            since.elapsed() < Duration::from_secs(20),
-            "{what} never came"
-        );
+        assert!(since.elapsed() < limit, "{what} never came");
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -830,6 +832,47 @@ fn an_idle_session_pauses_and_the_next_send_resumes_it() {
     let loaded = logged(&world, "load");
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0]["params"]["sessionId"], id.as_str());
+    session.stop().unwrap();
+    assert!(world.environments().is_empty());
+    world.assert_no_secret();
+}
+
+#[test]
+fn a_session_over_one_puts_64_mib_pauses_and_resumes_in_a_new_environment() {
+    // The agent's store holds a sparse file of 65 MiB, so the archive's tar passes the 64 MiB
+    // one put carries: the resume puts it in parts. The archive itself, of zeros, stays small,
+    // and the agent removes the file once it has checked it, so later saves are small too.
+    let world = world("session-live-pause-large");
+    let provider = world.provider();
+    let spec = carried_spec(&world, &provider, Duration::from_secs(1));
+    let session = Session::start(&spec).unwrap();
+    assert!(said(&run_turn(&session, "remember bulk")).contains("noted"));
+    // Its saves read 65 MiB back, which takes a while on a loaded machine.
+    until_within("the pause", Duration::from_secs(120), || {
+        world.environments().is_empty()
+    });
+
+    let resumed = run_turn(&session, "recall");
+    assert_eq!(
+        statuses(&resumed)[..2],
+        [
+            "resuming: starting the environment",
+            "resumed from the checkpoint after turn 1"
+        ]
+    );
+    assert!(
+        said(&resumed).contains(&format!(
+            "you said: remember bulk | bulk: {} bulk-end",
+            65 * 1024 * 1024
+        )),
+        "{resumed:?}"
+    );
+    // The restored session went in parts, each within one put's 64 MiB, at the run's folder.
+    let parts: Vec<Value> = (world.sent("put").into_iter())
+        .filter(|put| put["path"] == "/tmp/eevee-run-session/session-parts")
+        .collect();
+    assert_eq!(parts.len(), 2, "{} puts", parts.len());
+    assert_eq!(world.sent("create").len(), 2);
     session.stop().unwrap();
     assert!(world.environments().is_empty());
     world.assert_no_secret();

@@ -19,17 +19,18 @@ use flate2::write::GzEncoder;
 use crate::error::{Error, Kind};
 use crate::registry::{Cli, SessionPath};
 
-/// The most a session may take of one put as a tar (its files, their headers, and their
-/// padding), so that the next run's put, which holds it with the run's own files and workdir,
-/// stays under the contract's 64 MiB: 56 MiB.
-pub(crate) const SESSION_LIMIT: u64 = 56 * 1024 * 1024;
+/// The most a session may take as a tar (its files, their headers, and their padding): 256 MiB.
+/// The next run puts it in parts of its own ([`eevee_sandbox::parts`]), so the contract's 64 MiB
+/// for one put doesn't bound it; this does, as the redaction reads it back whole and eevee holds
+/// it in memory, there and here, at each save and restore.
+pub(crate) const SESSION_LIMIT: u64 = 256 * 1024 * 1024;
 
 /// A folder (`None`) or a file and its contents, by its path relative to the run's home.
 pub(crate) type SessionFile = (PathBuf, Option<Vec<u8>>);
 
 /// The files of the archive `archive`, to put in the run's home. Refused when the archive holds
 /// anything but `cli`'s session paths and what their folders hold, folders and plain files, or
-/// takes more than [`SESSION_LIMIT`] of a put; `Failed` when it can't be read.
+/// takes more than [`SESSION_LIMIT`] as a tar; `Failed` when it can't be read.
 pub(crate) fn restore(cli: Cli, archive: &Path) -> Result<Vec<SessionFile>, Error> {
     let name = cli.binary();
     let paths = cli.session_paths().ok_or_else(|| {
@@ -79,8 +80,8 @@ pub(crate) fn restore(cli: Cli, archive: &Path) -> Result<Vec<SessionFile>, Erro
         total = total.saturating_add(entry_size(&path, entry.size()));
         if total > SESSION_LIMIT {
             return Err(refused(format!(
-                "the session archive {} takes over {SESSION_LIMIT} bytes of a put as a tar, \
-                 more than the 56 MiB a session may take of a put's 64 MiB",
+                "the session archive {} takes over {SESSION_LIMIT} bytes as a tar, more than \
+                 the 256 MiB a session may take",
                 archive.display()
             )));
         }
@@ -112,7 +113,7 @@ pub(crate) fn put_size(files: &[SessionFile]) -> u64 {
 
 /// What a file of `size` bytes at `path` takes of a tar: its header and its contents padded to
 /// 512 bytes, and a long name's own header and blocks.
-fn entry_size(path: &Path, size: u64) -> u64 {
+pub(crate) fn entry_size(path: &Path, size: u64) -> u64 {
     let blocks = |bytes: u64| bytes.div_ceil(512) * 512;
     let name = path.as_os_str().len() as u64;
     let long = if name > 100 {
@@ -121,6 +122,60 @@ fn entry_size(path: &Path, size: u64) -> u64 {
         0
     };
     512 + blocks(size) + long
+}
+
+/// A tar of `files`, each at its path under `home`, for the next run to put in parts at its root
+/// and unpack there: every folder before the files, each folder above a file or a folder within
+/// `home` included, as the archive may leave them out, folders `0700` and files `0600`.
+pub(crate) fn put_tar(files: &[SessionFile], home: &Path, mtime: u64) -> std::io::Result<Vec<u8>> {
+    let mut folders: Vec<&Path> = Vec::new();
+    for (path, contents) in files {
+        if contents.is_none() {
+            folders.push(path);
+        }
+        folders.extend(
+            path.ancestors()
+                .skip(1)
+                .filter(|a| !a.as_os_str().is_empty()),
+        );
+    }
+    folders.sort();
+    folders.dedup();
+    let mut builder = tar::Builder::new(Vec::new());
+    for folder in folders {
+        append(&mut builder, &home.join(folder), None, mtime)?;
+    }
+    for (path, contents) in files {
+        if let Some(bytes) = contents {
+            append(&mut builder, &home.join(path), Some(bytes), mtime)?;
+        }
+    }
+    builder.into_inner()
+}
+
+/// Appends a folder (`None`) or a file to `builder` at `path`, as an archive holds them.
+fn append<W: Write>(
+    builder: &mut tar::Builder<W>,
+    path: &Path,
+    contents: Option<&[u8]>,
+    mtime: u64,
+) -> std::io::Result<()> {
+    let mut header = tar::Header::new_gnu();
+    header.set_mtime(mtime);
+    match contents {
+        None => {
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_mode(0o700);
+            header.set_size(0);
+            builder.append_data(&mut header, path, std::io::empty())
+        }
+        Some(bytes) => {
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_mode(0o600);
+            header.set_size(bytes.len() as u64);
+            builder.append_data(&mut header, path, bytes)
+        }
+    }
 }
 
 /// Writes `files` to `save` as an archive, whole: into a file beside it, renamed over it once
@@ -148,22 +203,7 @@ pub(crate) fn save(save: &Path, files: &[SessionFile], mtime: u64) -> Result<(),
         let file = File::create(&partial)?;
         let mut builder = tar::Builder::new(GzEncoder::new(file, Compression::default()));
         for (path, contents) in files {
-            let mut header = tar::Header::new_gnu();
-            header.set_mtime(mtime);
-            match contents {
-                None => {
-                    header.set_entry_type(tar::EntryType::Directory);
-                    header.set_mode(0o700);
-                    header.set_size(0);
-                    builder.append_data(&mut header, path, std::io::empty())?;
-                }
-                Some(bytes) => {
-                    header.set_entry_type(tar::EntryType::Regular);
-                    header.set_mode(0o600);
-                    header.set_size(bytes.len() as u64);
-                    builder.append_data(&mut header, path, bytes.as_slice())?;
-                }
-            }
+            append(&mut builder, path, contents.as_deref(), mtime)?;
         }
         let mut file = builder.into_inner()?.finish()?;
         file.flush()?;
@@ -179,4 +219,83 @@ pub(crate) fn save(save: &Path, files: &[SessionFile], mtime: u64) -> Result<(),
 
 fn refused(message: String) -> Error {
     Error::new(Kind::Refused, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_restore_past_the_limit_is_refused_before_its_contents_are_read() {
+        // One entry whose header says it is a byte over the limit, with no contents: the
+        // restore refuses it from the header alone, never reading 256 MiB.
+        let folder = tempfile_folder("restore-limit");
+        let archive = folder.join("state.tar.gz");
+        let mut header = tar::Header::new_gnu();
+        header.set_path(".claude/projects/p/s.jsonl").unwrap();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(SESSION_LIMIT + 1);
+        header.set_mode(0o600);
+        header.set_cksum();
+        let mut gz = GzEncoder::new(File::create(&archive).unwrap(), Compression::default());
+        gz.write_all(header.as_bytes()).unwrap();
+        gz.finish().unwrap();
+        let error = restore(Cli::Claude, &archive).unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+        assert!(
+            error
+                .message
+                .contains("more than the 256 MiB a session may take"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_put_tar_holds_each_file_under_home_with_every_folder_first() {
+        let files: Vec<SessionFile> = vec![
+            (
+                PathBuf::from(".claude/projects/p/s.jsonl"),
+                Some(b"turn\n".to_vec()),
+            ),
+            (PathBuf::from(".claude/projects/q"), None),
+        ];
+        let tar = put_tar(&files, Path::new("home"), 7).unwrap();
+        let mut archive = tar::Archive::new(tar.as_slice());
+        let entries: Vec<(String, tar::EntryType, u32, Vec<u8>)> = (archive.entries().unwrap())
+            .map(|entry| {
+                let mut entry = entry.unwrap();
+                let path = entry.path().unwrap().display().to_string();
+                let kind = entry.header().entry_type();
+                let mode = entry.header().mode().unwrap();
+                let mut contents = Vec::new();
+                entry.read_to_end(&mut contents).unwrap();
+                (path, kind, mode, contents)
+            })
+            .collect();
+        let folder = |path: &str| (path.to_string(), tar::EntryType::Directory, 0o700, vec![]);
+        assert_eq!(
+            entries,
+            [
+                folder("home/.claude"),
+                folder("home/.claude/projects"),
+                folder("home/.claude/projects/p"),
+                folder("home/.claude/projects/q"),
+                (
+                    "home/.claude/projects/p/s.jsonl".to_string(),
+                    tar::EntryType::Regular,
+                    0o600,
+                    b"turn\n".to_vec()
+                ),
+            ]
+        );
+    }
+
+    fn tempfile_folder(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("eevee-session-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
 }

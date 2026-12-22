@@ -2320,8 +2320,9 @@ pub const DEFAULT_IDLE: Duration = Duration::from_secs(15 * 60);
 /// (the login's file, a link, a path with `..`), and a session holding the login's value, or a
 /// value of it the redaction would replace, fails the run ([`Kind::Unreadable`]) with no
 /// archive, as the session can't be redacted without breaking it. A session the next run
-/// couldn't restore fails the run too, saying so: files over 64 MiB, or more than 56 MiB of a
-/// put as a tar, which leaves room for the run's own files. Cursor's can't carry, and is
+/// couldn't restore fails the run too, saying so: one over 256 MiB as a tar. The next run puts
+/// the restored session in parts of its own, after its other files, so one put's 64 MiB doesn't
+/// bound it, and unpacks it with the image's `cat` and `tar`. Cursor's can't carry, and is
 /// refused.
 ///
 /// With it the run's folder in the environment is the same in every run,
