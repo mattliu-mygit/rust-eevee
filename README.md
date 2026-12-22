@@ -946,7 +946,26 @@ would replace anywhere in it, in a file or a name, fails the run with `Kind::Unr
 fails a session that merely mentions a token-like value of the login, such as a host Devin's
 login names. A link or anything but a plain file or folder in the session fails it the same
 way, and so does a session the next run couldn't restore: one over 256 MiB as a tar, which the
-redaction reads back whole and eevee holds in memory at each save and restore. The next run puts
+redaction reads back whole and eevee holds in memory at each save and restore.
+
+A save doesn't bring the session back as one command's output, which a provider may lose part of
+when it is large (CoreWeave lost some of it in 3 of 8 saves of 64 to 128 MiB). The redaction
+writes what it read, unchanged, into a file in a folder of eevee's under `/tmp` that only root
+can open, through `gzip -1`, and prints the file's size and SHA-256. A file of at most 16 MiB
+comes back in that same command, in base64, and the folder is removed there; a larger one comes
+back in chunks of 16 MiB, each the output of a short command that prints those bytes of the file
+in base64 with their own SHA-256, and then one more command removes the folder. A chunk whose
+bytes don't match their hash, or whose command the provider answered `no_response` or `quota`, is
+read again, up to 3 more times, after 1, 2, then 4 seconds; once all are in, they must match the
+whole file's hash, else the run fails with `Kind::Unreadable` at `Stage::Readback`, saying the
+session couldn't be read back whole, and no archive is written. Each command has its own minute.
+Only that file is read this way, never a file the agent could write, and the redaction's refusals
+are the same: a session holding the login stages nothing. The archive eevee writes is the same as
+before, so a restore doesn't change. On CoreWeave this brings back about a third of the bytes a
+single command did, as session files compress about 3 to 1 (measured on synthetic Claude
+sessions of 64 to 250 MiB).
+
+The next run puts
 a restored session in parts of its own, after the run's files and mounts, each within the
 contract's 64 MiB for one `put`, and one of eevee's steps joins and unpacks them in the run's
 home with the image's `cat` and `tar`. A restored archive past that is refused, as is one
@@ -1026,7 +1045,10 @@ holds:
   whose redaction can't run fails; Devin's `reject` hook runs the same `perl`, with `Cwd`;
 - a writable `/tmp`, and whatever the provider itself needs (the CoreWeave provider unpacks puts
   with `tar` and stops commands through `setsid -w`; its README says more);
-- for a run that restores a carried session, `cat` and `tar`, which unpack it.
+- for a run that restores a carried session, `cat` and `tar`, which unpack it;
+- for a run that saves a carried session, `gzip`, `tee`, `sha256sum`, `base64`, `wc`, `cut`,
+  `tail`, `head`, and `rm`, which bring it back in chunks: without them the save fails, saying
+  so.
 
 For runs (`run_once`), run the image's commands as a user other than root: root ignores the
 modes that make read-only inputs read-only, and Claude Code refuses
@@ -1449,7 +1471,9 @@ each retry the run sends `Event::Status` with text `retrying: <kind>: <cli> coul
 provider, before it started; attempt <n> of 4 in <s>s`. The failed attempt's events stay, in the
 events file and on the channel, and the new attempt's follow; the raw stream and stderr
 transcripts start again. Once the CLI's command has been started, a provider error, on it or on
-the redaction after it, fails the run with `Kind::Sandbox(kind)` and no retry: the CLI may
+the redaction after it, fails the run with `Kind::Sandbox(kind)` and no retry (but for the
+commands that bring a saved session back, each read again on its own: see
+[Session carry](#session-carry)): the CLI may
 already have acted (pushed a branch, paid for its model), and after a `no_response` it may still
 be running. Its environment is still deleted, and nothing comes back but through the redaction.
 Nor is a run retried once its `Provider`'s connection has closed, as when the provider's process

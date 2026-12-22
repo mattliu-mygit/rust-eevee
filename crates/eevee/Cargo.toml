@@ -17,6 +17,8 @@ flate2 = { version = "1.1.11", default-features = false, features = ["rust_backe
 jsonschema = { version = "0.65.0", default-features = false }
 libc = "0.2.191"
 serde = { version = "1.0.230", features = ["derive"] }
+# The SHA-256 of a session save's staged file and each of its chunks (`provider::staged`).
+sha2 = "0.10.9"
 # 0.4.47 was published on 2026-12-14, less than 7 days ago.
 tar = { version = "=0.4.46", default-features = false }
 # The schema keeps its own key order on the command line, which is the order the model writes

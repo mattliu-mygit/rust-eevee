@@ -1244,9 +1244,10 @@ fn carried_claude_session_pauses(chosen: Option<&str>) {
 #[test]
 fn an_idle_session_whose_save_fails_stays_unpaused() {
     let world = world("session-live-save-fails");
-    // The checkpoint after the turn and the save before the pause fail; later ones work.
+    // The checkpoint after the turn and the save before the pause fail, with an error a save
+    // doesn't try again (a lost answer, `no_response`, it would); later ones work.
     let provider = world.provider_with(
-        json!([{"method": "exec", "argv": "perl", "kind": "no_response", "times": 2}]),
+        json!([{"method": "exec", "argv": "perl", "kind": "provider", "times": 2}]),
         json!({}),
     );
     let session = Session::start(&carried_spec(&world, &provider, Duration::from_secs(1))).unwrap();
@@ -1706,8 +1707,9 @@ fn an_environment_lost_between_turns_resumes_at_the_next_turn() {
 #[test]
 fn stop_says_when_its_last_save_failed() {
     let world = world("session-live-stop-unsaved");
+    // An error a save doesn't try again.
     let provider = world.provider_with(
-        json!([{"method": "exec", "argv": "perl", "kind": "no_response", "times": 2}]),
+        json!([{"method": "exec", "argv": "perl", "kind": "provider", "times": 2}]),
         json!({}),
     );
     let session =

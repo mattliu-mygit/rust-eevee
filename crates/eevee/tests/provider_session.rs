@@ -530,3 +530,80 @@ fn a_session_that_cant_be_saved_keeps_the_answer() {
     );
     assert!(std::fs::read_dir(&folder).unwrap().next().is_none());
 }
+
+#[test]
+fn a_large_session_comes_back_in_chunks_each_read_again_when_lost_or_damaged() {
+    // 17 MiB that doesn't compress, so its save comes back in two chunks of 16 MiB and the
+    // rest; the first chunk's read is lost once, or comes back with something extra once.
+    let mut state: u64 = 11;
+    let noise: Vec<u8> = (0..17 * 1024 * 1024)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 56) as u8
+        })
+        .collect();
+    for (name, fault) in [
+        (
+            "lost",
+            serde_json::json!({"method": "exec", "argv_part": "head -c", "after_forwarding": true,
+                "kind": "no_response", "message": "output was lost in transit"}),
+        ),
+        (
+            "damaged",
+            serde_json::json!({"method": "exec", "argv_part": "head -c",
+                "inject": [["stdout", "extra"]]}),
+        ),
+    ] {
+        let world = World::new(&format!("session-chunks-{name}"));
+        world.stand_in("claude", CLAUDE);
+        std::fs::write(world.path().join("noise"), &noise).unwrap();
+        std::fs::write(
+            world.path().join("extra"),
+            "cp \"$dir/noise\" \"${session%/*}/big\"",
+        )
+        .unwrap();
+        let provider = world.provider_with(serde_json::json!([fault]), serde_json::json!({}));
+        let save = world.path().join("state.tar.gz");
+        let spec = carrying(&world, claude(), &provider, None, &save);
+        let outcome = run(&spec, "Go.").0.unwrap();
+        assert_eq!(
+            outcome.session_archive.as_deref(),
+            Some(save.as_path()),
+            "{name}"
+        );
+        let big = entries(&save)
+            .into_iter()
+            .find(|(path, _)| path.ends_with("/big"))
+            .unwrap();
+        assert!(
+            big.1.as_deref() == Some(&noise[..]),
+            "{name}: the whole file"
+        );
+        // Read at 0 twice, the first lost or damaged, then at 16 MiB; then the staging folder
+        // removed.
+        let execs = world.sent("exec");
+        let argvs: Vec<Vec<String>> = (execs.iter())
+            .map(|exec| serde_json::from_value(exec["argv"].clone()).unwrap())
+            .collect();
+        let offsets: Vec<&str> = (argvs.iter())
+            .filter(|argv| argv.iter().any(|arg| arg.contains("head -c")))
+            .map(|argv| argv[5].as_str())
+            .collect();
+        assert_eq!(offsets, ["0", "0", "16777216"], "{name}");
+        let staged = (argvs.iter())
+            .find(|argv| argv.iter().any(|arg| arg.contains("head -c")))
+            .map(|argv| argv[4].trim_end_matches("/staged").to_string())
+            .unwrap();
+        assert!(staged.starts_with("tmp/eevee-save-"), "{staged}");
+        assert!(
+            argvs
+                .iter()
+                .any(|argv| argv[..] == ["rm", "-rf", "--", &staged]),
+            "{name}: the staging folder removed"
+        );
+        assert!(world.environments().is_empty(), "{name}");
+        world.assert_no_secret();
+    }
+}

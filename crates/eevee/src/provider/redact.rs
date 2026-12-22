@@ -56,8 +56,9 @@ for my $secret (keys %found) {
 }
 
 /// Reads files in an environment and prints them without the login the environment was given.
-/// Run from `/` as `perl -e REDACT_SCRIPT -- <limit> <tree limit> <secret> <login file> <n>
-/// <trees> <files>`: `<limit>` is the most it reads of one file ([`REDACT_LIMIT`]), `<tree
+/// Run from `/` as `perl -e REDACT_SCRIPT -- <form> <limit> <tree limit> <secret> <login file>
+/// <n> <trees> <files>`: `<form>` is how it prints each path and contents ([`Form`]), `<limit>`
+/// is the most it reads of one file ([`REDACT_LIMIT`]), `<tree
 /// limit>` the most it reads of the trees together, and so of any file in them
 /// ([`SESSION_LIMIT`]), `<secret>`
 /// names the variable holding the login (the provider's secret, which eevee's own steps get),
@@ -76,16 +77,16 @@ for my $secret (keys %found) {
 /// Each file, the login file included, is opened once without following a link and must then be
 /// a plain file; its contents are read once, up to the limit, and redacted in memory, so nothing
 /// that writes the file afterwards, such as a child the CLI left running, changes what eevee
-/// gets. It prints one line per file, in order: `missing`, or `file <base64 of the redacted
-/// contents>`, all at the end. Anything else at a path, such as a link, a folder, or a file it
+/// gets. It prints one line per file, in order: `missing`, or `file <the redacted contents>`,
+/// all at the end; each path and contents is printed in its `<form>` ([`Form`]). Anything else at a path, such as a link, a folder, or a file it
 /// can't read, makes it exit 1 having printed nothing; a file over the limit makes it exit 2
 /// having printed only `too-large <size> <path>`. The values reach it only through its
 /// environment and the login file; it never prints one, and writes nothing to stderr.
 ///
 /// A tree, such as a CLI's session folder, is read whole and never redacted, since replacing a
 /// value would break it (a session database, a session file's offsets): after the files'
-/// lines, each tree prints `tree <count>` and then a line per folder (`folder <base64 of its
-/// path>`) and file (`entry <base64 of its path> <base64 of its contents>`) in it, the tree's
+/// lines, each tree prints `tree <count>` and then a line per folder (`folder <its path>`) and
+/// file (`entry <its path> <its contents>`) in it, the tree's
 /// own path first, folders before what they hold, names in byte order; a missing tree prints
 /// `tree 0`. Each path is the one it read, relative to `/`. Every file is opened as above, once;
 /// a link or anything but a plain file or folder in a tree makes it exit 1, a file in a tree
@@ -98,7 +99,8 @@ pub(crate) const REDACT_SCRIPT: &str = concat!(
     r#"use strict;
 use Fcntl qw(O_RDONLY O_NOFOLLOW O_NONBLOCK);
 use Errno qw(ENOENT);
-my ($limit, $tree_limit, $name, $login, $count, @files) = @ARGV;
+my ($form, $limit, $tree_limit, $name, $login, $count, @files) = @ARGV;
+my $raw = $form eq 'raw';
 my @trees = splice(@files, 0, $count);
 sub slurp {
   my ($path, $max) = @_;
@@ -141,6 +143,11 @@ if (length $login) {
   $encoded =~ s/.{$padding}$/"=" x $padding/e if $padding;
   return $encoded;
 }
+sub record {
+  my ($tag, @fields) = @_;
+  return "$tag " . join(" ", map { base64($_) } @fields) . "\n" unless $raw;
+  return "$tag " . join(" ", map { length } @fields) . "\n" . join("", @fields);
+}
 sub walk {
   my ($path, $tree, $entries, $total) = @_;
   if (!lstat $path) {
@@ -150,7 +157,7 @@ sub walk {
   exit 1 if -l _;
   for my $secret (@secrets) { exit 3 if index($path, $secret) >= 0; }
   if (-d _) {
-    push @$entries, "folder " . base64($path) . "\n";
+    push @$entries, record("folder", $path);
     opendir(my $dir, $path) or exit 1;
     my @names = sort grep { $_ ne '.' && $_ ne '..' } readdir $dir;
     closedir $dir;
@@ -167,7 +174,7 @@ sub walk {
     exit 2;
   }
   for my $secret (@secrets) { exit 3 if index($content, $secret) >= 0; }
-  push @$entries, "entry " . base64($path) . " " . base64($content) . "\n";
+  push @$entries, record("entry", $path, $content);
 }
 my $out = "";
 for my $file (@files) {
@@ -177,7 +184,7 @@ for my $file (@files) {
     next;
   }
   for my $secret (@secrets) { $content =~ s/\Q$secret\E/[redacted]/g; }
-  $out .= "file " . base64($content) . "\n";
+  $out .= record("file", $content);
 }
 my $total = 0;
 my @out = ($out);
@@ -191,18 +198,42 @@ print @out;
 "#
 );
 
-/// The command line that runs [`REDACT_SCRIPT`] from `/` on `trees` and `files`, for the login
+/// How [`REDACT_SCRIPT`] prints each path and contents after its line's tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Form {
+    /// Each in base64 on the line, the fields split by a space: output that goes back as one
+    /// command's, which a provider may carry as text ([`redact_command`]'s callers).
+    Base64,
+    /// Each one's length in bytes on the line, the fields split by a space, and then the bytes
+    /// themselves after the line's newline, in order: output that goes into a file there, which
+    /// eevee compresses and brings back in chunks ([`super::staged`]).
+    Raw,
+}
+
+impl Form {
+    fn arg(self) -> &'static str {
+        match self {
+            Form::Base64 => "base64",
+            Form::Raw => "raw",
+        }
+    }
+}
+
+/// The command line that runs [`REDACT_SCRIPT`] from `/` on `trees` and `files`, printing in
+/// `form`, for the login
 /// in the secret `secret` (then the run's other secrets, each after a comma), also written at
 /// `login_file`; every path is absolute in the
 /// environment and given relative to `/`, so a provider that runs commands outside the
 /// environment's own `/` (the fake) still reads the environment's files.
 pub(crate) fn redact_command(
+    form: Form,
     secret: &str,
     login_file: &str,
     trees: &[&str],
     files: &[&str],
 ) -> Vec<String> {
     redact_within(
+        form,
         REDACT_LIMIT,
         SESSION_LIMIT,
         secret,
@@ -214,6 +245,7 @@ pub(crate) fn redact_command(
 
 /// [`redact_command`] reading at most `limit` of a file and `tree_limit` of the trees.
 fn redact_within(
+    form: Form,
     limit: usize,
     tree_limit: u64,
     secret: &str,
@@ -227,6 +259,7 @@ fn redact_within(
         "-e",
         REDACT_SCRIPT,
         "--",
+        form.arg(),
         &limit,
         &tree_limit,
         secret,
@@ -442,18 +475,23 @@ pub(crate) struct TreeEntry {
 /// each tree's folders and files, whole.
 pub(crate) type Redacted = (Vec<Option<Vec<u8>>>, Vec<Vec<TreeEntry>>);
 
-/// What [`REDACT_SCRIPT`] printed for `count` files and `trees` trees: each file's redacted
-/// contents, or `None` when it was missing, and each tree's entries.
-pub(crate) fn redacted(stdout: &[u8], count: usize, trees: usize) -> Result<Redacted, String> {
+/// What [`REDACT_SCRIPT`] printed in `form` for `count` files and `trees` trees: each file's
+/// redacted contents, or `None` when it was missing, and each tree's entries.
+pub(crate) fn redacted(
+    form: Form,
+    stdout: &[u8],
+    count: usize,
+    trees: usize,
+) -> Result<Redacted, String> {
     let unexpected = || "the redaction printed something unexpected".to_string();
-    let decode = |text: &str| BASE64.decode(text).map_err(|_| unexpected());
-    let stdout = std::str::from_utf8(stdout).map_err(|_| unexpected())?;
-    let mut lines = stdout.lines();
+    let mut printed = Printed { form, rest: stdout };
     let mut files = Vec::new();
-    for line in lines.by_ref().take(count) {
-        files.push(match line {
-            "missing" => None,
-            _ => Some(decode(line.strip_prefix("file ").ok_or_else(unexpected)?)?),
+    for _ in 0..count {
+        files.push(match printed.record()? {
+            Some(("missing", fields)) if fields.is_empty() => None,
+            Some(("file", mut fields)) if fields.len() == 1 => fields.pop(),
+            Some(_) => return Err(unexpected()),
+            None => break,
         });
     }
     if files.len() != count {
@@ -464,37 +502,84 @@ pub(crate) fn redacted(stdout: &[u8], count: usize, trees: usize) -> Result<Reda
     }
     let mut read = Vec::new();
     for _ in 0..trees {
-        let size: usize = (lines.next())
+        let size: usize = (printed.line())
             .and_then(|line| line.strip_prefix("tree "))
             .and_then(|size| size.parse().ok())
             .ok_or_else(|| format!("the redaction reported {} of {trees} trees", read.len()))?;
         let mut entries = Vec::new();
-        for line in lines.by_ref().take(size) {
-            let entry = match line.split(' ').collect::<Vec<_>>()[..] {
-                ["folder", path] => (path, None),
-                ["entry", path, contents] => (path, Some(decode(contents)?)),
+        for _ in 0..size {
+            let entry = match printed.record()? {
+                Some(("folder", mut fields)) if fields.len() == 1 => TreeEntry {
+                    path: fields.remove(0),
+                    contents: None,
+                },
+                Some(("entry", mut fields)) if fields.len() == 2 => TreeEntry {
+                    contents: fields.pop(),
+                    path: fields.remove(0),
+                },
                 _ => return Err(unexpected()),
             };
-            entries.push(TreeEntry {
-                path: decode(entry.0)?,
-                contents: entry.1,
-            });
-        }
-        if entries.len() != size {
-            return Err(unexpected());
+            entries.push(entry);
         }
         read.push(entries);
     }
-    match lines.next() {
-        None => Ok((files, read)),
-        Some(_) => Err(unexpected()),
+    match printed.rest.is_empty() {
+        true => Ok((files, read)),
+        false => Err(unexpected()),
+    }
+}
+
+/// A line's tag and its fields, decoded.
+type Record<'a> = (&'a str, Vec<Vec<u8>>);
+
+/// What [`REDACT_SCRIPT`] printed, read from the start: `rest` is what is left.
+struct Printed<'a> {
+    form: Form,
+    rest: &'a [u8],
+}
+
+impl<'a> Printed<'a> {
+    /// The next line, without its newline; `None` at the end or for a line that isn't UTF-8.
+    fn line(&mut self) -> Option<&'a str> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let end = (self.rest.iter().position(|b| *b == b'\n')).unwrap_or(self.rest.len());
+        let line = &self.rest[..end];
+        self.rest = self.rest.get(end + 1..).unwrap_or_default();
+        std::str::from_utf8(line).ok()
+    }
+
+    /// The next line's tag and fields, each a path or contents, decoded; `None` at the end.
+    fn record(&mut self) -> Result<Option<Record<'a>>, String> {
+        let unexpected = || "the redaction printed something unexpected".to_string();
+        if self.rest.is_empty() {
+            return Ok(None);
+        }
+        let line = self.line().ok_or_else(unexpected)?;
+        let mut words = line.split(' ');
+        let tag = words.next().unwrap_or_default();
+        let mut fields = Vec::new();
+        for word in words {
+            fields.push(match self.form {
+                Form::Base64 => BASE64.decode(word).map_err(|_| unexpected())?,
+                Form::Raw => {
+                    let size: usize = word.parse().map_err(|_| unexpected())?;
+                    let (field, rest) =
+                        (self.rest.split_at_checked(size)).ok_or_else(unexpected)?;
+                    self.rest = rest;
+                    field.to_vec()
+                }
+            });
+        }
+        Ok(Some((tag, fields)))
     }
 }
 
 /// What [`REDACT_SCRIPT`] printed for `count` files and no tree.
 #[cfg(test)]
 fn redacted_files(stdout: &[u8], count: usize) -> Result<Vec<Option<Vec<u8>>>, String> {
-    redacted(stdout, count, 0).map(|(files, _)| files)
+    redacted(Form::Base64, stdout, count, 0).map(|(files, _)| files)
 }
 
 /// The size and path, relative to `/`, of the file over [`REDACT_LIMIT`] that [`REDACT_SCRIPT`]
@@ -525,7 +610,19 @@ mod tests {
         trees: &[&str],
         files: &[&str],
     ) -> (i32, Vec<u8>) {
-        let command = redact_command("CRED", login, trees, files);
+        redact_in(Form::Base64, root, secret, login, trees, files)
+    }
+
+    /// [`redact_trees`] printing in `form`.
+    fn redact_in(
+        form: Form,
+        root: &Path,
+        secret: &str,
+        login: &str,
+        trees: &[&str],
+        files: &[&str],
+    ) -> (i32, Vec<u8>) {
+        let command = redact_command(form, "CRED", login, trees, files);
         let output = Command::new(&command[0])
             .args(&command[1..])
             .env_clear()
@@ -670,29 +767,45 @@ mod tests {
         std::fs::write(root.join("sessions/b.db"), [0u8, 1, 2]).unwrap();
         std::fs::write(root.join("out.txt"), "secret-login-value").unwrap();
         let secret = "secret-login-value";
-        let (code, stdout) = redact_trees(&root, secret, "", &["sessions", "none"], &["out.txt"]);
-        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stdout));
-        let (files, trees) = redacted(&stdout, 1, 2).unwrap();
-        assert_eq!(files[0].as_deref(), Some(&b"[redacted]"[..]));
         let entry = |path: &str, contents: Option<&[u8]>| TreeEntry {
             path: path.as_bytes().to_vec(),
             contents: contents.map(<[u8]>::to_vec),
         };
-        assert_eq!(
-            trees,
-            [
-                vec![
-                    entry("sessions", None),
-                    entry("sessions/a", None),
-                    entry(
-                        "sessions/a/one.jsonl",
-                        Some(b"token-like-looking-x but kept\n")
-                    ),
-                    entry("sessions/b.db", Some(&[0, 1, 2])),
-                ],
-                vec![],
-            ]
-        );
+        // Either form reads the same, the raw one with each contents after its line.
+        for form in [Form::Base64, Form::Raw] {
+            let (code, stdout) =
+                redact_in(form, &root, secret, "", &["sessions", "none"], &["out.txt"]);
+            assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stdout));
+            if form == Form::Raw {
+                assert!(
+                    (stdout.windows(16)).any(|w| w == b"sessions/b.db\0\x01\x02"),
+                    "the raw form prints b.db's bytes as they are"
+                );
+            }
+            let (files, trees) = redacted(form, &stdout, 1, 2).unwrap();
+            assert_eq!(files[0].as_deref(), Some(&b"[redacted]"[..]));
+            assert_eq!(
+                trees,
+                [
+                    vec![
+                        entry("sessions", None),
+                        entry("sessions/a", None),
+                        entry(
+                            "sessions/a/one.jsonl",
+                            Some(b"token-like-looking-x but kept\n")
+                        ),
+                        entry("sessions/b.db", Some(&[0, 1, 2])),
+                    ],
+                    vec![],
+                ]
+            );
+            // A raw record cut short, or followed by anything, isn't read.
+            if form == Form::Raw {
+                let cut = stdout.len() - b"tree 0\n".len() - 1;
+                assert!(redacted(form, &stdout[..cut], 1, 2).is_err());
+                assert!(redacted(form, &[&stdout[..], b"x"].concat(), 1, 2).is_err());
+            }
+        }
 
         // The login's value, in a file or a name, fails it, printing nothing.
         std::fs::write(root.join("sessions/a/two.jsonl"), format!("x {secret} y")).unwrap();
@@ -714,7 +827,8 @@ mod tests {
         // of a file, and 1 KiB, 128 bytes, or 64 bytes of the trees.
         std::fs::write(root.join("sessions/big"), [b'x'; 100]).unwrap();
         let limited = |tree_limit: u64| {
-            let command = redact_within(16, tree_limit, "CRED", "", &["sessions"], &[]);
+            let command =
+                redact_within(Form::Base64, 16, tree_limit, "CRED", "", &["sessions"], &[]);
             let output = Command::new(&command[0])
                 .args(&command[1..])
                 .env_clear()
@@ -728,7 +842,7 @@ mod tests {
         };
         let (code, stdout) = limited(1024);
         assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stdout));
-        let (_, trees) = redacted(&stdout, 0, 1).unwrap();
+        let (_, trees) = redacted(Form::Base64, &stdout, 0, 1).unwrap();
         assert_eq!(trees[0][4], entry("sessions/big", Some(&[b'x'; 100])));
         // Files over the trees' limit together: 30, 3, and 100 bytes.
         let (code, stdout) = limited(128);
@@ -752,7 +866,13 @@ mod tests {
         )
         .unwrap();
         let run = |trees: &[&str], files: &[&str]| {
-            let command = redact_command("CRED,GH_TOKEN,SHORT,UNSET_ONE", "", trees, files);
+            let command = redact_command(
+                Form::Base64,
+                "CRED,GH_TOKEN,SHORT,UNSET_ONE",
+                "",
+                trees,
+                files,
+            );
             let output = Command::new(&command[0])
                 .args(&command[1..])
                 .env_clear()
@@ -770,7 +890,7 @@ mod tests {
         // the environment doesn't hold adds nothing.
         let (code, stdout) = run(&["sessions"], &["out.txt"]);
         assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stdout));
-        let (files, _) = redacted(&stdout, 1, 1).unwrap();
+        let (files, _) = redacted(Form::Base64, &stdout, 1, 1).unwrap();
         assert_eq!(
             files[0].as_deref(),
             Some(&b"login [redacted] gh [redacted] short abc\n"[..])
@@ -816,7 +936,7 @@ mod tests {
             BASE64.encode(path),
             BASE64.encode("x")
         );
-        let (_, trees) = redacted(stdout.as_bytes(), 0, 1).unwrap();
+        let (_, trees) = redacted(Form::Base64, stdout.as_bytes(), 0, 1).unwrap();
         assert_eq!(trees[0][0].path, path);
     }
 

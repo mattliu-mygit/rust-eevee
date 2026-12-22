@@ -69,7 +69,9 @@
 //! ([`RESTORE_SESSION`]), so a session isn't bound by one put's 64 MiB. Once the CLI has exited, after the after commands, the redaction reads
 //! the CLI's session paths (`Cli::session_paths`) whole, with the output files: a session
 //! holding a value it would replace fails the run, as one the next run couldn't restore does
-//! (`session::SESSION_LIMIT`), and the archive is written before the answer is checked.
+//! (`session::SESSION_LIMIT`), and the archive is written before the answer is checked. That
+//! redaction's output comes back compressed, in chunks, each read again when the provider loses
+//! or damages it ([`super::staged`]).
 //!
 //! eevee's own steps (the login, the session's unpacking, the CLI's wrapper, the redaction)
 //! run from `/` with paths relative to it, so a provider that runs commands outside the
@@ -117,7 +119,7 @@
 //! its message naming the provider's error. The run's own timeout covers only the CLI's command,
 //! from its start, so the CLI's command ends by the setup timeout plus the run's timeout plus
 //! the waits; the redaction and the delete after it take their own time, the redaction at most
-//! its minute. Create, the login step (at most its minute), each put, the wait for the bridges'
+//! its minute (a session's save, its staging step and each chunk's read a minute each). Create, the login step (at most its minute), each put, the wait for the bridges'
 //! relay to listen (at most its minute), each before command, each service's start, and each
 //! start check stop at the setup's bound and
 //! the run's cancel, not the client's
@@ -167,9 +169,10 @@ use super::bridge::{self, Bridges, Unstarted};
 use super::full;
 use super::login;
 use super::redact::{
-    REDACT_LIMIT, Redacted, TreeEntry, redact_command, redacted, stream_command, too_large,
+    Form, REDACT_LIMIT, Redacted, TreeEntry, redact_command, redacted, stream_command, too_large,
 };
 use super::session::{self, SessionFile};
+use super::staged::{self, Failed, Steps};
 use super::user;
 use crate::env::parent_of;
 use crate::error::{Error, Kind, Stage};
@@ -3325,7 +3328,8 @@ impl<'c> Job<'_, 'c> {
     }
 
     /// Reads `files` in environment `id` through the redaction, which prints them without the
-    /// CLI's login, and the session's `trees` whole, which fail the read when they hold it.
+    /// CLI's login, and the session's `trees` whole, which fail the read when they hold it. With
+    /// trees, a save, the redaction's output comes back staged, in chunks ([`staged`]).
     fn redact(
         &self,
         id: &EnvironmentId,
@@ -3342,20 +3346,68 @@ impl<'c> Job<'_, 'c> {
             .map(|file| path_text(&file))
             .unwrap_or_default();
         let secrets = redacted_secrets(self.cli, self.spec);
-        let argv = redact_command(&secrets, &login, &tree_names, &names);
-        let stdout = Arc::new(Mutex::new(Vec::new()));
-        // Its own minute, which the run's timeout doesn't cut short: the CLI's output comes
-        // only through it.
-        let command = {
-            let stdout = Arc::clone(&stdout);
-            self.step(id, argv, BTreeMap::new(), None, move |stream, data| {
-                if stream == Stream::Stdout {
-                    stdout
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .extend(data);
+        let form = match trees.is_empty() {
+            true => Form::Base64,
+            false => Form::Raw,
+        };
+        let argv = redact_command(form, &secrets, &login, &tree_names, &names);
+        // Each step its own minute, which the run's timeout doesn't cut short: the CLI's output
+        // comes only through them.
+        let mut step = |argv: Vec<String>| {
+            let stdout = Arc::new(Mutex::new(Vec::new()));
+            let command = {
+                let stdout = Arc::clone(&stdout);
+                self.step(id, argv, BTreeMap::new(), None, move |stream, data| {
+                    if stream == Stream::Stdout {
+                        stdout
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend(data);
+                    }
+                })
+            };
+            let printed = std::mem::take(&mut *stdout.lock().unwrap_or_else(|e| e.into_inner()));
+            command.map(|command| (command, printed))
+        };
+        let (command, stdout) = match form {
+            Form::Base64 => match step(argv) {
+                Ok((command, printed)) => (Ok(command), printed),
+                Err(error) => (Err(error), Vec::new()),
+            },
+            Form::Raw => {
+                // What the redaction may print: each file and the trees at their limits, and
+                // room for the lines and paths.
+                let limit = (REDACT_LIMIT as u64)
+                    .saturating_mul(files.len() as u64 + 1)
+                    .saturating_add(session::SESSION_LIMIT);
+                let hex = || random_hex().map_err(Failure::Final);
+                let folder = format!("tmp/eevee-save-{}{}", hex()?, hex()?);
+                let wait = |failed: &Failed, n: u32| match failed {
+                    Failed::Provider(_, error) => retry_wait(self.provider, error, n),
+                    Failed::Damaged(_) => (n < RETRIES).then(|| BACKOFF * 2u32.pow(n)),
+                    Failed::Ended(..) => None,
+                };
+                let sleep = |pause: Duration| sleep(pause, self.cancel);
+                let steps = Steps {
+                    run: &mut step,
+                    wait: &wait,
+                    sleep: &sleep,
+                };
+                match staged::fetch(argv, &folder, staged::CHUNK, limit, steps) {
+                    Ok(out) => (Ok(Command::Exited(0)), out),
+                    Err(Failed::Ended(command, printed)) => (Ok(command), printed),
+                    Err(Failed::Provider(step, error)) => (Err((step, error)), Vec::new()),
+                    Err(Failed::Damaged(why)) => {
+                        return Err(Failure::Final(Error::new(
+                            Kind::Unreadable,
+                            format!(
+                                "{}'s session couldn't be read back whole: {why}",
+                                self.cli.binary()
+                            ),
+                        )));
+                    }
                 }
-            })
+            }
         };
         let unread = |why: String| {
             Failure::Final(Error::new(
@@ -3366,7 +3418,6 @@ impl<'c> Job<'_, 'c> {
                 ),
             ))
         };
-        let printed = || stdout.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let session = |message: String| {
             Err(Failure::Final(Error::new(
                 Kind::Unreadable,
@@ -3383,13 +3434,13 @@ impl<'c> Job<'_, 'c> {
                 );
             }
             Ok(Command::Exited(2))
-                if too_large(&printed()).is_some_and(|(_, path)| {
+                if too_large(&stdout).is_some_and(|(_, path)| {
                     tree_names
                         .iter()
                         .any(|tree| Path::new(&path).starts_with(tree.trim_start_matches('/')))
                 }) =>
             {
-                let (size, path) = too_large(&printed()).expect("matched above");
+                let (size, path) = too_large(&stdout).expect("matched above");
                 return session(format!(
                     "at /{path} holds {size} bytes, over the {} bytes (256 MiB) its archive may \
                      hold",
@@ -3397,7 +3448,7 @@ impl<'c> Job<'_, 'c> {
                 ));
             }
             Ok(Command::Exited(2)) => {
-                return Err(unread(match too_large(&printed()) {
+                return Err(unread(match too_large(&stdout) {
                     Some((size, path)) => format!(
                         "/{path} is {size} bytes, over the {REDACT_LIMIT} bytes (64 MiB) the \
                          redaction reads of one file"
@@ -3417,6 +3468,13 @@ impl<'c> Job<'_, 'c> {
                     self.cli.binary(),
                     paths.join(", ")
                 )));
+            }
+            Ok(Command::Exited(125)) if form == Form::Raw => {
+                return Err(unread(
+                    "the step that stages its session exited 125: the image needs gzip, tee, \
+                     sha256sum, base64, wc, and cut, and /tmp must take a folder of eevee's"
+                        .into(),
+                ));
             }
             Ok(Command::Exited(code)) => {
                 return Err(unread(format!(
@@ -3440,8 +3498,7 @@ impl<'c> Job<'_, 'c> {
                 });
             }
         }
-        let stdout = stdout.lock().unwrap_or_else(|e| e.into_inner());
-        redacted(&stdout, files.len(), trees.len()).map_err(unread)
+        redacted(form, &stdout, files.len(), trees.len()).map_err(unread)
     }
 
     /// Writes each output in the run's folder there to the same place in the run's folder here,
@@ -3743,7 +3800,8 @@ impl Sink {
 }
 
 /// How a command on a provider ended.
-enum Command {
+#[derive(Debug)]
+pub(super) enum Command {
     Exited(i32),
     /// It reached its timeout and was stopped.
     TimedOut,

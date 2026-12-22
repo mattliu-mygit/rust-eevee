@@ -14,4 +14,5 @@ pub(crate) mod login;
 pub(crate) mod redact;
 pub(crate) mod run;
 pub(crate) mod session;
+mod staged;
 pub(crate) mod user;

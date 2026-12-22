@@ -7,8 +7,9 @@ and the fake, one JSON-RPC line at a time, recording each line as it went: the c
 `$PROXY_LOG/requests.log`, the provider's in `$PROXY_LOG/responses.log`.
 
 `PROXY_FAULTS` (a JSON list) makes it fail requests the fake would answer. Each fault names the
-request's `method` and, for `exec`, an `argv` element the command must hold; it applies `times`
-times (default 1). Its `kind` and `retry_after` make the contract error it answers with:
+request's `method` and, for `exec`, an `argv` element the command must hold, or `argv_part`, text
+one of its elements must hold; it applies `times` times (default 1). Its `kind` and
+`retry_after` make the contract error it answers with:
 
 - by default, the proxy answers the request itself, and the fake never sees it;
 - with `after_forwarding`, the fake runs the request, and the proxy answers its answer with the
@@ -120,6 +121,10 @@ def fault_for(message):
         if fault.get("times", 1) <= 0 or fault["method"] != message.get("method"):
             continue
         if "argv" in fault and fault["argv"] not in message["params"].get("argv", []):
+            continue
+        if "argv_part" in fault and not any(
+            fault["argv_part"] in arg for arg in message["params"].get("argv", [])
+        ):
             continue
         fault["times"] = fault.get("times", 1) - 1
         return fault

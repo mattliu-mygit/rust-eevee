@@ -191,7 +191,11 @@ impl World {
                 self.path().join("state").display().to_string(),
             ),
             ("FAKE_PROVIDER_CAPABILITIES", capabilities.to_string()),
-            ("PATH", format!("{}:/usr/bin:/bin", self.bin().display())),
+            // `/sbin` for macOS's `sha256sum`, which a session's save runs there.
+            (
+                "PATH",
+                format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.bin().display()),
+            ),
             (
                 "FAKE_PROVIDER_SECRET_CLAUDE_CODE_OAUTH_TOKEN",
                 CLAUDE_SECRET.to_string(),
