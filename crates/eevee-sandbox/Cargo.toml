@@ -7,7 +7,7 @@ publish.workspace = true
 
 [features]
 # The fake provider, which serves the contract with environments as folders on the Mac, for tests.
-fake = ["dep:tar"]
+fake = []
 
 [dependencies]
 serde = { version = "1.0.230", features = ["derive"] }
@@ -15,8 +15,9 @@ serde_json = "1.0.157"
 base64 = "0.23.1"
 # Non-blocking writes to the provider's stdin, which a deadline or a cancel can stop.
 libc = "0.2.191"
-# 0.4.47 was published on 2026-12-14, less than 7 days ago.
-tar = { version = "=0.4.46", default-features = false, optional = true }
+# Wraps each part of a large put (`parts`), and the fake provider's tars. 0.4.47 was published on
+# 2026-12-14, less than 7 days ago.
+tar = { version = "=0.4.46", default-features = false }
 # `preserve_order` keeps a table's keys in the file's order, as `provider_names` gives them.
 toml = { version = "1.2.3", default-features = false, features = ["std", "serde", "parse", "preserve_order"] }
 # Writes the config keeping its comments and the keys it doesn't know. 0.25.22 was published on

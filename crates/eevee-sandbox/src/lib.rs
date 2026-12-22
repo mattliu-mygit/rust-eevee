@@ -8,4 +8,5 @@ pub mod error;
 #[cfg(feature = "fake")]
 pub mod fake;
 pub mod installed;
+pub mod parts;
 pub mod types;

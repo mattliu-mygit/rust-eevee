@@ -19,7 +19,9 @@ its last block's text:
 - "flood": sends a text chunk of 16 MiB and one byte, in one line, then ends the turn.
 - "remember ...": appends the prompt to its session store (`$FAKE_PROVIDER_ROOT$HOME/.local/
   share/devin/cli/sessions.db`, Devin's), answers "noted", and ends the turn; "recall" answers
-  "you said: " and what the store holds, its lines joined by " | ".
+  "you said: " and what the store holds, its lines joined by " | ". With "bulk", "remember ..."
+  also writes `summaries/bulk` beside the store, a sparse file of 65 MiB ending in "bulk-end",
+  and "recall" adds " | bulk: " and that file's size and last 8 bytes, then removes it.
 - "children": starts a child that sleeps, writes its own and the child's ids to pids.json, and
   holds its turn, reading nothing more; the agent ignores SIGTERM and its stdin closing, so only
   SIGKILL stops it.
@@ -189,10 +191,16 @@ for line in sys.stdin:
             # Its session store, where a run on the fake provider put its home.
             store = os.environ.get("FAKE_PROVIDER_ROOT", "") + os.environ.get("HOME", "") + \
                 "/.local/share/devin/cli/sessions.db"
+            bulk = os.path.join(os.path.dirname(store), "summaries", "bulk")
             if text.startswith("remember"):
                 os.makedirs(os.path.dirname(store), exist_ok=True)
                 with open(store, "a") as out:
                     out.write(text + "\n")
+                if "bulk" in text:
+                    os.makedirs(os.path.dirname(bulk), exist_ok=True)
+                    with open(bulk, "wb") as out:
+                        out.seek(65 * 1024 * 1024 - 8)
+                        out.write(b"bulk-end")
                 chunk("noted")
             else:
                 try:
@@ -200,6 +208,11 @@ for line in sys.stdin:
                         said = kept.read().strip().replace("\n", " | ")
                 except FileNotFoundError:
                     said = ""
+                if os.path.exists(bulk):
+                    with open(bulk, "rb") as kept:
+                        kept.seek(-8, os.SEEK_END)
+                        said += " | bulk: %d %s" % (os.path.getsize(bulk), kept.read().decode())
+                    os.remove(bulk)
                 chunk("you said: " + said)
             send({"id": prompt_id, "result": {"stopReason": "end_turn"}})
             prompt_id = None

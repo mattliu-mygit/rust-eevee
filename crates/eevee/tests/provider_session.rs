@@ -1,7 +1,7 @@
 //! Session carry on a provider (`ProviderPlacement::session`): a run packs the CLI's session
 //! files, never its login, into an archive on this machine, and a later run, in a new
 //! environment, restores it into the same home path and resumes the session. A session that
-//! holds the login, or one over 64 MiB, fails the run without an archive; `resume` and
+//! holds the login, or one over 256 MiB, fails the run without an archive; `resume` and
 //! `keep_session` stay refused on a provider without session carry.
 //!
 //! The provider is `eevee-fake-provider` behind `tests/fixtures/provider-proxy`
@@ -438,32 +438,25 @@ fn resume_on_a_provider_without_session_is_still_refused() {
 }
 
 #[test]
-fn an_archive_past_64_mib_fails_saying_so() {
-    // Claude's two files of 33 MiB each, each within the redaction's limit; Devin's database
-    // and its log, 40 and 30 MiB, two session paths; and one Claude file of 60 MiB, within the
-    // redaction's limit but more than the next run's put could restore with its other files.
+fn a_session_past_256_mib_fails_saying_so() {
+    // Sparse files, so nothing writes the 256 MiB: Claude's one file of 256 MiB and a byte,
+    // and Devin's database and its write-ahead log, 130 MiB each, two session paths.
     for (name, agent, stand_in, extra, says) in [
         (
             "claude",
             claude(),
             CLAUDE,
-            "for n in 1 2; do head -c 34603008 /dev/zero >\"${session%/*}/big-$n\"; done",
-            "bytes (64 MiB) its archive may hold",
+            "dd if=/dev/zero of=\"${session%/*}/big\" bs=1 count=0 seek=268435457 2>/dev/null",
+            "/.claude/projects/-workspace-head/big holds 268435457 bytes, over the 268435456 \
+             bytes (256 MiB) its archive may hold",
         ),
         (
             "devin",
             devin(),
             DEVIN,
-            "head -c 41943040 /dev/zero >\"$session\"; \
-             head -c 31457280 /dev/zero >\"$store/sessions.db-wal\"",
-            "bytes (64 MiB) its archive may hold",
-        ),
-        (
-            "claude",
-            claude(),
-            CLAUDE,
-            "head -c 62914560 /dev/zero >\"${session%/*}/big\"",
-            "(56 MiB) a session may take of the next run's put, whose limit is 64 MiB",
+            "dd if=/dev/zero of=\"$session\" bs=1 count=0 seek=136314880 2>/dev/null; \
+             dd if=/dev/zero of=\"$store/sessions.db-wal\" bs=1 count=0 seek=136314880 2>/dev/null",
+            "bytes (256 MiB) its archive may hold",
         ),
     ] {
         let world = World::new(&format!("session-large-{name}"));
