@@ -37,9 +37,11 @@ pub(crate) const CURSOR_HOSTS: [&str; 2] = ["api2.cursor.sh", "api2direct.cursor
 /// (Codex's `refresh_token_reused`), so a Codex that refreshed in an environment would leave the
 /// secret, and the machine its `auth.json` was copied from, holding a spent token, and the next
 /// run signed out. Codex refreshes only when its access token is within 5 minutes of expiring or
-/// is refused; without a refresh token it can't, so the environment uses the access token the
-/// secret holds and never spends the refresh token. `perl` reads the login on stdin, never in its
-/// argv; the redaction runs `perl` too. An API-key login has no refresh token and is written as is.
+/// is refused, at `auth.openai.com`, which [`CODEX_HOSTS`] leaves out, so the environment can't
+/// reach it; the emptied token keeps that so when a run's `additions.hosts` adds it, and keeps
+/// the refresh token out of the file the agent reads. `perl` reads the login on stdin, never in
+/// its argv; the redaction runs `perl` too. An API-key login has no refresh token and is written
+/// as is.
 pub(crate) const CODEX_LOGIN_SCRIPT: &str = concat!(
     "set -e; umask 077; : \"${CODEX_AUTH_JSON:?}\"; mkdir -p \"$CODEX_HOME\"; ",
     "trap 'rm -f \"$CODEX_HOME/auth.json\"' EXIT; ",

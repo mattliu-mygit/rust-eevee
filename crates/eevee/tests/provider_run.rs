@@ -388,6 +388,34 @@ fn a_codex_refresh_in_the_environment_never_spends_the_secrets_login() {
     assert!(world.environments().is_empty());
 }
 
+#[test]
+fn a_codex_secret_whose_refresh_token_cant_be_emptied_fails_the_run_naming_it() {
+    let world = World::new("codex-kept-refresh");
+    world.stand_in("codex", CODEX_ROTATING);
+    let token = "kept-refresh-token-4321";
+    let provider = world.provider_with_codex_login(&format!(
+        r#"{{"tokens": {{"access_token": "kept-access-token-8765", "refresh_token": ["{token}"]}}}}"#
+    ));
+    let spec = world.spec(codex(), Level::Auto, &provider);
+    let error = run(&spec, "Sign in.").0.unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error:?}");
+    assert!(
+        error.message.contains("CODEX_AUTH_JSON"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("refresh token"), "{}", error.message);
+    assert!(!error.message.contains(token), "{}", error.message);
+    assert!(
+        world
+            .sent("exec")
+            .iter()
+            .all(|exec| !exec["argv"].as_array().unwrap().contains(&json!("codex"))),
+        "Codex never started"
+    );
+    assert!(world.environments().is_empty());
+}
+
 /// A Codex stand-in that answers, then leaves children running: one keeps appending the login to
 /// its stdout, another replaces its answer with the login a second later.
 const CODEX_RACING: &str = r#"cat >/dev/null

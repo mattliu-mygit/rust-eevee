@@ -154,6 +154,20 @@ impl World {
     /// The fake provider behind the provider double, with `faults` (`PROXY_FAULTS`), holding
     /// every CLI's login as a secret, and `capabilities` overriding the fake's.
     pub fn provider_with(&self, faults: Value, capabilities: Value) -> Arc<Provider> {
+        self.provider_holding(faults, capabilities, &codex_secret())
+    }
+
+    /// The fake provider behind the provider double, its Codex secret `codex_login`.
+    pub fn provider_with_codex_login(&self, codex_login: &str) -> Arc<Provider> {
+        self.provider_holding(json!([]), json!({}), codex_login)
+    }
+
+    fn provider_holding(
+        &self,
+        faults: Value,
+        capabilities: Value,
+        codex_login: &str,
+    ) -> Arc<Provider> {
         let command = [
             python().display().to_string(),
             fixture("provider-proxy").display().to_string(),
@@ -175,7 +189,10 @@ impl World {
                 "FAKE_PROVIDER_SECRET_CLAUDE_CODE_OAUTH_TOKEN",
                 CLAUDE_SECRET.to_string(),
             ),
-            ("FAKE_PROVIDER_SECRET_CODEX_AUTH_JSON", codex_secret()),
+            (
+                "FAKE_PROVIDER_SECRET_CODEX_AUTH_JSON",
+                codex_login.to_string(),
+            ),
             ("FAKE_PROVIDER_SECRET_DEVIN_CREDS", devin_secret()),
             (
                 "FAKE_PROVIDER_SECRET_CURSOR_API_KEY",

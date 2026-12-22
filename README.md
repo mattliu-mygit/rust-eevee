@@ -1048,15 +1048,16 @@ writes the file readable only by its owner, prints nothing, and fails when the s
 empty; the run then fails naming the secret. A login the CLI refreshes during the run is refreshed
 only in the environment and deleted with it; the provider's secret keeps the login it was given.
 
-Codex's ChatGPT login is the exception. OpenAI rotates its refresh token on each use and refuses
-one already used (Codex's `refresh_token_reused`), so a Codex that refreshed in an environment
-would spend the secret's refresh token and sign out the secret, and the machine its `auth.json`
-was copied from, for every later run. So the login step empties the refresh token, and the
-environment's Codex runs on the access token the secret holds. Codex refreshes only when that
-token is refused or within 5 minutes of its end (a ChatGPT access token lasts 10 days from the
-login's last refresh); without a refresh token it can't, and the run fails saying to sign in
-again. Nothing comes back from the environment, and eevee never holds the login, so whoever sets
-the secret keeps it current:
+Codex's ChatGPT login is never refreshed there. OpenAI rotates its refresh token on each use and
+refuses one already used (Codex's `refresh_token_reused`), so a Codex that refreshed in an
+environment would spend the secret's refresh token and sign out the secret, and the machine its
+`auth.json` was copied from, for every later run. Codex refreshes only when its access token is
+refused or within 5 minutes of its end (a ChatGPT access token lasts 10 days from the login's last
+refresh), at `auth.openai.com`, which Codex's hosts leave out; and the login step empties the
+refresh token, so a run that adds that host can't refresh either. The environment's Codex runs on
+the access token the secret holds, and once that has ended the run fails saying to sign in again.
+Nothing comes back from the environment, and eevee never holds the login, so whoever sets the
+secret keeps it current:
 
 - Copy the machine's `~/.codex/auth.json` into the secret again after the machine's Codex
   refreshes it (its `last_refresh` moves, about every 10 days), before the access token's `exp`.
