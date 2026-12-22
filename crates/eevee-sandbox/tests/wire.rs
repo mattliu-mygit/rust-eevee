@@ -687,19 +687,23 @@ fn delete_stops_a_command_that_keeps_writing_files() {
     assert_none_running(&marker);
 }
 
+/// A delete that removed the folder in place before stopping its commands would leave a moment,
+/// while the files beside the workdir go, when the workdir is gone but the environment isn't: an
+/// exec that looked the environment up then couldn't start its command, and would fail as a
+/// provider error rather than as gone. Execs go out every 2 ms until the delete answers, so some
+/// land in that moment on a fast machine or a loaded one. A few hundred files hold it open; more
+/// only slow the `put`, which with 4,800 files ran past the 20 s answer wait on a loaded Mac.
 #[test]
 fn an_exec_racing_delete_fails_as_gone_with_many_files_beside_the_workdir() {
     use base64::Engine;
     let mut builder = tar::Builder::new(Vec::new());
-    for folder in 0..16 {
-        for file in 0..300 {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(0);
-            header.set_mode(0o644);
-            builder
-                .append_data(&mut header, format!("f{folder}/{file}"), &b""[..])
-                .unwrap();
-        }
+    for file in 0..300 {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(0);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, format!("f/{file}"), &b""[..])
+            .unwrap();
     }
     let tar = base64::engine::general_purpose::STANDARD.encode(builder.into_inner().unwrap());
 
@@ -711,11 +715,31 @@ fn an_exec_racing_delete_fails_as_gone_with_many_files_beside_the_workdir() {
             "put",
             json!({"id": env, "path": "/data", "tar_base64": tar}),
         );
-        let exec = session.send("exec", exec_params(&env, &["sleep", &seconds]));
+        let mut execs = vec![session.send("exec", exec_params(&env, &["sleep", &seconds]))];
         let delete = session.send("delete", json!({"id": env}));
-        let [exec_answer, delete_answer] = two_responses(&session, exec, delete);
-        assert_eq!(kind(&exec_answer["error"]), "not_found", "{exec_answer}");
+        let mut answers = std::collections::HashMap::new();
+        while !answers.contains_key(&delete) {
+            assert!(execs.len() < 5000, "the delete didn't answer");
+            execs.push(session.send("exec", exec_params(&env, &["sleep", &seconds])));
+            std::thread::sleep(Duration::from_millis(2));
+            while let Ok(line) = session.lines.try_recv() {
+                if let Some(id) = line["id"].as_u64() {
+                    answers.insert(id, line);
+                }
+            }
+        }
+        let delete_answer = &answers[&delete];
         assert_eq!(delete_answer["result"], json!({}), "{delete_answer}");
+        for exec in execs {
+            while !answers.contains_key(&exec) {
+                let line = session.next_line();
+                if let Some(id) = line["id"].as_u64() {
+                    answers.insert(id, line);
+                }
+            }
+            let answer = &answers[&exec];
+            assert_eq!(answer["error"]["data"]["kind"], "not_found", "{answer}");
+        }
     }
     assert_none_running(&format!("sleep {seconds}"));
 }
