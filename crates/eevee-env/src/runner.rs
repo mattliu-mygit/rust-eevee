@@ -1301,3 +1301,14 @@ fn ended(e: &Failure) -> String {
         e => e.to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_whole_part_and_its_tar_fit_one_puts_64_mib() {
+        let tar = part_tar(0, &vec![0; PUT_PART]).unwrap();
+        assert!(tar.len() <= 64 * 1024 * 1024, "{}", tar.len());
+    }
+}
