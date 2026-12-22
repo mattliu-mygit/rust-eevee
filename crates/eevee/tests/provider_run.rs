@@ -248,7 +248,7 @@ fn no_message_holds_the_secret() {
     // one included, is replaced.
     let world = World::new("leak-codex");
     world.stand_in("codex", CODEX_LEAKING);
-    std::fs::write(world.path().join("expected-login"), codex_secret()).unwrap();
+    std::fs::write(world.path().join("expected-login"), codex_login_written()).unwrap();
     let provider = world.provider();
     let mut spec = world.spec(codex(), Level::Auto, &provider);
     if let Placement::Provider(placement) = &mut spec.placement {
@@ -337,6 +337,54 @@ fn no_message_holds_devins_secret() {
     );
     assert_eq!(created[0]["definition"]["secrets"], json!(["DEVIN_CREDS"]));
     assert!(world.sent("get").is_empty());
+    assert!(world.environments().is_empty());
+}
+
+/// A Codex stand-in that refreshes its login as Codex does once its access token nears its end,
+/// against a service that, like OpenAI's, takes each refresh token once (`$dir/spent`) and gives
+/// a new one: a refresh token used before fails the run as `refresh_token_reused`.
+const CODEX_ROTATING: &str = r#"cat >/dev/null
+root="${FAKE_PROVIDER_ROOT:?runs only in a fake provider environment}"
+login="$root$CODEX_HOME/auth.json"
+prev=""
+for arg in "$@"; do
+  [ "$prev" = "-o" ] && answer="$root$arg"
+  prev="$arg"
+done
+refresh=$(sed -n 's/.*"refresh_token": *"\([^"]*\)".*/\1/p' "$login")
+if [ -n "$refresh" ]; then
+  if grep -qxF "$refresh" "$dir/spent" 2>/dev/null; then
+    echo "refresh_token_reused" >&2
+    exit 1
+  fi
+  echo "$refresh" >>"$dir/spent"
+  sed "s/$refresh/rotated-$$/" "$login" >"$login.new"
+  mv "$login.new" "$login"
+fi
+echo '{"type":"thread.started","thread_id":"t-rotate"}'
+echo '{"type":"turn.started"}'
+echo '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"signed in"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1}}'
+printf 'signed in' >"$answer"
+"#;
+
+#[test]
+fn a_codex_refresh_in_the_environment_never_spends_the_secrets_login() {
+    // The secret holds a ChatGPT login with a refresh token. Each run's Codex gets none, so it
+    // can't spend the secret's: every later run signs in from the same secret.
+    let world = World::new("codex-rotate");
+    world.stand_in("codex", CODEX_ROTATING);
+    let provider = world.provider();
+    let spec = world.spec(codex(), Level::Auto, &provider);
+    for _ in 0..2 {
+        let outcome = run(&spec, "Sign in.").0.unwrap();
+        assert_eq!(outcome.answer, "signed in");
+    }
+    assert!(
+        !world.path().join("spent").exists(),
+        "a run's Codex refreshed with the secret's refresh token"
+    );
+    world.assert_no_secret();
     assert!(world.environments().is_empty());
 }
 

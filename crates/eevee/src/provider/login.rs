@@ -4,8 +4,9 @@
 //! The scripts are POSIX `sh`. Each reads only its secret, by name, and the variable saying where
 //! the CLI keeps its login (`CODEX_HOME` for Codex, `HOME` for Devin), holds no secret itself,
 //! prints nothing, and writes the file only for its owner to read (`umask 077`). Ported from the
-//! login preambles of the experiment calls' secret mode, with one difference on purpose: a script
-//! whose secret is unset or empty fails (`${NAME:?}`) rather than write an empty login.
+//! login preambles of the experiment calls' secret mode, with two differences on purpose: a script
+//! whose secret is unset or empty fails (`${NAME:?}`) rather than write an empty login, and Codex's
+//! empties the login's refresh token (`CODEX_LOGIN_SCRIPT` says why).
 
 use std::io::ErrorKind;
 use std::path::Path;
@@ -28,9 +29,27 @@ pub(crate) const CURSOR_HOSTS: [&str; 2] = ["api2.cursor.sh", "api2direct.cursor
 
 // The scripts rely on `printf` being an `sh` builtin, so the secret is never in a process's argv.
 
-/// Writes Codex's `auth.json` in `$CODEX_HOME` from `CODEX_AUTH_JSON`.
-pub(crate) const CODEX_LOGIN_SCRIPT: &str = "set -e; umask 077; : \"${CODEX_AUTH_JSON:?}\"; \
-mkdir -p \"$CODEX_HOME\"; printf %s \"$CODEX_AUTH_JSON\" > \"$CODEX_HOME/auth.json\"";
+/// Writes Codex's `auth.json` in `$CODEX_HOME` from `CODEX_AUTH_JSON`, with its refresh token
+/// emptied, and exits [`CODEX_LOGIN_KEPT_REFRESH`] without writing it when a `refresh_token` it
+/// can't empty is left.
+///
+/// OpenAI rotates a ChatGPT login's refresh token on each use and refuses one already used
+/// (Codex's `refresh_token_reused`), so a Codex that refreshed in an environment would leave the
+/// secret, and the machine its `auth.json` was copied from, holding a spent token, and the next
+/// run signed out. Codex refreshes only when its access token is within 5 minutes of expiring or
+/// is refused; without a refresh token it can't, so the environment uses the access token the
+/// secret holds and never spends the refresh token. `perl` reads the login on stdin, never in its
+/// argv; the redaction runs `perl` too. An API-key login has no refresh token and is written as is.
+pub(crate) const CODEX_LOGIN_SCRIPT: &str = concat!(
+    "set -e; umask 077; : \"${CODEX_AUTH_JSON:?}\"; mkdir -p \"$CODEX_HOME\"; ",
+    "printf %s \"$CODEX_AUTH_JSON\" | perl -0777 -pe '",
+    r#"s/"refresh_token"\s*:\s*"(?:[^"\\]|\\.)*"/"refresh_token": ""/g; "#,
+    r#"/refresh_token(?!": "")/ and exit 3"#,
+    "' > \"$CODEX_HOME/auth.json\" || { rm -f \"$CODEX_HOME/auth.json\"; exit 3; }",
+);
+
+/// The Codex login step's exit code when the secret's refresh token couldn't be emptied.
+pub(crate) const CODEX_LOGIN_KEPT_REFRESH: i32 = 3;
 
 /// Writes Devin's `credentials.toml` in `$HOME/.local/share/devin` from `DEVIN_CREDS`.
 pub(crate) const DEVIN_LOGIN_SCRIPT: &str = "set -e; umask 077; : \"${DEVIN_CREDS:?}\"; \

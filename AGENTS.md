@@ -385,8 +385,10 @@ adopting a new version of a CLI, check on a real install, by hand and outside th
    in only by `CLAUDE_CODE_OAUTH_TOKEN`, and its `--dangerously-skip-permissions` refusing root
    (the image's user); the keys Devin imports other tools' config by, which its config turns off
    (`read_config_from`); that the redaction still catches each CLI's login as the CLI writes
-   and refreshes it (Codex's `auth.json`, Devin's `credentials.toml`); whether a Codex ChatGPT
-   login refreshed in an environment signs out the copy the secret holds (`README.md`'s Logins);
+   and refreshes it (Codex's `auth.json`, Devin's `credentials.toml`); that Codex still keeps
+   its refresh token as `tokens.refresh_token` in `auth.json`, refreshes only when its access
+   token is refused or near its end, and runs with that token empty, since a refresh there would
+   spend the secret's login (`CODEX_LOGIN_SCRIPT`, `README.md`'s Logins);
    and that Cursor's `agent` at level `none` signs in from `CURSOR_API_KEY` alone, in a fresh
    home holding only the deny-all `cli-config.json` eevee writes, whose permissions still deny
    its tools there.

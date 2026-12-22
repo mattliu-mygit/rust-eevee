@@ -1037,7 +1037,7 @@ secret store (for the CoreWeave provider, team secrets of that name in the team 
 | CLI | Secret | Its value | How the CLI gets it |
 | --- | --- | --- | --- |
 | Claude | `CLAUDE_CODE_OAUTH_TOKEN` | a long-lived token, such as `claude setup-token` prints | Claude reads the variable |
-| Codex | `CODEX_AUTH_JSON` | the text of an `auth.json` of its own (see below) | written to `$CODEX_HOME/auth.json` |
+| Codex | `CODEX_AUTH_JSON` | the text of an `auth.json` (see below) | written to `$CODEX_HOME/auth.json`, its refresh token emptied |
 | Devin | `DEVIN_CREDS` | the text of Devin's `credentials.toml` | written to `$HOME/.local/share/devin/credentials.toml` |
 | Cursor | `CURSOR_API_KEY` | a Cursor API key | Cursor reads the variable |
 
@@ -1048,12 +1048,28 @@ writes the file readable only by its owner, prints nothing, and fails when the s
 empty; the run then fails naming the secret. A login the CLI refreshes during the run is refreshed
 only in the environment and deleted with it; the provider's secret keeps the login it was given.
 
-Give `CODEX_AUTH_JSON` a login of its own, not a copy of the `auth.json` on your machine: either
-one signed in with an API key, or a ChatGPT sign-in made only for the provider. A ChatGPT login
-refreshes its tokens as Codex runs, and each environment's refreshed tokens are deleted with it;
-if the service rotates the refresh token on use, the next run, or the machine the copy came from,
-can find its login signed out. Whether that happens is checked only by a live run (see
-`AGENTS.md`, "Bumping a CLI").
+Codex's ChatGPT login is the exception. OpenAI rotates its refresh token on each use and refuses
+one already used (Codex's `refresh_token_reused`), so a Codex that refreshed in an environment
+would spend the secret's refresh token and sign out the secret, and the machine its `auth.json`
+was copied from, for every later run. So the login step empties the refresh token, and the
+environment's Codex runs on the access token the secret holds. Codex refreshes only when that
+token is refused or within 5 minutes of its end (a ChatGPT access token lasts 10 days from the
+login's last refresh); without a refresh token it can't, and the run fails saying to sign in
+again. Nothing comes back from the environment, and eevee never holds the login, so whoever sets
+the secret keeps it current:
+
+- Copy the machine's `~/.codex/auth.json` into the secret again after the machine's Codex
+  refreshes it (its `last_refresh` moves, about every 10 days), before the access token's `exp`.
+  Since the environment never uses the refresh token, the machine's own login is safe to copy.
+- Empty its refresh token in the copy first, for example with
+  `jq '.tokens.refresh_token = ""' ~/.codex/auth.json`: the environment then holds none at all,
+  not even in the secret's variable, which a command an agent runs at level `full` could read
+  from another process.
+- Or give it an API-key login (`codex login --with-api-key` in a `CODEX_HOME` of its own), which
+  neither expires nor rotates.
+
+A secret whose `refresh_token` the step can't empty, such as one that isn't a string, fails the
+run, naming the secret.
 
 ### Hosts
 
@@ -1155,9 +1171,9 @@ with tools that sets out to disguise it. It also over-redacts: any token-like va
 such as an account id, is replaced wherever it appears in the output. The redaction runs `perl`
 from the image's `PATH`, so an agent at level `full` that puts its own `perl` ahead there can
 print anything as the output; that reveals no more than the agent could already print disguised.
-A Codex login the CLI refreshed escapes it when the agent removes or replaces `auth.json` before
-the redaction reads it: only the secret's own value, which no longer holds the refreshed tokens,
-is replaced then.
+A login the CLI refreshed escapes it when the agent removes or replaces the login file before the
+redaction reads it: only the secret's own value, which no longer holds the refreshed tokens, is
+replaced then. Codex can't refresh its ChatGPT login there, since its refresh token is emptied.
 
 ### Sessions on a provider
 

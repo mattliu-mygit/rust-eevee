@@ -65,6 +65,15 @@ pub fn codex_secret() -> String {
     .to_string()
 }
 
+/// Codex's `auth.json` as the login step writes it from [`codex_secret`]: its refresh token
+/// emptied.
+pub fn codex_login_written() -> String {
+    codex_secret().replace(
+        &format!("\"refresh_token\":\"{}\"", CODEX_TOKENS[2]),
+        "\"refresh_token\": \"\"",
+    )
+}
+
 /// Devin's login, the text of its `credentials.toml`.
 pub fn devin_secret() -> String {
     format!("devin_api_key = \"{DEVIN_TOKEN}\"\napi_server_url = \"https://devin.example.com\"\n")

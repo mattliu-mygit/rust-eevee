@@ -384,3 +384,60 @@ fn login_scripts_read_only_the_environment_variable() {
         assert!(!missing.path().join(file).exists(), "{cli:?}");
     }
 }
+
+/// Runs Codex's login script with `secret` in a folder of its own: whether it succeeded, what it
+/// printed, and the `auth.json` it left, if any.
+fn codex_login(secret: &str) -> (Option<i32>, Vec<u8>, Option<String>) {
+    let folder = Folder::new("codex-login");
+    let output = Command::new("sh")
+        .args(["-c", Cli::Codex.login_script().unwrap()])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("CODEX_HOME", folder.path().join("codex"))
+        .env("CODEX_AUTH_JSON", secret)
+        .current_dir(folder.path())
+        .output()
+        .unwrap();
+    let written = std::fs::read_to_string(folder.path().join("codex/auth.json")).ok();
+    (
+        output.status.code(),
+        [output.stdout, output.stderr].concat(),
+        written,
+    )
+}
+
+#[test]
+fn codexs_login_step_empties_the_refresh_token() {
+    // As JSON writes it compactly, with escapes in the token, and as Codex writes it, pretty.
+    let compact = r#"{"OPENAI_API_KEY":null,"tokens":{"id_token":"id-1","access_token":"access-1","refresh_token":"rt-\"quoted\\-1","account_id":"acct-1"},"last_refresh":"2026-12-01T00:00:00Z"}"#;
+    let pretty = "{\n  \"auth_mode\": \"chatgpt\",\n  \"tokens\": {\n    \"access_token\": \
+                  \"access-2\",\n    \"refresh_token\" :\n      \"rt-2\"\n  }\n}";
+    for secret in [compact, pretty] {
+        let (code, printed, written) = codex_login(secret);
+        assert_eq!(code, Some(0), "{}", String::from_utf8_lossy(&printed));
+        assert!(printed.is_empty(), "{}", String::from_utf8_lossy(&printed));
+        let written = written.unwrap();
+        assert!(!written.contains("rt-"), "{written}");
+        let login: serde_json::Value = serde_json::from_str(&written).unwrap();
+        let mut expected: serde_json::Value = serde_json::from_str(secret).unwrap();
+        expected["tokens"]["refresh_token"] = "".into();
+        assert_eq!(login, expected, "everything but the refresh token is kept");
+    }
+
+    // An API-key login, and one already without a refresh token, are written as they are.
+    for secret in [
+        r#"{"OPENAI_API_KEY":"sk-test-key-1234","tokens":null}"#,
+        r#"{"tokens": {"access_token": "access-3", "refresh_token": ""}}"#,
+    ] {
+        let (code, _, written) = codex_login(secret);
+        assert_eq!(code, Some(0));
+        assert_eq!(written.as_deref(), Some(secret));
+    }
+
+    // A refresh token in a form it doesn't empty fails the step, leaving no login.
+    let (code, printed, written) =
+        codex_login(r#"{"tokens": {"refresh_token": ["rt-4"], "access_token": "access-4"}}"#);
+    assert_eq!(code, Some(3));
+    assert!(printed.is_empty(), "{}", String::from_utf8_lossy(&printed));
+    assert_eq!(written, None);
+}

@@ -165,6 +165,7 @@ use eevee_sandbox::types::{
 
 use super::bridge::{self, Bridges, Unstarted};
 use super::full;
+use super::login;
 use super::redact::{
     REDACT_LIMIT, Redacted, TreeEntry, redact_command, redacted, stream_command, too_large,
 };
@@ -2459,6 +2460,14 @@ impl<'c> Job<'_, 'c> {
                     if deadline.is_some_and(|deadline| Instant::now() >= deadline) =>
                 {
                     return Err(Ok(Ended::TimedOut));
+                }
+                Ok(Command::Exited(code))
+                    if self.cli == Cli::Codex && code == login::CODEX_LOGIN_KEPT_REFRESH =>
+                {
+                    return Err(Err(Failure::Final(self.login_failed(
+                        "its refresh token is in a form eevee can't empty, and a refresh in the \
+                         environment would spend the secret's login",
+                    ))));
                 }
                 Ok(Command::Exited(code)) => {
                     return Err(Err(Failure::Final(
