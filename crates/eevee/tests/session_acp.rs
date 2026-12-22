@@ -681,16 +681,16 @@ fn resume_loads_the_session() {
         json!({"sessionId": "session-old", "cwd": setup.workdir().display().to_string(),
                "mcpServers": []})
     );
-    // `--model` names only a new session's model: a session nobody keeps says what it means,
-    // and the loaded session is switched to it, then to smart mode.
-    let new = setup.logged("new");
+    // `--model` sets only a new session's model, so the loaded session itself is switched to
+    // the model it offers, then to smart mode; no other session is opened.
+    assert_eq!(setup.logged("new"), Vec::<Value>::new());
     assert_eq!(
-        new.iter().map(|e| e["params"].clone()).collect::<Vec<_>>(),
-        [json!({"cwd": setup.workdir().display().to_string(), "mcpServers": []})]
-    );
-    assert_eq!(
-        setup.logged("config")[0]["params"],
-        json!({"sessionId": "session-old", "configId": "model", "value": "devin-model"})
+        setup
+            .logged("config")
+            .iter()
+            .map(|e| e["params"].clone())
+            .collect::<Vec<_>>(),
+        [json!({"sessionId": "session-old", "configId": "model", "value": "devin-model"})]
     );
     assert_eq!(
         setup.logged("mode")[0]["params"],
@@ -720,6 +720,57 @@ fn resume_loads_the_session() {
     spec.resume = Some("session-older".into());
     let session = Session::start(&spec).unwrap();
     assert_eq!(session.id(), "session-older");
+}
+
+#[test]
+fn a_loaded_session_keeps_its_model_under_a_name_it_doesnt_offer() {
+    // `devin-fast` is an alias Devin resolves only for a new session; the loaded session offers
+    // no model by that name, so it keeps the model, thought level, and speed it was created with,
+    // and no other session is opened to learn what the alias means.
+    let setup = Setup::new("session-resume-alias");
+    let mut spec = setup.devin();
+    spec.agent = Agent::Devin {
+        model: Some("devin-fast".into()),
+        options: DevinOptions::default(),
+    };
+    let session = Session::resume(&spec, "session-old").unwrap();
+    assert_eq!(setup.logged("load").len(), 1);
+    assert_eq!(setup.logged("new"), Vec::<Value>::new());
+    assert_eq!(setup.logged("config"), Vec::<Value>::new());
+    let turn = session.turn("Hello?").unwrap();
+    until(&turn, ended);
+    let prompt = &setup.logged("prompt")[0];
+    assert_eq!(
+        [&prompt["model"], &prompt["thought_level"], &prompt["speed"]],
+        [&json!("old-model"), &json!("low"), &json!("standard")]
+    );
+
+    // A loaded session already on the spec's model isn't switched.
+    let setup = Setup::new("session-resume-same");
+    let mut spec = setup.devin();
+    spec.agent = Agent::Devin {
+        model: Some("old-model".into()),
+        options: DevinOptions::default(),
+    };
+    let _session = Session::resume(&spec, "session-old").unwrap();
+    assert_eq!(setup.logged("load").len(), 1);
+    assert_eq!(setup.logged("config"), Vec::<Value>::new());
+
+    // A new session takes the alias's model, thought level, and speed.
+    let setup = Setup::new("session-new-alias");
+    let mut spec = setup.devin();
+    spec.agent = Agent::Devin {
+        model: Some("devin-fast".into()),
+        options: DevinOptions::default(),
+    };
+    let session = Session::start(&spec).unwrap();
+    let turn = session.turn("Hello?").unwrap();
+    until(&turn, ended);
+    let prompt = &setup.logged("prompt")[0];
+    assert_eq!(
+        [&prompt["model"], &prompt["thought_level"], &prompt["speed"]],
+        [&json!("devin-model"), &json!("high"), &json!("fast")]
+    );
 }
 
 /// Whether process `pid` is gone.

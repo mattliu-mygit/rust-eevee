@@ -19,7 +19,10 @@
 //! workdir, in a process group of its own, with the run's minimal environment ([`crate::env`]),
 //! and opens a session: `initialize`, then `session/new` (or `session/load` to resume), after
 //! `authenticate` when Cursor asks for its login, waiting up to 180 s for each answer
-//! (`SETUP_TIMEOUT`). Then it sets the mode the spec's level needs:
+//! (`SETUP_TIMEOUT`). Devin's `--model` sets only a new session's model, so a loaded Devin
+//! session runs the spec's model only when its `model` config option offers that exact name:
+//! `session/set_config_option` then switches that same session to it, if it runs another. Then
+//! it sets the mode the spec's level needs:
 //!
 //! | Level  | Devin          | Cursor  | Custom ACP command   |
 //! | ------ | -------------- | ------- | -------------------- |
@@ -623,17 +626,6 @@ impl Session {
                 if initialized["agentCapabilities"]["loadSession"] != json!(true) {
                     return Err(refused(format!("{name} can't load an earlier session")));
                 }
-                // `--model` names only a new session's model: a session nobody keeps, as none
-                // without a prompt is, says what it means, and the loaded one is switched to it.
-                let wanted = match (preset, &spec.agent) {
-                    (Some(Cli::Devin), Agent::Devin { model: Some(_), .. }) => conn
-                        .call(
-                            "session/new",
-                            json!({"cwd": workdir, "mcpServers": servers}),
-                        )
-                        .ok(),
-                    _ => None,
-                };
                 conn.lock().loading = true;
                 let loaded = conn.open(
                     login,
@@ -641,13 +633,17 @@ impl Session {
                     json!({"sessionId": id, "cwd": workdir, "mcpServers": servers}),
                 );
                 conn.lock().loading = false;
-                let mut current = loaded
+                let loaded = loaded
                     .map_err(|e| failed(format!("{name} couldn't load the session {id}: {e}")))?;
-                if let Some(wanted) = wanted {
-                    current = switch_model(conn, id, &wanted, current);
+                if preset == Some(Cli::Devin)
+                    && let Agent::Devin {
+                        model: Some(model), ..
+                    } = &spec.agent
+                {
+                    switch_model(conn, id, model, &loaded);
                 }
                 self.id = id.to_string();
-                current
+                loaded
             }
             None => {
                 let mut params = json!({"cwd": workdir, "mcpServers": servers});
@@ -2183,29 +2179,23 @@ fn set_mode(conn: &Conn, id: &str, level: Level, mode: &str, opened: &Value) -> 
     })
 }
 
-/// Switches a loaded session (whose configuration is `current`) to the model, thought level,
-/// and speed a new session gets (`wanted`), each one the session offers; the configuration the
-/// last switch returned. A switch that fails leaves that setting as it was.
-fn switch_model(conn: &Conn, id: &str, wanted: &Value, mut current: Value) -> Value {
-    for key in ["model", "thought_level", "speed"] {
-        let Some(value) = acp::config_value(wanted, key) else {
-            continue;
-        };
-        // Switching the model can drop or reset the others, so each is checked against the
-        // configuration the last switch returned.
-        if !acp::offers(&current, key, &value)
-            || acp::config_value(&current, key).as_deref() == Some(&value)
-        {
-            continue;
-        }
-        if let Ok(changed) = conn.call(
-            "session/set_config_option",
-            json!({"sessionId": id, "configId": key, "value": value}),
-        ) {
-            current = changed;
-        }
+/// Switches the loaded Devin session `id`, whose `session/load` result is `loaded`, to `model`
+/// when the session offers it as a value of its `model` config option and runs another model.
+/// `devin acp --model` sets only a new session's model, and takes the fuzzy names Devin's
+/// `/model` does (a family, an alias, part of a name), which only Devin resolves, while
+/// `session/set_config_option` takes only an offered value: a loaded session keeps its own
+/// model under any other name, as it does in Devin. Devin resets the thought level and speed to
+/// the new model's defaults. A switch that fails leaves the model as it was.
+fn switch_model(conn: &Conn, id: &str, model: &str, loaded: &Value) {
+    if !acp::offers(loaded, "model", model)
+        || acp::config_value(loaded, "model").as_deref() == Some(model)
+    {
+        return;
     }
-    current
+    let _ = conn.call(
+        "session/set_config_option",
+        json!({"sessionId": id, "configId": "model", "value": model}),
+    );
 }
 
 /// The spec's MCP servers as `session/new` and `session/load` take them.

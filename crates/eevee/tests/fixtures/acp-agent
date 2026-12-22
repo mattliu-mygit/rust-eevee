@@ -2,10 +2,11 @@
 """A stand-in ACP agent for eevee's session tests, run as `python3 acp-agent [--cursor] [args]`.
 
 It speaks the messages `devin acp` sends, one JSON-RPC 2.0 object per line: initialize
-(loadSession true, after a `_vendor/hello` notification), session/new (offering Devin's modes),
-session/load (replaying an old reply and the user's message first; a loaded session keeps its
-old model), session/set_mode, session/set_config_option (its mode or its model), session/prompt, and session/cancel. What a prompt does depends on
-its last block's text:
+(loadSession true, after a `_vendor/hello` notification), session/new (offering Devin's modes
+and its model, thought level, and speed config options), session/load (replaying an old reply
+and the user's message first; a loaded session keeps its old configuration), session/set_mode,
+session/set_config_option (its mode or its model), session/prompt, and session/cancel. What a
+prompt does depends on its last block's text:
 
 - "approve": asks permission (request 101) to run a command; an answer selecting an option adds
   a chunk naming it and ends the turn; a cancelled answer ends it cancelled.
@@ -40,7 +41,11 @@ the turn.
 STAND_IN_MODES, a comma-separated list, replaces the modes it offers; with STAND_IN_REFUSE_MODES
 set, it refuses every mode change.
 
-As Devin, it reads `--model` only after `acp`, where `devin acp` takes it.
+As Devin, it reads `--model` only after `acp`, where `devin acp` takes it. As Devin 3000.11 does,
+the name may be an alias (`devin-fast` here) that it resolves to a model, a thought level, and a
+speed, and it sets only a new session's configuration; session/set_config_option takes only a
+value its option offers ("Invalid value" otherwise) and answers with the configuration alone,
+and switching the model resets the thought level and speed to their defaults.
 
 It appends what it saw to agent-log.jsonl in its working folder: its start (argv, the folder,
 the environment, its pid), each session it opened, each mode it was set to, each prompt's blocks, each
@@ -71,9 +76,14 @@ args = sys.argv[1:]
 # default model, as Devin 3000.11 does.
 if not CURSOR and "acp" in args:
     args = args[args.index("acp") + 1:]
-model = next((a.split("=", 1)[1] for a in args if a.startswith("--model=")),
-             args[args.index("--model") + 1] if "--model" in args else "default-model")
-MODELS = ["default-model", "old-model", model]
+name = next((a.split("=", 1)[1] for a in args if a.startswith("--model=")),
+            args[args.index("--model") + 1] if "--model" in args else "default-model")
+ALIASES = {"devin-fast": ("devin-model", "high", "fast")}
+DEFAULTS = ("medium", "standard")
+model, thought, speed = ALIASES.get(name, (name,) + DEFAULTS)
+MODELS = ["default-model", "old-model", "devin-model"]
+if model not in MODELS:
+    MODELS.append(model)
 
 
 def send(message):
@@ -95,16 +105,22 @@ def log(entry):
         out.write(json.dumps(entry) + "\n")
 
 
+def select(id, current, values):
+    return {"id": id, "name": id.title(), "category": id, "type": "select",
+            "currentValue": current, "options": [{"value": v, "name": v.title()} for v in values]}
+
+
+def configuration():
+    return {"configOptions": [
+        select("mode", mode, MODES), select("model", model, MODELS),
+        select("thought_level", thought, ["low", "medium", "high"]),
+        select("speed", speed, ["standard", "fast"])]}
+
+
 def modes():
-    return {
-        "modes": {"currentModeId": mode,
-                  "availableModes": [{"id": m, "name": m.title()} for m in MODES]},
-        "configOptions": [
-            {"id": "mode", "name": "Session Mode", "category": "mode", "type": "select",
-             "currentValue": mode, "options": [{"value": m, "name": m.title()} for m in MODES]},
-            {"id": "model", "name": "Model", "category": "model", "type": "select",
-             "currentValue": model, "options": [{"value": m, "name": m} for m in MODELS]}],
-    }
+    return dict(modes={"currentModeId": mode,
+                       "availableModes": [{"id": m, "name": m.title()} for m in MODES]},
+                **configuration())
 
 
 log({"event": "started", "argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ),
@@ -136,16 +152,23 @@ for line in sys.stdin:
     elif method == "session/load":
         log({"event": "load", "params": message["params"]})
         SESSION = message["params"]["sessionId"]
-        # A loaded session keeps the model it was created with.
-        model = "old-model"
+        # A loaded session keeps the configuration it was created with.
+        model, thought, speed = "old-model", "low", "standard"
+        update(dict(sessionUpdate="config_option_update", **configuration()))
         update({"sessionUpdate": "user_message_chunk",
                 "content": {"type": "text", "text": "an old question"}})
         chunk("(an old reply, replayed)")
         send({"id": message["id"], "result": modes()})
     elif method == "session/set_config_option" and message["params"]["configId"] == "model":
         log({"event": "config", "params": message["params"]})
+        if message["params"]["value"] not in MODELS:
+            send({"id": message["id"], "error": {
+                "code": -32602, "message": "Invalid params",
+                "data": "Invalid value '%s' for config option 'model'" % message["params"]["value"]}})
+            continue
         model = message["params"]["value"]
-        send({"id": message["id"], "result": modes()})
+        thought, speed = DEFAULTS
+        send({"id": message["id"], "result": configuration()})
     elif method in ("session/set_mode", "session/set_config_option"):
         params = message["params"]
         wanted = params.get("modeId", params.get("value"))
@@ -155,11 +178,13 @@ for line in sys.stdin:
             continue
         mode = wanted
         update({"sessionUpdate": "current_mode_update", "currentModeId": mode})
-        send({"id": message["id"], "result": {} if method == "session/set_mode" else modes()})
+        send({"id": message["id"],
+              "result": {} if method == "session/set_mode" else configuration()})
     elif method == "session/prompt":
         prompt_id = message["id"]
         blocks = message["params"]["prompt"]
-        log({"event": "prompt", "prompt": blocks, "mode": mode, "model": model})
+        log({"event": "prompt", "prompt": blocks, "mode": mode, "model": model,
+             "thought_level": thought, "speed": speed})
         text = blocks[-1]["text"]
         stop_slowly = "stop slowly" in text
         deaf = "deaf" in text
