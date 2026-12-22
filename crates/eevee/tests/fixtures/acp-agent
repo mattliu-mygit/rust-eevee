@@ -15,7 +15,8 @@ its last block's text:
 - "crash": writes "crashed on purpose" to stderr and exits 3 mid-turn.
 - "leak": answers with Devin's login file, read where a run on the fake provider put it
   (`$FAKE_PROVIDER_ROOT$HOME/.local/share/devin/credentials.toml`), in a text chunk, and the
-  value of the variable `DEVIN_CREDS` (or "unset"), then ends the turn.
+  value of the variable `DEVIN_CREDS` (or "unset"), and of `GH_TOKEN` when it is set, then ends
+  the turn.
 - "flood": sends a text chunk of 16 MiB and one byte, in one line, then ends the turn.
 - "remember ...": appends the prompt to its session store (`$FAKE_PROVIDER_ROOT$HOME/.local/
   share/devin/cli/sessions.db`, Devin's), answers "noted", and ends the turn; "recall" answers
@@ -184,6 +185,8 @@ for line in sys.stdin:
                 if line.startswith("devin_api_key"):
                     chunk(" the key is " + line.split('"')[1] + ".")
             chunk("variable: " + os.environ.get("DEVIN_CREDS", "unset"))
+            if "GH_TOKEN" in os.environ:
+                chunk(" github: " + os.environ["GH_TOKEN"])
             send({"id": prompt_id, "result": {"stopReason": "end_turn"}})
             prompt_id = None
             continue

@@ -116,6 +116,7 @@ Where each mapping came from, and what pins it:
 | `auto` (`run_once`), Devin's `full`, structured answers outside the golden record (Codex's `-o` and `--output-schema`, Devin's answer file), and `resume` | the review tool's PR review jobs and its ask conversations, which continue one message at a time | the same `tests/once_*.rs` |
 | `full` on a provider (`run_once`), with read-only inputs | Devin: the experiment calls' tool-using steps on a provider (dangerous mode, output to files read back redacted, read-only folders by tar modes); Claude's and Codex's everything-allowed flags are the CLIs' own | `tests/provider_full.rs` |
 | `run_once` on a provider: secret logins, hosts, redaction, retries, and cleanup | the experiment calls' secret mode, login preambles, and in-environment redaction | `tests/provider_login.rs`, `tests/provider_run.rs`, and `src/provider/redact.rs`'s unit tests |
+| A placement's other secrets (`ProviderPlacement::secrets`), for runs and sessions | new in eevee, for a chat app's repository tasks, whose agent pushes its branch | `tests/provider_secrets.rs`, `tests/provider_session_live.rs`, and `src/provider/redact.rs`'s unit tests |
 | Runs from a snapshot, before commands, services, after commands, session carry, and socket bridges on a provider | new in eevee, for a review tool's agent steps and ask conversations on a provider | `tests/provider_snapshot.rs`, `tests/provider_services.rs`, `tests/provider_after.rs`, `tests/provider_session.rs`, `tests/provider_bridge.rs` |
 | Runs in the product's own environment (`ProviderPlacement::environment`, `once::environment_request`), and sessions there without carry, which never pause and bring their after commands' outputs back once at `Session::finish` | new in eevee, for a review tool that restores its snapshot once per review, and streams its agent step's tool calls live | `tests/provider_shared.rs` |
 | ACP sessions (Devin, Cursor, custom agents) | an experiment-planning chat's ACP client | `tests/session_acp.rs` with `tests/fixtures/acp-agent` |
@@ -195,7 +196,10 @@ change to `src/provider/` (`README.md`'s "Running on a provider" says why for us
   puts, not in any provider message eevee sends or reads. The create request names the CLI's
   secret (`Cli::secret`); a step that needs the value reads the variable by name inside the
   environment, as the login scripts do (`printf`, an `sh` builtin, so it is in no process's
-  argv), and prints nothing. `additions.env` may not set the secret.
+  argv), and prints nothing. `additions.env` may not set the secret. The placement's other
+  secrets (`ProviderPlacement::secrets`, such as `GH_TOKEN`) are named in the same create
+  request and kept the same way, and every redaction reads them with the login
+  (`redacted_secrets`), so nothing that comes back holds them either.
 - **Never `get` a file the agent could have touched.** Everything a run reads back comes only as
   the redaction step's printed output (`REDACT_SCRIPT`), which opens each file once, without
   following a link, and reads it once. A new output file goes in the command line's `outputs`,
@@ -263,8 +267,9 @@ change to `src/provider/` (`README.md`'s "Running on a provider" says why for us
   made and deletes: the guard removes only the run's folder and outputs there (a session's end
   first stops every process of its agent's user there), and what a run's CLI left running stays, so a later run there can't rely on its start check's view of the
   snapshot's folder; the README says to share one only between runs the product trusts alike.
-  Its hosts and login secret are those of the `once::environment_request` it was made with, not
-  each run's, so the product makes one per CLI and set of hosts.
+  Its hosts, login secret, and other secrets are those of the `once::environment_request` it was made with, not
+  each run's, so the product makes one per CLI and set of hosts, and names the request's secrets
+  in each run there, since a run's redaction replaces only the secrets it names.
 - **Each environment reaches only its CLI's hosts and `additions.hosts`.** A host is added to a
   CLI's list in `src/provider/login.rs` with the reason; Devin's login adds hosts only from the
   keys `LOGIN_SERVER_KEYS` names, since the allowlist is where a run could send what it read.

@@ -533,6 +533,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             start_in: None,
             session: None,
             idle: None,
+            secrets: Vec::new(),
         }),
         login: Login::Secret,
         additions: Additions {
@@ -637,6 +638,9 @@ refusing a provider that doesn't speak contract version 1, are the product's.
   `DEFAULT_SETUP_TIMEOUT` (10 minutes); see [Timeouts](#timeouts).
 - `session`: `Some(SessionCarry { restore, save, outputs })` carries the CLI's session from run to run
   as an archive on this machine, or `None` (see [Session carry](#session-carry)).
+- `secrets`: names of more provider secrets the environment gets besides the CLI's login, such
+  as `GH_TOKEN` for an agent that pushes its branch, or none (see
+  [Other secrets](#other-secrets)).
 
 The spec takes `login: Login::Secret` and `settings: none`. The environment lives the
 placement's `setup_timeout` plus the run's `timeout` plus 5 minutes, so one whose run lost track
@@ -655,13 +659,16 @@ of it still ends soon after the run would have. Before anything is created, eeve
   a `start_in` `RunSpec::check` refuses (see [Runs from a snapshot](#runs-from-a-snapshot));
 - whose `additions.env` sets the CLI's login secret, or whose `additions.hosts` holds anything but
   plain host names;
+- whose `secrets` name something that isn't a variable name, the CLI's login secret, a name
+  twice, or a variable the run sets (`additions.env`, or eevee's own, such as `HOME` and the
+  proxy's);
 - of a custom ACP agent, which has no provider secret to sign in with;
 - from a snapshot on a provider without snapshots, or with a socket bridge on one that can't give
   a command stdin, or whose `additions.sockets` `RunSpec::check` refuses (see
   [Socket bridges](#socket-bridges)).
 
 Each attempt then creates the environment from the image, reaching only the CLI's hosts and the
-spec's, with the CLI's login secret and the labels; writes Codex's or Devin's login from the
+spec's, with the CLI's login secret, the placement's other `secrets`, and the labels; writes Codex's or Devin's login from the
 secret; puts the run's files at `/tmp/eevee-run-<random>`: the local workdir's contents as
 `work/` (links kept as links, never followed), the run's folder (`run/`, holding the files the
 command line names, such as Devin's prompt and Codex's schema), and a fresh home (`home/`);
@@ -737,10 +744,13 @@ Each run from a snapshot restores it, which for a large snapshot takes most of a
 product that runs several things in the same checkouts, such as an agent and its own test
 commands, can restore it once: it makes the environment itself, with the request
 `eevee::once::environment_request(&spec, lifetime)` gives (the snapshot, image, and resources,
-the CLI's hosts and the spec's, and the CLI's login secret), names it in the placement's
-`environment`, keeping `from_snapshot`, and deletes it once its runs end. The environment's
-network, secrets, image, and resources are those of the request it was made with, not each
-run's, so make one per CLI and set of hosts.
+the CLI's hosts and the spec's, the CLI's login secret, and the placement's other `secrets`),
+names it in the placement's `environment`, keeping `from_snapshot`, and deletes it once its runs
+end. The environment's network, secrets, image, and resources are those of the request it was
+made with, not each run's, so make one per CLI and set of hosts. Every command there has all of
+its secrets, but a run's redaction replaces only those the run names, so give each run there the
+`secrets` the request was made with: a secret a run leaves out comes back in the clear wherever
+its CLI prints it.
 
 The run then uses that environment. eevee creates nothing and never retries in another
 environment; a provider error before the CLI's command is retried in the same one, where what a
@@ -1071,6 +1081,39 @@ secret keeps it current:
 
 A secret whose `refresh_token` the step can't empty, such as one that isn't a string, fails the
 run, naming the secret.
+
+### Other secrets
+
+A run or a session may need a secret besides its CLI's login, such as `GH_TOKEN` for an agent
+that pushes its branch with `gh` or `git`. `ProviderPlacement::secrets` names them, and they
+follow the login's rules:
+
+- Their values never reach eevee. The create request names them with the login's, the provider
+  resolves each from its secret store (for the CoreWeave provider, team secrets of that name),
+  and every command in the environment gets each as the variable of the same name. eevee's
+  commands only name them; they are never in a command's arguments or variables, a file eevee
+  puts, or a message.
+- A name the provider can't resolve fails the create (`invalid`, naming it), so the run or the
+  session fails with nothing left behind, rather than running without it.
+- Before anything is created, eevee refuses a name that isn't a variable name, the CLI's own
+  login secret, a name given twice, and one a variable of the run would set: one in
+  `additions.env`, or one eevee sets for the CLI there (its home, Codex's `CODEX_HOME`, the dead
+  proxy's, and its command line's).
+- The redaction ([What comes back](#what-comes-back)) and a session's line redactor replace
+  their values as they do the login's, in everything they read back: the CLI's output, a
+  session's stream, the outputs, and the before, service, and after commands' logs, with the same
+  limits (a value under 8 characters, or written in another form, passes). A carried session
+  holding one fails its save, as one holding the login does. What streams back unredacted at
+  level `none` can't hold one, as the CLI there runs no command to read it.
+
+Unlike the login, the CLI keeps them at every level, as does every command there: the before
+commands, the services, and the after commands run without only the login's variable. So the
+agent can use one, and at a level with tools it can also read and send it anywhere its hosts
+reach: name only secrets the agent may hold, and give them the least scope that does the job (a
+token for one repository, say). In the product's own environment
+([Sharing one environment](#sharing-one-environment)) the secrets are those of the request it
+was made with, as its login is, and every command there has them whatever a run names; a run's
+redaction replaces only those it names, so each run there names them all.
 
 ### Hosts
 
@@ -1475,13 +1518,14 @@ provider never answers, within `create`'s 10 minutes, is left to its lifetime an
 
 A provider's environment holds only what eevee puts, so it is where the levels with tools belong:
 
-- `none`, `read_only`, `auto`, and `full` all run there, with `settings: none`; `settings: user`
-  is refused, since the user's settings, rules, MCP servers, and plugins exist only on this
+- `none`, `read_only`, `auto`, and `full` all run there, with `settings: none`, and a session's
+  `ask` too (Devin's accept-edits mode, whose permission requests come back as approval events
+  for the user to answer, as on this machine); `settings: user` is refused, since the user's settings, rules, MCP servers, and plugins exist only on this
   machine. `full` needs no `allow_full_locally` there: Claude's
   `--dangerously-skip-permissions`, Codex's `--dangerously-bypass-approvals-and-sandbox` (with
   `network: true`), and Devin's dangerous mode. Cursor runs only level `none` there, as here.
 - Two refusals that hold on this machine don't hold there, since the environment has none of the
-  user's files: Devin's `settings: none` above level `none`, and Claude's `auto` with
+  user's files: Devin's `settings: none` above level `none` (`read_only`, `ask`, `auto`, `full`), and Claude's `auto` with
   `settings: none`, which loads no MCP server (`--strict-mcp-config`).
 - The workdir checks read the local workdir, whose contents are what eevee puts: Devin's own
   `.devin/` config below `full` and Claude's `.claude/settings.json` and

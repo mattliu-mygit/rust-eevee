@@ -322,11 +322,13 @@ fn a_devin_session_at_full_on_a_provider_opens_with_dot_devin() {
     std::fs::create_dir_all(below.workdir().join(".devin")).unwrap();
     std::fs::write(below.workdir().join(".devin/hooks.v1.json"), "{}").unwrap();
     let provider = below.provider();
-    let mut spec = provider_spec(&below, &provider);
-    spec.profile.level = Level::Auto;
-    let error = Session::start(&spec).err().expect("refused");
-    assert_eq!(error.kind, Kind::Refused, "{error}");
-    assert!(error.message.contains(".devin"), "{error}");
+    for level in [Level::Auto, Level::Ask] {
+        let mut spec = provider_spec(&below, &provider);
+        spec.profile.level = level;
+        let error = Session::start(&spec).err().expect("refused");
+        assert_eq!(error.kind, Kind::Refused, "{level:?}: {error}");
+        assert!(error.message.contains(".devin"), "{level:?}: {error}");
+    }
     assert!(below.sent("create").is_empty());
 }
 
@@ -364,6 +366,132 @@ fn the_agent_never_sees_the_secret_variable() {
             .starts_with("/tmp/eevee-run-"),
         "{started}"
     );
+}
+
+#[test]
+fn a_sessions_other_secrets_reach_its_agent_and_come_back_replaced() {
+    let world = world("session-live-secrets");
+    let provider = world.provider();
+    let mut spec = provider_spec(&world, &provider);
+    placement(&mut spec).secrets = vec!["GH_TOKEN".into()];
+    let session = Session::start(&spec).unwrap();
+    let leaked = run_turn(&session, "leak the login");
+    session.stop().unwrap();
+    assert_eq!(
+        world.sent("create")[0]["definition"]["secrets"],
+        json!(["DEVIN_CREDS", "GH_TOKEN"])
+    );
+    // The agent keeps the other secret, never its login's variable, and the stream replaced
+    // both values.
+    let started = &logged(&world, "started")[0];
+    assert_eq!(started["env"]["GH_TOKEN"], GH_SECRET, "{started}");
+    assert!(started["env"].get("DEVIN_CREDS").is_none(), "{started}");
+    let text: String = leaked
+        .iter()
+        .filter_map(|event| match event {
+            Event::Message { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(text.contains("github: [redacted]"), "{text:?}");
+    assert!(text.contains("variable: unset"), "{text:?}");
+    world.assert_no_secret();
+    assert!(world.environments().is_empty());
+}
+
+#[test]
+fn a_devin_session_at_ask_on_a_provider_asks_and_takes_the_answer() {
+    let world = world("session-live-ask");
+    let provider = world.provider();
+    let mut spec = provider_spec(&world, &provider);
+    spec.profile.level = Level::Ask;
+    assert_eq!(spec.profile.settings, Settings::None);
+    let session = Session::start(&spec).unwrap();
+    // The agent asks to run a command; the request comes back through the redactor as an
+    // approval, and the user's answer goes back on its stdin.
+    for (answer, said) in [("allow", "Chose allow."), ("reject", "Chose reject.")] {
+        let turn = session.turn("approve it").unwrap();
+        let mut seen = Vec::new();
+        loop {
+            let event = turn
+                .events()
+                .recv_timeout(WAIT)
+                .expect("the turn's next event");
+            if let Event::ApprovalRequested {
+                request_id,
+                options,
+                ..
+            } = &event
+            {
+                let ids: Vec<&str> = options.iter().map(|o| o.option_id.as_str()).collect();
+                assert_eq!(ids, ["allow", "reject"]);
+                turn.respond(request_id, Answer::Option(answer.into()))
+                    .unwrap();
+            }
+            let ended = matches!(event, Event::TurnEnded { .. });
+            seen.push(event);
+            if ended {
+                break;
+            }
+        }
+        turn.wait().unwrap();
+        assert!(
+            seen.iter()
+                .any(|e| matches!(e, Event::ApprovalRequested { .. })),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|e| matches!(e, Event::Message { text, .. } if text == said)),
+            "{seen:?}"
+        );
+    }
+    // A request the turn's interrupt cuts off is denied, never approved.
+    let turn = session.turn("approve it").unwrap();
+    loop {
+        let event = turn
+            .events()
+            .recv_timeout(WAIT)
+            .expect("the turn's next event");
+        if matches!(event, Event::ApprovalRequested { .. }) {
+            turn.interrupt().unwrap();
+        }
+        if matches!(event, Event::TurnEnded { .. }) {
+            break;
+        }
+    }
+    let _ = turn.wait();
+    session.stop().unwrap();
+    // Devin's default mode, which asks before what its permissions don't allow, for every turn.
+    let modes: Vec<Value> = logged(&world, "prompt")
+        .iter()
+        .map(|entry| entry["mode"].clone())
+        .collect();
+    assert_eq!(modes, ["accept-edits", "accept-edits", "accept-edits"]);
+    let answers: Vec<Value> = logged(&world, "answer")
+        .iter()
+        .filter(|entry| entry["id"] == 101)
+        .map(|entry| entry["result"]["outcome"].clone())
+        .collect();
+    assert_eq!(
+        answers,
+        [
+            json!({"outcome": "selected", "optionId": "allow"}),
+            json!({"outcome": "selected", "optionId": "reject"}),
+            json!({"outcome": "cancelled"}),
+        ]
+    );
+    world.assert_no_secret();
+    assert!(world.environments().is_empty());
+
+    // On this machine Devin's ask still takes the user's settings.
+    let mut local = provider_spec(&world, &provider);
+    local.profile.level = Level::Ask;
+    local.placement = Placement::Local;
+    local.login = Login::Stored;
+    let error = Session::start(&local).err().expect("refused");
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("settings: none"), "{error}");
 }
 
 #[test]

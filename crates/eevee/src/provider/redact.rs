@@ -61,12 +61,14 @@ for my $secret (keys %found) {
 /// limit>` the most it reads of the trees together, and so of any file in them
 /// ([`SESSION_LIMIT`]), `<secret>`
 /// names the variable holding the login (the provider's secret, which eevee's own steps get),
+/// then those holding the run's other secrets (`ProviderPlacement::secrets`), each after a
+/// comma, whose values it replaces as the login's,
 /// `<login file>` is where the login was written, relative to `/` (empty for none), read now in
 /// case the CLI refreshed it, `<n>` is how many trees follow, and each tree and file is a path
 /// relative to `/`.
 ///
 /// What it replaces, with `[redacted]`, longest first, as written, as a JSON string escapes it,
-/// and each of those with `/` escaped as `\/`: each login's whole text; the value of each of its
+/// and each of those with `/` escaped as `\/`: each login's whole text, and each other secret's; the value of each of its
 /// `key = value` lines whose key names a key, token, secret, or password; and each quoted string
 /// value in it (not a JSON key) that looks like a token: only letters, digits, and `._~+/=-`.
 /// Each at least 8 characters.
@@ -123,7 +125,7 @@ sub slurp {
   close $in;
   return $content;
 }
-my @texts = grep { defined && length } ($ENV{$name});
+my @texts = grep { defined && length } map { $ENV{$_} } split /,/, $name;
 if (length $login) {
   my $text = slurp($login, $limit);
   push @texts, $text if defined $text && length $text;
@@ -190,7 +192,8 @@ print @out;
 );
 
 /// The command line that runs [`REDACT_SCRIPT`] from `/` on `trees` and `files`, for the login
-/// in the secret `secret`, also written at `login_file`; every path is absolute in the
+/// in the secret `secret` (then the run's other secrets, each after a comma), also written at
+/// `login_file`; every path is absolute in the
 /// environment and given relative to `/`, so a provider that runs commands outside the
 /// environment's own `/` (the fake) still reads the environment's files.
 pub(crate) fn redact_command(
@@ -252,7 +255,7 @@ pub(crate) const STREAM_FAILED: &str = "eevee-redact-stream: failed";
 /// replaced, for an agent whose output streams back while it runs (a session's). Run as
 /// `perl -e REDACT_STREAM -- <cap> <secret> <login file>`, from `/`, the arguments as
 /// [`REDACT_SCRIPT`]'s, `<cap>` being [`STREAM_LINE_CAP`]: it replaces the same values,
-/// longest first, with `[redacted]` (`secrets_perl!`), from the secret's variable and the login
+/// longest first, with `[redacted]` (`secrets_perl!`), from the secrets' variables and the login
 /// file, which it reads again before each line, so a login the CLI refreshes is replaced too;
 /// values it learned stay replaced. It reads the file as [`REDACT_SCRIPT`] does, once per look,
 /// without following a link; a missing file adds nothing.
@@ -360,7 +363,7 @@ sub put {
     $at += $wrote;
   }
 }
-learn($ENV{$name});
+learn(map { $ENV{$_} } split /,/, $name);
 reread();
 my $buffer = "";
 my $from = 0;
@@ -386,20 +389,21 @@ exit 0;
 /// the `cd`, as the setup's check finds it (an absolute path, else exit 125), so a relative folder
 /// of the `PATH` can't find another in the workdir, its stdout and stderr each through [`REDACT_STREAM`] (`$6`)
 /// to the command's own, from `/`, where it starts: `$1` names the login's variable, which the
-/// agent runs without when `$2` is `1` (a CLI whose login is a file), `$3` is the login file
-/// relative to `/` (empty for none), and `$4` the line cap. The agent reads the command's stdin;
-/// the redactors have the variable and stay this command's user, root, which the agent's user
-/// can't reach; the agent's subshell has no variable.
+/// agent runs without when `$2` is `1` (a CLI whose login is a file), then the variables of the
+/// run's other secrets, which the agent keeps, each after a comma; the redactors read them all.
+/// `$3` is the login file relative to `/` (empty for none), and `$4` the line cap. The agent
+/// reads the command's stdin; the redactors have the variables and stay this command's user,
+/// root, which the agent's user can't reach; the agent's subshell has no login variable.
 pub(crate) const STREAM: &str = "n=$1 u=$2 l=$3 c=$4 d=$5 s=$6 a=$7 w=$8; shift 8; \
-     { ( if [ \"$u\" = 1 ]; then unset \"$n\" || exit 125; fi; \
+     { ( if [ \"$u\" = 1 ]; then unset \"${n%%,*}\" || exit 125; fi; \
      p=$(command -v perl) || exit 125; case $p in /*) ;; *) exit 125 ;; esac; \
      cd \"$d\" && exec \"$p\" -e \"$w\" -- \"$a\" \"$@\" ) \
      2>&1 1>&3 3>&- | perl -e \"$s\" -- \"$c\" \"$n\" \"$l\" >&2 3>&-; } 3>&1 | \
      perl -e \"$s\" -- \"$c\" \"$n\" \"$l\"";
 
 /// The command that runs `agent` in the folder `start` with its output through
-/// [`REDACT_STREAM`] ([`STREAM`]), for the login in the secret `secret`, also written at
-/// `login_file`, the agent without the secret's variable when `unset` and as its own user
+/// [`REDACT_STREAM`] ([`STREAM`]), for the login in the secret `secret` (then the run's other
+/// secrets, each after a comma), also written at `login_file`, the agent without the secret's variable when `unset` and as its own user
 /// ([`super::user::AGENT_ID`]); paths absolute in the environment, given relative to `/`.
 pub(crate) fn stream_command(
     secret: &str,
@@ -734,6 +738,73 @@ mod tests {
         let (code, stdout) = limited(64);
         assert_eq!(code, 2);
         assert_eq!(too_large(&stdout), Some((100, "sessions/big".into())));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_runs_other_secrets_are_replaced_and_refused_as_the_logins() {
+        let root = folder("other-secrets");
+        std::fs::create_dir_all(root.join("sessions")).unwrap();
+        std::fs::write(root.join("sessions/one.jsonl"), "kept\n").unwrap();
+        std::fs::write(
+            root.join("out.txt"),
+            "login login-value-1234 gh gh-token-value-5678 short abc\n",
+        )
+        .unwrap();
+        let run = |trees: &[&str], files: &[&str]| {
+            let command = redact_command("CRED,GH_TOKEN,SHORT,UNSET_ONE", "", trees, files);
+            let output = Command::new(&command[0])
+                .args(&command[1..])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("CRED", "login-value-1234")
+                .env("GH_TOKEN", "gh-token-value-5678")
+                .env("SHORT", "abc")
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(output.stderr.is_empty(), "{output:?}");
+            (output.status.code().unwrap(), output.stdout)
+        };
+        // Each named secret's value is replaced as the login's, but one under 8 characters; one
+        // the environment doesn't hold adds nothing.
+        let (code, stdout) = run(&["sessions"], &["out.txt"]);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stdout));
+        let (files, _) = redacted(&stdout, 1, 1).unwrap();
+        assert_eq!(
+            files[0].as_deref(),
+            Some(&b"login [redacted] gh [redacted] short abc\n"[..])
+        );
+        // A tree holding one comes back not at all.
+        std::fs::write(root.join("sessions/two.jsonl"), "gh-token-value-5678").unwrap();
+        let (code, stdout) = run(&["sessions"], &[]);
+        assert_eq!((code, stdout.as_slice()), (3, &b""[..]));
+
+        // The stream redactor replaces each too.
+        use std::io::Read;
+        use std::io::Write;
+        let mut child = Command::new("perl")
+            .args(["-e", REDACT_STREAM, "--", "1024", "CRED,GH_TOKEN", ""])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("CRED", "login-value-1234")
+            .env("GH_TOKEN", "gh-token-value-5678")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "a login-value-1234 b gh-token-value-5678").unwrap();
+        drop(stdin);
+        let mut out = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(out, "a [redacted] b [redacted]\n");
         let _ = std::fs::remove_dir_all(&root);
     }
 
