@@ -44,6 +44,11 @@ pub(crate) trait AgentProcess: Send + Sync {
     fn notes(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Whether it is a shared app-server's, which runs on once the session stops
+    /// (`session/codex_server.rs`).
+    fn shared(&self) -> bool {
+        false
+    }
     /// The environment it runs in, on a provider, until it is stopped.
     fn remote(&self) -> Option<std::sync::Arc<super::remote::Remote>> {
         None

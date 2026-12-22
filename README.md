@@ -208,6 +208,40 @@ fn main() -> Result<(), eevee::error::Error> {
 }
 ```
 
+Codex sessions can share one app-server, as a desktop chat app runs one for all of its chats:
+`CodexServer::start(spec)` starts and initializes `codex app-server` on this machine, and
+`Session::start_on(&server, spec)` (or `Session::resume_on`) opens each session as a thread on
+it, with its own workdir as the thread's `cwd`, its own level's policy, `keep_session`, context
+budget, effort, timeout, and transcript. A session whose spec would start a different
+app-server (another model, network, writable folders, web search, settings, login, additions,
+or parent environment) is refused, and so is a second session on a thread another holds.
+Interrupting, steering, or answering one session's turn touches no other's. Stopping or dropping
+a session interrupts its running turn and leaves the app-server running for the others; it
+stops on `server.stop()`, or once the product's last `Arc` of it and the last session on it are
+gone. What would stop a session's own app-server (it exits, it breaks the protocol, it doesn't
+end a turn eevee interrupted within the grace) stops the shared one, and every session on it
+fails. `server.models()` lists the models it offers (`model/list`, hidden ones included), each
+with its reasoning efforts and default effort.
+
+```rust,no_run
+use eevee::session::{CodexServer, Session};
+
+fn chats(spec: &eevee::spec::RunSpec) -> Result<(), eevee::error::Error> {
+    let server = CodexServer::start(spec)?;
+    for model in server.models()? {
+        println!("{}: {:?}", model.id, model.supported_efforts);
+    }
+    let first = Session::start_on(&server, spec)?;
+    let second = Session::start_on(&server, spec)?;
+    let one = first.turn("Summarize the README.")?;
+    let two = second.turn("List the failing tests.")?;
+    // Only the first chat's turn stops.
+    one.interrupt()?;
+    two.wait()?;
+    Ok(())
+}
+```
+
 `cargo doc -p eevee --open` documents every type; each adapter's module docs give its exact
 command line or protocol per level.
 

@@ -22,9 +22,10 @@
 //! On a provider the app-server runs in the session's environment, as the agent's own user, its
 //! output through the redactor, its thread's `cwd` the folder it started in there.
 //!
-//! The session's app-server runs from [`open`] until the session stops, every turn on it; the
-//! source runs one app-server for all of its sessions, which a session of eevee's, owning its
-//! process, can't share. Its command line is `codex app-server`, with `-c model=<JSON string>`
+//! The session's app-server runs from [`open`] until the session stops, every turn on it; or,
+//! as the source runs one app-server for all of its sessions, many sessions share one
+//! ([`CodexServer`], `session/codex_server.rs`), each a thread on it, opened as above but for
+//! `initialize`, which the server sent once. Its command line is `codex app-server`, with `-c model=<JSON string>`
 //! as the source passes the model, and the shared settings as `run_once` maps them onto Codex's
 //! config: the workspace-write sandbox's network (`sandbox_workspace_write.network_access`,
 //! always said at `ask` and `auto`) and writable folders, web search (`web_search="disabled"`
@@ -118,6 +119,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use super::codex_server::CodexServer;
 use super::{
     Answer, Conn, Done, Link, Pending as Waiting, Reader as AnyReader, SETUP_TIMEOUT, Session,
     State, TurnOptions, Wire, check_options, failed, protocol, refused,
@@ -162,7 +164,7 @@ const CONFIRM: Duration = Duration::from_secs(1);
 /// How many answered request ids are remembered, so one used again is caught.
 const REMEMBERED: usize = 256;
 /// The requests eevee takes.
-const KNOWN_REQUESTS: [&str; 4] = [
+pub(super) const KNOWN_REQUESTS: [&str; 4] = [
     "item/commandExecution/requestApproval",
     "item/fileChange/requestApproval",
     "item/tool/requestUserInput",
@@ -275,7 +277,7 @@ fn effort_value(effort: Effort) -> &'static str {
 }
 
 /// The version in Codex's user agent, such as `0.144.1` in `codex-cli/0.144.1 (...)`.
-fn version(user_agent: &str) -> Option<String> {
+pub(super) fn version(user_agent: &str) -> Option<String> {
     let mut words = user_agent.split_whitespace();
     let first = words.next()?;
     match first.split_once('/') {
@@ -303,30 +305,59 @@ pub(super) fn open(
     let (conn, transcript) = Conn::spawn(spec, Some(Cli::Codex), None, None, resumed)?;
     // From here on, dropping the session stops Codex.
     let mut session = Session::new(Link::Agent(Arc::clone(&conn)), transcript);
-    match open_thread(&mut session, spec, resume, &conn) {
+    let opened = initialize(&conn)
+        .and_then(|user_agent| open_thread(&mut session, spec, resume, &conn, &user_agent));
+    match opened {
         Ok(()) => Ok(session),
         Err(error) => Err(error.with_transcript(&session.transcript)),
     }
 }
 
-/// Initializes the app-server `conn` has started and starts or resumes the session's thread.
+/// Opens `spec`'s thread on the shared app-server `server`: a new one, or `spec.resume`.
+pub(super) fn open_on(server: &Arc<CodexServer>, spec: &RunSpec) -> Result<Session, Error> {
+    let (conn, transcript) = server.attach(spec)?;
+    // From here on, dropping the session lets its thread go.
+    let mut session = Session::new(Link::Agent(Arc::clone(&conn)), transcript);
+    let user_agent = server.user_agent().to_string();
+    let resume = spec.resume.as_deref();
+    let opened = resume
+        .map(|id| server.claim(id, &conn))
+        .transpose()
+        .and_then(|_claim| open_thread(&mut session, spec, resume, &conn, &user_agent));
+    match opened {
+        Ok(()) => Ok(session),
+        Err(error) => Err(error.with_transcript(&session.transcript)),
+    }
+}
+
+/// Initializes the app-server `conn` has started: its user agent.
+pub(super) fn initialize(conn: &Conn) -> Result<String, Error> {
+    let initialized = call(conn, "initialize", initialize_params())?;
+    conn.send(json!({"method": "initialized", "params": {}}));
+    Ok(initialized["userAgent"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string())
+}
+
+/// `initialize`'s params, as the source sends them, with eevee's name.
+pub(super) fn initialize_params() -> Value {
+    json!({"clientInfo": {"name": "eevee", "title": "eevee",
+                          "version": env!("CARGO_PKG_VERSION")}})
+}
+
+/// Starts or resumes the session's thread on the app-server `conn` talks to, which said it is
+/// `user_agent` when initialized.
 fn open_thread(
     session: &mut Session,
     spec: &RunSpec,
     resume: Option<&str>,
     conn: &Arc<Conn>,
+    user_agent: &str,
 ) -> Result<(), Error> {
     let Agent::Codex { options, .. } = &spec.agent else {
         unreachable!("a Codex spec");
     };
-    let initialized = call(
-        conn,
-        "initialize",
-        json!({"clientInfo": {"name": "eevee", "title": "eevee",
-                              "version": env!("CARGO_PKG_VERSION")}}),
-    )?;
-    conn.send(json!({"method": "initialized", "params": {}}));
-    let user_agent = initialized["userAgent"].as_str().unwrap_or_default();
     let version = version(user_agent);
     let tested = Cli::Codex.last_tested_version();
     if options.context_budget.is_some()
@@ -547,15 +578,21 @@ pub(crate) struct Reader {
     seen: VecDeque<String>,
     /// Interrupts eevee sent on its own that Codex hasn't confirmed yet; kept across turns.
     confirming: Vec<Confirming>,
+    /// A session on a shared app-server stopped while Codex hadn't named its turn: the key of
+    /// that turn's `turn/start`, whose answer names the turn to interrupt, by when, and how long
+    /// that was.
+    starting: Option<(String, Instant, Duration)>,
 }
 
-/// An interrupt Codex must confirm by [`CONFIRM`]: its answer, or the turn's `turn/completed`.
+/// An interrupt Codex must confirm by its deadline: its answer, or the turn's `turn/completed`.
 struct Confirming {
     /// The interrupt request's key; `None` when the turn had no id to interrupt.
     key: Option<String>,
     thread: String,
     turn: Option<String>,
     deadline: Instant,
+    /// How long Codex had, for the error.
+    within: Duration,
 }
 
 /// A sub-agent's thread: whose it is, and its turn.
@@ -722,13 +759,13 @@ impl Pending {
     }
 }
 
-fn rejection(id: &Value, code: i64, message: &str) -> Value {
+pub(super) fn rejection(id: &Value, code: i64, message: &str) -> Value {
     json!({"id": id, "error": {"code": code, "message": message}})
 }
 
 /// A request id as the source keys it: `string:<id>` or `number:<id>`; `None` for one that is
 /// neither.
-fn request_key(id: &Value) -> Option<String> {
+pub(super) fn request_key(id: &Value) -> Option<String> {
     match id {
         Value::String(text) => Some(format!("string:{text}")),
         Value::Number(number) => number.as_i64().map(|n| format!("number:{n}")),
@@ -774,6 +811,19 @@ impl Conn {
         };
         if let Some(sender) = state.calls.remove(&key) {
             let _ = sender.send(outcome);
+            return;
+        }
+        if let Some((_, _, within)) = reader(state)
+            .starting
+            .take_if(|(starting, _, _)| *starting == key)
+        {
+            // A stopped session's turn, named now: it is interrupted, within the stop's grace.
+            if let Ok(result) = outcome
+                && let Some(turn) = result["turn"]["id"].as_str().filter(|id| !id.is_empty())
+            {
+                let thread = reader(state).thread.clone();
+                self.interrupt_confirmed(state, thread, Some(turn.to_string()), within);
+            }
             return;
         }
         let confirming = &mut reader(state).confirming;
@@ -923,14 +973,20 @@ impl Conn {
         reader.interrupt = None;
         running.sort();
         for (thread, turn) in running {
-            self.interrupt_confirmed(state, thread, Some(turn));
+            self.interrupt_confirmed(state, thread, Some(turn), CONFIRM);
         }
     }
 
     /// Sends `turn/interrupt` for `thread`'s `turn` on eevee's own account, which Codex must
-    /// confirm within [`CONFIRM`] or be stopped ([`Conn::codex_overdue`]); with no turn to name,
-    /// Codex is stopped once the time is up.
-    fn interrupt_confirmed(&self, state: &mut State, thread: String, turn: Option<String>) {
+    /// confirm within `within` ([`CONFIRM`], or a stop's grace) or be stopped
+    /// ([`Conn::codex_overdue`]); with no turn to name, Codex is stopped once the time is up.
+    fn interrupt_confirmed(
+        &self,
+        state: &mut State,
+        thread: String,
+        turn: Option<String>,
+        within: Duration,
+    ) {
         let key = turn.as_ref().map(|turn| {
             let id = state.next_id;
             state.next_id += 1;
@@ -942,7 +998,8 @@ impl Conn {
             key,
             thread,
             turn,
-            deadline: Instant::now() + CONFIRM,
+            deadline: Instant::now() + within,
+            within,
         });
     }
 
@@ -954,27 +1011,89 @@ impl Conn {
             return false;
         }
         let now = Instant::now();
-        let Some(late) = reader(state)
+        let codex = reader(state);
+        if let Some((_, deadline, within)) = &codex.starting
+            && now >= *deadline
+        {
+            let why = format!(
+                "codex didn't name the stopped session's turn on {} within {} s, so eevee \
+                 stopped it",
+                codex.thread,
+                within.as_secs_f64()
+            );
+            self.codex_stop(state, Kind::Protocol, why);
+            return true;
+        }
+        let Some(late) = codex
             .confirming
             .iter()
             .find(|c| now >= c.deadline)
-            .map(|c| (c.thread.clone(), c.turn.clone()))
+            .map(|c| (c.thread.clone(), c.turn.clone(), c.within))
         else {
             return false;
         };
         let why = match late {
-            (thread, Some(turn)) => format!(
+            (thread, Some(turn), within) => format!(
                 "codex didn't confirm the interrupt of {thread}'s turn {turn} within {} s, so \
                  eevee stopped it",
-                CONFIRM.as_secs()
+                within.as_secs_f64()
             ),
-            (thread, None) => format!(
+            (thread, None, within) => format!(
                 "codex didn't name {thread}'s failed turn within {} s, so eevee stopped it",
-                CONFIRM.as_secs()
+                within.as_secs_f64()
             ),
         };
         self.codex_stop(state, Kind::Protocol, why);
         true
+    }
+
+    /// A session on a shared app-server stops, which leaves Codex running: its running turn is
+    /// interrupted, as the source interrupts a turn its owner drops, and Codex must end it within
+    /// the cancel's grace, or the app-server is stopped ([`Conn::codex_overdue`]); a turn Codex
+    /// hasn't named yet is interrupted once `turn/start`'s answer names it. Its sub-agents'
+    /// turns are interrupted as the turn's end closes it ([`Conn::codex_turn_closed`]). Called
+    /// before the stop ends the turn; nothing on a session's own app-server, which the stop
+    /// stops.
+    pub(super) fn codex_stopping(&self, state: &mut State) {
+        if !self.process.shared() {
+            return;
+        }
+        let Some(prompt) = state.turn.as_ref().map(|active| active.prompt_id) else {
+            return;
+        };
+        let within = super::cancel_grace();
+        let codex = reader(state);
+        let thread = codex.thread.clone();
+        match (codex.turn_id.clone(), codex.interrupt.take()) {
+            // Interrupted already: its answer, or the turn's end, confirms it.
+            (Some(turn), Some(key)) => codex.confirming.push(Confirming {
+                key: Some(key),
+                thread,
+                turn: Some(turn),
+                deadline: Instant::now() + within,
+                within,
+            }),
+            (Some(turn), None) => self.interrupt_confirmed(state, thread, Some(turn), within),
+            (None, _) => {
+                codex.starting = Some((prompt.to_string(), Instant::now() + within, within));
+            }
+        }
+    }
+
+    /// Whether a stopped session still waits for Codex to confirm an interrupt it sent, so its
+    /// shared app-server keeps it until Codex has, or stops once the time is up.
+    pub(super) fn codex_lingers(&self) -> bool {
+        let mut state = self.lock();
+        let open = state.closed.is_none();
+        let codex = reader(&mut state);
+        open && (!codex.confirming.is_empty() || codex.starting.is_some())
+    }
+
+    /// Whether `thread` is the session's thread or one of its turn's sub-agents, so a shared
+    /// app-server's lines about it are the session's.
+    pub(super) fn codex_knows(&self, thread: &str) -> bool {
+        let mut state = self.lock();
+        !thread.is_empty() && reader(&mut state).knows(thread)
     }
 
     /// Codex confirmed the interrupt of `thread`'s `turn` by ending it.
@@ -1021,6 +1140,7 @@ impl Conn {
         state.closed = Some(why.clone());
         state.calls.clear();
         reader(state).confirming.clear();
+        reader(state).starting = None;
         if let Some(active) = state.turn.as_mut() {
             active.pending.clear();
         }
@@ -1048,7 +1168,7 @@ impl Conn {
             let codex = reader(state);
             (codex.thread.clone(), codex.turn_id.clone())
         };
-        self.interrupt_confirmed(state, thread, turn);
+        self.interrupt_confirmed(state, thread, turn, CONFIRM);
         self.end_turn(
             state,
             EndReason::Failed,

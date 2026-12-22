@@ -18,7 +18,7 @@ use eevee::events::{
     AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, FileChange, FileChangeKind,
     Question, QuestionOption, StepStatus, ToolCall, ToolKind,
 };
-use eevee::session::{Answer, Session, Turn, TurnOptions};
+use eevee::session::{Answer, CodexServer, ModelInfo, Session, Turn, TurnOptions};
 use eevee::spec::{
     Additions, Agent, CodexOptions, Effort, Level, Login, McpServer, Placement, Profile, RunSpec,
     Settings,
@@ -1971,4 +1971,514 @@ fn a_codex_question_takes_several_answers_by_question_id() {
     assert_eq!(error.kind, Kind::Refused, "{error}");
     turn.respond(request_id, Answer::Cancel).unwrap();
     until(&turn, ended);
+}
+
+// A shared app-server: one `codex app-server` for many sessions, each a thread on it.
+
+/// The app-server's pid, as the stand-in logged its only start.
+fn server_pid(setup: &Setup) -> i32 {
+    let starts: Vec<Value> = setup
+        .log()
+        .into_iter()
+        .filter(|entry| entry["event"] == "started")
+        .collect();
+    assert_eq!(starts.len(), 1, "one app-server: {starts:?}");
+    starts[0]["pid"].as_i64().unwrap() as i32
+}
+
+/// The `turn/interrupt`s the stand-in read, by their params.
+fn interrupts(setup: &Setup) -> Vec<Value> {
+    setup
+        .read()
+        .into_iter()
+        .filter(|m| m["method"] == "turn/interrupt")
+        .map(|m| m["params"].clone())
+        .collect()
+}
+
+/// The client's messages in the transcript file `raw`, in order.
+fn sent(raw: &Path) -> Vec<Value> {
+    std::fs::read_to_string(raw)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|m| m.get("method").is_some() && m["id"].is_i64())
+        .collect()
+}
+
+/// Asserts `turn` says nothing for a while: nothing reached it.
+#[track_caller]
+fn quiet(turn: &Turn) {
+    match turn.events().recv_timeout(Duration::from_millis(400)) {
+        Err(mpsc::RecvTimeoutError::Timeout) => {}
+        other => panic!("the turn heard {other:?}"),
+    }
+}
+
+#[test]
+fn two_sessions_share_one_app_server_and_an_interrupt_stays_in_its_thread() {
+    // Review Focus 4: two chats on one app-server, one interrupted; the other's turn goes on.
+    let setup = Setup::new("codex-shared-interrupt");
+    let server = CodexServer::start(&setup.spec()).unwrap();
+    let first = Session::start_on(&server, &setup.spec()).unwrap();
+    let second = Session::start_on(&server, &setup.spec()).unwrap();
+    assert_eq!((first.id(), second.id()), ("thread-1", "thread-2"));
+    server_pid(&setup);
+
+    let one = first.turn("park").unwrap();
+    assert_eq!(next(&one), started("turn-1", "thread-1"));
+    assert_eq!(next(&one), delta("msg-park-1", "Parked"));
+    let two = second.turn("park approval").unwrap();
+    // Each session counts its own turns.
+    assert_eq!(next(&two), started("turn-1", "thread-2"));
+    assert!(asked(&next(&two)));
+    assert_eq!(next(&two), delta("msg-park-2", "Parked"));
+
+    one.interrupt().unwrap();
+    assert_eq!(
+        until(&one, ended),
+        [
+            message("msg-park-1", "Parked"),
+            end(EndReason::Interrupted, None)
+        ]
+    );
+    assert_eq!(one.wait(), Ok(EndReason::Interrupted));
+    // Only the first thread's turn was interrupted; the second's heard nothing of it, and its
+    // approval still waits.
+    assert_eq!(
+        interrupts(&setup),
+        [json!({"threadId": "thread-1", "turnId": "turn-1"})]
+    );
+    quiet(&two);
+    two.respond("string:approval-park-2", Answer::Option("accept".into()))
+        .unwrap();
+    setup.wait_read(|m| m["id"] == "approval-park-2");
+    assert_eq!(
+        setup.answers_to(json!("approval-park-2")),
+        [json!({"id": "approval-park-2", "result": {"decision": "accept"}})]
+    );
+    // The first session's turn can't answer the second's request.
+    let error = one
+        .respond("string:approval-park-2", Answer::Option("accept".into()))
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    two.steer("and done").unwrap();
+    assert_eq!(
+        until(&two, ended),
+        [
+            delta("msg-steered", "steered: and done"),
+            message("msg-steered", "steered: and done"),
+            message("msg-park-2", "Parked"),
+            end(EndReason::Completed, None),
+        ]
+    );
+    assert_eq!(two.wait(), Ok(EndReason::Completed));
+
+    // The interrupted session takes its next turn on the same app-server.
+    let turn = first.turn("Hello?").unwrap();
+    assert_eq!(next(&turn), started("turn-2", "thread-1"));
+    assert_eq!(
+        until(&turn, ended).last(),
+        Some(&end(EndReason::Completed, None))
+    );
+    server_pid(&setup);
+
+    // The app-server was initialized once, and each thread opened with its own session's
+    // settings; each session's transcript keeps its own request ids, the server's the ids
+    // that went out.
+    let read = setup.read();
+    let methods: Vec<&str> = read
+        .iter()
+        .filter_map(|m| m["method"].as_str())
+        .take(4)
+        .collect();
+    assert_eq!(
+        methods,
+        ["initialize", "initialized", "thread/start", "thread/start"]
+    );
+    assert_eq!(
+        read[2],
+        json!({"method": "thread/start", "id": 1, "params": {
+            "cwd": setup.cwd(), "approvalPolicy": "on-request", "sandbox": "workspace-write"}})
+    );
+    assert_eq!(read[3]["id"], 2);
+    let own: Vec<(Value, Value)> = sent(&second.transcript().raw)
+        .into_iter()
+        .map(|m| (m["method"].clone(), m["id"].clone()))
+        .collect();
+    assert_eq!(
+        own,
+        [
+            (json!("thread/start"), json!(0)),
+            (json!("turn/start"), json!(1)),
+            (json!("turn/steer"), json!(2))
+        ]
+    );
+    let all = sent(&server.transcript().raw);
+    assert_eq!(all[0]["method"], "initialize");
+    assert_eq!(all[0]["id"], 0);
+    assert_eq!(all.len(), 8, "{all:?}");
+}
+
+#[test]
+fn a_shared_session_takes_its_own_level_workdir_and_thread_settings() {
+    let setup = Setup::new("codex-shared-settings");
+    let server = CodexServer::start(&setup.spec()).unwrap();
+    let other = setup.folder.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let mut spec = setup.spec();
+    spec.profile.level = Level::Ask;
+    spec.profile.keep_session = false;
+    spec.workdir = other.clone();
+    let session = Session::start_on(&server, &spec).unwrap();
+    let turn = session.turn("Hello?").unwrap();
+    until(&turn, ended);
+    let start = setup.wait_read(|m| m["method"] == "thread/start");
+    assert_eq!(
+        start["params"],
+        json!({"cwd": other.display().to_string(), "approvalPolicy": "untrusted",
+               "sandbox": "workspace-write", "ephemeral": true})
+    );
+    // A resumed thread is the session's.
+    let resumed = Session::resume_on(&server, &setup.spec(), "thread-existing").unwrap();
+    assert_eq!(resumed.id(), "thread-existing");
+    let turn = resumed.turn("Hello?").unwrap();
+    assert_eq!(next(&turn), started("turn-1", "thread-existing"));
+    until(&turn, ended);
+    // Another session can't hold the same thread.
+    let error = match Session::resume_on(&server, &setup.spec(), "thread-existing") {
+        Err(error) => error,
+        Ok(_) => panic!("two sessions on one thread"),
+    };
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("thread-existing"), "{error}");
+    // A thread Codex doesn't have fails, and the app-server runs on.
+    let error = match Session::resume_on(&server, &setup.spec(), "missing-thread") {
+        Err(error) => error,
+        Ok(_) => panic!("resumed a missing thread"),
+    };
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+    assert!(server.running());
+    let turn = resumed.turn("Hello?").unwrap();
+    assert_eq!(
+        until(&turn, ended).last(),
+        Some(&end(EndReason::Completed, None))
+    );
+    server_pid(&setup);
+}
+
+#[test]
+fn a_session_that_would_change_the_shared_app_server_is_refused() {
+    let setup = Setup::new("codex-shared-refused");
+    let server = CodexServer::start(&setup.spec()).unwrap();
+    let refused = |spec: RunSpec, says: &str| {
+        let error = match Session::start_on(&server, &spec) {
+            Err(error) => error,
+            Ok(_) => panic!("started a session that changes the app-server: {says}"),
+        };
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+        assert!(error.message.contains(says), "{says}: {error}");
+    };
+    let mut spec = setup.spec();
+    spec.agent = Agent::Codex {
+        model: Some("another-model".into()),
+        options: CodexOptions::default(),
+    };
+    refused(spec, "command line");
+    let mut spec = setup.spec();
+    spec.profile.folders = vec![setup.folder.path().join("more")];
+    refused(spec, "command line");
+    let mut spec = setup.spec();
+    spec.profile.web = false;
+    refused(spec, "command line");
+    let mut spec = setup.spec();
+    spec.additions.env.insert("EXTRA".into(), "value".into());
+    refused(spec, "environment");
+    let mut spec = setup.spec();
+    spec.parent_env = Some(BTreeMap::from([("HOME".into(), "/home/user".into())]));
+    refused(spec, "environment");
+    let mut spec = setup.spec();
+    spec.agent = Agent::Claude {
+        model: None,
+        options: Default::default(),
+    };
+    refused(spec, "Codex");
+    // What a session can't run anyway is refused as Session::start refuses it.
+    let mut spec = setup.spec();
+    spec.profile.level = Level::ReadOnly;
+    refused(spec, "read_only");
+    // A server opens no thread.
+    let mut spec = setup.spec();
+    spec.resume = Some("thread-existing".into());
+    let error = CodexServer::start(&spec).map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    // Nothing went to the app-server for them.
+    assert_eq!(
+        setup
+            .read()
+            .iter()
+            .filter(|m| m["method"] == "thread/start")
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn a_sessions_stop_leaves_the_shared_app_server_running() {
+    let setup = Setup::new("codex-shared-stop");
+    let server = CodexServer::start(&setup.spec()).unwrap();
+    let pid = server_pid(&setup);
+    let first = Session::start_on(&server, &setup.spec()).unwrap();
+    let second = Session::start_on(&server, &setup.spec()).unwrap();
+    let one = first.turn("park").unwrap();
+    until(&one, |e| matches!(e, Event::MessageDelta { .. }));
+    let two = second.turn("park").unwrap();
+    until(&two, |e| matches!(e, Event::MessageDelta { .. }));
+
+    first.stop().unwrap();
+    assert_eq!(
+        until(&one, ended).last(),
+        Some(&end(EndReason::Interrupted, Some("the session stopped")))
+    );
+    // Its turn was interrupted on the app-server, which runs on, the other turn with it.
+    let interrupt = setup.wait_read(|m| m["method"] == "turn/interrupt");
+    assert_eq!(
+        interrupt["params"],
+        json!({"threadId": "thread-1", "turnId": "turn-1"})
+    );
+    assert!(!gone(pid));
+    assert!(server.running());
+    quiet(&two);
+    let error = first.turn("Hello?").map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    two.steer("on").unwrap();
+    assert_eq!(
+        until(&two, ended).last(),
+        Some(&end(EndReason::Completed, None))
+    );
+    // Past the stop's grace too, since Codex confirmed it.
+    std::thread::sleep(support::test_timing().session_cancel_grace + Duration::from_secs(1));
+    assert!(server.running());
+
+    // A new session opens on it; dropping one mid-turn interrupts it the same way.
+    let third = Session::start_on(&server, &setup.spec()).unwrap();
+    assert_eq!(third.id(), "thread-3");
+    let turn = third.turn("park").unwrap();
+    until(&turn, |e| matches!(e, Event::MessageDelta { .. }));
+    drop(turn);
+    drop(third);
+    setup.wait_read(|m| m["method"] == "turn/interrupt" && m["params"]["threadId"] == "thread-3");
+    let turn = second.turn("Hello?").unwrap();
+    assert_eq!(
+        until(&turn, ended).last(),
+        Some(&end(EndReason::Completed, None))
+    );
+    assert!(!gone(pid));
+    server_pid(&setup);
+}
+
+#[test]
+fn a_stopped_sessions_turn_codex_never_ends_stops_the_shared_app_server() {
+    let setup = Setup::new("codex-shared-stop-deaf");
+    let server = CodexServer::start(&setup.spec()).unwrap();
+    let pid = server_pid(&setup);
+    let first = Session::start_on(&server, &setup.spec()).unwrap();
+    let second = Session::start_on(&server, &setup.spec()).unwrap();
+    let one = first.turn("park deaf").unwrap();
+    until(&one, |e| matches!(e, Event::MessageDelta { .. }));
+    let two = second.turn("park").unwrap();
+    until(&two, |e| matches!(e, Event::MessageDelta { .. }));
+    let stopped = Instant::now();
+    first.stop().unwrap();
+    setup.wait_read(|m| m["method"] == "turn/interrupt");
+    // Codex never ends the stopped session's turn: once the stop's grace is up, the
+    // app-server is stopped, and the other session's turn fails, saying why.
+    let grace = support::test_timing().session_cancel_grace;
+    let took = exits_within(pid, grace + Duration::from_secs(10));
+    assert!(stopped.elapsed() >= grace, "{:?}", stopped.elapsed());
+    assert!(took < grace + Duration::from_secs(5), "{took:?}");
+    match until(&two, ended).last() {
+        Some(Event::TurnEnded {
+            reason: EndReason::Failed,
+            error: Some(error),
+        }) => assert!(error.contains("for another session"), "{error}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(!server.running());
+}
+
+#[test]
+fn the_shared_app_server_dying_fails_every_session_on_it() {
+    let setup = Setup::new("codex-shared-crash");
+    let server = CodexServer::start(&setup.spec()).unwrap();
+    let first = Session::start_on(&server, &setup.spec()).unwrap();
+    let second = Session::start_on(&server, &setup.spec()).unwrap();
+    let one = first.turn("park").unwrap();
+    until(&one, |e| matches!(e, Event::MessageDelta { .. }));
+    let two = second.turn("crash").unwrap();
+    for turn in [&one, &two] {
+        match until(turn, ended).last() {
+            Some(Event::TurnEnded {
+                reason: EndReason::Failed,
+                error: Some(error),
+            }) => assert!(error.contains("crashed on purpose"), "{error}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(turn.wait().unwrap_err().kind, Kind::Failed);
+    }
+    for session in [&first, &second] {
+        let error = session.turn("Hello?").map(|_| ()).unwrap_err();
+        assert_eq!(error.kind, Kind::Failed, "{error}");
+    }
+    assert!(!server.running());
+    let error = Session::start_on(&server, &setup.spec())
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+    assert_eq!(server.models().unwrap_err().kind, Kind::Failed);
+}
+
+#[test]
+fn one_sessions_broken_protocol_stops_the_shared_app_server_for_all() {
+    // As the source stops its one app-server when a turn breaks the protocol.
+    let setup = Setup::new("codex-shared-fatal");
+    let server = CodexServer::start(&setup.spec()).unwrap();
+    let pid = server_pid(&setup);
+    let first = Session::start_on(&server, &setup.spec()).unwrap();
+    let second = Session::start_on(&server, &setup.spec()).unwrap();
+    let two = second.turn("park").unwrap();
+    until(&two, |e| matches!(e, Event::MessageDelta { .. }));
+    let one = first.turn("duplicate").unwrap();
+    let events = until(&one, ended);
+    assert!(
+        matches!(events.last(), Some(Event::TurnEnded { reason: EndReason::Failed, error: Some(e) })
+            if e.contains("twice")),
+        "{events:?}"
+    );
+    exits_within(pid, Duration::from_secs(10));
+    match until(&two, ended).last() {
+        Some(Event::TurnEnded {
+            reason: EndReason::Failed,
+            error: Some(error),
+        }) => assert!(error.contains("for another session"), "{error}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn the_shared_app_server_stops_with_its_last_session() {
+    let setup = Setup::new("codex-shared-last-drop");
+    let server = CodexServer::start(&setup.spec()).unwrap();
+    let pid = server_pid(&setup);
+    let first = Session::start_on(&server, &setup.spec()).unwrap();
+    let second = Session::start_on(&server, &setup.spec()).unwrap();
+    // The sessions keep it once the product lets go of it.
+    drop(server);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!gone(pid));
+    drop(first);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!gone(pid));
+    let turn = second.turn("Hello?").unwrap();
+    assert_eq!(
+        until(&turn, ended).last(),
+        Some(&end(EndReason::Completed, None))
+    );
+    drop(turn);
+    drop(second);
+    exits_within(pid, Duration::from_secs(10));
+
+    // Stopping it fails the sessions on it.
+    let setup = Setup::new("codex-shared-server-stop");
+    let server = CodexServer::start(&setup.spec()).unwrap();
+    let pid = server_pid(&setup);
+    let session = Session::start_on(&server, &setup.spec()).unwrap();
+    let turn = session.turn("park").unwrap();
+    until(&turn, |e| matches!(e, Event::MessageDelta { .. }));
+    server.stop();
+    match until(&turn, ended).last() {
+        Some(Event::TurnEnded {
+            reason: EndReason::Failed,
+            error: Some(error),
+        }) => assert!(error.contains("CodexServer::stop"), "{error}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(gone(pid));
+    assert!(!server.running());
+    let error = session.turn("Hello?").map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Failed, "{error}");
+}
+
+#[test]
+fn models_lists_what_the_app_server_offers() {
+    let setup = Setup::new("codex-shared-models");
+    let server = CodexServer::start(&setup.spec()).unwrap();
+    assert_eq!(server.version().as_deref(), Some("0.162.1"));
+    let effort = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        server.models().unwrap(),
+        [
+            ModelInfo {
+                id: "invented-model".into(),
+                display_name: Some("Invented Model".into()),
+                supported_efforts: effort(&["low", "medium", "high", "xhigh"]),
+                default_effort: Some("medium".into()),
+                hidden: false,
+                is_default: true,
+            },
+            ModelInfo {
+                id: "invented-hidden".into(),
+                display_name: Some("Invented Hidden".into()),
+                supported_efforts: effort(&["minimal", "low"]),
+                default_effort: Some("low".into()),
+                hidden: true,
+                is_default: false,
+            },
+        ]
+    );
+    let asked: Vec<Value> = setup
+        .read()
+        .into_iter()
+        .filter(|m| m["method"] == "model/list")
+        .map(|m| m["params"].clone())
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            json!({"includeHidden": true, "limit": 100, "cursor": null}),
+            json!({"includeHidden": true, "limit": 100, "cursor": "invented-page-2"}),
+        ]
+    );
+    // Sessions on the server go on beside it.
+    let session = Session::start_on(&server, &setup.spec()).unwrap();
+    let turn = session.turn("Hello?").unwrap();
+    until(&turn, ended);
+    assert_eq!(server.models().unwrap().len(), 2);
+
+    // A list that doesn't read is refused whole.
+    for (mode, kind) in [
+        ("repeat-cursor", Kind::Protocol),
+        ("bad-effort", Kind::Protocol),
+        ("many-pages", Kind::Protocol),
+        ("refuse", Kind::Failed),
+    ] {
+        let setup = Setup::new("codex-shared-models-bad");
+        let mut spec = setup.spec();
+        spec.additions
+            .env
+            .insert("STAND_IN_MODELS".into(), mode.into());
+        let server = CodexServer::start(&spec).unwrap();
+        let error = server.models().unwrap_err();
+        assert_eq!(error.kind, kind, "{mode}: {error}");
+        let pages = setup
+            .read()
+            .iter()
+            .filter(|m| m["method"] == "model/list")
+            .count();
+        let most = if mode == "many-pages" { 16 } else { 2 };
+        assert!(pages <= most, "{mode}: {pages}");
+        if mode == "many-pages" {
+            assert_eq!(pages, 16);
+        }
+    }
 }

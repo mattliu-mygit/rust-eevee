@@ -38,9 +38,19 @@ client's answers to its own requests. What a turn does depends on its text:
   does, with a stale item and the deprecated thread/compacted.
 - "processes": starts a child that sleeps, writes its own and the child's ids to pids.json, and
   holds, ignoring SIGTERM and its stdin closing, so only SIGKILL stops it.
+- "park": a message delta, then parks the turn and goes on serving: other threads' turns run
+  meanwhile, as on an app-server several sessions share; a steer naming the parked turn adds
+  to it and completes it, an interrupt ends it interrupted. "park approval" asks for an
+  approval (approval-park-N) first, whose answer is only logged; with "deaf", the parked
+  turn's interrupt is never answered nor the turn ended.
 - "crash": writes "crashed on purpose" to stderr and exits 3 mid-turn.
 - "fail": ends the turn failed with an error.
 - anything else: reasoning, a streamed message, a command, a file change, token usage, done.
+
+`model/list` answers from tests/fixtures/codex-app/model_list.jsonl, the page whose `cursor` the
+request names; STAND_IN_MODELS changes it: "repeat-cursor" names the first page's cursor again,
+"bad-effort" lists an effort that isn't one, "many-pages" always names a new cursor, and "refuse"
+answers with an error.
 
 It appends what it saw to agent-log.jsonl in its working folder: its start (argv, the folder,
 the environment, its pid), and every message it read.
@@ -60,6 +70,8 @@ THREAD = None
 TURN = None
 TURNS = 0
 THREADS = 0
+# Parked turns, by thread: (turn, deaf).
+PARKED = {}
 
 
 def log(entry):
@@ -332,9 +344,10 @@ def compact_turn():
 
 
 def turn(start):
-    global TURN, TURNS, LINGER
+    global TURN, TURNS, LINGER, THREAD
     TURNS += 1
     TURN = "turn-%d" % TURNS
+    THREAD = start["params"].get("threadId", THREAD)
     words = start["params"]["input"][0]["text"]
     if words.startswith("replay "):
         replay(words.split(" ", 1)[1], start)
@@ -360,6 +373,11 @@ def turn(start):
         children_turn(False)
     elif "compact" in words:
         compact_turn()
+    elif "park" in words:
+        if "approval" in words:
+            approval("approval-park-%d" % TURNS, "cmd-park", "make")
+        delta("msg-park-%d" % TURNS, "Parked")
+        PARKED[THREAD] = (TURN, "deaf" in words)
     elif "slow approval" in words:
         approval("approval-slow", "cmd-slow", "make")
         hold()
@@ -413,6 +431,28 @@ def turn(start):
         default_turn()
 
 
+def models(request):
+    mode = os.environ.get("STAND_IN_MODELS", "")
+    if mode == "refuse":
+        emit({"id": request["id"], "error": {"code": -32603, "message": "no models today"}})
+        return
+    cursor = request["params"].get("cursor")
+    pages = [json.loads(line) for line in open(os.path.join(FIXTURES, "model_list.jsonl"))]
+    page = next((p for p in pages if p["cursor"] == cursor), pages[0])
+    result = json.loads(json.dumps(page["result"]))
+    if mode == "repeat-cursor":
+        result["nextCursor"] = pages[0]["result"]["nextCursor"]
+    elif mode == "many-pages":
+        result["nextCursor"] = "page-%d" % len(read_log_cursors())
+    elif mode == "bad-effort":
+        result["data"][0]["supportedReasoningEfforts"].append({"reasoningEffort": "a b"})
+    answer(request, result)
+
+
+def read_log_cursors():
+    return [line for line in open("agent-log.jsonl") if "model/list" in line]
+
+
 def main():
     global THREAD, THREADS
     while True:
@@ -442,7 +482,31 @@ def main():
         elif method == "turn/start":
             turn(message_in)
         elif method == "turn/interrupt":
-            answer(message_in, {})
+            thread = message_in["params"].get("threadId")
+            parked = PARKED.get(thread)
+            if parked and parked[0] == message_in["params"].get("turnId"):
+                if parked[1]:
+                    continue
+                del PARKED[thread]
+                answer(message_in, {})
+                completed("interrupted", thread=thread, turn=parked[0])
+            else:
+                answer(message_in, {})
+        elif method == "turn/steer" and message_in["params"].get("threadId") in PARKED:
+            thread = message_in["params"]["threadId"]
+            turn_id, _ = PARKED[thread]
+            if message_in["params"].get("expectedTurnId") != turn_id:
+                emit({"id": message_in["id"], "error": {"code": -32600,
+                                                        "message": "expected turn mismatch"}})
+                continue
+            del PARKED[thread]
+            answer(message_in, {"turnId": turn_id})
+            words = message_in["params"]["input"][0]["text"]
+            delta("msg-steered", "steered: " + words, thread, turn_id)
+            message("msg-steered", "steered: " + words, thread, turn_id)
+            completed(thread=thread, turn=turn_id)
+        elif method == "model/list":
+            models(message_in)
         else:
             emit({"id": message_in["id"], "error": {"code": -32601,
                                                     "message": "unknown method " + method}})

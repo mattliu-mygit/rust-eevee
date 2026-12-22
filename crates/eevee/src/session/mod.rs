@@ -7,7 +7,8 @@
 //! messages on the wire and how the agent's lines become events. On Claude a `can_use_tool`
 //! permission prompt is the request the user answers, `interrupt` is the cancel, a request left
 //! unanswered is denied, and each turn runs a Claude process of its own, stopped once the turn
-//! has ended. On Codex one app-server runs the session, its requests (approvals and user input)
+//! has ended. On Codex one app-server runs the session ([`CodexServer`] shares one between
+//! sessions, each a thread on it, which [`Session::start_on`] opens), its requests (approvals and user input)
 //! are the requests the user answers, `turn/interrupt` is the cancel, a request left unanswered
 //! gets an error, and [`Turn::steer`] is Codex's own `turn/steer`, which adds to the running turn
 //! rather than cancelling it.
@@ -78,7 +79,10 @@ mod claude;
 
 pub use claude::ClaudeApplied;
 mod codex;
+mod codex_server;
 mod pause;
+
+pub use codex_server::{CodexServer, ModelInfo};
 mod process;
 mod remote;
 
@@ -241,6 +245,45 @@ impl Session {
     /// Cursor's and custom ACP agents' are refused there.
     pub fn start(spec: &RunSpec) -> Result<Session, Error> {
         Session::open(spec)
+    }
+
+    /// Opens a Codex session on the shared app-server `server`: a thread on it, new, or
+    /// `spec.resume` when it names one, which no other session on it holds. Refused as
+    /// [`Session::start`] refuses the spec, on a provider, and when the spec would start
+    /// another app-server than `server` (`session/codex_server.rs` says what must match).
+    /// Stopping or dropping the session interrupts its running turn and leaves the app-server
+    /// running for the others.
+    pub fn start_on(server: &Arc<CodexServer>, spec: &RunSpec) -> Result<Session, Error> {
+        spec.check()?;
+        if refuse(spec)? != Some(Cli::Codex) {
+            return Err(refused(
+                "a shared app-server runs Codex sessions; this spec runs another agent".into(),
+            ));
+        }
+        if !matches!(spec.placement, Placement::Local) {
+            return Err(refused(
+                "codex: a session on a shared app-server runs only on this machine; on a \
+                 provider each session runs its own"
+                    .into(),
+            ));
+        }
+        codex::open_on(server, spec)
+    }
+
+    /// Resumes the thread `session_id` on the shared app-server `server`:
+    /// [`Session::start_on`] with `spec.resume` set to it.
+    pub fn resume_on(
+        server: &Arc<CodexServer>,
+        spec: &RunSpec,
+        session_id: &str,
+    ) -> Result<Session, Error> {
+        Session::start_on(
+            server,
+            &RunSpec {
+                resume: Some(session_id.to_string()),
+                ..spec.clone()
+            },
+        )
     }
 
     /// Starts `spec`'s agent and loads its session `session_id`: [`Session::start`] with
@@ -971,6 +1014,18 @@ impl Conn {
             }
             Placement::Local => local_start(spec, preset, claude, resumed)?,
         };
+        Ok((Conn::attach(spec, preset, started, files), transcript))
+    }
+
+    /// The connection to `started`, an agent just started for `spec` (`preset`, else an ACP
+    /// command), its transcript written to `files`, with the threads that read its stdout and
+    /// stderr and watch it.
+    fn attach(
+        spec: &RunSpec,
+        preset: Option<Cli>,
+        started: Started,
+        files: TranscriptFiles,
+    ) -> Arc<Conn> {
         let Started {
             mut process,
             name,
@@ -1060,7 +1115,7 @@ impl Conn {
         });
         let watched = Arc::downgrade(&conn);
         std::thread::spawn(move || watch(watched));
-        Ok((conn, transcript))
+        conn
     }
 }
 
@@ -1842,6 +1897,9 @@ impl Conn {
             }
             state.stopped = true;
             state.calls.clear();
+            if self.wire == Wire::Codex {
+                self.codex_stopping(&mut state);
+            }
             self.end_turn(
                 &mut state,
                 EndReason::Interrupted,
