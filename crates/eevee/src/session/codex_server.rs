@@ -482,8 +482,14 @@ impl CodexServer {
     }
 
     /// A line session `number` writes: a request goes out under the server's next id, which its
-    /// answer comes back to the session under its own; anything else goes as it is.
+    /// answer comes back to the session under its own; anything else goes as it is. Nothing
+    /// goes once the session has let go of the server, but a stopped session's lines go while
+    /// it lingers: its interrupts, and its answers to Codex's requests.
     fn forward(&self, number: u64, line: String) {
+        let mut state = self.lock();
+        if !state.sessions.contains_key(&number) {
+            return;
+        }
         let request = serde_json::from_str::<Value>(&line)
             .ok()
             .filter(|message| message.get("method").is_some() && message.get("id").is_some());
@@ -491,7 +497,6 @@ impl CodexServer {
             self.write_line(line);
             return;
         };
-        let mut state = self.lock();
         let id = state.next_id;
         state.next_id += 1;
         let own = std::mem::replace(&mut message["id"], json!(id));
@@ -863,10 +868,10 @@ impl AgentProcess for SharedProcess {
         self.server.kill_for(self.number);
     }
 
-    /// Lets the app-server go, which runs on for the other sessions.
+    /// Lets the app-server go, which runs on for the other sessions: at once, or once Codex has
+    /// confirmed what the session's stop interrupted, the session writing until then.
     fn stop(&self) {
         if !self.stopped.swap(true, Ordering::SeqCst) {
-            self.closed.store(true, Ordering::SeqCst);
             self.server.retire(self.number);
         }
     }

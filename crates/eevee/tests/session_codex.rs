@@ -2278,6 +2278,37 @@ fn a_sessions_stop_leaves_the_shared_app_server_running() {
 }
 
 #[test]
+fn a_session_stopped_before_codex_names_its_turn_interrupts_it_once_named() {
+    let setup = Setup::new("codex-shared-stop-starting");
+    let server = CodexServer::start(&setup.spec()).unwrap();
+    let pid = server_pid(&setup);
+    let first = Session::start_on(&server, &setup.spec()).unwrap();
+    let second = Session::start_on(&server, &setup.spec()).unwrap();
+    // Codex names the turn 1 s after its turn/start; the session stops meanwhile, from another
+    // thread than the one waiting in turn().
+    std::thread::scope(|scope| {
+        let starting = scope.spawn(|| first.turn("park late").map(|_| ()));
+        setup.wait_read(|m| m["method"] == "turn/start");
+        first.stop().unwrap();
+        let _ = starting.join().unwrap();
+    });
+    // The turn Codex names is interrupted, and Codex's confirming it lets the session go.
+    let interrupt = setup.wait_read(|m| m["method"] == "turn/interrupt");
+    assert_eq!(
+        interrupt["params"],
+        json!({"threadId": "thread-1", "turnId": "turn-1"})
+    );
+    std::thread::sleep(support::test_timing().session_cancel_grace + Duration::from_secs(1));
+    assert!(server.running());
+    assert!(!gone(pid));
+    let turn = second.turn("Hello?").unwrap();
+    assert_eq!(
+        until(&turn, ended).last(),
+        Some(&end(EndReason::Completed, None))
+    );
+}
+
+#[test]
 fn a_stopped_sessions_turn_codex_never_ends_stops_the_shared_app_server() {
     let setup = Setup::new("codex-shared-stop-deaf");
     let server = CodexServer::start(&setup.spec()).unwrap();

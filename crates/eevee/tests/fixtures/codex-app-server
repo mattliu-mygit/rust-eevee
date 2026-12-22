@@ -42,7 +42,8 @@ client's answers to its own requests. What a turn does depends on its text:
   meanwhile, as on an app-server several sessions share; a steer naming the parked turn adds
   to it and completes it, an interrupt ends it interrupted. "park approval" asks for an
   approval (approval-park-N) first, whose answer is only logged; with "deaf", the parked
-  turn's interrupt is never answered nor the turn ended.
+  turn's interrupt is never answered nor the turn ended. With "late", any turn starts 1 s after
+  its `turn/start`.
 - "crash": writes "crashed on purpose" to stderr and exits 3 mid-turn.
 - "fail": ends the turn failed with an error.
 - anything else: reasoning, a streamed message, a command, a file change, token usage, done.
@@ -352,6 +353,8 @@ def turn(start):
     if words.startswith("replay "):
         replay(words.split(" ", 1)[1], start)
         return
+    if "late" in words:
+        time.sleep(1)
     notify("turn/started", {"threadId": THREAD, "turn": {"id": TURN, "items": [],
                                                          "status": "inProgress"}})
     answer(start, {"turn": {"id": TURN, "items": [], "status": "inProgress"}})
