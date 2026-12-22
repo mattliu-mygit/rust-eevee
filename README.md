@@ -1860,10 +1860,12 @@ budget, it asks the products to delete the snapshots they keep, least recently u
 
 **Permissions.** Only the user who owns `<state>/stores` writes the index, builds, and evicts:
 its first sync or build makes the folder, and `Index::change` refuses any other user, naming the
-owner. Every user reads the index (mode 0644, folders 0755), so a product running as another
+owner. A product's report or use before then is refused rather than make the folder, so a product
+that runs first, as another user, can't become its owner. Every user reads the index (mode 0644, folders 0755), so a product running as another
 user finds stores and opens work from them. It writes only its own `usage/<product>.json`:
 `usage/` is mode 1777, like `/tmp`, so any user's product can add its file and none can replace
-another's, and the owner reads each without following a link. A report can only keep stores from
+another's, and the owner reads each only when it is a plain file, without following a link or
+waiting on a FIFO. A report can only keep stores from
 eviction or count snapshots against the budget, so a false one makes eviction keep more or delete
 sooner, nothing else. To allow fewer writers, make `usage/` before the first sync with the mode
 and group you pick, such as 1770 and a group of the products' users. `requests/` is the owner's;

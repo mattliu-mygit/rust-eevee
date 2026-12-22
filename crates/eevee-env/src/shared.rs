@@ -44,10 +44,12 @@
 //!
 //! **Permissions.** Only the user who owns `<state>/stores` writes the index, builds, and evicts:
 //! the first [`Stores::sync`] or build makes the folder, and any other user's call that would write
-//! the index is refused (`crate::stores::Index::change`). Every user reads the index (mode 0644,
+//! the index is refused (`crate::stores::Index::change`); a product's report before then is refused
+//! too, so a product that runs first can't become the owner. Every user reads the index (mode 0644,
 //! folders 0755). `usage/` is mode 1777, like `/tmp`: any user's product writes its own
 //! `usage/<product>.json` (by a new file renamed over the old), and no user can replace another's.
-//! The owner reads them without following a link. A report can only keep stores from eviction or
+//! The owner reads each only when it is a plain file, without following a link or waiting on a
+//! FIFO. A report can only keep stores from eviction or
 //! count its own snapshots against the budget, so a user who writes a false one makes eviction
 //! keep more or delete sooner, never anything else. An owner who wants fewer writers makes `usage/`
 //! before the first sync, with the mode and group it picks, such as 1770 and a group of the
@@ -452,15 +454,14 @@ impl Stores {
     /// Changes product's usage file with change, under its flock, writing it whole.
     fn change_usage(&self, product: &str, change: impl FnOnce(&mut Value)) -> Result<(), String> {
         check_product(product)?;
+        // Only the owner's sync or build makes the folders, so a product that runs first, as
+        // another user, can't become their owner.
         let dir = self.folder.join("usage");
         if !dir.is_dir() {
-            if !self.owner() {
-                return Err(format!(
-                    "{} isn't there yet: the stores' owner makes it with its first sync",
-                    dir.display()
-                ));
-            }
-            self.ready()?;
+            return Err(format!(
+                "{} isn't there yet: the stores' owner makes it with its first sync",
+                dir.display()
+            ));
         }
         let failed = |e: std::io::Error| {
             format!(
@@ -1447,11 +1448,15 @@ fn array<'a>(v: &'a mut Value, key: &str) -> &'a mut Vec<Value> {
     v[key].as_array_mut().expect("an array")
 }
 
-/// The JSON of the file at path, read without following a link, at most [`USAGE_MOST`] bytes.
+/// The JSON of the file at path, a plain file, read without following a link or waiting on what
+/// isn't a file, such as a FIFO another user put in `usage/`, at most [`USAGE_MOST`] bytes.
 fn read_json(path: &Path) -> Option<Value> {
+    if !fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
     let file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .ok()?;
     if !file.metadata().ok()?.is_file() {

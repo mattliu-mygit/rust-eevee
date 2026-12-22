@@ -164,6 +164,21 @@ fn environment_files_live_in_eevees_config_folder_and_products_report_what_they_
     );
     assert!(stores.environment_path("../x").is_err());
 
+    // A product can't record its use before the owner's first sync or build makes the folders,
+    // so it can't become their owner.
+    let e = stores.mark_used("product-a", "snap-1").unwrap_err();
+    assert!(e.contains("isn't there yet"), "{e}");
+    assert!(!stores.folder().exists());
+    stores.evict().unwrap();
+    // What isn't a plain file in usage/, such as a FIFO, is skipped rather than waited on.
+    let fifo = stores.folder().join("usage/stuck.json");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
     // A store recorded long ago, which one product used now and another holds.
     stores
         .index()
@@ -203,6 +218,7 @@ fn environment_files_live_in_eevees_config_folder_and_products_report_what_they_
         .unwrap();
     assert!(stores.requests("product-a").is_empty());
     assert!(stores.mark_used("Bad/Name", "snap-1").is_err());
+    assert!(stores.evict().is_ok() && !stores.status().is_empty());
     // Every user reads what the owner writes; any user's product writes its own usage file.
     use std::os::unix::fs::PermissionsExt;
     let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
