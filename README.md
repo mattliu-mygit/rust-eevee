@@ -960,17 +960,36 @@ where it names a folder) and what their folders hold.
 `resume` but no `restore`.
 
 To move a conversation between this machine and a provider, `eevee::archive::pack_session(cli,
-home, session_id, save)` packs one local session into such an archive, and
-`eevee::archive::unpack_session(cli, archive, home, session_id)` writes one session from one back
-into a local home, `home` being `HOME` for Claude and Devin and `CODEX_HOME` for Codex. Both take
-only that session's files: Claude's `<id>.jsonl` and `<id>/` in each project folder, and Codex's
+home, session_id, save, runs_in)` packs one local session into such an archive, and
+`eevee::archive::unpack_session(cli, archive, home, session_id, runs_in)` writes one session from
+one back into a local home, `home` being `HOME` for Claude and Devin and `CODEX_HOME` for Codex.
+`runs_in` (`eevee::archive::RunsIn`) says where the session runs next, since Claude keeps a
+session in a project folder named after the folder it runs in (`.claude/projects/<name>`, every
+character of the folder's path but ASCII letters and digits made `-`), and both put Claude's
+files in that folder's project folder:
+
+- `RunsIn::Provider { start_in }` for a provider run that carries it: the placement's
+  `start_in`, or with `None` the carried run's own workdir, which eevee keeps the same in every
+  run, so a product never needs to know that path. Pack with it to move a conversation there.
+- `RunsIn::Local(workdir)` for a folder on this machine, such as the workdir of the session
+  that resumes it here; Claude names its project folder after the folder's real path, which
+  eevee resolves, so it must exist. Unpack with it to move a conversation back.
+- `RunsIn::Same` keeps every path as it was.
+
+A Claude session whose files are in more than one project folder moves only those of the
+destination's project folder when that is one of them, and is refused otherwise, since eevee
+can't tell which is the conversation. A move is refused too to a folder that isn't a plain
+absolute path, or whose project folder name would pass 200 characters, which Claude cuts and
+ends with a hash eevee doesn't make. Codex and Devin keep their sessions by id, so `runs_in`
+moves none of their files.
+
+Both take only that session's files: Claude's `<id>.jsonl` and `<id>/` in each project folder, and Codex's
 rollout of that id; an unpack leaves the archive's other files out, as a provider run's agent
 could have written anything in its home, such as a project's memory. Devin keeps every session
 in one database, so packing one Devin session is refused, and so is unpacking into a home that
 already has that database; Cursor's are refused too. An unpack makes the restore's checks,
 follows no link below `home`, checks every path before it writes any, and replaces a session
-file already there whole. A session keeps its paths as they were, a Claude session its project
-folder's name.
+file already there whole.
 
 ### Socket bridges
 

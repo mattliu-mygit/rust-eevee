@@ -62,7 +62,8 @@
 //!
 //! A run that carries its session (`ProviderPlacement::session`) puts its files at
 //! `/tmp/eevee-run-session` ([`SESSION_ROOT`]) in every run, so the paths a session records
-//! are the same in the next; the restored archive's files, read and checked here before
+//! are the same in the next (a product moving a local session there names its workdir with
+//! `crate::archive::RunsIn::Provider`, never the path); the restored archive's files, read and checked here before
 //! anything is created (`super::session`), go in the run's home after the run's other files and
 //! mounts: as a tar of their own, put in parts of at most 64 MiB at `session-parts/` in the
 //! run's folder ([`eevee_sandbox::parts`]), which one of eevee's steps joins and unpacks
@@ -1647,6 +1648,13 @@ const SESSION_ROOT: &str = "session";
 /// session paths.
 const RESTORE_SESSION: &str =
     r#"[ -f "$1/part-0000" ] && cat "$1"/part-* | tar -x -p -o -f - -C "$2" && rm -rf "$1""#;
+
+/// The workdir of a run that carries its session ([`SESSION_ROOT`]'s `work/`), the same in every
+/// run: where its CLI starts unless the placement's `start_in` names a folder of the snapshot
+/// (`crate::archive::RunsIn::Provider`).
+pub(crate) fn carried_workdir() -> PathBuf {
+    PathBuf::from(format!("{ROOT_PREFIX}{SESSION_ROOT}")).join("work")
+}
 
 impl Layout {
     /// A run's layout: at a random folder, or with `carry` at [`SESSION_ROOT`].
@@ -4021,6 +4029,13 @@ mod tests {
             project_names(Cli::Claude, Level::Full, false),
             [".claude/settings.json", ".claude/settings.local.json"]
         );
+    }
+
+    #[test]
+    fn a_carried_runs_workdir_is_the_one_archives_move_sessions_to() {
+        let layout = Layout::new(true).unwrap();
+        assert_eq!(layout.workdir(), carried_workdir());
+        assert_eq!(carried_workdir(), Path::new("/tmp/eevee-run-session/work"));
     }
 
     #[test]
