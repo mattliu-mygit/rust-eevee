@@ -468,7 +468,7 @@ fn acp_devin(world: &World, printed: &str) {
             "if [ \"$1\" = --version ]; then printf '%s\\n' '{printed}'; exit 0; fi\n\
              exec '{}' '{}' \"$@\"",
             python.display(),
-            fixture("acp-agent").display()
+            support::stand_in_script("acp-agent").display()
         ),
     );
 }
@@ -528,7 +528,7 @@ fn python_stand_in(world: &World, cli: Cli, fixture_name: &str, printed: &str) {
             "if [ \"$1\" = --version ]; then printf '%s\\n' '{printed}'; exit 0; fi\n\
              exec '{}' '{}' \"$@\"",
             python.display(),
-            fixture(fixture_name).display()
+            support::stand_in_script(fixture_name).display()
         ),
     );
 }

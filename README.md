@@ -2241,7 +2241,10 @@ cargo test --workspace --all-features
 ```
 
 The tests run stand-in CLIs, never a real CLI or a real login, and provider runs on the fake
-provider, never a real provider or secret. `cargo test --doc -p eevee` checks
+provider, never a real provider or secret. A product's tests get the same stand-ins from the
+`eevee` crate's feature `fake`: `eevee::fake::stand_ins(folder)` writes them, and
+`StandIns::install(bin, python)` puts `claude`, `codex`, `devin`, and `agent` on a `bin/` folder,
+each answering `--version` at eevee's last tested version. `cargo test --doc -p eevee` checks
 the examples in the crate docs and in this README.
 
 From `providers/coreweave`:

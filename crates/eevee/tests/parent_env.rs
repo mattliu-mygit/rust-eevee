@@ -363,7 +363,7 @@ fn sessions_use_the_parent_env_and_its_home() {
             "prev=''\nfor arg in \"$@\"; do\n  [ \"$prev\" = --config ] && cp \"$arg\" \"$record/devin.config\"\n  prev=\"$arg\"\ndone\n\
              /usr/bin/env >\"$record/devin.env\"\nexec '{}' '{}' \"$@\"",
             python.display(),
-            fixture("acp-agent").display()
+            support::stand_in_script("acp-agent").display()
         ),
     );
     let mut spec = world.spec(
@@ -393,7 +393,7 @@ fn sessions_use_the_parent_env_and_its_home() {
         &format!(
             "/usr/bin/env >\"$record/acp.env\"\nexec '{}' '{}' \"$@\"",
             python.display(),
-            fixture("acp-agent").display()
+            support::stand_in_script("acp-agent").display()
         ),
     );
     let mut spec = world.spec(
@@ -418,7 +418,7 @@ fn sessions_use_the_parent_env_and_its_home() {
         &format!(
             "/usr/bin/env >\"$record/claude.env\"\nexec '{}' '{}' \"$@\"",
             python.display(),
-            fixture("claude-session").display()
+            support::stand_in_script("claude-session").display()
         ),
     );
     let mut spec = world.spec(

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A stand-in for Claude Code's interactive print mode, for eevee's session tests, run as
+"""A stand-in for Claude Code's interactive print mode, for session tests, run as
 `python3 claude-session [args]` with the arguments eevee gives `claude`.
 
 It speaks what `claude --print --input-format stream-json --output-format stream-json` does,
@@ -15,8 +15,8 @@ writes carries the session id its command line names (`--session-id=` or `--resu
 the session `missing-session` fails as Claude does, on stderr. What a user message does depends
 on its text:
 
-- "replay NAME": replays the recorded stream tests/fixtures/claude/NAME.jsonl, its session ids
-  replaced by this session's.
+- "replay NAME": replays the recorded stream claude/NAME.jsonl beside it (eevee's
+  tests/fixtures/claude), its session ids replaced by this session's.
 - "mcp SERVER TOOL INPUT": starts SERVER of its --mcp-config as Claude does (its command and
   args, its env on top of this process's), initializes it, lists its tools, and calls TOOL with
   the JSON INPUT, as the tool call mcp__SERVER__TOOL. When no --allowedTools rule allows it

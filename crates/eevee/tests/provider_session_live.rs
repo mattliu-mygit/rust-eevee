@@ -1,6 +1,6 @@
 //! Sessions on a provider: a Devin, Claude, or Codex session (`Session::start` with a provider placement) runs its agent in an environment of its own, its messages going in on the
 //! agent's stdin and its output coming back a line at a time through the redactor there,
-//! never with the login. The agent is the stand-in ACP agent (`tests/fixtures/acp-agent`),
+//! never with the login. The agent is the stand-in ACP agent (`acp-agent`, `eevee::fake`),
 //! installed as `devin`; the provider is `eevee-fake-provider` behind
 //! `tests/fixtures/provider-proxy` ([`provider`]), as in `tests/provider_run.rs`.
 //!
@@ -77,7 +77,7 @@ fn bare_world(name: &str) -> World {
         &format!(
             "cd \"$dir\" || exit 1\nexec '{}' '{}' \"$@\"",
             python().display(),
-            fixture("acp-agent").display()
+            support::stand_in_script("acp-agent").display()
         ),
     );
     std::fs::create_dir_all(world.path().join("user-home")).unwrap();
@@ -550,8 +550,8 @@ fn cursors_and_custom_acp_sessions_stay_on_this_machine() {
     assert!(world.sent("create").is_empty());
 }
 
-/// [`world`] with `claude` as the Claude session stand-in (`tests/fixtures/claude-session`) and
-/// `codex` as the app-server's (`tests/fixtures/codex-app-server`), both logging to the world's
+/// [`world`] with `claude` as the Claude session stand-in (`claude-session`, `eevee::fake`) and
+/// `codex` as the app-server's (`codex-app-server`, `eevee::fake`), both logging to the world's
 /// folder.
 fn cli_world(name: &str) -> World {
     let world = world(name);
@@ -561,7 +561,7 @@ fn cli_world(name: &str) -> World {
             &format!(
                 "cd \"$dir\" || exit 1\nexec '{}' '{}' \"$@\"",
                 python().display(),
-                fixture(stand_in).display()
+                support::stand_in_script(stand_in).display()
             ),
         );
     }

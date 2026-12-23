@@ -2,7 +2,7 @@
 //! command start an agent, set the mode the spec's level needs, run turns whose `session/update`s
 //! become events, wait for the user's answers to approvals and questions, steer and interrupt a
 //! turn, resume a session, and stop the agent with everything it started. The agent here is a
-//! stand-in (`tests/fixtures/acp-agent`), started as `devin` or `agent` from a temporary `PATH`,
+//! stand-in (`acp-agent`, `eevee::fake`), started as `devin` or `agent` from a temporary `PATH`,
 //! which logs what it saw to `agent-log.jsonl` in its working folder.
 
 mod support;
@@ -25,7 +25,7 @@ use support::session::*;
 use support::{Folder, detached_sleeper, stand_in};
 
 fn fixture() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp-agent")
+    support::stand_ins().acp_agent.clone()
 }
 
 impl Setup {

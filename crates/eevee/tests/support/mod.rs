@@ -10,6 +10,7 @@ pub mod spec;
 #[allow(unused_imports)]
 pub use spec::{path_env, spec};
 
+use eevee::registry::Cli;
 use eevee_os::spawn::Spawn;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
@@ -130,13 +131,37 @@ impl Drop for Folder {
 
 /// What each CLI's stand-in prints for `--version`: the CLI's own format, at the version eevee
 /// was last tested with, so a run neither refuses nor warns.
-pub fn version_line(name: &str) -> Option<&'static str> {
+pub fn version_line(name: &str) -> Option<String> {
+    let cli = match name {
+        "claude" => Cli::Claude,
+        "codex" => Cli::Codex,
+        "devin" => Cli::Devin,
+        "agent" => Cli::Cursor,
+        _ => return None,
+    };
+    Some(eevee::fake::version_line(cli))
+}
+
+/// eevee's stand-in CLIs (`eevee::fake`), written once per test process into a folder of its own
+/// under Cargo's folder for tests' files.
+pub fn stand_ins() -> &'static eevee::fake::StandIns {
+    static STAND_INS: std::sync::OnceLock<eevee::fake::StandIns> = std::sync::OnceLock::new();
+    STAND_INS.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("stand-ins-{}", std::process::id()));
+        eevee::fake::stand_ins(&dir).unwrap()
+    })
+}
+
+/// The stand-in script `name` ([`stand_ins`]): `acp-agent`, `claude-session`, or
+/// `codex-app-server`.
+pub fn stand_in_script(name: &str) -> PathBuf {
+    let stand_ins = stand_ins();
     match name {
-        "claude" => Some("2.1.314 (Claude Code)"),
-        "codex" => Some("codex-cli 0.162.1"),
-        "devin" => Some("devin 3000.11.234 (0123456789ab)"),
-        "agent" => Some("2026.12.04-3564be9"),
-        _ => None,
+        "acp-agent" => stand_ins.acp_agent.clone(),
+        "claude-session" => stand_ins.claude_session.clone(),
+        "codex-app-server" => stand_ins.codex_app_server.clone(),
+        _ => panic!("no stand-in {name}"),
     }
 }
 

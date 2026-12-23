@@ -163,6 +163,7 @@ name = "eevee"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "eevee",
  "eevee-env",
  "eevee-os",
  "eevee-sandbox",

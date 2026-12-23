@@ -32,5 +32,7 @@ test = false
 doc = false
 
 [dev-dependencies]
+# The tests run eevee's stand-in CLIs (`eevee::fake`).
+eevee = { path = "../eevee", features = ["fake"] }
 # The tests run the store contract (`store::contract`) for `FileStore`.
 eevee-chat = { path = ".", features = ["contract"] }

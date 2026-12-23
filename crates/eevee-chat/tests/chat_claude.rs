@@ -6,9 +6,8 @@
 //! one, with a note; the agent's approvals and questions wait for
 //! the answer the user confirmed, and are denied when the turn stops or ends first; the agent
 //! calls the product's tools without asking, and `propose` adds a proposal. The `claude`
-//! here is eevee's own
-//! stand-in (`crates/eevee/tests/fixtures/claude-session`) on a temporary `PATH`, which logs the
-//! command lines it started with to `agent-log.jsonl` in its working folder.
+//! here is eevee's own stand-in (`claude-session`, `eevee::fake`) on a temporary `PATH`, which
+//! logs the command lines it started with to `agent-log.jsonl` in its working folder.
 
 #[path = "../../eevee/tests/support/mod.rs"]
 mod support;

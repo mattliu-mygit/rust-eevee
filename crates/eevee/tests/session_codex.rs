@@ -3,7 +3,7 @@
 //! user-input requests wait for the user's answer, a turn can be steered (Codex's own
 //! `turn/steer`) and interrupted, a thread resumes, sub-agents and compaction are reported, and
 //! stopping the session stops Codex with everything it started. The `codex` here is a stand-in
-//! (`tests/fixtures/codex-app-server`) on a temporary `PATH`, which logs what it read to
+//! (`codex-app-server`, `eevee::fake`) on a temporary `PATH`, which logs what it read to
 //! `agent-log.jsonl` in its working folder.
 
 mod support;
@@ -27,11 +27,11 @@ use support::session::*;
 use support::{Folder, bare_stand_in};
 
 fn fixture() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex-app-server")
+    support::stand_ins().codex_app_server.clone()
 }
 
 fn recording() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex-app/session.jsonl")
+    support::stand_ins().codex_app.join("session.jsonl")
 }
 
 impl Setup {

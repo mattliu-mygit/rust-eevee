@@ -4,7 +4,7 @@
 //! the whole process group without touching a kept session. The `codex` here is a stand-in on a
 //! temporary `PATH` that records how it was started and replays a recorded stream. The `none`
 //! command line is pinned against the golden record in `tests/golden.rs`. `run_once_on` checks
-//! the effort against a shared app-server, the stand-in `tests/fixtures/codex-app-server`.
+//! the effort against a shared app-server, the stand-in `codex-app-server` (`eevee::fake`).
 
 mod support;
 
@@ -1642,7 +1642,7 @@ fn a_codex_config_above_the_workdir_in_its_repository_is_refused_with_settings_n
     assert!(!setup.ran());
 }
 
-/// A shared app-server for `setup`'s runs: the stand-in `tests/fixtures/codex-app-server` as
+/// A shared app-server for `setup`'s runs: the stand-in `codex-app-server` (`eevee::fake`) as
 /// `codex` on a `bin/` of its own, started in `server-work/`, where it logs what it read, with
 /// `STAND_IN_MODELS` set to `models` when given. Its `model/list` lists the recording's
 /// invented-model with low, medium, high, and xhigh, and stand-in-model.
@@ -1654,9 +1654,7 @@ fn models_server(setup: &Setup, models: Option<&str>) -> std::sync::Arc<CodexSer
         &format!(
             "if [ \"$1\" = --version ]; then echo 'codex-cli 0.162.1'; exit 0; fi\n\
              exec python3 '{}' \"$@\"",
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/codex-app-server")
-                .display()
+            support::stand_ins().codex_app_server.display()
         ),
     );
     // Naming no model, so the stand-in adds only its own, stand-in-model, to the list.

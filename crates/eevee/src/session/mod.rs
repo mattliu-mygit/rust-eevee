@@ -981,7 +981,6 @@ mod tests {
         // request; a stop can come in between. That request is never sent, so it fails at
         // once, as a cancel, rather than wait SETUP_TIMEOUT for an answer.
         use crate::spec::{Additions, Login, Profile, Settings};
-        use std::path::Path;
         let root = std::env::temp_dir().join(format!(
             "eevee-session-stopped-request-{}",
             std::process::id()
@@ -994,7 +993,9 @@ mod tests {
             .map(|folder| folder.join("python3"))
             .find(|candidate| candidate.is_file())
             .expect("python3 on PATH");
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp-agent");
+        let fixture = crate::fake::stand_ins(&root.join("stand-ins"))
+            .unwrap()
+            .acp_agent;
         let spec = RunSpec {
             agent: Agent::Acp {
                 command: vec![python.display().to_string(), fixture.display().to_string()],

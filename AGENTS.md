@@ -125,10 +125,10 @@ Where each mapping came from, and what pins it:
 | A placement's other secrets (`ProviderPlacement::secrets`), for runs and sessions | new in eevee, for a chat app's repository tasks, whose agent pushes its branch | `tests/provider_secrets.rs`, `tests/provider_session_live.rs`, and `src/provider/redact.rs`'s unit tests |
 | Runs from a snapshot, before commands, services, after commands, session carry, and socket bridges on a provider | new in eevee, for a review tool's agent steps and ask conversations on a provider | `tests/provider_snapshot.rs`, `tests/provider_services.rs`, `tests/provider_after.rs`, `tests/provider_session.rs`, `tests/provider_bridge.rs` |
 | Runs in the product's own environment (`ProviderPlacement::environment`), and sessions there without carry, which never pause and bring their after commands' outputs back once at `Session::finish` | new in eevee, for a review tool that restores its snapshot once per review, and streams its agent step's tool calls live | `tests/provider_shared.rs` |
-| ACP sessions (Devin, Cursor, custom agents) | an experiment-planning chat's ACP client | `tests/session_acp.rs` with `tests/fixtures/acp-agent` |
+| ACP sessions (Devin, Cursor, custom agents) | an experiment-planning chat's ACP client | `tests/session_acp.rs` with the stand-in `acp-agent` |
 | Sessions on a provider (Devin, Claude, Codex): the line redactor, the agent's own user, pausing to session carry (`src/session/pause.rs`), a carried session's after commands and outputs at each save, and `Session::finish`'s `bridges_failed` | new in eevee, for a review tool's ask conversations on a provider | `tests/provider_session_live.rs`, `src/provider/redact.rs`'s and `src/provider/user.rs`'s unit tests (the latter in a Linux container when `docker` has `debian:bookworm-slim`) |
-| Claude sessions | a desktop chat app's Claude adapter (stream-json control protocol) | `tests/session_claude.rs` with `tests/fixtures/claude-session` |
-| Codex sessions, and one app-server shared by many (`CodexServer`) with its model list, which each session reads too (`Session::codex_models`, also on a provider) and checks a turn's effort against, as `once::run_once_on` checks a one-shot run's on this machine | the desktop chat app's `codex app-server` adapter | `tests/session_codex.rs` with `tests/fixtures/codex-app-server` and the recorded protocol in `tests/fixtures/codex-app/`; on a provider, `tests/provider_session_live.rs`; `run_once_on`, `tests/once_codex.rs` |
+| Claude sessions | a desktop chat app's Claude adapter (stream-json control protocol) | `tests/session_claude.rs` with the stand-in `claude-session` |
+| Codex sessions, and one app-server shared by many (`CodexServer`) with its model list, which each session reads too (`Session::codex_models`, also on a provider) and checks a turn's effort against, as `once::run_once_on` checks a one-shot run's on this machine | the desktop chat app's `codex app-server` adapter | `tests/session_codex.rs` with the stand-in `codex-app-server` and the recorded protocol in `src/fake/codex-app/`; on a provider, `tests/provider_session_live.rs`; `run_once_on`, `tests/once_codex.rs` |
 | Streams read into events | each CLI's recorded streams in `tests/fixtures/{claude,codex,cursor,devin}/` | `tests/once_*.rs`, `tests/session_claude.rs` |
 | ATIF from events | the experiment calls' per-CLI ATIF converters | the ATIF goldens (below), in `src/atif.rs`'s unit tests |
 | A sign-in check (`once::status_env`, `once::signed_in`) | an experiment tool's check of each CLI's login, with a desktop chat app's output cap | `tests/sign_in.rs` |
@@ -302,7 +302,10 @@ Every adapter test runs a stand-in on a temporary `PATH`: shell scripts written 
 `tests/support/mod.rs` that record their argv, environment, working folder, and stdin and replay
 a recorded stream; `tests/fixtures/fake-cli` for the golden record; and the Python stand-ins
 `acp-agent`, `claude-session`, and `codex-app-server`, which speak each session protocol and log
-what they read. A stand-in never reads a login: an isolated home only links the login's path.
+what they read. Those ship in `src/fake/` behind the `fake` feature (`eevee::fake::stand_ins`
+writes them to a folder, `StandIns::install` puts them on a `PATH` under each CLI's name), and
+eevee's tests take them from there (`support::stand_ins`), as the products' tests do, so the
+two can't drift. A stand-in never reads a login: an isolated home only links the login's path.
 Cursor's tests, whose isolated home copies the user's own Cursor settings, run in a child test
 process whose `HOME` is a temporary folder (`hermetic` in `tests/once_cursor.rs`); do the same
 for any new test that would read the user's files. Never run a real login command, which can
@@ -419,6 +422,6 @@ change, and raise the CLI's `last_tested_version` to the version checked, with R
 table. `minimum_version` is the oldest version known to work: lower it only after the same
 checks pass on that older version, and raise it when eevee starts relying on a flag, config key,
 or protocol message an older version lacks, in the commit that starts relying on it. A stand-in
-named after a CLI answers `--version` at the last tested version (`version_line` in
-`tests/support/mod.rs`, and `tests/fixtures/fake-cli`, which records nothing for it); update
-both when `last_tested_version` changes.
+named after a CLI answers `--version` at the last tested version (`eevee::fake::version_line`,
+which follows `last_tested_version`, and `tests/fixtures/fake-cli`, which records nothing for it;
+update the latter when `last_tested_version` changes).

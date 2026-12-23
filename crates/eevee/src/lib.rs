@@ -168,6 +168,8 @@ mod cli;
 pub mod env;
 pub mod error;
 pub mod events;
+#[cfg(feature = "fake")]
+pub mod fake;
 pub mod home;
 pub mod once;
 mod provider;

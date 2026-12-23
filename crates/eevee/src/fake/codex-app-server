@@ -3,14 +3,14 @@
 `python3 codex-app-server [args]` with the arguments eevee gives `codex`.
 
 It speaks what the app-server does on stdio, one JSON-RPC object per line without a `jsonrpc`
-field, as the recorded protocol of the session it is ported from has it (tests/fixtures/codex-app):
+field, as the recorded protocol of the session it is ported from has it (codex-app/ beside it):
 `initialize` (answered with a `userAgent`, STAND_IN_USER_AGENT when set), the `initialized`
 notification, `thread/start` (thread-1, thread-2, ...) and `thread/resume` (the thread
 `missing-thread` fails), `turn/start` (turn-1, turn-2, ...; `turn/started` comes before its
 response, as in the recording), `turn/steer` and `turn/interrupt` while a turn holds, and the
 client's answers to its own requests. What a turn does depends on its text:
 
-- "replay NAME": replays the server's side of tests/fixtures/codex-app/NAME.jsonl after its
+- "replay NAME": replays the server's side of codex-app/NAME.jsonl after its
   `turn/start`, reading one client message for each of the recording's client lines.
 - "approve": a command (cmd-approve) and its approval request (string id approval-N, N the
   turn's number, or the number 7 with "number"); the item completes, or is declined, as
@@ -64,7 +64,7 @@ client's answers to its own requests. What a turn does depends on its text:
 A thread's model, which `thread/start` and `thread/resume` name, is the one its `-c model=<JSON
 string>` names, as Codex's config takes it, else "stand-in-model".
 
-`model/list` answers from tests/fixtures/codex-app/model_list.jsonl, the page whose `cursor` the
+`model/list` answers from codex-app/model_list.jsonl, the page whose `cursor` the
 request names; its last page also lists the thread's model, with every effort eevee names, when
 the recording doesn't list it. STAND_IN_MODELS changes it: "repeat-cursor" names the first page's
 cursor again, "bad-effort" lists an effort that isn't one, "many-pages" always names a new

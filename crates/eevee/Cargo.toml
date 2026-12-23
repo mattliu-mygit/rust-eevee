@@ -6,7 +6,8 @@ version.workspace = true
 publish.workspace = true
 
 [features]
-# The fake provider's binary, `eevee-fake-provider`, which the provider-run tests start.
+# For tests, eevee's and the products': the stand-in CLIs (`eevee::fake`), and the fake provider's
+# binary, `eevee-fake-provider`, which the provider-run tests start.
 fake = ["eevee-sandbox/fake"]
 
 [dependencies]
@@ -60,5 +61,7 @@ name = "provider_session_live"
 required-features = ["fake"]
 
 [dev-dependencies]
+# Every test uses the stand-ins (`eevee::fake`), whatever features the run names.
+eevee = { path = ".", features = ["fake"] }
 # README.md's examples, which the doc tests check, include eevee-env's.
 eevee-env = { path = "../eevee-env" }

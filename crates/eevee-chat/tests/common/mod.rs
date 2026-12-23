@@ -16,7 +16,7 @@ use eevee_chat::store::{FileStore, Reply, Store};
 use eevee_chat::{ChatId, Closed, Host, Opening, Plan, Product, actions, host};
 use serde_json::Value;
 
-use crate::support::{Folder, stand_in};
+use crate::support::Folder;
 
 /// How long a test waits for the chat to get somewhere before it fails: long, since a chat may
 /// wait for other chats' turns, each starting a stand-in, which a loaded machine starts slowly.
@@ -57,23 +57,9 @@ pub struct World {
 impl World {
     pub fn new(name: &str) -> World {
         let folder = Folder::new(name);
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../eevee/tests/fixtures");
-        for (name, fixture, flags) in [
-            ("claude", "claude-session", ""),
-            ("devin", "acp-agent", ""),
-            ("agent", "acp-agent", " --cursor"),
-            ("codex", "codex-app-server", ""),
-        ] {
-            stand_in(
-                &folder.bin(),
-                name,
-                &format!(
-                    "exec '{}' '{}'{flags} \"$@\"",
-                    python().display(),
-                    fixtures.join(fixture).display()
-                ),
-            );
-        }
+        crate::support::stand_ins()
+            .install(&folder.bin(), &python())
+            .unwrap();
         for made in ["work", "home"] {
             std::fs::create_dir_all(folder.path().join(made)).unwrap();
         }

@@ -3,7 +3,7 @@
 //! a turn's stream becomes the events `run_once` reads from it, permission prompts
 //! (`can_use_tool`) wait for the user's answer, a turn can be steered and interrupted, a session
 //! resumes, compaction is reported, and stopping the session stops Claude with everything it
-//! started. The `claude` here is a stand-in (`tests/fixtures/claude-session`) on a temporary
+//! started. The `claude` here is a stand-in (`claude-session`, `eevee::fake`) on a temporary
 //! `PATH`, which logs what it read to `agent-log.jsonl` in its working folder.
 
 mod support;
@@ -30,7 +30,7 @@ use support::{Folder, stand_in};
 const DENIED: &str = "User denied; do not retry";
 
 fn fixture() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude-session")
+    support::stand_ins().claude_session.clone()
 }
 
 impl Setup {
