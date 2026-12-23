@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 pub mod kill;
+pub mod session;
 pub mod spec;
 #[allow(unused_imports)]
 pub use spec::{path_env, spec};

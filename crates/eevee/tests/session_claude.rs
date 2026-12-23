@@ -23,10 +23,8 @@ use eevee::spec::{Agent, ClaudeOptions, Effort, Level, McpServer, RunSpec, Setti
 use eevee_os::spawn::Spawn;
 use serde_json::{Value, json};
 use support::kill::gone;
+use support::session::*;
 use support::{Folder, stand_in};
-
-/// How long a test waits for an event before it fails.
-const WAIT: Duration = Duration::from_secs(15);
 
 /// What answers a denied permission prompt.
 const DENIED: &str = "User denied; do not retry";
@@ -35,26 +33,10 @@ fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude-session")
 }
 
-/// The `python3` on this process's `PATH`, which runs the stand-in.
-fn python() -> PathBuf {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .map(|folder| folder.join("python3"))
-        .find(|candidate| candidate.is_file())
-        .expect("python3 on PATH")
-}
-
-/// A temporary folder with the stand-in on its `bin/` as `claude`, an empty workdir, and a
-/// transcripts folder beside it.
-struct Setup {
-    folder: Folder,
-}
-
 impl Setup {
+    /// A setup with the stand-in on its `bin/` as `claude`.
     fn new(name: &str) -> Setup {
-        let folder = Folder::new(name);
-        let setup = Setup { folder };
-        std::fs::create_dir_all(setup.workdir()).unwrap();
+        let setup = Setup::in_folder(Folder::new(name));
         stand_in(
             &setup.folder.bin(),
             "claude",
@@ -65,10 +47,6 @@ impl Setup {
             ),
         );
         setup
-    }
-
-    fn workdir(&self) -> PathBuf {
-        self.folder.path().join("work")
     }
 
     /// Claude as the session it is ported from runs it: level ask, no settings, partial messages.
@@ -92,24 +70,6 @@ impl Setup {
         spec
     }
 
-    /// What the stand-in logged, in order.
-    fn log(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.workdir().join("agent-log.jsonl"))
-            .unwrap_or_default()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
-    }
-
-    /// The messages the stand-in read, in order.
-    fn read(&self) -> Vec<Value> {
-        self.log()
-            .into_iter()
-            .filter(|entry| entry["event"] == "read")
-            .map(|entry| entry["message"].clone())
-            .collect()
-    }
-
     /// The command lines the stand-in started with, in order.
     fn argvs(&self) -> Vec<Vec<String>> {
         self.log()
@@ -118,42 +78,6 @@ impl Setup {
             .map(|entry| serde_json::from_value(entry["argv"].clone()).unwrap())
             .collect()
     }
-
-    /// Waits until the stand-in has read a message for which `matches` holds.
-    fn wait_read(&self, matches: impl Fn(&Value) -> bool) -> Value {
-        let since = Instant::now();
-        loop {
-            if let Some(message) = self.read().into_iter().find(|m| matches(m)) {
-                return message;
-            }
-            assert!(since.elapsed() < WAIT, "not read: {:?}", self.log());
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-}
-
-/// The turn's next event.
-#[track_caller]
-fn next(turn: &Turn) -> Event {
-    turn.events().recv_timeout(WAIT).expect("an event")
-}
-
-/// The turn's events up to and including the first for which `stop` holds.
-#[track_caller]
-fn until(turn: &Turn, stop: impl Fn(&Event) -> bool) -> Vec<Event> {
-    let mut events = Vec::new();
-    loop {
-        let event = next(turn);
-        let done = stop(&event);
-        events.push(event);
-        if done {
-            return events;
-        }
-    }
-}
-
-fn ended(event: &Event) -> bool {
-    matches!(event, Event::TurnEnded { .. })
 }
 
 /// An option a CLI names by its label alone, which is its id.
@@ -179,26 +103,12 @@ fn started(turn_id: &str, session_id: &str, version: Option<&str>) -> Event {
     }
 }
 
-fn end(reason: EndReason, error: Option<&str>) -> Event {
-    Event::TurnEnded {
-        reason,
-        error: error.map(str::to_string),
-    }
-}
-
 /// The stand-in's message `id` naming its model, which it sends before each message.
 fn info(id: &str) -> Event {
     Event::MessageInfo {
         message_id: id.into(),
         model: Some("claude-stand-in".into()),
         usage: None,
-    }
-}
-
-fn message(id: &str, text: &str) -> Event {
-    Event::Message {
-        message_id: id.into(),
-        text: text.into(),
     }
 }
 
@@ -221,14 +131,6 @@ fn answers_to(setup: &Setup, request_id: &str) -> Vec<Value> {
         .read()
         .into_iter()
         .filter(|m| m["type"] == "control_response" && m["response"]["request_id"] == request_id)
-        .collect()
-}
-
-fn read_events(path: &Path) -> Vec<Event> {
-    std::fs::read_to_string(path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
         .collect()
 }
 
@@ -831,15 +733,6 @@ fn agent_and_child(setup: &Setup, session: &Session) -> (Turn, i32, i32) {
     let pid = |key: &str| pids[key].as_i64().unwrap() as i32;
     std::fs::remove_file(setup.workdir().join("pids.json")).unwrap();
     (turn, pid("agent"), pid("child"))
-}
-
-#[track_caller]
-fn assert_gone(pids: [i32; 2]) {
-    let since = Instant::now();
-    while !pids.iter().all(|pid| gone(*pid)) {
-        assert!(since.elapsed() < WAIT, "{pids:?} still run");
-        std::thread::sleep(Duration::from_millis(20));
-    }
 }
 
 #[test]

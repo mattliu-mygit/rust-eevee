@@ -103,14 +103,7 @@ pub fn fixture(path: &str) -> PathBuf {
         .join(path)
 }
 
-/// The `python3` on this process's `PATH`, which runs the provider double.
-pub fn python() -> PathBuf {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .map(|folder| folder.join("python3"))
-        .find(|candidate| candidate.is_file())
-        .expect("python3 on PATH")
-}
+pub use crate::support::session::python;
 
 /// A temporary folder holding the stand-ins' `bin/`, a workdir, the transcripts, the fake's
 /// state, and the provider double's logs. Dropping it, even as a test panics, stops every

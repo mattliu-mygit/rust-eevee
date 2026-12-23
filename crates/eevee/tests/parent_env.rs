@@ -96,14 +96,7 @@ fn give_logins(home: &Path, whose: &str) {
 /// The `python3` that runs the session stand-ins: in a child, the one its parent named; else the
 /// one on this process's `PATH`.
 fn python() -> PathBuf {
-    if let Some(python) = std::env::var_os(PYTHON_VAR) {
-        return PathBuf::from(python);
-    }
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .map(|folder| folder.join("python3"))
-        .find(|candidate| candidate.is_file())
-        .expect("python3 on PATH")
+    std::env::var_os(PYTHON_VAR).map_or_else(support::session::python, PathBuf::from)
 }
 
 fn fixture(path: &str) -> PathBuf {

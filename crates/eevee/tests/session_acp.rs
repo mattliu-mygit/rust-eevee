@@ -21,35 +21,18 @@ use eevee::session::{Answer, Session, Turn, TurnOptions};
 use eevee::spec::{Agent, CursorOptions, DevinOptions, Level, RunSpec, Settings};
 use serde_json::{Value, json};
 use support::kill::{assert_gone_soon, gone, sleeper_pid};
+use support::session::*;
 use support::{Folder, detached_sleeper, stand_in};
-
-/// How long a test waits for an event before it fails.
-const WAIT: Duration = Duration::from_secs(15);
 
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp-agent")
 }
 
-/// The `python3` on this process's `PATH`, which runs the stand-in.
-fn python() -> PathBuf {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .map(|folder| folder.join("python3"))
-        .find(|candidate| candidate.is_file())
-        .expect("python3 on PATH")
-}
-
-/// A temporary folder with the stand-in on its `bin/` as `devin` and as `agent` (Cursor's,
-/// acting as Cursor's), an empty workdir, and a transcripts folder beside it.
-struct Setup {
-    folder: Folder,
-}
-
 impl Setup {
+    /// A setup with the stand-in on its `bin/` as `devin` and as `agent` (Cursor's, acting as
+    /// Cursor's).
     fn new(name: &str) -> Setup {
-        let folder = Folder::new(name);
-        let setup = Setup { folder };
-        std::fs::create_dir_all(setup.workdir()).unwrap();
+        let setup = Setup::in_folder(Folder::new(name));
         let (python, fixture) = (python(), fixture());
         let bin = setup.folder.bin();
         for (name, flags) in [("devin", ""), ("agent", " --cursor")] {
@@ -64,10 +47,6 @@ impl Setup {
             );
         }
         setup
-    }
-
-    fn workdir(&self) -> PathBuf {
-        self.folder.path().join("work")
     }
 
     /// `agent` at `level` with the user's settings, on this setup's `PATH`.
@@ -93,59 +72,6 @@ impl Setup {
             Level::Auto,
         )
     }
-
-    /// What the stand-in logged, in order.
-    fn log(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.workdir().join("agent-log.jsonl"))
-            .unwrap_or_default()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
-    }
-
-    /// The entries the stand-in logged as `event`.
-    fn logged(&self, event: &str) -> Vec<Value> {
-        self.log()
-            .into_iter()
-            .filter(|entry| entry["event"] == event)
-            .collect()
-    }
-
-    /// Waits until the stand-in has logged an `event` entry for which `matches` holds.
-    fn wait_logged(&self, event: &str, matches: impl Fn(&Value) -> bool) -> Value {
-        let since = Instant::now();
-        loop {
-            if let Some(entry) = self.logged(event).into_iter().find(|e| matches(e)) {
-                return entry;
-            }
-            assert!(since.elapsed() < WAIT, "no {event} in {:?}", self.log());
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-}
-
-/// The turn's next event.
-#[track_caller]
-fn next(turn: &Turn) -> Event {
-    turn.events().recv_timeout(WAIT).expect("an event")
-}
-
-/// The turn's events up to and including the first for which `stop` holds.
-#[track_caller]
-fn until(turn: &Turn, stop: impl Fn(&Event) -> bool) -> Vec<Event> {
-    let mut events = Vec::new();
-    loop {
-        let event = next(turn);
-        let done = stop(&event);
-        events.push(event);
-        if done {
-            return events;
-        }
-    }
-}
-
-fn ended(event: &Event) -> bool {
-    matches!(event, Event::TurnEnded { .. })
 }
 
 fn started(turn_id: &str, session_id: &str, name: &str) -> Event {
@@ -156,27 +82,6 @@ fn started(turn_id: &str, session_id: &str, name: &str) -> Event {
             name: name.into(),
             version: Some("1.2.3".into()),
         }),
-    }
-}
-
-fn delta(id: &str, text: &str) -> Event {
-    Event::MessageDelta {
-        message_id: id.into(),
-        text: text.into(),
-    }
-}
-
-fn message(id: &str, text: &str) -> Event {
-    Event::Message {
-        message_id: id.into(),
-        text: text.into(),
-    }
-}
-
-fn end(reason: EndReason, error: Option<&str>) -> Event {
-    Event::TurnEnded {
-        reason,
-        error: error.map(str::to_string),
     }
 }
 
@@ -193,14 +98,6 @@ fn option(id: &str, label: &str, kind: ApprovalKind) -> ApprovalOption {
         label: label.into(),
         kind,
     }
-}
-
-fn read_events(path: &Path) -> Vec<Event> {
-    std::fs::read_to_string(path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
 }
 
 #[test]
@@ -766,15 +663,6 @@ fn agent_and_child(setup: &Setup, session: &Session) -> (Turn, i32, i32) {
     let pid = |key: &str| pids[key].as_i64().unwrap() as i32;
     std::fs::remove_file(setup.workdir().join("pids.json")).unwrap();
     (turn, pid("agent"), pid("child"))
-}
-
-#[track_caller]
-fn assert_gone(pids: [i32; 2]) {
-    let since = Instant::now();
-    while !pids.iter().all(|pid| gone(*pid)) {
-        assert!(since.elapsed() < WAIT, "{pids:?} still run");
-        std::thread::sleep(Duration::from_millis(20));
-    }
 }
 
 #[test]
