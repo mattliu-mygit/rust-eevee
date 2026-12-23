@@ -217,12 +217,15 @@ impl ClaudeStream {
         });
         let answer = line["result"].as_str().unwrap_or_default().to_string();
         let succeeded = line["subtype"] == "success" && line["is_error"] != Value::Bool(true);
+        // An error Claude says in words, such as "You've hit your spend limit", comes as a
+        // `success` with `is_error`: its text is the whole error. Any other subtype, such as
+        // `error_max_turns`, leads it.
         let error = (!succeeded).then(|| {
-            let subtype = line["subtype"].as_str().unwrap_or("error");
-            if answer.is_empty() {
-                subtype.to_string()
-            } else {
-                format!("{subtype}: {answer}")
+            match (line["subtype"].as_str().unwrap_or("error"), answer.as_str()) {
+                ("success", "") => "error".to_string(),
+                ("success", said) => said.to_string(),
+                (subtype, "") => subtype.to_string(),
+                (subtype, said) => format!("{subtype}: {said}"),
             }
         });
         let end = if succeeded {

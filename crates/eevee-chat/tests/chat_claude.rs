@@ -1148,3 +1148,17 @@ fn a_chat_the_store_no_longer_has_closes_its_session_as_gone() {
     });
     assert_eq!(config.closes(), [(chat, Closed::Gone)]);
 }
+
+#[test]
+fn a_turn_claude_ends_with_an_error_in_words_fails_with_those_words_alone() {
+    let world = World::new("chat-claude-spend-limit");
+    let config = world.claude(1);
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
+    let read = world.with_host(&config, || {
+        actions::send(&world.store, &chat, "spend limit").unwrap();
+        world.ended(&chat, 1)
+    });
+    // Claude says it as a result whose subtype is `success`, with `is_error`.
+    let limit = "You've hit your individual spend limit · resets 5pm";
+    assert_eq!(said(&read).last(), Some(&item("ended", "Failed", limit)));
+}

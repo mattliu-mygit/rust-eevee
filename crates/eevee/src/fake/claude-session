@@ -49,6 +49,8 @@ on its text:
   holds its turn, reading nothing more; it ignores SIGTERM and its stdin closing, so only
   SIGKILL stops it.
 - "fail": ends the turn with an error result.
+- "spend limit": ends the turn as Claude does once the account's spend limit is hit: a result
+  whose subtype is `success`, with `is_error` and the limit's text.
 - anything else: a short reply, and a result with its usage and cost. The reply's message id
   is msg-hello the first time in a session and msg-hello-N the Nth time, since Claude's are
   unique.
@@ -404,6 +406,9 @@ def turn(words):
             emit(event)
         text("Compacted.", "msg-compacted")
         result(result="Compacted.")
+        return
+    if "spend limit" in words:
+        result(is_error=True, result="You've hit your individual spend limit · resets 5pm")
         return
     if "fail" in words:
         result(subtype="error_max_turns", is_error=True, result="")
