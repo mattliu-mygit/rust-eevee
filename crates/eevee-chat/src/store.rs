@@ -63,9 +63,7 @@ pub struct Head {
     /// resumes.
     pub session_id: Option<String>,
     /// The working folder of the session's last turn, once one has started: when the session
-    /// resumes in another, the host tells the agent so ([`crate::host`]). A chat a store kept
-    /// before this field existed reads as `None`.
-    #[serde(default)]
+    /// resumes in another, the host tells the agent so ([`crate::host`]).
     pub workdir: Option<PathBuf>,
     /// The messages waiting for their turn, front first ([`crate::format::Chat::queue`]).
     pub queue: Vec<QueueItem>,
