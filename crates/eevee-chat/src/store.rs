@@ -8,6 +8,9 @@
 //! runs [`Change::apply`] on it, adds the items it returns, and saves the head, all under one
 //! lock or transaction, so the product's actions and the host never see half a step.
 
+#[cfg(feature = "contract")]
+pub mod contract;
+
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -21,6 +24,8 @@ use crate::{ChatId, Error, HostId, Result, now_ms, random_hex};
 
 /// Storage for chats, shared by the product's actions and its host, which may run in different
 /// processes. Every write is atomic, and every write moves [`Store::changes`].
+///
+/// A store's tests check it keeps these rules with `contract::suite` (feature `contract`).
 pub trait Store: Send + Sync {
     /// A new idle chat holding the product's `settings` and `context`, its head made by
     /// [`Head::new`], whose refusal it returns unchanged, with nothing written.

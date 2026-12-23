@@ -5,6 +5,10 @@ edition.workspace = true
 version.workspace = true
 publish.workspace = true
 
+[features]
+# `store::contract`: the suite every `Store` must pass, for a product's own store's tests.
+contract = []
+
 [dependencies]
 eevee = { path = "../eevee" }
 # Each tool call's input is checked against its tool's schema (`tools::serve`).
@@ -26,5 +30,7 @@ test = false
 doc = false
 
 [dev-dependencies]
+# The tests run the store contract (`store::contract`) for `FileStore`.
+eevee-chat = { path = ".", features = ["contract"] }
 # eevee's test support (`crates/eevee/tests/support`), which the tests share, spawns under its lock.
 eevee-sandbox = { path = "../eevee-sandbox" }
