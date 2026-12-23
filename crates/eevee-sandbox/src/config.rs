@@ -19,8 +19,9 @@
 //! [`Config`] reads the file for a product's jobs; [`Document`] changes it for a settings screen,
 //! keeping its comments, its layout, and every key the screen doesn't know.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
+use eevee_os::settings::Settings;
 use serde_json::Value as Json;
 use toml::{Table, Value};
 
@@ -358,71 +359,37 @@ fn json(value: &Value) -> Json {
 }
 
 /// The config file as text to change: a settings screen loads it, sets the values it shows, and
-/// saves it. Everything else in the file (comments, blank lines, the order of keys, and keys the
-/// screen doesn't know) is written back as it was, and a value that changes keeps the comment
-/// beside it. Clearing a key keeps the comment lines above it, moving them to the key after it
-/// or, for a table's last key, to whatever the file holds next; a product's table that clearing
-/// empties goes too, unless it or the cleared key has a comment. Getters return only string
-/// values; anything else reads as unset. Its text, as `save` would write it, is its `Display`.
+/// saves it, keeping what the file already says ([`eevee_os::settings`]). Everything else in the
+/// file (comments, blank lines, the order of keys, and keys the screen doesn't know) is written
+/// back as it was, and a value that changes keeps the comment beside it. Clearing a key keeps the
+/// comment lines above it, moving them to the key after it or, for a table's last key, to
+/// whatever the file holds next; a product's table that clearing empties goes too, unless it or
+/// the cleared key has a comment. Getters return only string values; anything else reads as
+/// unset. Its text, as `save` would write it, is its `Display`.
 ///
 /// Several programs may change the file, such as two products' settings screens open at once:
 /// a document keeps the changes made to it since it was loaded or last saved, and `save` makes
-/// them to the file as it is then, holding a lock on the file's folder while it reads and
-/// writes, so a change another program saved meanwhile stays. Of two changes to the same key,
-/// the one saved last wins. That holds for a file the document wasn't loaded from too, a
-/// [`Document::default`]'s included: a document never replaces what another file holds. Only
-/// where no file is, such as when moving a config, does a save write the document's whole
-/// text.
+/// them to the file as it is then, so a change another program saved meanwhile stays. Of two
+/// changes to the same key, the one saved last wins. That holds for a file the document wasn't
+/// loaded from too, a [`Document::default`]'s included: a document never replaces what another
+/// file holds. Only where no file is, such as when moving a config, does a save write the
+/// document's whole text.
 #[derive(Clone, Debug, Default)]
 pub struct Document {
-    document: toml_edit::DocumentMut,
-    /// The changes made since the document was loaded or last saved, in order.
-    edits: Vec<Edit>,
-    /// The file the document was loaded from or last saved to: the path as given, and as
-    /// [`same_file_path`] resolves it.
-    origin: Option<(PathBuf, PathBuf)>,
-}
-
-/// One change to a document, made again to the file as `save` finds it.
-#[derive(Clone, Debug)]
-enum Edit {
-    Default(Option<String>),
-    Setting(String, String, Option<String>),
-    ProviderCommand(String, Vec<String>),
+    settings: Settings,
 }
 
 impl Document {
     /// Reads the config file at `path`; a missing file is an empty document, which saving
     /// creates, with its folder.
     pub fn load(path: &Path) -> Result<Document, Error> {
-        let origin = Some((path.to_path_buf(), same_file_path(path)));
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !exists(path) => {
-                return Ok(Document {
-                    origin,
-                    ..Document::default()
-                });
-            }
-            Err(error) => return Err(invalid(format!("can't read {}: {error}", path.display()))),
-        };
-        let document = text.parse().map_err(|error: toml_edit::TomlError| {
-            invalid(format!(
-                "can't parse {}: {}",
-                path.display(),
-                error.to_string().trim_end()
-            ))
-        })?;
-        Ok(Document {
-            document,
-            edits: Vec::new(),
-            origin,
-        })
+        let settings = Settings::read(path).map_err(|error| invalid(error.to_string()))?;
+        Ok(Document { settings })
     }
 
     /// The top-level `default`: the provider a job runs on when nothing else names one.
     pub fn default_provider(&self) -> Option<String> {
-        string(self.document.get("default"))
+        string(self.settings.json().get("default"))
     }
 
     /// The provider `product`'s own table names for `job`, not counting either `default`.
@@ -432,8 +399,7 @@ impl Document {
 
     /// The string `key` in `product`'s table, such as an image a product reads.
     pub fn setting(&self, product: &str, key: &str) -> Option<String> {
-        let section = self.document.get(product)?.as_table_like()?;
-        string(section.get(key))
+        string(self.settings.json().get(product)?.get(key))
     }
 
     /// The command a job on the provider `name` would run it with, read from the document,
@@ -459,7 +425,7 @@ impl Document {
 
     /// The document as the reader parses it.
     fn parsed(&self) -> Result<Table, Error> {
-        self.document
+        self.settings
             .to_string()
             .parse()
             .map_err(|error: toml::de::Error| {
@@ -478,8 +444,7 @@ impl Document {
             plain("default", provider)?;
             named("default", provider)?;
         }
-        self.edit(Edit::Default(provider.map(str::to_string)));
-        Ok(())
+        self.set(&["default"], provider.map_or(Json::Null, Json::from))
     }
 
     /// Sets the provider `product`'s `job` runs on, or removes the job's key for `None`, so the
@@ -519,12 +484,7 @@ impl Document {
         if let Some(value) = value {
             plain(&format!("{product}.{key}"), value)?;
         }
-        self.edit(Edit::Setting(
-            product.to_string(),
-            key.to_string(),
-            value.map(str::to_string),
-        ));
-        Ok(())
+        self.set(&[product, key], value.map_or(Json::Null, Json::from))
     }
 
     /// Sets `[providers.<name>] command`, keeping the rest of the provider's table: a string for
@@ -544,267 +504,45 @@ impl Document {
         for word in command {
             plain(&key, word)?;
         }
-        match command.first() {
-            None => {
+        let value = match command {
+            [] => {
                 return Err(invalid(format!(
                     "{key} can't be empty: it names the program"
                 )));
             }
-            Some(program) if program.trim().is_empty() => {
+            [program, ..] if program.trim().is_empty() => {
                 return Err(invalid(format!("{key} names an empty program")));
             }
-            Some(_) => {}
-        }
-        self.edit(Edit::ProviderCommand(name.to_string(), command.to_vec()));
-        Ok(())
+            [program] => Json::from(program.as_str()),
+            words => Json::from(words),
+        };
+        self.set(&["providers", name, "command"], value)
     }
 
-    /// Makes `edit` to the document, and keeps it for `save` to make to the file.
-    fn edit(&mut self, edit: Edit) {
-        self.apply(&edit);
-        self.edits.push(edit);
+    /// Sets `key` to `value`, already checked, in the document.
+    fn set(&mut self, key: &[&str], value: Json) -> Result<(), Error> {
+        self.settings.set(key, &value).map_err(invalid)
     }
 
-    /// Makes `edit`, already checked, to the document.
-    fn apply(&mut self, edit: &Edit) {
-        match edit {
-            Edit::Default(None) => self.clear(None, "default"),
-            Edit::Default(Some(provider)) => {
-                set(self.document.as_table_mut(), "default", provider.into());
-            }
-            Edit::Setting(product, key, None) => self.clear(Some(product), key),
-            Edit::Setting(product, key, Some(value)) => {
-                let root = self.document.as_table_mut();
-                set(table(root, product, false), key, value.into());
-            }
-            Edit::ProviderCommand(name, command) => {
-                let value = match command.as_slice() {
-                    [program] => toml_edit::Value::from(program.as_str()),
-                    words => toml_edit::Value::Array(words.iter().map(String::as_str).collect()),
-                };
-                let providers = table(self.document.as_table_mut(), "providers", true);
-                set(table(providers, name, false), "command", value);
-            }
-        }
-    }
-
-    /// Writes the document to `path`. When `path` is the file it was loaded from or last saved
-    /// to, or any file that is there, it makes the changes since it was loaded or last saved to
-    /// the file as it is now, and writes that; so a document never replaces a file with what
-    /// another file, or none, held, even a [`Document::default`] saved over a config. Only where
-    /// no file is, such as when moving a config, does it write its whole text. Paths are told
-    /// apart resolved through every link, the folder's included even before the folder exists,
-    /// so two spellings of one file are one file. It writes to a temporary file of a name no
-    /// other file has, in the same folder, then renames it over the file, so a reader sees the
-    /// old file or the new one, never part of one; whatever else is in the folder, such as a
-    /// temporary file a crashed save left, is never touched. A lock on the folder, held from the
-    /// read to the rename, keeps another save, by this program or another, from writing in
-    /// between, so what it saved stays; the document then holds what was written, and `path`
-    /// becomes the file it saves its changes to. The lock is the operating system's, so a
-    /// program that crashed mid-save holds none. A link at `path` is followed, so the file it
-    /// points to changes and the link stays; a link to a file that doesn't exist is refused
-    /// rather than replaced. The file keeps its permissions; a new one gets the process's
-    /// defaults.
-    ///
-    /// The folders `path` names are made as it names them, so a path through a `..` reads back
-    /// what was saved; one through a link to nowhere, then `..`, is refused. A file at `path`
-    /// that can't be read or parsed is refused, saying so and that nothing was written, rather
-    /// than replaced with what the user may not have meant to lose: they fix or remove it
-    /// first. Anything there that isn't a regular file, or a link to one, such as a folder or a
-    /// FIFO, is refused without being opened.
+    /// Writes the document to `path`, as [`Settings::save`] does: when `path` is the file it was
+    /// loaded from or last saved to, or any file that is there, it makes the changes since it was
+    /// loaded or last saved to the file as it is now, and writes that, under a lock on the
+    /// file's folder; so a document never replaces a file with what another file, or none, held,
+    /// even a [`Document::default`] saved over a config. Only where no file is, such as when
+    /// moving a config, does it write its whole text. The document then holds what was written,
+    /// and `path` becomes the file it saves its changes to. A link at `path` is followed; a link
+    /// to a file that doesn't exist, a file that can't be read or parsed, and anything that
+    /// isn't a regular file are refused, saying so, and nothing is written.
     pub fn save(&mut self, path: &Path) -> Result<(), Error> {
-        use std::io::Write;
-
-        let given = path.to_path_buf();
-        if std::fs::canonicalize(path).is_err()
-            && path
-                .symlink_metadata()
-                .is_ok_and(|m| m.file_type().is_symlink())
-        {
-            return Err(invalid(format!(
-                "can't write {}: it is a link to {}, which doesn't exist",
-                path.display(),
-                std::fs::read_link(path)
-                    .map(|target| target.display().to_string())
-                    .unwrap_or_else(|_| "nothing".into())
-            )));
-        }
-        // The folders as the path names them, so that a `..` after one that wasn't there reads
-        // back through the same path, which the operating system resolves only once it is.
-        if let Some(folder) = given
-            .parent()
-            .filter(|folder| !folder.as_os_str().is_empty())
-        {
-            std::fs::create_dir_all(folder).map_err(|error| {
-                invalid(format!(
-                    "can't create the folder of {}: {error}",
-                    given.display()
-                ))
-            })?;
-        }
-        let path = same_file_path(path);
-        let own = self
-            .origin
-            .as_ref()
-            .is_some_and(|(raw, at)| *raw == given || *at == path);
-        let failed = |what: &str, error: std::io::Error| {
-            invalid(format!("can't {what} {}: {error}", path.display()))
-        };
-        let folder = match path.parent() {
-            Some(folder) if !folder.as_os_str().is_empty() => folder.to_path_buf(),
-            _ => PathBuf::from("."),
-        };
-        // Unlocked when it closes, on every path.
-        let lock =
-            std::fs::File::open(&folder).map_err(|error| failed("lock the folder of", error))?;
-        lock.lock()
-            .map_err(|error| failed("lock the folder of", error))?;
-        // Checked without opening it: reading a FIFO would wait for a writer, holding the lock.
-        if std::fs::metadata(&path).is_ok_and(|metadata| !metadata.is_file()) {
-            return Err(invalid(format!(
-                "can't write {}: it isn't a regular file, so nothing was written",
-                path.display()
-            )));
-        }
-        let mut current = if own || exists(&path) {
-            let mut current = Document::load(&path)
-                .map_err(|error| invalid(format!("nothing was written: {}", error.message)))?;
-            for edit in &self.edits {
-                current.apply(edit);
-            }
-            current
-        } else {
-            Document {
-                document: self.document.clone(),
-                ..Document::default()
-            }
-        };
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let mut temporary = None;
-        let written = (|| {
-            let (mut file, at) = new_file(&folder, &name)?;
-            let at = temporary.insert(at);
-            if let Ok(metadata) = std::fs::metadata(&path) {
-                file.set_permissions(metadata.permissions())?;
-            }
-            file.write_all(current.document.to_string().as_bytes())?;
-            file.sync_all()?;
-            std::fs::rename(at, &path)
-        })();
-        if let Err(error) = written {
-            // Only the file this save made: another's is never touched.
-            if let Some(temporary) = temporary {
-                let _ = std::fs::remove_file(temporary);
-            }
-            return Err(failed("write", error));
-        }
-        // Resolved now that the file is there, so it matches however it is named next.
-        current.origin = Some((given.clone(), same_file_path(&given)));
-        drop(lock);
-        *self = current;
-        Ok(())
-    }
-
-    /// Removes `key` from `product`'s table, or from the top level for `None`, keeping the
-    /// comment lines above it: they move to the next key in the table, or, after the table's
-    /// last key, before the next table the file writes, or to the file's end. A product's table
-    /// left empty goes when neither it nor the key had a comment.
-    fn clear(&mut self, product: Option<&str>, key: &str) {
-        let root = self.document.as_table_mut();
-        let section: &mut toml_edit::Table = match product {
-            None => root,
-            Some(product) => match root.get_mut(product) {
-                Some(toml_edit::Item::Table(section)) => section,
-                Some(other) => {
-                    // An inline table holds no comments to keep.
-                    if let Some(section) = other.as_table_like_mut() {
-                        section.remove(key);
-                    }
-                    return;
-                }
-                None => return,
-            },
-        };
-        if !section.get(key).is_some_and(toml_edit::Item::is_value) {
-            section.remove(key);
-            return;
-        }
-        let comment = section
-            .key(key)
-            .and_then(|key| raw(key.leaf_decor().prefix()))
-            .and_then(comment_lines);
-        let next = section
-            .iter()
-            .skip_while(|(name, _)| *name != key)
-            .skip(1)
-            .find(|(_, item)| item.is_value())
-            .map(|(name, _)| name.to_string());
-        section.remove(key);
-        let Some(comment) = comment else {
-            if let Some(product) = product {
-                self.drop_if_bare(product);
-            }
-            return;
-        };
-        if let Some(next) = next {
-            let mut next = section.key_mut(&next).expect("the key is in the table");
-            let decor = next.leaf_decor_mut();
-            let old = raw(decor.prefix()).unwrap_or_default().to_string();
-            decor.set_prefix(comment + &old);
-            return;
-        }
-        let place: Place = product
-            .map(|product| vec![(product.to_string(), None)])
-            .unwrap_or_default();
-        let order = tables_in_order(self.document.as_table());
-        let Some(target) = order
-            .iter()
-            .skip_while(|(at, _)| *at != place)
-            .skip(1)
-            .find(|(_, written)| *written)
-            .map(|(at, _)| at.clone())
-        else {
-            let old = raw(Some(self.document.trailing())).unwrap_or_default();
-            let trailing = comment + old;
-            self.document.set_trailing(trailing);
-            return;
-        };
-        let first = !order
-            .iter()
-            .take_while(|(at, _)| *at != target)
-            .any(|(_, written)| *written);
-        let table = table_at(self.document.as_table_mut(), &target).expect("the table was found");
-        let decor = table.decor_mut();
-        let old = raw(decor.prefix())
-            .map(str::to_string)
-            .unwrap_or_else(|| if first { "" } else { "\n" }.to_string());
-        decor.set_prefix(comment + &old);
-    }
-
-    /// Removes `product`'s table when it holds nothing and has no comment of its own.
-    fn drop_if_bare(&mut self, product: &str) {
-        let root = self.document.as_table_mut();
-        let Some(toml_edit::Item::Table(section)) = root.get(product) else {
-            return;
-        };
-        let commented = |decor: &toml_edit::Decor| {
-            [decor.prefix(), decor.suffix()]
-                .into_iter()
-                .any(|raw_text| raw(raw_text).is_some_and(|text| text.contains('#')))
-        };
-        let header = root.key(product).map(toml_edit::Key::leaf_decor);
-        if section.is_empty() && !commented(section.decor()) && !header.is_some_and(commented) {
-            root.remove(product);
-        }
+        self.settings
+            .save(path, |_| Ok(()))
+            .map_err(|error| invalid(error.to_string()))
     }
 }
 
 impl std::fmt::Display for Document {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.document.fmt(f)
+        self.settings.fmt(f)
     }
 }
 
@@ -827,183 +565,9 @@ fn named(what: &str, value: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// `path` resolved, to tell whether two paths name the same config file and to lock and write
-/// it: absolute, its longest part that exists resolved through every link, and the rest, which
-/// doesn't exist yet, joined to it, a `..` there undoing the part before it, as it will once
-/// saving creates the folders. A file there is its own path through every link.
-fn same_file_path(path: &Path) -> PathBuf {
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut missing = Vec::new();
-    let mut existing = absolute.clone();
-    loop {
-        if let Ok(mut resolved) = std::fs::canonicalize(&existing) {
-            for part in missing.iter().rev() {
-                match Path::new(part).components().next() {
-                    Some(Component::ParentDir) => {
-                        resolved.pop();
-                    }
-                    Some(Component::CurDir) | None => {}
-                    Some(_) => resolved.push(part),
-                }
-            }
-            return resolved;
-        }
-        let Some(last) = existing.components().next_back() else {
-            return absolute;
-        };
-        missing.push(last.as_os_str().to_os_string());
-        if !existing.pop() {
-            return absolute;
-        }
-    }
-}
-
-/// The longest file name, in bytes, that macOS and Linux file systems take.
-const NAME_MAX: usize = 255;
-
-/// A file made new in `folder` for a save of `name`, and its path: `.<name>.<pid>.<n>.tmp`,
-/// with `n` counting up past any name already taken, by a file, a folder, or a link, which it
-/// never opens. `name` is cut short as needed to keep the whole within [`NAME_MAX`] bytes.
-fn new_file(folder: &Path, name: &str) -> std::io::Result<(std::fs::File, PathBuf)> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let mut tries = 0;
-    loop {
-        let count = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let suffix = format!(".{}.{count}.tmp", std::process::id());
-        let mut end = name.len().min(NAME_MAX - 1 - suffix.len());
-        while !name.is_char_boundary(end) {
-            end -= 1;
-        }
-        let path = folder.join(format!(".{}{suffix}", &name[..end]));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => return Ok((file, path)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && tries < 10_000 => {
-                tries += 1;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-/// The text of a parsed decoration.
-fn raw(text: Option<&toml_edit::RawString>) -> Option<&str> {
-    text?.as_str()
-}
-
-/// The whole lines of a key's prefix, when they hold a comment: the text up to its last line
-/// break, leaving the key's own indentation.
-fn comment_lines(prefix: &str) -> Option<String> {
-    let end = prefix.rfind('\n')?;
-    let lines = &prefix[..=end];
-    lines.contains('#').then(|| lines.to_string())
-}
-
-/// Where a table is: the keys from the top, each with its index when it is an array of tables.
-type Place = Vec<(String, Option<usize>)>;
-
-/// The document's tables in the order it writes them, as `toml_edit` does, each with whether it
-/// writes anything there (a header, or for the top level, a value).
-fn tables_in_order(root: &toml_edit::Table) -> Vec<(Place, bool)> {
-    fn visit(
-        table: &toml_edit::Table,
-        place: &mut Place,
-        array: bool,
-        last: &mut isize,
-        out: &mut Vec<(isize, Place, bool)>,
-    ) {
-        if !table.is_dotted() {
-            if let Some(position) = table.position() {
-                *last = position;
-            }
-            let written = if place.is_empty() {
-                !table.get_values().is_empty()
-            } else {
-                array || !(table.is_implicit() && table.get_values().is_empty())
-            };
-            out.push((*last, place.clone(), written));
-        }
-        for (key, item) in table.iter() {
-            match item {
-                toml_edit::Item::Table(child) => {
-                    place.push((key.to_string(), None));
-                    visit(child, place, false, last, out);
-                    place.pop();
-                }
-                toml_edit::Item::ArrayOfTables(children) => {
-                    for (index, child) in children.iter().enumerate() {
-                        place.push((key.to_string(), Some(index)));
-                        visit(child, place, true, last, out);
-                        place.pop();
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut out = Vec::new();
-    visit(root, &mut Vec::new(), false, &mut 0, &mut out);
-    out.sort_by_key(|(position, place, _)| (!place.is_empty(), *position));
-    out.into_iter()
-        .map(|(_, place, written)| (place, written))
-        .collect()
-}
-
-/// The table at `place`.
-fn table_at<'a>(
-    root: &'a mut toml_edit::Table,
-    place: &[(String, Option<usize>)],
-) -> Option<&'a mut toml_edit::Table> {
-    let mut table = root;
-    for (key, index) in place {
-        table = match (table.get_mut(key)?, index) {
-            (toml_edit::Item::Table(child), None) => child,
-            (toml_edit::Item::ArrayOfTables(children), Some(index)) => children.get_mut(*index)?,
-            _ => return None,
-        };
-    }
-    Some(table)
-}
-
-/// The string in `item`, if it holds one.
-fn string(item: Option<&toml_edit::Item>) -> Option<String> {
-    item?.as_str().map(str::to_string)
-}
-
-/// The table `key` in `parent`, added when missing or not a table; `implicit` leaves out the
-/// header of a table that holds only tables, such as `[providers]`.
-fn table<'a>(
-    parent: &'a mut dyn toml_edit::TableLike,
-    key: &str,
-    implicit: bool,
-) -> &'a mut dyn toml_edit::TableLike {
-    let fresh = || {
-        let mut table = toml_edit::Table::new();
-        table.set_implicit(implicit);
-        toml_edit::Item::Table(table)
-    };
-    let item = parent.entry(key).or_insert_with(fresh);
-    if !item.is_table_like() {
-        *item = fresh();
-    }
-    item.as_table_like_mut().expect("a table was just put here")
-}
-
-/// Sets `key` in `table` to `value`, keeping the comment and spacing around a value it replaces.
-fn set(table: &mut dyn toml_edit::TableLike, key: &str, value: toml_edit::Value) {
-    match table.get_mut(key).and_then(toml_edit::Item::as_value_mut) {
-        Some(old) => {
-            let decor = old.decor().clone();
-            *old = value;
-            *old.decor_mut() = decor;
-        }
-        None => {
-            table.insert(key, toml_edit::Item::Value(value));
-        }
-    }
+/// The string in `value`, if it holds one.
+fn string(value: Option<&Json>) -> Option<String> {
+    value?.as_str().map(str::to_string)
 }
 
 fn invalid(message: String) -> Error {

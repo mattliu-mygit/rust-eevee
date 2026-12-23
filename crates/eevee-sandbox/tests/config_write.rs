@@ -216,24 +216,6 @@ fn a_file_that_is_not_toml_is_refused() {
     );
 }
 
-#[test]
-fn saving_through_a_link_writes_the_file_it_points_to() {
-    let folder = Folder::new();
-    let target = folder.file("[example-product]\nfoo = 1\n");
-    let link = folder.0.join("link.toml");
-    std::os::unix::fs::symlink(&target, &link).unwrap();
-    let mut document = Document::load(&link).unwrap();
-    document
-        .set_job("example-product", "review", Some("coreweave"))
-        .unwrap();
-    document.save(&link).unwrap();
-    assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
-    assert_eq!(
-        read(&target),
-        "[example-product]\nfoo = 1\nreview = \"coreweave\"\n"
-    );
-}
-
 /// `items` as owned strings, as a command is passed.
 fn words(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| item.to_string()).collect()
@@ -318,6 +300,16 @@ fn an_emptied_table_goes_only_when_it_has_no_comments() {
         edited(text, cleared),
         "[example-product]\n\n[example-product.more]\nx = \"y\"\n",
         "a table holding another table stays"
+    );
+}
+
+#[test]
+fn a_product_key_that_isnt_a_table_becomes_one_with_a_plain_header() {
+    assert_eq!(
+        edited("example-product = \"x\"\nother = 1\n", |document| document
+            .set_setting("example-product", "review", Some("coreweave"))
+            .unwrap()),
+        "other = 1\n\n[example-product]\nreview = \"coreweave\"\n"
     );
 }
 
@@ -474,23 +466,6 @@ fn values_with_control_characters_are_refused() {
 }
 
 #[test]
-fn saving_through_a_dangling_link_is_refused_and_keeps_the_link() {
-    let folder = Folder::new();
-    let link = folder.0.join("link.toml");
-    std::os::unix::fs::symlink(folder.0.join("missing.toml"), &link).unwrap();
-    let mut document = Document::default();
-    document.set_default(Some("local")).unwrap();
-    let error = document.save(&link).unwrap_err();
-    assert!(
-        error.message.contains("doesn't exist"),
-        "unexpected error: {error}"
-    );
-    assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
-    assert!(!folder.0.join("missing.toml").exists());
-    assert_eq!(files(&folder.0), ["link.toml"]);
-}
-
-#[test]
 fn a_provider_named_local_or_an_empty_name_is_refused() {
     // Each of these would write a file `Config` refuses, or a setting that fails only when a
     // job is resolved; the document stays as it was.
@@ -608,208 +583,6 @@ fn a_save_keeps_what_another_document_saved_since_it_was_loaded() {
 }
 
 #[test]
-fn documents_saving_at_once_all_succeed_and_keep_every_change() {
-    let folder = Folder::new();
-    let path = folder.file("default = \"local\"\n");
-    let threads = 8;
-    let rounds = 40;
-    let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
-    let handles: Vec<_> = (0..threads)
-        .map(|thread| {
-            let (path, barrier) = (path.clone(), std::sync::Arc::clone(&barrier));
-            std::thread::spawn(move || {
-                let mut errors = Vec::new();
-                for round in 0..rounds {
-                    let mut document = Document::load(&path).unwrap();
-                    document
-                        .set_setting("golem", &format!("k{thread}-{round}"), Some("v"))
-                        .unwrap();
-                    if round == 0 {
-                        barrier.wait();
-                    }
-                    if let Err(error) = document.save(&path) {
-                        errors.push(error.message);
-                    }
-                }
-                errors
-            })
-        })
-        .collect();
-    let errors: Vec<String> = handles
-        .into_iter()
-        .flat_map(|handle| handle.join().unwrap())
-        .collect();
-    assert!(
-        errors.is_empty(),
-        "{} saves failed, such as {:?}",
-        errors.len(),
-        errors.first()
-    );
-    let config = Config::load_from(&path).unwrap();
-    for thread in 0..threads {
-        for round in 0..rounds {
-            assert_eq!(
-                config
-                    .setting("golem", &format!("k{thread}-{round}"))
-                    .unwrap()
-                    .as_deref(),
-                Some("v"),
-                "k{thread}-{round} was lost"
-            );
-        }
-    }
-    assert_eq!(files(&folder.0), ["config.toml"]);
-}
-
-#[test]
-fn a_document_saved_to_where_no_file_is_writes_its_whole_text_there() {
-    // Moving a config: the document loaded from one path is written whole where no file is,
-    // and saves its later changes to it.
-    let folder = Folder::new();
-    let old = folder.file(HAND_EDITED);
-    let new = folder.0.join("eevee/config.toml");
-    let mut document = Document::load(&old).unwrap();
-    document.set_default(Some("coreweave")).unwrap();
-    document.save(&new).unwrap();
-    assert_eq!(
-        read(&new),
-        HAND_EDITED.replace("\"local\"", "\"coreweave\"")
-    );
-    assert_eq!(read(&old), HAND_EDITED);
-    // Now `new` is the document's file: a change saved there meanwhile stays.
-    let mut other = Document::load(&new).unwrap();
-    other.set_setting("other", "k", Some("w")).unwrap();
-    other.save(&new).unwrap();
-    document.set_default(Some("local")).unwrap();
-    document.save(&new).unwrap();
-    let config = Config::load_from(&new).unwrap();
-    assert_eq!(config.setting("other", "k").unwrap().as_deref(), Some("w"));
-    assert_eq!(config.setting("golem", "k").unwrap(), None);
-}
-
-#[test]
-fn a_document_not_loaded_from_a_file_there_never_replaces_it() {
-    // A document saved over a file it wasn't loaded from makes its changes to that file, as a
-    // save to its own file does, rather than replace what the file holds.
-    let folder = Folder::new();
-    let old = folder.file(HAND_EDITED);
-    let over = folder.0.join("over.toml");
-    let there = "# theirs\ndefault = \"elsewhere\"\n[other]\nk = \"v\"\n";
-    std::fs::write(&over, there).unwrap();
-    let mut document = Document::load(&old).unwrap();
-    document.set_default(Some("coreweave")).unwrap();
-    document.save(&over).unwrap();
-    assert_eq!(read(&over), there.replace("\"elsewhere\"", "\"coreweave\""));
-    assert_eq!(read(&old), HAND_EDITED);
-    assert_eq!(document.to_string(), read(&over));
-    // A document no file was loaded into, as `Document::load(path).unwrap_or_default()` gives
-    // for a config it can't parse, keeps what the file holds too.
-    let mut fresh = Document::default();
-    fresh.set_setting("golem", "image", Some("i")).unwrap();
-    fresh.save(&over).unwrap();
-    let config = Config::load_from(&over).unwrap();
-    assert_eq!(config.setting("other", "k").unwrap().as_deref(), Some("v"));
-    assert_eq!(
-        config.setting("golem", "image").unwrap().as_deref(),
-        Some("i")
-    );
-    assert!(read(&over).starts_with("# theirs\ndefault = \"coreweave\"\n"));
-    // Where no file is, it writes what it holds.
-    let new = folder.0.join("new.toml");
-    let mut fresh = Document::default();
-    fresh.set_default(Some("local")).unwrap();
-    fresh.save(&new).unwrap();
-    assert_eq!(read(&new), "default = \"local\"\n");
-}
-
-#[test]
-fn a_document_loaded_before_its_folder_existed_merges_under_another_spelling() {
-    // Loaded through a link before the config's folder existed, then saved through the real
-    // path after another program created the file there: both changes stay.
-    let folder = Folder::new();
-    std::fs::create_dir(folder.0.join("real")).unwrap();
-    std::os::unix::fs::symlink(folder.0.join("real"), folder.0.join("link")).unwrap();
-    let via_link = folder.0.join("link/eevee/config.toml");
-    let direct = folder.0.join("real/eevee/config.toml");
-    let mut late = Document::load(&via_link).unwrap();
-    late.set_setting("golem", "mine", Some("v")).unwrap();
-    let mut other = Document::load(&direct).unwrap();
-    other.set_setting("other", "theirs", Some("v")).unwrap();
-    other.save(&direct).unwrap();
-    late.save(&direct).unwrap();
-    // And the other way: saved first, its folder made, then saved through the link.
-    other.set_setting("other", "again", Some("v")).unwrap();
-    other.save(&via_link).unwrap();
-    late.set_setting("golem", "later", Some("v")).unwrap();
-    late.save(&direct).unwrap();
-    let config = Config::load_from(&direct).unwrap();
-    for (product, key) in [
-        ("golem", "mine"),
-        ("other", "theirs"),
-        ("other", "again"),
-        ("golem", "later"),
-    ] {
-        assert_eq!(
-            config.setting(product, key).unwrap().as_deref(),
-            Some("v"),
-            "{product}.{key} lost: {}",
-            read(&direct)
-        );
-    }
-}
-
-#[test]
-fn a_save_never_touches_what_is_at_another_saves_temporary_name() {
-    // Whatever sits beside the config under a temporary-looking name, such as a folder, a file
-    // another tool left, or one a crashed save left under the pid this process now has, is
-    // left alone, and the save succeeds without touching what a link there points to.
-    let folder = Folder::new();
-    let path = folder.file("default = \"a\"\n");
-    std::fs::create_dir(folder.0.join(".config.toml.tmp")).unwrap();
-    std::fs::write(folder.0.join(".config.toml.tmp/inside"), "keep").unwrap();
-    for n in 0..256 {
-        std::fs::write(
-            folder
-                .0
-                .join(format!(".config.toml.{}.{n}.tmp", std::process::id())),
-            "half",
-        )
-        .unwrap();
-    }
-    let elsewhere = folder.0.join("elsewhere");
-    std::fs::write(&elsewhere, "keep").unwrap();
-    std::os::unix::fs::symlink(&elsewhere, folder.0.join(".config.toml.link.tmp")).unwrap();
-    let before = files(&folder.0);
-    for round in 0..4 {
-        let mut document = Document::load(&path).unwrap();
-        document.set_default(Some(&format!("p{round}"))).unwrap();
-        document.save(&path).unwrap();
-        assert_eq!(read(&path), format!("default = \"p{round}\"\n"));
-    }
-    assert_eq!(read(&elsewhere), "keep");
-    assert_eq!(read(&folder.0.join(".config.toml.tmp/inside")), "keep");
-    assert_eq!(files(&folder.0), before);
-}
-
-#[test]
-fn saving_over_a_file_that_cant_be_parsed_writes_nothing_and_says_so() {
-    // A save makes its changes to the file there, so it can't save over a file it can't
-    // parse; it leaves the file as it is rather than replace what the user wrote.
-    let folder = Folder::new();
-    let broken = "default = \"unterminated\n# mine\n";
-    let path = folder.file(broken);
-    let mut document = Document::default();
-    document.set_default(Some("coreweave")).unwrap();
-    let error = document.save(&path).unwrap_err();
-    assert!(
-        error.message.contains("can't parse") && error.message.contains("nothing was written"),
-        "unexpected error: {error}"
-    );
-    assert_eq!(read(&path), broken);
-    assert_eq!(files(&folder.0), ["config.toml"]);
-}
-
-#[test]
 fn provider_names_are_in_the_files_order() {
     let folder = Folder::new();
     let path = folder.file(
@@ -825,92 +598,4 @@ fn provider_names_are_in_the_files_order() {
         Document::load(&path).unwrap().provider_names().unwrap(),
         order
     );
-}
-
-#[test]
-fn a_save_through_dot_dot_reads_back_through_the_same_path() {
-    // The folder before a `..` is made, as the operating system needs it to read the path.
-    let folder = Folder::new();
-    std::fs::write(folder.0.join("config.toml"), "# mine\n").unwrap();
-    let target = folder.0.join("missing/../config.toml");
-    let mut document = Document::default();
-    document.set_default(Some("coreweave")).unwrap();
-    document.save(&target).unwrap();
-    assert_eq!(
-        Document::load(&target)
-            .unwrap()
-            .default_provider()
-            .as_deref(),
-        Some("coreweave")
-    );
-    let error = Config::load_from(&target)
-        .unwrap()
-        .provider_for("p", "j")
-        .unwrap_err();
-    assert!(error.message.contains("`coreweave`"), "{error}");
-    assert_eq!(
-        read(&folder.0.join("config.toml")),
-        "default = \"coreweave\"\n# mine\n"
-    );
-}
-
-#[test]
-fn a_save_through_a_dangling_link_then_dot_dot_is_refused() {
-    // `link/..` names the folder above where the link points, which doesn't exist, so the
-    // save is refused rather than written where the same path can't read it.
-    let folder = Folder::new();
-    std::os::unix::fs::symlink(folder.0.join("other/not/yet"), folder.0.join("link")).unwrap();
-    let target = folder.0.join("link/../config.toml");
-    let mut document = Document::default();
-    document.set_default(Some("coreweave")).unwrap();
-    assert!(document.save(&target).is_err());
-    assert_eq!(files(&folder.0), ["link"]);
-}
-
-#[test]
-fn saving_over_a_fifo_is_refused_without_opening_it() {
-    // Opening a FIFO waits for a writer, so a save that read one would hang, holding the
-    // folder's lock against every other save there.
-    use std::os::unix::fs::FileTypeExt;
-
-    let folder = Folder::new();
-    let fifo = folder.0.join("config.toml");
-    let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-    let (sent, received) = std::sync::mpsc::channel();
-    let target = fifo.clone();
-    std::thread::spawn(move || {
-        let mut document = Document::default();
-        document.set_default(Some("coreweave")).unwrap();
-        sent.send(document.save(&target)).unwrap();
-    });
-    let saved = received.recv_timeout(std::time::Duration::from_secs(5));
-    if saved.is_err() {
-        // Free the hung save before failing.
-        drop(std::fs::OpenOptions::new().write(true).open(&fifo));
-    }
-    let error = saved.expect("the save hung on the FIFO").unwrap_err();
-    assert!(
-        error.message.contains("isn't a regular file"),
-        "unexpected error: {error}"
-    );
-    assert!(fifo.symlink_metadata().unwrap().file_type().is_fifo());
-    let mut other = Document::default();
-    other.set_default(Some("local")).unwrap();
-    other.save(&folder.0.join("other.toml")).unwrap();
-}
-
-#[test]
-fn a_config_name_of_up_to_250_bytes_still_saves() {
-    // The temporary file's name stays within the 255 bytes a file name may have.
-    let folder = Folder::new();
-    for length in [240, 245, 250] {
-        let path = folder.0.join("c".repeat(length - 5) + ".toml");
-        std::fs::write(&path, "x = 1\n").unwrap();
-        let mut document = Document::default();
-        document.set_default(Some("coreweave")).unwrap();
-        document.save(&path).unwrap();
-        assert_eq!(read(&path), "x = 1\ndefault = \"coreweave\"\n", "{length}");
-    }
-    assert_eq!(files(&folder.0).len(), 3, "no temporary file is left");
 }

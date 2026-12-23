@@ -68,7 +68,6 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use eevee_sandbox::client::Provider;
@@ -86,6 +85,7 @@ use crate::stores::{
     PARTS, Policy, ROOT, SETTINGS_FILE, Spared, Store, Target, digest, recipe_key,
 };
 use eevee_os::fs::write_atomic;
+use eevee_os::signals::stopping;
 use eevee_os::spawn::Spawn;
 
 /// The variable naming the state folder to use instead of the default one.
@@ -125,26 +125,6 @@ const PACK_PARTS: &str = ".eevee-store-pack";
 /// `~/.local/state/eevee` ([`eevee_os::dirs::state_dir`]).
 pub fn state_dir() -> Result<PathBuf, String> {
     eevee_os::dirs::state_dir("eevee", Some(STATE_VARIABLE)).map_err(|e| e.to_string())
-}
-
-static STOP: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn on_signal(_: libc::c_int) {
-    STOP.store(true, Ordering::SeqCst);
-}
-
-/// Has SIGINT, SIGTERM, and SIGHUP stop what this process runs ([`stopping`]) rather than end it,
-/// so a build deletes its environment first.
-pub fn stop_on_signals() {
-    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
-        unsafe { libc::signal(signal, on_signal as *const () as libc::sighandler_t) };
-    }
-}
-
-/// Whether a signal asked this process to stop ([`stop_on_signals`]).
-pub fn stopping() -> bool {
-    STOP.load(Ordering::SeqCst)
 }
 
 /// A repository's environment file, read.

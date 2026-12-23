@@ -4,7 +4,7 @@ eevee is a shared Rust library that runs coding-agent CLIs locally or in cloud s
 repository holds the agent layer (`crates/eevee`), which runs Claude Code, Codex, Devin, Cursor's
 `agent`, and ACP agents; `crates/eevee-os` (lib `eevee_os`), the operating-system plumbing below
 every other crate, which the products use too: the spawn lock every child process starts under,
-a time-limited runner that stops a child with everything it started, whole-file writes, and state folders; the sandbox layer (`crates/eevee-sandbox`, lib `eevee_sandbox`), which
+a time-limited runner that stops a child with everything it started, the stop flag signals set, the run lock, whole-file writes, settings files edited keeping their comments, and state folders; the sandbox layer (`crates/eevee-sandbox`, lib `eevee_sandbox`), which
 products use to call providers; `crates/eevee-env` (lib `eevee_env`), which reads the
 environment files that say how a repository's environments are made, makes their setup secrets,
 turns their built-in setup steps into a script, keeps the index of dependency stores and decides

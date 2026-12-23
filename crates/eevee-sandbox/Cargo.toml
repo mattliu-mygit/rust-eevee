@@ -21,9 +21,6 @@ libc = "0.2.191"
 tar = { version = "=0.4.46", default-features = false }
 # `preserve_order` keeps a table's keys in the file's order, as `provider_names` gives them.
 toml = { version = "1.2.3", default-features = false, features = ["std", "serde", "parse", "preserve_order"] }
-# Writes the config keeping its comments and the keys it doesn't know. 0.25.22 was published on
-# 2026-12-17, less than 7 days ago.
-toml_edit = { version = "=0.25.21", default-features = false, features = ["parse", "display"] }
 # Checks an installed provider's provider.json against schema/provider-manifest-v1.json.
 jsonschema = { version = "0.65.0", default-features = false }
 

@@ -1,0 +1,277 @@
+//! `run_lock`: taking, refusing, and taking over a lock, and reading its holder, with other
+//! takers in child processes of this test binary, whose command line names the binary as the
+//! program.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use eevee_os::run_lock::{Taken, holder, take};
+use eevee_os::spawn::Spawn;
+use tempfile::tempdir;
+
+/// The lock's name in the tests' state folders.
+const NAME: &str = "run.lock";
+/// The variable naming a child taker's control folder ([`taker_in_a_child_process`]).
+const CONTROL: &str = "EEVEE_OS_TAKER";
+/// The variable naming a child taker's state folder.
+const STATE: &str = "EEVEE_OS_TAKER_STATE";
+/// How long a test waits for a child taker before failing.
+const WAIT: Duration = Duration::from_secs(30);
+
+/// The program the lock names: this test binary, as its command line shows it.
+fn program() -> String {
+    let exe = std::env::current_exe().unwrap();
+    exe.file_name().unwrap().to_string_lossy().into_owned()
+}
+
+/// Waits until `path` exists, failing after [`WAIT`].
+fn wait_for(path: &Path) {
+    let until = Instant::now() + WAIT;
+    while !path.exists() {
+        assert!(Instant::now() < until, "{} never came", path.display());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A child process of this test binary taking the lock in `state`, told what to do through
+/// files in `control`; it is killed when dropped, so none outlives the test.
+struct Taker {
+    child: Child,
+    control: PathBuf,
+}
+
+impl Taker {
+    /// Starts a taker. It says `started` just before it takes the lock, `filling` once it is in
+    /// `fill`, where it waits for `go`, then writes its result to `result`, and holds the lock
+    /// until `done`, then exits.
+    fn start(state: &Path, control: &Path) -> Taker {
+        fs::create_dir_all(control).unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "taker_in_a_child_process", "--nocapture"])
+            .args(["--test-threads", "1"])
+            .env_clear()
+            .env(CONTROL, control)
+            .env(STATE, state)
+            .stdout(Stdio::null())
+            .spawn_locked()
+            .unwrap();
+        Taker {
+            child,
+            control: control.to_path_buf(),
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.control.join(name)
+    }
+
+    /// Tells it to go on from `fill`.
+    fn go(&self) {
+        fs::write(self.file("go"), "").unwrap();
+    }
+
+    /// Its result, once it has one: `taken`, `held <pid>`, or the error.
+    fn result(&self) -> String {
+        wait_for(&self.file("result"));
+        fs::read_to_string(self.file("result")).unwrap()
+    }
+
+    /// Tells it to let go of the lock, and waits for it to exit.
+    fn finish(mut self) {
+        fs::write(self.file("done"), "").unwrap();
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
+impl Drop for Taker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn taker_in_a_child_process() {
+    let (Some(control), Some(state)) = (std::env::var_os(CONTROL), std::env::var_os(STATE)) else {
+        return;
+    };
+    let (control, state) = (PathBuf::from(control), PathBuf::from(state));
+    fs::write(control.join("started"), "").unwrap();
+    let taken = take(&state, NAME, &program(), |lock| {
+        fs::write(lock.join("note"), "made by the taker")?;
+        fs::write(control.join("filling"), "")?;
+        wait_for(&control.join("go"));
+        Ok(())
+    });
+    let result = match &taken {
+        Ok(_) => "taken".to_string(),
+        Err(Taken::Held { pid }) => format!("held {pid}"),
+        Err(Taken::Io(error)) => error.to_string(),
+    };
+    fs::write(control.join("result"), result).unwrap();
+    wait_for(&control.join("done"));
+}
+
+#[test]
+fn a_lock_is_made_whole_held_and_removed_when_dropped() {
+    let state = tempdir().unwrap();
+    let lock = take(state.path(), NAME, &program(), |lock| {
+        fs::write(lock.join("note"), "mine")
+    })
+    .unwrap();
+    let folder = state.path().join(NAME);
+    assert_eq!(lock.path(), folder);
+    assert!(!lock.resumed());
+    assert_eq!(fs::read_to_string(folder.join("note")).unwrap(), "mine");
+    assert_eq!(
+        fs::read_to_string(folder.join("pid")).unwrap(),
+        format!("{}\n", std::process::id())
+    );
+    assert_eq!(
+        holder(state.path(), NAME, &program()),
+        Some(std::process::id())
+    );
+    assert_eq!(holder(state.path(), NAME, "another-program"), None);
+    drop(lock);
+    assert!(!folder.exists());
+    assert_eq!(holder(state.path(), NAME, &program()), None);
+}
+
+#[test]
+fn a_lock_naming_this_process_is_resumed_without_fill() {
+    // As after the program restarted itself in place.
+    let state = tempdir().unwrap();
+    let folder = state.path().join(NAME);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("pid"), format!("{}\n", std::process::id())).unwrap();
+    let lock = take(state.path(), NAME, &program(), |_| {
+        panic!("a resumed lock isn't filled again")
+    })
+    .unwrap();
+    assert!(lock.resumed());
+    drop(lock);
+    assert!(!folder.exists());
+}
+
+#[test]
+fn a_failed_fill_leaves_no_lock() {
+    let state = tempdir().unwrap();
+    let error = take(state.path(), "locks/pr-1", &program(), |_| {
+        Err(std::io::Error::other("no room"))
+    })
+    .unwrap_err();
+    assert!(matches!(&error, Taken::Io(error) if error.to_string() == "no room"));
+    assert!(!state.path().join("locks/pr-1").exists());
+}
+
+#[test]
+fn a_lock_whose_process_ended_is_taken_over() {
+    let state = tempdir().unwrap();
+    let mut ended = Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .spawn_locked()
+        .unwrap();
+    ended.wait().unwrap();
+    let folder = state.path().join(NAME);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("pid"), format!("{}\n", ended.id())).unwrap();
+    fs::write(folder.join("note"), "theirs").unwrap();
+    assert_eq!(holder(state.path(), NAME, "sh"), None);
+    let lock = take(state.path(), NAME, "sh", |_| Ok(())).unwrap();
+    assert!(!lock.resumed());
+    assert!(!folder.join("note").exists(), "the stale lock's files went");
+}
+
+#[test]
+fn a_lock_whose_pid_now_runs_another_program_is_taken_over() {
+    struct Killed(Child);
+    impl Drop for Killed {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let state = tempdir().unwrap();
+    let other = Killed(Command::new("/bin/sleep").arg("30").spawn_locked().unwrap());
+    let folder = state.path().join(NAME);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("pid"), format!("{}\n", other.0.id())).unwrap();
+    assert_eq!(holder(state.path(), NAME, "sleep"), Some(other.0.id()));
+    assert_eq!(holder(state.path(), NAME, &program()), None);
+    let lock = take(state.path(), NAME, &program(), |_| Ok(())).unwrap();
+    assert_eq!(
+        holder(state.path(), NAME, &program()),
+        Some(std::process::id())
+    );
+    drop(lock);
+    // Process IDs 0 and 1 never count.
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("pid"), "1\n").unwrap();
+    assert_eq!(holder(state.path(), NAME, "launchd"), None);
+    assert_eq!(holder(state.path(), NAME, "init"), None);
+}
+
+#[test]
+fn a_lock_another_live_process_holds_is_refused() {
+    let state = tempdir().unwrap();
+    let control = tempdir().unwrap();
+    let other = Taker::start(state.path(), control.path());
+    other.go();
+    assert_eq!(other.result(), "taken");
+    let refused = take(state.path(), NAME, &program(), |_| Ok(())).unwrap_err();
+    assert!(
+        matches!(refused, Taken::Held { pid } if pid == other.pid()),
+        "{refused:?}"
+    );
+    assert_eq!(holder(state.path(), NAME, &program()), Some(other.pid()));
+    other.finish();
+    assert!(!state.path().join(NAME).exists());
+    assert_eq!(holder(state.path(), NAME, &program()), None);
+}
+
+#[test]
+fn two_takers_of_one_stale_lock_leave_one_holder() {
+    // A lock a taker was killed while making: its folder, but no pid. The first taker takes it
+    // over and, while it fills the new lock, a second taker finds it without a pid too.
+    let state = tempdir().unwrap();
+    fs::create_dir_all(state.path().join(NAME)).unwrap();
+    let control = tempdir().unwrap();
+    let first = Taker::start(state.path(), &control.path().join("first"));
+    wait_for(&first.file("filling"));
+    let second = Taker::start(state.path(), &control.path().join("second"));
+    wait_for(&second.file("started"));
+    // Long enough for the second to reach its own fill, were nothing to stop it.
+    std::thread::sleep(Duration::from_millis(500));
+    first.go();
+    second.go();
+    assert_eq!(first.result(), "taken");
+    assert_eq!(second.result(), format!("held {}", first.pid()));
+    assert_eq!(holder(state.path(), NAME, &program()), Some(first.pid()));
+    assert_eq!(
+        fs::read_to_string(state.path().join(NAME).join("note")).unwrap(),
+        "made by the taker"
+    );
+    first.finish();
+    second.finish();
+}
+
+#[test]
+fn the_holder_of_a_lock_being_made_is_read_once_it_is_made() {
+    let state = tempdir().unwrap();
+    let control = tempdir().unwrap();
+    let taker = Taker::start(state.path(), control.path());
+    wait_for(&taker.file("filling"));
+    let path = state.path().to_path_buf();
+    let reading = std::thread::spawn(move || holder(&path, NAME, &program()));
+    std::thread::sleep(Duration::from_millis(300));
+    taker.go();
+    assert_eq!(reading.join().unwrap(), Some(taker.pid()));
+    assert_eq!(taker.result(), "taken");
+    taker.finish();
+}

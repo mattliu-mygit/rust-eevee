@@ -1,6 +1,6 @@
 [package]
 name = "eevee-os"
-description = "The operating-system plumbing eevee's crates and the products share: the spawn lock, a time-limited runner, whole-file writes, and state folders"
+description = "The operating-system plumbing eevee's crates and the products share: the spawn lock, a time-limited runner, signals, the run lock, whole-file writes, settings files, and state folders"
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
@@ -12,5 +12,12 @@ etcetera = "0.11.0"
 # files for a command's input and output.
 tempfile = "3.27.0"
 # `fs`'s fsync: plain `fsync(2)`, which std's `sync_all` replaces with `F_FULLFSYNC` on macOS;
-# `process`'s signals to process groups and its wait that doesn't reap.
+# `process`'s signals to process groups and its wait that doesn't reap; `signals`' mask.
 libc = "0.2.191"
+# `signals`: a stop flag set from a signal handler, safely.
+signal-hook = { version = "0.4.6", default-features = false }
+# `settings`: edits a TOML file keeping its comments and the keys a program doesn't know.
+# 0.25.22 was published on 2026-12-17, less than 7 days ago.
+toml_edit = { version = "=0.25.21", default-features = false, features = ["parse", "display"] }
+# `settings`: a settings file's values as JSON, as a settings form and its schema take them.
+serde_json = "1.0.157"

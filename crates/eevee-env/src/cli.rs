@@ -17,7 +17,7 @@
 
 use std::io::Write;
 
-use crate::shared::{self, Stores};
+use crate::shared::Stores;
 
 const USAGE: &str = "usage: eevee-env store [status [--json] | sync [--quiet] | build <owner/name> | rebuild <owner/name> | evict], or eevee-env env init <owner/name> [--image <reference>]";
 
@@ -33,15 +33,15 @@ pub fn run(args: &[String], stores: &Stores, me: &[String]) -> i32 {
             serde_json::to_string_pretty(&stores.status_json()).expect("JSON values encode"),
         ]),
         ["store", "sync"] => {
-            shared::stop_on_signals();
+            eevee_os::signals::catch();
             stores.sync(me, false)
         }
         ["store", "sync", "--quiet"] => {
-            shared::stop_on_signals();
+            eevee_os::signals::catch();
             stores.sync(me, true)
         }
         ["store", "build", repo] => {
-            shared::stop_on_signals();
+            eevee_os::signals::catch();
             stores.build(repo)
         }
         ["store", "rebuild", repo] => stores.spawn_build(me, repo).map(|()| {

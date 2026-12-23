@@ -26,8 +26,12 @@ sessions run on this machine.
 
 - `crates/eevee`: the agent layer.
 - `crates/eevee-os`: the operating-system plumbing every other crate and the products share: the
-  spawn lock every child process starts under (`eevee_os::spawn`), whole-file writes
-  (`eevee_os::fs`), and state folders (`eevee_os::dirs`).
+  spawn lock every child process starts under (`eevee_os::spawn`), a time-limited runner that
+  stops a child with everything it started (`eevee_os::process`), the stop flag `SIGINT`,
+  `SIGTERM`, and `SIGHUP` set (`eevee_os::signals`), the lock one running copy of a program holds,
+  which Prompting Time reads (`eevee_os::run_lock`), whole-file writes (`eevee_os::fs`), settings
+  files changed from JSON values while keeping their comments (`eevee_os::settings`, which
+  eevee's own config is edited through), and state folders (`eevee_os::dirs`).
 - `crates/eevee-sandbox`: the sandbox layer.
 - `crates/eevee-env`: environment files, setup secrets, and setup steps (see
   [Environments](#environments-eevee-env)).
