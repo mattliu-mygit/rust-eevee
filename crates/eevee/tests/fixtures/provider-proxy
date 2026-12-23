@@ -7,9 +7,12 @@ and the fake, one JSON-RPC line at a time, recording each line as it went: the c
 `$PROXY_LOG/requests.log`, the provider's in `$PROXY_LOG/responses.log`.
 
 `PROXY_FAULTS` (a JSON list) makes it fail requests the fake would answer. Each fault names the
-request's `method` and, for `exec`, an `argv` element the command must hold, or `argv_part`, text
-one of its elements must hold; it applies `times` times (default 1). Its `kind` and
-`retry_after` make the contract error it answers with:
+request's `method` and, for `exec`, which command: `step`, the name one of eevee's own steps
+carries in its `EEVEE_STEP` variable (`login`, `redact`, `read-staged`, `clear`, ...), so a fault
+still finds its step however eevee's scripts are written; or, for the CLI's command and the
+product's commands, which carry no step name, an `argv` element the command must hold, or
+`argv_part`, text one of its elements must hold. It applies `times` times (default 1). Its `kind`
+and `retry_after` make the contract error it answers with:
 
 - by default, the proxy answers the request itself, and the fake never sees it;
 - with `after_forwarding`, the fake runs the request, and the proxy answers its answer with the
@@ -119,6 +122,8 @@ def fault_for(message):
         return None
     for fault in faults:
         if fault.get("times", 1) <= 0 or fault["method"] != message.get("method"):
+            continue
+        if "step" in fault and fault["step"] != message["params"].get("env", {}).get("EEVEE_STEP"):
             continue
         if "argv" in fault and fault["argv"] not in message["params"].get("argv", []):
             continue

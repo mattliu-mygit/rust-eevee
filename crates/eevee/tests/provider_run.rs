@@ -988,7 +988,11 @@ fn codex_and_devin_run_without_their_logins_variable() {
             assert_eq!(ran[..2], ["sh", "-c"], "{name} {level:?}: {ran:?}");
             assert!(ran[2].starts_with("unset \"$"), "{name} {level:?}: {ran:?}");
             assert_eq!(ran[at - 1], cli.secret(), "{name} {level:?}: {ran:?}");
-            assert_eq!(execs.last().unwrap()["argv"][0], "perl", "{name} {level:?}");
+            assert_eq!(
+                step_of(execs.last().unwrap()),
+                Some("redact"),
+                "{name} {level:?}"
+            );
             assert!(world.sent("get").is_empty());
             assert!(world.environments().is_empty(), "{name} {level:?}");
         }
@@ -1149,11 +1153,13 @@ fn codex_at_none_comes_back_only_through_the_redaction() {
         .map(|arg| arg.as_str().unwrap())
         .collect();
     assert_eq!(ran[..2], ["sh", "-c"], "{ran:?}");
-    assert!(ran[4].ends_with("/run/stdout.log"), "{ran:?}");
-    assert!(ran[5].ends_with("/run/stderr.log"), "{ran:?}");
-    assert_eq!(ran[7], "CODEX_AUTH_JSON", "{ran:?}");
-    assert_eq!(ran[8], "codex", "{ran:?}");
-    let redaction = execs.last().unwrap()["argv"].to_string();
+    let named = |suffix: &str| ran.iter().filter(|arg| arg.ends_with(suffix)).count();
+    assert_eq!(named("/run/stdout.log"), 1, "the stdout file: {ran:?}");
+    assert_eq!(named("/run/stderr.log"), 1, "the stderr file: {ran:?}");
+    // The variable it unsets just before the CLI.
+    let at = ran.iter().position(|arg| *arg == "codex").unwrap();
+    assert_eq!(ran[at - 1], "CODEX_AUTH_JSON", "{ran:?}");
+    let redaction = world.steps("redact").last().unwrap()["argv"].to_string();
     assert!(redaction.contains("/run/stdout.log"), "{redaction}");
     assert!(world.sent("get").is_empty());
     assert!(world.environments().is_empty());
@@ -1479,17 +1485,18 @@ fn retries(events: &[Event]) -> Vec<&str> {
 fn a_provider_error_once_the_cli_started_fails_the_run_without_a_retry() {
     // On the CLI's own command, and on the redaction after it: the CLI acted once, and no other
     // environment runs it again.
-    for (name, level, argv) in [
-        ("cli", Level::None, "claude"),
-        ("redaction", Level::ReadOnly, "perl"),
+    for (name, level, command) in [
+        ("cli", Level::None, json!({"argv": "claude"})),
+        ("redaction", Level::ReadOnly, json!({"step": "redact"})),
     ] {
         let world = World::new(&format!("no-retry-{name}"));
         world.stand_in("claude", &counting_replay());
-        let provider = world.provider_with(
-            json!([{"method": "exec", "argv": argv, "kind": "no_response",
-                    "after_forwarding": true}]),
-            json!({}),
-        );
+        let mut fault = json!({"method": "exec", "kind": "no_response", "after_forwarding": true});
+        fault
+            .as_object_mut()
+            .unwrap()
+            .extend(command.as_object().unwrap().clone());
+        let provider = world.provider_with(json!([fault]), json!({}));
         let spec = world.spec(claude(), level, &provider);
         let (result, events) = run(&spec, "Go.");
         let error = result.unwrap_err();
@@ -1733,14 +1740,17 @@ fn login_step_fault(name: &str, fault: Value) {
 
 #[test]
 fn a_slow_login_step_ends_by_the_setup_timeout() {
-    login_step_fault("slow", json!({"method": "exec", "argv": "sh", "delay": 8}));
+    login_step_fault(
+        "slow",
+        json!({"method": "exec", "step": "login", "delay": 8}),
+    );
 }
 
 #[test]
 fn a_lost_login_step_ends_by_the_setup_timeout() {
     login_step_fault(
         "lost",
-        json!({"method": "exec", "argv": "sh", "drop": true}),
+        json!({"method": "exec", "step": "login", "drop": true}),
     );
 }
 
@@ -1752,7 +1762,7 @@ fn a_lost_redaction_ends_by_its_own_minute() {
     let world = World::new("lost-redaction");
     world.stand_in("claude", &counting_replay());
     let provider = world.provider_with(
-        json!([{"method": "exec", "argv": "perl", "drop": true}]),
+        json!([{"method": "exec", "step": "redact", "drop": true}]),
         json!({}),
     );
     let spec = world.spec(claude(), Level::ReadOnly, &provider);
@@ -1789,12 +1799,7 @@ fn prompt_going_out_at_read_back(name: &str, body: &str, expected: Kind) {
     assert_eq!(error.kind, expected, "{name}: {error}");
     // The CLI's end, plus the delete's wait (`delete_wait`), with slack.
     assert!(took < Duration::from_secs(12), "{name}: after {took:?}");
-    let redactions = world
-        .sent("exec")
-        .iter()
-        .filter(|exec| exec["argv"][0] == "perl")
-        .count();
-    assert_eq!(redactions, 0, "{name}");
+    assert_eq!(world.steps("redact").len(), 0, "{name}");
 }
 
 #[test]

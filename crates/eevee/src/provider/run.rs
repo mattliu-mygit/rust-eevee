@@ -217,6 +217,18 @@ fn delete_wait() -> Duration {
 fn step_seconds() -> u64 {
     whole_seconds(crate::timing::get().step_timeout).max(1)
 }
+/// The variable each of eevee's own steps in an environment runs with, naming the step, such as
+/// `login` or `redact`, so a provider double fails a step by its name, however its script is
+/// written. The CLI's own command and the product's commands (before, after, and services)
+/// don't get it.
+pub(crate) const STEP_VAR: &str = "EEVEE_STEP";
+
+/// `env` with [`STEP_VAR`] naming `step`.
+pub(crate) fn step_env(step: &str, mut env: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    env.insert(STEP_VAR.to_string(), step.to_string());
+    env
+}
+
 /// How many times a provider's passing error is retried.
 const RETRIES: u32 = 3;
 /// The first retry's wait; each later one doubles it.
@@ -1175,7 +1187,7 @@ impl SessionEnvironment {
                 .chain([user::AGENT_ID.to_string()])
                 .collect(),
             cwd: Some("/".into()),
-            env: BTreeMap::new(),
+            env: step_env("stop-agent", BTreeMap::new()),
             timeout_seconds: step_seconds(),
             stdin: false,
         };
@@ -2037,7 +2049,7 @@ impl Environment<'_> {
         let request = ExecRequest {
             argv,
             cwd: Some("/".into()),
-            env: BTreeMap::new(),
+            env: step_env("clear", BTreeMap::new()),
             timeout_seconds: CLEAR_WAIT.as_secs(),
             stdin: false,
         };
@@ -2558,6 +2570,7 @@ impl<'c> Job<'_, 'c> {
                 return Err(Ok(Ended::TimedOut));
             }
             let login = self.step(
+                "login",
                 id,
                 ["sh", "-c", script].map(String::from).to_vec(),
                 BTreeMap::from([(place.0.to_string(), relative(&place.1))]),
@@ -3132,7 +3145,7 @@ impl<'c> Job<'_, 'c> {
             ))))
         };
         // Its output is dropped unread: the tar is eevee's own, packed here before the put.
-        match self.step(id, argv, BTreeMap::new(), deadline, |_, _| {}) {
+        match self.step("unpack", id, argv, BTreeMap::new(), deadline, |_, _| {}) {
             Ok(Command::Exited(0)) => Ok(()),
             Ok(Command::Exited(code)) => failed(format!(
                 "the step exited {code}; the image needs `cat` and `tar`"
@@ -3211,7 +3224,14 @@ impl<'c> Job<'_, 'c> {
         let top = top.display();
         let refuse = |message: String| Err(Err(Failure::Final(refused(message))));
         // Its output is dropped unread: only its exit code says what it found.
-        match self.step(id, argv, BTreeMap::new(), deadline, |_, _| {}) {
+        match self.step(
+            "start-check",
+            id,
+            argv,
+            BTreeMap::new(),
+            deadline,
+            |_, _| {},
+        ) {
             Ok(Command::Exited(0)) => Ok(()),
             Ok(Command::Exited(3)) => refuse(format!(
                 "{name} can't start in {start}: it isn't a folder in the environment"
@@ -3296,7 +3316,7 @@ impl<'c> Job<'_, 'c> {
         let step = ExecRequest {
             argv: user::setup_command(self.cli.secret(), &paths),
             cwd: Some("/".into()),
-            env: self.env.clone(),
+            env: step_env("agent-setup", self.env.clone()),
             timeout_seconds: (left.as_secs_f64().ceil() as u64).max(1),
             stdin: false,
         };
@@ -3393,24 +3413,31 @@ impl<'c> Job<'_, 'c> {
         let argv = redact_command(form, &secrets, &login, &tree_names, &names);
         // Each step its own minute, which the run's timeout doesn't cut short: the CLI's output
         // comes only through them.
-        let mut step = |argv: Vec<String>| {
+        let mut step = |name: &'static str, argv: Vec<String>| {
             let stdout = Arc::new(Mutex::new(Vec::new()));
             let command = {
                 let stdout = Arc::clone(&stdout);
-                self.step(id, argv, BTreeMap::new(), None, move |stream, data| {
-                    if stream == Stream::Stdout {
-                        stdout
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .extend(data);
-                    }
-                })
+                self.step(
+                    name,
+                    id,
+                    argv,
+                    BTreeMap::new(),
+                    None,
+                    move |stream, data| {
+                        if stream == Stream::Stdout {
+                            stdout
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .extend(data);
+                        }
+                    },
+                )
             };
             let printed = std::mem::take(&mut *stdout.lock().unwrap_or_else(|e| e.into_inner()));
             command.map(|command| (command, printed))
         };
         let (command, stdout) = match form {
-            Form::Base64 => match step(argv) {
+            Form::Base64 => match step("redact", argv) {
                 Ok((command, printed)) => (Ok(command), printed),
                 Err(error) => (Err(error), Vec::new()),
             },
@@ -3580,14 +3607,21 @@ impl<'c> Job<'_, 'c> {
         let listed = Arc::new(Mutex::new(Vec::new()));
         let step = {
             let listed = Arc::clone(&listed);
-            self.step(id, argv, BTreeMap::new(), deadline, move |stream, data| {
-                if stream == Stream::Stdout {
-                    listed
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .extend_from_slice(&data);
-                }
-            })
+            self.step(
+                "existing-outputs",
+                id,
+                argv,
+                BTreeMap::new(),
+                deadline,
+                move |stream, data| {
+                    if stream == Stream::Stdout {
+                        listed
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend_from_slice(&data);
+                    }
+                },
+            )
         };
         match step {
             Ok(Command::Exited(0)) => {}
@@ -3767,10 +3801,11 @@ impl<'c> Job<'_, 'c> {
     }
 
     /// One of eevee's own steps, such as the login or the redaction, in environment `id`: `argv` from
-    /// `/` with `env`, for its minute or until `deadline`, whichever comes first, eevee
-    /// stopping waiting then.
+    /// `/` with `env` and the step's `name` ([`STEP_VAR`]), for its minute or until `deadline`,
+    /// whichever comes first, eevee stopping waiting then.
     fn step(
         &self,
+        name: &'static str,
         id: &EnvironmentId,
         argv: Vec<String>,
         env: BTreeMap<String, String>,
@@ -3783,7 +3818,7 @@ impl<'c> Job<'_, 'c> {
         let step = ExecRequest {
             argv,
             cwd: Some("/".into()),
-            env,
+            env: step_env(name, env),
             timeout_seconds: (left.as_secs_f64().ceil() as u64).clamp(1, step_seconds()),
             stdin: false,
         };

@@ -278,7 +278,10 @@ change to `src/provider/` (`README.md`'s "Running on a provider" says why for us
 - **Tests never use a real provider, secret, or login.** Provider tests run
   `eevee-fake-provider` behind `tests/fixtures/provider-proxy` (`tests/support/provider.rs`),
   which records every message each way, and give the fake made-up secrets as
-  `FAKE_PROVIDER_SECRET_<NAME>`; they check that no secret value appears in any message.
+  `FAKE_PROVIDER_SECRET_<NAME>`; they check that no secret value appears in any message. A
+  fault or an assertion finds one of eevee's own steps by the name it runs with (`EEVEE_STEP`,
+  `step_of` in `tests/support/provider.rs`), never by its interpreter or its arguments'
+  positions, so rewriting a step's script can't make a fault miss it.
 - **Tests stop what they start.** Every process a test starts ends with it, even when it
   panics: a guard that stops it on drop, such as `World`'s, which stops each provider double it
   started and the fake behind it and fails the test when one is still running; never

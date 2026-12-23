@@ -324,7 +324,7 @@ pub(crate) fn start(
     let request = ExecRequest {
         argv: relay_argv(secret, sockets),
         cwd: Some("/".into()),
-        env: Default::default(),
+        env: super::run::step_env("bridge", Default::default()),
         timeout_seconds,
         stdin: true,
     };

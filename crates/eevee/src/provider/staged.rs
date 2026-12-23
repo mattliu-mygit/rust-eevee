@@ -67,8 +67,8 @@ tail -c +$((o + 1)) "$f" | head -c "$n" | base64"#;
 /// failed at (`start`, `run`, ...).
 pub(crate) type Ran = Result<(Command, Vec<u8>), (&'static str, SandboxError)>;
 
-/// Runs one of eevee's own steps.
-type Run<'a> = dyn FnMut(Vec<String>) -> Ran + 'a;
+/// Runs one of eevee's own steps: its name ([`super::run::STEP_VAR`]) and its argv.
+type Run<'a> = dyn FnMut(&'static str, Vec<String>) -> Ran + 'a;
 
 /// Why reading the staged output back failed.
 #[derive(Debug)]
@@ -118,7 +118,7 @@ pub(crate) fn fetch(
             .map(String::from)
             .to_vec();
         stage.extend(redact.iter().cloned());
-        match run(stage) {
+        match run("redact", stage) {
             Ok((Command::Exited(0), out)) => staged(&out),
             Ok((command, out)) => Err(Failed::Ended(command, out)),
             Err((step, error)) => Err(Failed::Provider(step, error)),
@@ -217,7 +217,7 @@ fn chunks(
             .map(String::from)
             .chain([at.to_string(), length.to_string()])
             .collect();
-        let read = tried(wait, sleep, || match run(argv.clone()) {
+        let read = tried(wait, sleep, || match run("read-staged", argv.clone()) {
             Ok((Command::Exited(0), out)) => {
                 let damaged = || {
                     Failed::Damaged(format!(
@@ -290,7 +290,7 @@ fn remove(run: &mut Run<'_>, folders: &[String]) {
     }
     let mut argv: Vec<String> = ["rm", "-rf", "--"].map(String::from).to_vec();
     argv.extend(folders.iter().cloned());
-    let _ = run(argv);
+    let _ = run("remove-staged", argv);
 }
 
 /// `text` in base64, lines split anywhere, decoded.
@@ -373,7 +373,7 @@ mod tests {
     ) -> Fetch {
         let argvs = RefCell::new(Vec::new());
         let waits = Cell::new(0);
-        let mut run = |argv: Vec<String>| {
+        let mut run = |_: &'static str, argv: Vec<String>| {
             let before = argvs.borrow().len();
             argvs.borrow_mut().push(argv.clone());
             match fault(&argv, before) {

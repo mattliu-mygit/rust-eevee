@@ -162,7 +162,7 @@ fn assert_output_through_files(world: &World, cli: &str) {
         ],
         "{cli}: {ran:?}"
     );
-    let redaction = execs.last().unwrap()["argv"].to_string();
+    let redaction = world.steps("redact").last().unwrap()["argv"].to_string();
     assert!(
         redaction.contains(&format!("{relative}/run/stdout.log"))
             && redaction.contains(&format!("{relative}/run/stderr.log")),
@@ -861,7 +861,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"written"
         )])
     );
     // Read through the redaction, relative to `/`, never fetched.
-    let redaction = world.sent("exec").last().unwrap()["argv"].to_string();
+    let redaction = world.steps("redact").last().unwrap()["argv"].to_string();
     assert!(redaction.contains("\"out/result.json\""), "{redaction}");
     assert!(world.sent("get").is_empty());
     world.assert_no_secret();

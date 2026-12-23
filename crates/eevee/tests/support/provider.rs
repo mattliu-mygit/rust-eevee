@@ -287,6 +287,13 @@ impl World {
             .collect()
     }
 
+    /// The params of every `exec` of eevee's own step `name` ([`step_of`]), in order.
+    pub fn steps(&self, name: &str) -> Vec<Value> {
+        (self.sent("exec").into_iter())
+            .filter(|exec| step_of(exec) == Some(name))
+            .collect()
+    }
+
     /// Every message either way, each followed by its base64 fields decoded.
     pub fn messages(&self) -> String {
         fn decoded(value: &Value, into: &mut String) {
@@ -369,6 +376,14 @@ impl Drop for World {
             panic!("the provider double left processes running: {left:?}");
         }
     }
+}
+
+/// The name of eevee's own step an `exec`'s params run (its `EEVEE_STEP` variable), such as
+/// `login` or `redact`; `None` for the CLI's command and the product's commands. Tests find a
+/// step by its name, never by its interpreter or its arguments' positions, so a rewritten
+/// script still finds its test.
+pub fn step_of(exec: &Value) -> Option<&str> {
+    exec["env"]["EEVEE_STEP"].as_str()
 }
 
 /// Whether process `pid` still runs (or is yet to be reaped).

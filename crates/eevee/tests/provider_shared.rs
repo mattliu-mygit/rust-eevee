@@ -452,7 +452,7 @@ fn the_removal_after_a_run_retries_a_passing_error() {
     let world = World::new("shared-clear-retried");
     world.stand_in("claude", &claude_noting());
     let provider = world.provider_with(
-        json!([{"method": "exec", "argv": "rm", "kind": "quota"}]),
+        json!([{"method": "exec", "step": "clear", "kind": "quota"}]),
         json!({}),
     );
     let snapshot = snapshot_of(&provider);

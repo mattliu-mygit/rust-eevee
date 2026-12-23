@@ -547,12 +547,12 @@ fn a_large_session_comes_back_in_chunks_each_read_again_when_lost_or_damaged() {
     for (name, fault) in [
         (
             "lost",
-            serde_json::json!({"method": "exec", "argv_part": "head -c", "after_forwarding": true,
+            serde_json::json!({"method": "exec", "step": "read-staged", "after_forwarding": true,
                 "kind": "no_response", "message": "output was lost in transit"}),
         ),
         (
             "damaged",
-            serde_json::json!({"method": "exec", "argv_part": "head -c",
+            serde_json::json!({"method": "exec", "step": "read-staged",
                 "inject": [["stdout", "extra"]]}),
         ),
     ] {
@@ -583,22 +583,18 @@ fn a_large_session_comes_back_in_chunks_each_read_again_when_lost_or_damaged() {
         );
         // Read at 0 twice, the first lost or damaged, then at 16 MiB; then the staging folder
         // removed.
-        let execs = world.sent("exec");
-        let argvs: Vec<Vec<String>> = (execs.iter())
-            .map(|exec| serde_json::from_value(exec["argv"].clone()).unwrap())
-            .collect();
-        let offsets: Vec<&str> = (argvs.iter())
-            .filter(|argv| argv.iter().any(|arg| arg.contains("head -c")))
-            .map(|argv| argv[5].as_str())
-            .collect();
+        let argvs = |step: &str| -> Vec<Vec<String>> {
+            (world.steps(step).iter())
+                .map(|exec| serde_json::from_value(exec["argv"].clone()).unwrap())
+                .collect()
+        };
+        let reads = argvs("read-staged");
+        let offsets: Vec<&str> = reads.iter().map(|argv| argv[5].as_str()).collect();
         assert_eq!(offsets, ["0", "0", "16777216"], "{name}");
-        let staged = (argvs.iter())
-            .find(|argv| argv.iter().any(|arg| arg.contains("head -c")))
-            .map(|argv| argv[4].trim_end_matches("/staged").to_string())
-            .unwrap();
+        let staged = reads[0][4].trim_end_matches("/staged").to_string();
         assert!(staged.starts_with("tmp/eevee-save-"), "{staged}");
         assert!(
-            argvs
+            argvs("remove-staged")
                 .iter()
                 .any(|argv| argv[..] == ["rm", "-rf", "--", &staged]),
             "{name}: the staging folder removed"

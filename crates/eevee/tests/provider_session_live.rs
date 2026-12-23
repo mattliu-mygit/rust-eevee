@@ -613,11 +613,7 @@ fn a_claude_session_on_a_provider_runs_two_turns_in_one_environment() {
         );
     }
     // Between the turns, what the first turn's Claude left running there was stopped.
-    let sweeps = || {
-        (world.sent("exec").iter())
-            .filter(|exec| exec["argv"][0] == "perl" && exec["argv"][4] == "10001")
-            .count()
-    };
+    let sweeps = || world.steps("stop-agent").len();
     assert_eq!(sweeps(), 2);
     session.stop().unwrap();
 
@@ -859,7 +855,7 @@ fn a_provider_session_runs_its_agent_as_its_own_user() {
     assert!(given[4].starts_with("tmp/eevee-run-"), "{chowned:?}");
     let execs = world.sent("exec");
     let at = |wanted: &dyn Fn(&Value) -> bool| execs.iter().position(wanted).unwrap();
-    let setup = at(&|exec| exec["argv"][4] == "DEVIN_CREDS" && exec["argv"][5] == "10001");
+    let setup = at(&|exec| step_of(exec) == Some("agent-setup"));
     let agent = at(&|exec| exec["stdin"] == true);
     assert!(setup < agent, "{execs:?}");
     world.assert_no_secret();
@@ -932,7 +928,7 @@ fn a_claude_turn_never_starts_beside_what_the_last_left_running() {
     let world = cli_world("session-live-claude-unswept");
     // The step that stops what the first turn's Claude left running fails.
     let provider = world.provider_with(
-        json!([{"method": "exec", "argv": "perl", "kind": "provider"}]),
+        json!([{"method": "exec", "step": "stop-agent", "kind": "provider"}]),
         json!({}),
     );
     let mut spec = provider_spec(&world, &provider);
@@ -1332,7 +1328,7 @@ fn an_idle_session_whose_save_fails_stays_unpaused() {
     // The checkpoint after the turn and the save before the pause fail, with an error a save
     // doesn't try again (a lost answer, `no_response`, it would); later ones work.
     let provider = world.provider_with(
-        json!([{"method": "exec", "argv": "perl", "kind": "provider", "times": 2}]),
+        json!([{"method": "exec", "step": "redact", "kind": "provider", "times": 2}]),
         json!({}),
     );
     let session = Session::start(&carried_spec(&world, &provider, Duration::from_secs(1))).unwrap();
@@ -1794,7 +1790,7 @@ fn stop_says_when_its_last_save_failed() {
     let world = world("session-live-stop-unsaved");
     // An error a save doesn't try again.
     let provider = world.provider_with(
-        json!([{"method": "exec", "argv": "perl", "kind": "provider", "times": 2}]),
+        json!([{"method": "exec", "step": "redact", "kind": "provider", "times": 2}]),
         json!({}),
     );
     let session =
@@ -2258,9 +2254,7 @@ fn run_folders(world: &World, id: &str) -> Vec<String> {
 
 /// How many times every process of the agent's user was stopped there.
 fn agent_sweeps(world: &World) -> usize {
-    (world.sent("exec").iter())
-        .filter(|exec| exec["argv"][0] == "perl" && exec["argv"][4] == "10001")
-        .count()
+    world.steps("stop-agent").len()
 }
 
 #[test]

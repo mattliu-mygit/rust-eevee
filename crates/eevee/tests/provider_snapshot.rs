@@ -195,7 +195,7 @@ fn a_failing_before_command_is_named_when_its_output_cant_be_read_back() {
         (
             "lost",
             "echo failing; exit 3",
-            json!([{"method": "exec", "argv": "perl", "kind": "no_response"}]),
+            json!([{"method": "exec", "step": "redact", "kind": "no_response"}]),
             "no_response",
         ),
     ] {
@@ -788,7 +788,7 @@ fn a_cancel_while_a_failed_before_commands_output_is_read_back_is_a_cancel() {
     let world = World::new("before-cancel-read");
     world.stand_in("claude", &claude_then(""));
     let provider = world.provider_with(
-        json!([{"method": "exec", "argv": "perl", "delay": 4}]),
+        json!([{"method": "exec", "step": "redact", "delay": 4}]),
         json!({}),
     );
     let mut spec = world.spec(claude(), Level::None, &provider);
