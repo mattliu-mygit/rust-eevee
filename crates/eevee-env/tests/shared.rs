@@ -459,6 +459,92 @@ fn repos_whose_names_join_alike_get_folders_clones_and_stores_of_their_own() {
     }
 }
 
+#[test]
+fn a_build_that_finds_one_running_waits_for_it_and_says_its_store() {
+    let world = World::new("wait");
+    let repo = "example-org/example-repo";
+    let head = world.commit(repo, &[("go.sum", "one\n")]);
+    // Long enough that the second build starts while the first runs.
+    world.environment(
+        repo,
+        json!({"image": "registry.example.com/tools:1",
+               "setup": "sleep 3 && cd head && cat go.sum",
+               "store": {"lockfiles": ["go.sum"]}}),
+    );
+    let outs: Vec<Output> = std::thread::scope(|scope| {
+        let builds: Vec<_> = (0..2)
+            .map(|_| scope.spawn(|| world.eevee_env(&["store", "build", repo])))
+            .collect();
+        builds.into_iter().map(|b| b.join().unwrap()).collect()
+    });
+    for out in &outs {
+        assert!(out.status.success(), "{}", text(out));
+    }
+    let built = world.stores().index().read();
+    assert_eq!(built.len(), 1, "only one build ran: {built:?}");
+    assert_eq!(built[0].commit, head);
+    let said: Vec<String> = outs.iter().map(text).collect();
+    let (builder, waiter): (Vec<&String>, Vec<&String>) = said.iter().partition(|t| {
+        t.contains(&format!("built a store of {}", &head[..12])) && !t.contains("waited")
+    });
+    assert_eq!((builder.len(), waiter.len()), (1, 1), "{said:?}");
+    assert!(
+        waiter[0].contains("waited for the build of its store that ran")
+            && waiter[0].contains(&format!("snapshot {}", built[0].snapshot)),
+        "the second says the first's store: {}",
+        waiter[0]
+    );
+}
+
+#[test]
+fn a_build_stops_waiting_at_its_limit_and_builds_when_the_one_it_waited_for_left_no_record() {
+    let world = World::new("wait-limit");
+    let repo = "example-org/example-repo";
+    let head = world.commit(repo, &[("go.sum", "one\n")]);
+    world.environment(
+        repo,
+        json!({"image": "registry.example.com/tools:1",
+               "setup": "cd head && cat go.sum",
+               "store": {"lockfiles": ["go.sum"]}}),
+    );
+    let folder = world.0.join("state/stores/repos").join(repo);
+    std::fs::create_dir_all(&folder).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(folder.join("build.lock"))
+        .unwrap();
+    let flock = |op| {
+        use std::os::fd::AsRawFd;
+        // SAFETY: flock on a descriptor this test owns.
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), op) }, 0);
+    };
+    // Another process's build holds the lock past the wait.
+    flock(libc::LOCK_EX);
+    let stores = world.stores().build_wait(Duration::from_millis(500));
+    let started = Instant::now();
+    let why = stores.build(repo).unwrap_err();
+    assert!(why.contains("still runs after"), "{why}");
+    assert!(started.elapsed() >= Duration::from_millis(500));
+    assert!(stores.index().read().is_empty());
+
+    // The holder ends without a record, as a killed one does: the waiter builds.
+    let out = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_secs(1));
+            flock(libc::LOCK_UN);
+        });
+        world.eevee_env(&["store", "build", repo])
+    });
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        text(&out).contains(&format!("built a store of {}", &head[..12])),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(world.stores().index().read().len(), 1);
+}
+
 /// The fake provider on the world's state, in this process, as a product starts it.
 fn fake_provider(world: &World) -> Arc<Provider> {
     let env = [

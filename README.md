@@ -1996,7 +1996,9 @@ The commands:
   writes over a file there, and writes none for a branch with no lockfile a step installs from.
 - `eevee-env store build <owner/name>` builds now in this process; `rebuild` starts that in a
   session of its own; `evict` evicts only; `status [--json]` lists each repository's stores and
-  last build.
+  last build. A build that finds another build of the repository running, such as a sync's,
+  builds nothing: it waits for that build to end, up to 70 minutes, and says the store it built,
+  which the index then holds, or why it failed.
 
 A build checks the default branch out at `/workspace/head`, runs the store's setup there with
 `EEVEE_STORE=1` (and the recipe's own `store.variable`, for a setup written to test another

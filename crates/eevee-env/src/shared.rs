@@ -27,7 +27,8 @@
 //! timer runs, such as every 15 minutes): for each repository whose file names a store, it reads
 //! the default branch on the remote through eevee's own clone and, when a store is due
 //! ([`crate::stores::Index::sync`]), starts [`Stores::build`] in a session of its own, one per
-//! repository at a time (a `flock` on `build.lock`); a build that failed waits [`RETRY_AFTER`]
+//! repository at a time (a `flock` on `build.lock`; a build that finds it held waits for that
+//! build and says what it did); a build that failed waits [`RETRY_AFTER`]
 //! before the same state builds again. Then it evicts ([`Stores::evict`]). A build is
 //! [`crate::stores::build`] in eevee's layout ([`crate::stores::CHECKOUT`],
 //! [`crate::stores::ARCHIVES`], [`crate::stores::SETTINGS_FILE`]), with
@@ -101,6 +102,10 @@ pub const RETRY_AFTER: i64 = 6 * 3600;
 pub const BUILD_LIMIT: Duration = Duration::from_secs(60 * 60);
 /// How much longer than its build the setup environment may live, for its teardown and delete.
 const LIFETIME_MARGIN: Duration = Duration::from_secs(5 * 60);
+/// How long a build that finds another build of its repository running waits for it to end.
+pub const BUILD_WAIT: Duration = Duration::from_secs(BUILD_LIMIT.as_secs() + 10 * 60);
+/// How often a build waiting for another tries the lock.
+const WAIT_STEP: Duration = Duration::from_millis(250);
 /// How long a build's checkout may take.
 const CHECKOUT_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// How long a product's report of what it uses counts: one older is a product that stopped
@@ -211,6 +216,7 @@ pub struct Stores {
     environments: PathBuf,
     config: Config,
     recent: i64,
+    build_wait: Duration,
 }
 
 impl Stores {
@@ -233,6 +239,7 @@ impl Stores {
             environments,
             config,
             recent: stores::RECENT_USE,
+            build_wait: BUILD_WAIT,
         }
     }
 
@@ -240,6 +247,13 @@ impl Stores {
     /// [`stores::RECENT_USE`], such as a test's.
     pub fn recent_use(mut self, seconds: i64) -> Stores {
         self.recent = seconds.clamp(0, stores::RECENT_USE);
+        self
+    }
+
+    /// Waits at most wait, less than [`BUILD_WAIT`], for another build of a repository to end
+    /// ([`Stores::build`]), such as a test's.
+    pub fn build_wait(mut self, wait: Duration) -> Stores {
+        self.build_wait = wait.min(BUILD_WAIT);
         self
     }
 
@@ -805,9 +819,12 @@ impl Stores {
         }
     }
 
-    /// Builds a store of repo from its default branch's newest commit on the remote, unless
-    /// another build of it runs, then evicts. Returns what it did, a line for the build and one
-    /// for each store eviction deleted.
+    /// Builds a store of repo from its default branch's newest commit on the remote, then
+    /// evicts. Returns what it did, a line for the build and one for each store eviction deleted.
+    ///
+    /// When another build of repo runs, it builds nothing: it waits for that build to end, at most
+    /// [`BUILD_WAIT`], and returns what it did, so the caller finds its store in the index, or its
+    /// error. When that build left no end in its record, as when it was killed, this one builds.
     pub fn build(&self, repo: &str) -> Result<Vec<String>, String> {
         self.ready()?;
         let dir = self.repo_folder(repo)?;
@@ -817,8 +834,15 @@ impl Stores {
             .append(true)
             .open(dir.join("build.lock"))
             .map_err(|e| e.to_string())?;
-        let Some(_held) = try_flock(&lock).map_err(|e| e.to_string())? else {
-            return Ok(vec![format!("{repo}: a build of its store runs already")]);
+        let _held = match try_flock(&lock).map_err(|e| e.to_string())? {
+            Some(held) => held,
+            None => {
+                let held = self.wait_for_build(repo, &lock)?;
+                if let Some(said) = self.what_it_built(repo) {
+                    return said;
+                }
+                held
+            }
         };
         let env = match self.environment(repo, &Format::default())? {
             Some(env) if env.file.store.is_some() => env,
@@ -875,6 +899,65 @@ impl Stores {
                 Err(lines.join("\n"))
             }
         }
+    }
+
+    /// Waits for the build of repo that holds lock to end, at most `build_wait`, then takes lock.
+    fn wait_for_build<'a>(&self, repo: &str, lock: &'a fs::File) -> Result<Flock<'a>, String> {
+        let deadline = Instant::now() + self.build_wait;
+        loop {
+            if let Some(held) = try_flock(lock).map_err(|e| e.to_string())? {
+                return Ok(held);
+            }
+            if stopping() {
+                return Err(format!(
+                    "{repo}: stopped while waiting for the build of its store that runs"
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "{repo}: a build of its store still runs after {} min of waiting for it; eevee-env store status shows it",
+                    self.build_wait.as_secs() / 60
+                ));
+            }
+            std::thread::sleep(WAIT_STEP);
+        }
+    }
+
+    /// What the last build of repo did, from its record, as [`Stores::build`] says it; None when
+    /// the record holds no end, as when that build was killed. Called once the build this waited
+    /// for let go of the lock, the record is that build's: it writes its end before it evicts, so
+    /// the record can't say when that build ended against when this began waiting. Only a build
+    /// that failed before it wrote a record, such as one with no environment file, leaves an
+    /// earlier build's record, whose age the line says.
+    fn what_it_built(&self, repo: &str) -> Option<Result<Vec<String>, String>> {
+        let record = self.build_record(repo);
+        let ended = record["ended_at"].as_i64()?;
+        let run = format!(
+            "{}, ended {}",
+            record["run"].as_str().unwrap_or("?"),
+            ago(stores::now() - ended)
+        );
+        if record["ok"] != true {
+            let error = record["error"].as_str().unwrap_or("it left no error");
+            return Some(Err(format!(
+                "{repo}: waited for the build of its store that ran ({run}), which failed: {error}"
+            )));
+        }
+        let snapshot = record["snapshot"].as_str().unwrap_or_default();
+        Some(
+            match self.read().into_iter().find(|s| s.snapshot == snapshot) {
+                Some(store) => Ok(vec![format!(
+                    "{repo}: waited for the build of its store that ran ({run}), which built a store of {} in {} s, {}, snapshot {}",
+                    store.short_commit(),
+                    record["seconds"],
+                    stores::size(store.size_bytes),
+                    store.snapshot
+                )]),
+                None => Err(format!(
+                    "{repo}: waited for the build of its store that ran ({run}), which built snapshot {snapshot}, but the index no longer holds it"
+                )),
+            },
+        )
     }
 
     /// The build itself: the default branch's head, the setup environment, its snapshot, and the
