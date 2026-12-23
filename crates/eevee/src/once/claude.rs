@@ -30,13 +30,14 @@
 //! fresh home holds nothing of the user's. `read_only` with `settings: user`, and `auto` with
 //! `settings: none` on this machine, are refused ([`crate::spec::RunSpec::check`]).
 
-use std::collections::BTreeMap;
-
 use super::CommandLine;
+use crate::cli::claude::{Rules, WEB_TOOLS, effort_value};
 use crate::error::Error;
-use crate::spec::check::CLAUDE_WEB_TOOLS;
-use crate::spec::{ClaudeOptions, Effort, Level, RunSpec, Settings};
+use crate::spec::{ClaudeOptions, Level, RunSpec, Settings};
 
+/// Claude's print-mode command line for `spec`: its level's and settings' flags, then the tail a
+/// session's shares (`cli/claude.rs`), with the session, persistence, and answer schema flags
+/// before its system prompt.
 pub(crate) fn command_line(
     spec: &RunSpec,
     model: Option<&str>,
@@ -55,15 +56,7 @@ pub(crate) fn command_line(
     if let Some(effort) = profile.effort {
         args.extend(["--effort".into(), effort_value(effort)?.into()]);
     }
-
-    let tools = |default: Vec<&str>| -> String {
-        match &options.tools {
-            Some(tools) => tools.join(","),
-            None => default.join(","),
-        }
-    };
-    let mut allowed = options.allowed_tools.clone();
-    let mut disallowed = options.disallowed_tools.clone();
+    let mut rules = Rules::of(options);
     match profile.level {
         Level::None => {
             args.extend(
@@ -79,23 +72,23 @@ pub(crate) fn command_line(
         Level::ReadOnly => {
             let mut default = vec!["Read", "Grep", "Glob"];
             if profile.web {
-                default.extend(CLAUDE_WEB_TOOLS);
-                allowed.extend(CLAUDE_WEB_TOOLS.map(String::from));
+                default.extend(WEB_TOOLS);
+                rules.allow_web();
             }
+            let tools = match &options.tools {
+                Some(tools) => tools.join(","),
+                None => default.join(","),
+            };
             args.extend([
                 "--strict-mcp-config".into(),
                 "--tools".into(),
-                tools(default),
+                tools,
                 "--permission-mode".into(),
                 "dontAsk".into(),
             ]);
         }
         Level::Auto | Level::Full => {
-            if let Some(tools) = &options.tools {
-                args.extend(["--tools".into(), tools.join(",")]);
-            } else if !profile.web {
-                disallowed.extend(CLAUDE_WEB_TOOLS.map(String::from));
-            }
+            rules.tools(&mut args, options, profile);
             match profile.level {
                 Level::Auto => args.extend(
                     ["--permission-mode", "auto", "--permission-prompts", "none"].map(String::from),
@@ -121,21 +114,7 @@ pub(crate) fn command_line(
         }
         (_, Settings::User) => {}
     }
-    if !profile.folders.is_empty() {
-        args.push("--add-dir".into());
-        args.extend(profile.folders.iter().map(|f| f.display().to_string()));
-    }
-    if !allowed.is_empty() {
-        args.push("--allowedTools".into());
-        args.extend(allowed);
-    }
-    if !disallowed.is_empty() {
-        args.push("--disallowedTools".into());
-        args.extend(disallowed);
-    }
-    if let Some(budget) = options.budget_usd {
-        args.extend(["--max-budget-usd".into(), budget.to_string()]);
-    }
+    rules.push(&mut args, profile, options);
     if let Some(session) = &spec.resume {
         args.push(format!("--resume={session}"));
     }
@@ -147,44 +126,10 @@ pub(crate) fn command_line(
             .map_err(|e| Error::refused(format!("answer_schema can't be written as JSON: {e}")))?;
         args.extend(["--json-schema".into(), compact]);
     }
-    // An empty system prompt leaves Claude's own.
-    if let Some(system) = spec.system_prompt.as_ref().filter(|s| !s.is_empty()) {
-        args.push(format!("--system-prompt={system}"));
-    }
-    args.extend(options.extra_args_unchecked.iter().cloned());
-
-    let mut env = BTreeMap::new();
-    if options.disable_auto_memory {
-        env.insert("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), "1".into());
-    }
-    if options.disable_project_instructions {
-        env.insert("CLAUDE_CODE_DISABLE_CLAUDE_MDS".into(), "1".into());
-    }
+    crate::cli::claude::end(&mut args, spec, options);
     Ok(CommandLine {
         args,
-        env,
+        env: crate::cli::claude::env(options),
         ..CommandLine::default()
-    })
-}
-
-/// The value Claude's `--effort` takes for `effort`; Claude Code 2.1.314 takes all but
-/// `minimal` and `ultra`, which [`crate::spec::RunSpec::check`] refuses.
-pub(crate) fn effort_value(effort: Effort) -> Result<&'static str, Error> {
-    Ok(match effort {
-        Effort::Minimal => {
-            return Err(Error::refused(
-                "claude takes no effort minimal; its lowest is low",
-            ));
-        }
-        Effort::Low => "low",
-        Effort::Medium => "medium",
-        Effort::High => "high",
-        Effort::XHigh => "xhigh",
-        Effort::Max => "max",
-        Effort::Ultra => {
-            return Err(Error::refused(
-                "claude takes no effort ultra; its highest is max",
-            ));
-        }
     })
 }

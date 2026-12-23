@@ -183,7 +183,7 @@ impl CodexServer {
                  Session::start_on",
             ));
         }
-        let (started, transcript, files) = super::local_start(spec, Some(Cli::Codex), None, None)?;
+        let (started, transcript, files) = super::local_start(spec, None, None)?;
         let Started {
             mut process,
             home,
@@ -423,7 +423,7 @@ impl CodexServer {
             home: None,
             checked: self.checked.clone(),
         };
-        let conn = Conn::attach(spec, Some(Cli::Codex), started, files);
+        let conn = Conn::attach(spec, started, files);
         if let Some(attached) = self.lock().sessions.get_mut(&number) {
             attached.conn = Arc::downgrade(&conn);
         }

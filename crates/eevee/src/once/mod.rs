@@ -375,16 +375,10 @@ pub fn environment_request(
         p.environment = None;
     }
     checked.check()?;
-    let cli = match &spec.agent {
-        Agent::Claude { .. } => Cli::Claude,
-        Agent::Codex { .. } => Cli::Codex,
-        Agent::Devin { .. } => Cli::Devin,
-        Agent::Cursor { .. } => Cli::Cursor,
-        Agent::Acp { .. } => {
-            return Err(Error::refused(
-                "environment_request is for run_once's CLIs; an ACP agent runs as a session",
-            ));
-        }
+    let Some(cli) = spec.agent.cli() else {
+        return Err(Error::refused(
+            "environment_request is for run_once's CLIs; an ACP agent runs as a session",
+        ));
     };
     crate::provider::prepare::environment_request(spec, placement, cli, lifetime.as_secs())
 }
@@ -474,7 +468,7 @@ pub fn run_once_on(
         ));
     }
     if let Some(effort) = spec.profile.effort {
-        let effort = crate::session::codex_effort(effort);
+        let effort = crate::cli::codex::effort_value(effort);
         let Some(model) = model else {
             return Err(Error::refused(format!(
                 "codex: the effort {effort} is checked against the run's model, and the spec \
@@ -483,8 +477,14 @@ pub fn run_once_on(
         };
         let models = server
             .models()
-            .map_err(|error| crate::session::codex_unchecked(effort, error))?;
-        crate::session::codex_check_listed(&models, model, effort, "the run's", "run without one")?;
+            .map_err(|error| crate::session::codex::unchecked(effort, error))?;
+        crate::session::codex::check_listed(
+            &models,
+            model,
+            effort,
+            "the run's",
+            "run without one",
+        )?;
     }
     run_once(spec, prompt, cancel, events)
 }

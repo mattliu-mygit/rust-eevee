@@ -1373,9 +1373,6 @@ pub(crate) fn check_context_budget(field: &str, tokens: Option<u32>) -> Result<(
     }
 }
 
-/// Claude's web search and fetch tools.
-pub(crate) const CLAUDE_WEB_TOOLS: [&str; 2] = ["WebFetch", "WebSearch"];
-
 /// Claude's default tool set as `--tools default` names it: what matters to the checks, its
 /// shell and web tools.
 const CLAUDE_DEFAULT_TOOLS: [&str; 4] = ["Bash", "PowerShell", "WebFetch", "WebSearch"];
@@ -1530,7 +1527,7 @@ fn check_claude(profile: &Profile, options: &ClaudeOptions, provider: bool) -> R
             profile.level.name()
         )));
     }
-    let web = names(&CLAUDE_WEB_TOOLS);
+    let web = names(&crate::cli::claude::WEB_TOOLS);
     if !profile.web && !web.is_empty() {
         return Err(Error::refused(format!(
             "claude: web: false, but options.tools names {}",

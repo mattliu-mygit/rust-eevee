@@ -93,12 +93,10 @@ mod acp;
 mod claude;
 
 pub use claude::ClaudeApplied;
-mod codex;
+pub(crate) mod codex;
 mod codex_server;
 mod pause;
 
-pub(crate) use codex::effort_value as codex_effort;
-pub(crate) use codex::{check_listed as codex_check_listed, unchecked as codex_unchecked};
 pub use codex_server::{CodexServer, ModelInfo};
 mod process;
 mod remote;
@@ -585,7 +583,7 @@ impl Session {
             Some(Cli::Claude) => claude::open(spec, resumed)?,
             Some(Cli::Codex) => codex::open(spec, resumed)?,
             _ => {
-                let (conn, transcript) = Conn::spawn(spec, preset, None, None, resumed)?;
+                let (conn, transcript) = Conn::spawn(spec, None, None, resumed)?;
                 // From here on, dropping the session stops the agent.
                 let mut session = Session::new(Link::Agent(Arc::clone(&conn)), transcript);
                 session
@@ -943,6 +941,17 @@ enum Wire {
     Codex,
 }
 
+impl Agent {
+    /// The protocol a session of it speaks.
+    fn wire(&self) -> Wire {
+        match self {
+            Agent::Claude { .. } => Wire::Claude,
+            Agent::Codex { .. } => Wire::Codex,
+            Agent::Devin { .. } | Agent::Cursor { .. } | Agent::Acp { .. } => Wire::Acp,
+        }
+    }
+}
+
 /// What reads the agent's lines into events, for its protocol.
 enum Reader {
     Acp(acp::Updates),
@@ -1086,37 +1095,31 @@ impl State {
 }
 
 impl Conn {
-    /// Starts the agent `spec` names (`preset`, else its ACP command), on this machine or on the
-    /// spec's provider, and the threads that talk to it; Claude opening the session `claude`, on
+    /// Starts the agent `spec` names, on this machine or on the spec's provider, and the threads that talk to it; Claude opening the session `claude`, on
     /// a provider in the session's environment `remote`.
     /// Its transcript goes in a new folder, or is appended to `resumed`, the transcript of the
     /// process it replaces.
     fn spawn(
         spec: &RunSpec,
-        preset: Option<Cli>,
         claude: Option<&claude::Opening>,
         remote: Option<&Arc<Remote>>,
         resumed: Option<&Transcript>,
     ) -> Result<(Arc<Conn>, Transcript), Error> {
         let (started, transcript, files) = match &spec.placement {
             Placement::Provider(placement) => {
-                let cli = preset.expect("a provider session runs a preset");
+                let cli = (spec.agent.cli()).expect("a session on a provider runs a preset CLI");
                 remote_start(spec, placement, cli, claude.zip(remote), resumed)?
             }
-            Placement::Local => local_start(spec, preset, claude, resumed)?,
+            Placement::Local => local_start(spec, claude, resumed)?,
         };
-        Ok((Conn::attach(spec, preset, started, files), transcript))
+        Ok((Conn::attach(spec, started, files), transcript))
     }
 
-    /// The connection to `started`, an agent just started for `spec` (`preset`, else an ACP
-    /// command), its transcript written to `files`, with the threads that read its stdout and
+    /// The connection to `started`, an agent just started for `spec`, its transcript written
+    /// to `files`, with the threads that read its stdout and
     /// stderr and watch it.
-    fn attach(
-        spec: &RunSpec,
-        preset: Option<Cli>,
-        started: Started,
-        files: TranscriptFiles,
-    ) -> Arc<Conn> {
+    fn attach(spec: &RunSpec, started: Started, files: TranscriptFiles) -> Arc<Conn> {
+        let wire = spec.agent.wire();
         let Started {
             mut process,
             name,
@@ -1149,7 +1152,7 @@ impl Conn {
         let conn = Arc::new_cyclic(|me| Conn {
             state: Mutex::new(State {
                 // Codex's requests count from 0, as the source's do.
-                next_id: if preset == Some(Cli::Codex) { 0 } else { 1 },
+                next_id: if wire == Wire::Codex { 0 } else { 1 },
                 calls: HashMap::new(),
                 session_id: String::new(),
                 agent: AgentInfo {
@@ -1157,10 +1160,10 @@ impl Conn {
                     version: None,
                 },
                 dispatched: false,
-                reader: match preset {
-                    Some(Cli::Claude) => Reader::Claude(Box::default()),
-                    Some(Cli::Codex) => Reader::Codex(Box::default()),
-                    _ => Reader::Acp(acp::Updates::default()),
+                reader: match wire {
+                    Wire::Claude => Reader::Claude(Box::default()),
+                    Wire::Codex => Reader::Codex(Box::default()),
+                    Wire::Acp => Reader::Acp(acp::Updates::default()),
                 },
                 events,
                 turns: 0,
@@ -1180,11 +1183,7 @@ impl Conn {
             stderr_done: Mutex::new(stderr_done),
             name,
             cwd,
-            wire: match preset {
-                Some(Cli::Claude) => Wire::Claude,
-                Some(Cli::Codex) => Wire::Codex,
-                _ => Wire::Acp,
-            },
+            wire,
             timeout: spec.timeout,
             cleanup: Mutex::new(cleanup),
             home: Mutex::new(home),
@@ -1312,18 +1311,8 @@ fn remote_line(spec: &RunSpec, home: &Path) -> Result<CommandLine, Error> {
             if let Some((hook, text)) = devin::reject_file(&config, &options.reject) {
                 line.files.push((hook, text.into_bytes()));
             }
-            line.args.extend([
-                "--config".into(),
-                config.display().to_string(),
-                "acp".into(),
-            ]);
-            line.args.extend(devin_acp_model(model.as_deref()));
-            line.args
-                .extend(options.extra_args_unchecked.iter().cloned());
-            if let Some(dir) = &options.sessions_dir {
-                line.env
-                    .insert(devin::SESSIONS_DIR.into(), dir.display().to_string());
-            }
+            line.args = crate::cli::devin::acp_args(Some(&config), model.as_deref(), options);
+            line.env = crate::cli::devin::env(options);
         }
         Agent::Codex { model, options } => {
             line.args = codex::command_line(spec, model.as_deref(), options);
@@ -1333,20 +1322,13 @@ fn remote_line(spec: &RunSpec, home: &Path) -> Result<CommandLine, Error> {
     Ok(line)
 }
 
-/// `devin acp`'s model flag, after `acp`: `devin --model=M acp` takes `--model` as the
-/// interactive command's, and its ACP server then opens sessions on Devin's default model.
-/// `--config`, which `devin acp` doesn't take, stays before `acp`, where its server reads it.
-fn devin_acp_model(model: Option<&str>) -> Option<String> {
-    model.map(|model| format!("--model={model}"))
-}
-
 /// Starts the agent on this machine, in its workdir, in a process group of its own.
 fn local_start(
     spec: &RunSpec,
-    preset: Option<Cli>,
     claude: Option<&claude::Opening>,
     resumed: Option<&Transcript>,
 ) -> Result<(Started, Transcript, TranscriptFiles), Error> {
+    let preset = spec.agent.cli();
     // Claude always runs in the user's home, its settings turned off by flags. The user's
     // home is the one the parent environment names.
     let parent = parent_of(spec);
@@ -1401,28 +1383,22 @@ fn local_start(
     match &spec.agent {
         Agent::Devin { model, options } => {
             // The run's rules go in a copy of the user's config, which Devin may rewrite.
-            if !options.allow.is_empty() || !options.deny.is_empty() || !options.reject.is_empty() {
+            let rules =
+                !options.allow.is_empty() || !options.deny.is_empty() || !options.reject.is_empty();
+            let config = if rules {
                 let user_home = PathBuf::from(env.get("HOME").cloned().unwrap_or_default());
-                let file = folder.join(devin::CONFIG_FILE);
-                let config =
-                    devin::user_config(&user_home.join(devin::USER_CONFIG), &file, spec, options)?;
-                let mut text = serde_json::to_string_pretty(&config)
-                    .map_err(|e| Error::failed(format!("can't write Devin's config: {e}")))?;
-                text.push('\n');
+                let (file, text) = devin::user_config_file(&user_home, &folder, spec, options)?;
                 let hook = devin::reject_file(&file, &options.reject);
-                for (path, text) in [(file.clone(), text)].into_iter().chain(hook) {
-                    std::fs::write(&path, text).map_err(|e| {
-                        Error::failed(format!("can't write {}: {e}", path.display()))
-                    })?;
-                }
-                args.extend(["--config".into(), file.display().to_string()]);
-            }
-            args.push("acp".into());
-            args.extend(devin_acp_model(model.as_deref()));
-            args.extend(options.extra_args_unchecked.iter().cloned());
-            if let Some(dir) = &options.sessions_dir {
-                env.insert(devin::SESSIONS_DIR.into(), dir.display().to_string());
-            }
+                let files: Vec<_> = (std::iter::once((file.clone(), text)).chain(hook))
+                    .map(|(path, text)| (path, text.into_bytes()))
+                    .collect();
+                crate::once::write_files(&files)?;
+                Some(file)
+            } else {
+                None
+            };
+            args = crate::cli::devin::acp_args(config.as_deref(), model.as_deref(), options);
+            env.extend(crate::cli::devin::env(options));
             if !spec.profile.keep_session {
                 cleanup = Some(Cleanup {
                     binary: binary.clone(),
@@ -2058,7 +2034,7 @@ fn check_options(wire: Wire, name: &str, options: &TurnOptions) -> Result<(), Er
     match wire {
         Wire::Claude => {
             if let Some(effort) = options.effort {
-                crate::once::claude::effort_value(effort)?;
+                crate::cli::claude::effort_value(effort)?;
             }
         }
         Wire::Codex => {}
@@ -2076,17 +2052,6 @@ fn check_options(wire: Wire, name: &str, options: &TurnOptions) -> Result<(), Er
         }
     }
     Ok(())
-}
-
-/// The protocol `spec`'s agent speaks, and its name in messages.
-fn wire_of(spec: &RunSpec) -> (Wire, &'static str) {
-    match &spec.agent {
-        Agent::Claude { .. } => (Wire::Claude, Cli::Claude.binary()),
-        Agent::Codex { .. } => (Wire::Codex, Cli::Codex.binary()),
-        Agent::Devin { .. } => (Wire::Acp, Cli::Devin.binary()),
-        Agent::Cursor { .. } => (Wire::Acp, Cli::Cursor.binary()),
-        _ => (Wire::Acp, "the ACP agent"),
-    }
 }
 
 /// The mode a preset runs `level` in; `None` for a custom command, which runs in its default

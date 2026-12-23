@@ -43,7 +43,8 @@
 //! settings, with the spec's MCP servers added. Effort goes in `CLAUDE_CODE_EFFORT_LEVEL`, as
 //! the source sets it (`--effort` can persist as the user's preference), and
 //! [`ClaudeOptions::context_budget`] in `--settings` and the environment, as the source sets
-//! them; the other shared settings and [`ClaudeOptions`] map as in `run_once`.
+//! them; the other shared settings and [`ClaudeOptions`] map as in `run_once`
+//! (`cli/claude.rs`).
 //!
 //! Each `can_use_tool` prompt becomes an [`Event::ApprovalRequested`] offering `allow` (allowing
 //! the call's input as it was) and `deny`, its operation the tool, its scope the file the input
@@ -109,16 +110,15 @@ use super::{
     Answer, Conn, Done, Link, Pending as Waiting, Reader as AnyReader, Session, State, TurnOptions,
     Wire, check_options, text_block, transcript_files,
 };
+use crate::cli::claude::{Rules, effort_value};
 use crate::env::{parent_of, run_env_from};
 use crate::error::{Error, Kind};
 use crate::events::{
     AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, Question, labelled,
 };
 use crate::home::{RunHome, user_home_in};
-use crate::once::claude::effort_value;
 use crate::once::{CommandLine, Transcript, run_folder};
 use crate::registry::Cli;
-use crate::spec::check::CLAUDE_WEB_TOOLS;
 use crate::spec::{Agent, ClaudeOptions, Level, Placement, RunSpec, Settings};
 use crate::streams::Stream;
 use crate::streams::claude::{AGENT, ClaudeStream, raw, tool_title};
@@ -432,7 +432,6 @@ impl Host {
         let spec = self.turn_spec();
         let (conn, _) = Conn::spawn(
             &spec,
-            Some(Cli::Claude),
             Some(&opening),
             remote.as_ref(),
             Some(&self.transcript),
@@ -859,34 +858,12 @@ pub(super) fn command_line(
             ),
         ]);
     }
-    let mut disallowed = options.disallowed_tools.clone();
-    match &options.tools {
-        Some(tools) => args.extend(["--tools".into(), tools.join(",")]),
-        None if !profile.web => disallowed.extend(CLAUDE_WEB_TOOLS.map(String::from)),
-        None => {}
-    }
-    if !profile.folders.is_empty() {
-        args.push("--add-dir".into());
-        args.extend(profile.folders.iter().map(|f| f.display().to_string()));
-    }
-    if !options.allowed_tools.is_empty() {
-        args.push("--allowedTools".into());
-        args.extend(options.allowed_tools.iter().cloned());
-    }
-    if !disallowed.is_empty() {
-        args.push("--disallowedTools".into());
-        args.extend(disallowed);
-    }
-    if let Some(budget) = options.budget_usd {
-        args.extend(["--max-budget-usd".into(), budget.to_string()]);
-    }
-    // An empty system prompt leaves Claude's own.
-    if let Some(system) = spec.system_prompt.as_ref().filter(|s| !s.is_empty()) {
-        args.push(format!("--system-prompt={system}"));
-    }
-    args.extend(options.extra_args_unchecked.iter().cloned());
+    let mut rules = Rules::of(options);
+    rules.tools(&mut args, options, profile);
+    rules.push(&mut args, profile, options);
+    crate::cli::claude::end(&mut args, spec, options);
 
-    let mut env = BTreeMap::new();
+    let mut env = crate::cli::claude::env(options);
     if options.context_budget.is_some() {
         for (key, value) in [
             ("DISABLE_COMPACT", "0"),
@@ -901,12 +878,6 @@ pub(super) fn command_line(
             "CLAUDE_CODE_EFFORT_LEVEL".into(),
             effort_value(effort)?.into(),
         );
-    }
-    if options.disable_auto_memory {
-        env.insert("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), "1".into());
-    }
-    if options.disable_project_instructions {
-        env.insert("CLAUDE_CODE_DISABLE_CLAUDE_MDS".into(), "1".into());
     }
     Ok(CommandLine {
         args,

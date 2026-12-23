@@ -30,7 +30,7 @@
 //! ([`CodexServer`], `session/codex_server.rs`), each a thread on it, opened as above but for
 //! `initialize`, which the server sent once. Its command line is `codex app-server`, with `-c model=<JSON string>`
 //! as the source passes the model, and the shared settings as `run_once` maps them onto Codex's
-//! config: the workspace-write sandbox's network (`sandbox_workspace_write.network_access`,
+//! config (`cli/codex.rs`): the workspace-write sandbox's network (`sandbox_workspace_write.network_access`,
 //! always said at `ask` and `auto`) and writable folders, web search (`web_search="disabled"`
 //! without `web`; `"live"` with `web` and `settings: none`), and
 //! [`CodexOptions::disabled_mcp_servers`]. The product's MCP servers
@@ -167,6 +167,7 @@ use super::{
     Answer, Conn, Done, Link, Pending as Waiting, Reader as AnyReader, SETUP_TIMEOUT, Session,
     State, TurnOptions, Wire, check_options, protocol,
 };
+use crate::cli::codex::{effort_value, network_access, servers_off, web_search, writable_roots};
 use crate::error::{Error, Kind};
 use crate::events::{
     AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, FileChange, FileChangeKind,
@@ -174,7 +175,7 @@ use crate::events::{
 };
 use crate::once::Transcript;
 use crate::registry::Cli;
-use crate::spec::{Agent, CodexOptions, Effort, Level, RunSpec, Settings};
+use crate::spec::{Agent, CodexOptions, Level, RunSpec};
 use crate::streams::result_text;
 use eevee_os::process::GRACE;
 
@@ -265,25 +266,14 @@ pub(super) fn command_line(
         config(format!("model={}", Value::String(model.to_string())));
     }
     if matches!(profile.level, Level::Ask | Level::Auto) {
-        config(format!(
-            "sandbox_workspace_write.network_access={}",
-            profile.network
-        ));
-        if !profile.folders.is_empty() {
-            config(format!(
-                "sandbox_workspace_write.writable_roots={}",
-                json!(profile.folders)
-            ));
+        config(network_access(profile));
+        if let Some(roots) = writable_roots(profile) {
+            config(roots);
         }
     }
-    for name in &options.disabled_mcp_servers {
-        config(format!("mcp_servers.{name}.enabled=false"));
-    }
-    match (profile.web, profile.settings) {
-        (false, _) => config("web_search=\"disabled\"".into()),
-        (true, Settings::None) => config("web_search=\"live\"".into()),
-        // The user's config decides.
-        (true, Settings::User) => {}
+    servers_off(options).for_each(&mut config);
+    if let Some(web) = web_search(profile) {
+        config(web);
     }
     args.extend(options.extra_args_unchecked.iter().cloned());
     args
@@ -295,21 +285,6 @@ fn policy(level: Level) -> (&'static str, &'static str) {
         Level::Ask => ("untrusted", "workspace-write"),
         Level::Full => ("never", "danger-full-access"),
         _ => ("on-request", "workspace-write"),
-    }
-}
-
-/// Codex's `effort` for `effort`, by Codex's name. A session sends it only when the thread's
-/// model lists it ([`super::ModelInfo::supported_efforts`], the module docs say how); `run_once`
-/// sends it unchecked, having no model list to ask.
-pub(crate) fn effort_value(effort: Effort) -> &'static str {
-    match effort {
-        Effort::Minimal => "minimal",
-        Effort::Low => "low",
-        Effort::Medium => "medium",
-        Effort::High => "high",
-        Effort::XHigh => "xhigh",
-        Effort::Max => "max",
-        Effort::Ultra => "ultra",
     }
 }
 
@@ -336,7 +311,7 @@ fn call(conn: &Conn, method: &str, params: Value) -> Result<Value, Error> {
 /// Starts Codex's app-server for `spec` and opens its thread: a new one, or `spec.resume`, its
 /// transcript going on in `resumed` when given.
 pub(super) fn open(spec: &RunSpec, resumed: Option<&Transcript>) -> Result<Session, Error> {
-    let (conn, transcript) = Conn::spawn(spec, Some(Cli::Codex), None, None, resumed)?;
+    let (conn, transcript) = Conn::spawn(spec, None, None, resumed)?;
     // From here on, dropping the session stops Codex.
     let mut session = Session::new(Link::Agent(Arc::clone(&conn)), transcript);
     let opened = initialize(&conn).and_then(|user_agent| {

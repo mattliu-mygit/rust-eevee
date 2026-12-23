@@ -46,6 +46,7 @@ use std::path::Path;
 use serde_json::{Map, Value, json};
 
 use super::CommandLine;
+use crate::cli::codex;
 use crate::error::Error;
 use crate::spec::{CodexOptions, Level, RunSpec, Settings};
 
@@ -94,10 +95,7 @@ pub(crate) fn command_line(
     if let Some(effort) = profile.effort {
         config(
             &mut args,
-            format!(
-                "model_reasoning_effort=\"{}\"",
-                crate::session::codex_effort(effort)
-            ),
+            format!("model_reasoning_effort=\"{}\"", codex::effort_value(effort)),
         );
     }
     let settings_none = profile.settings == Settings::None;
@@ -129,20 +127,10 @@ pub(crate) fn command_line(
         Level::Auto => {
             sandbox(&mut args, "workspace-write");
             config(&mut args, "approval_policy=\"never\"".into());
-            config(
-                &mut args,
-                format!("sandbox_workspace_write.network_access={}", profile.network),
-            );
-            if !profile.folders.is_empty() {
-                if as_config {
-                    config(
-                        &mut args,
-                        format!(
-                            "sandbox_workspace_write.writable_roots={}",
-                            json!(profile.folders)
-                        ),
-                    );
-                } else {
+            config(&mut args, codex::network_access(profile));
+            match codex::writable_roots(profile) {
+                Some(roots) if as_config => config(&mut args, roots),
+                _ => {
                     for folder in &profile.folders {
                         args.extend(["--add-dir".into(), folder.display().to_string()]);
                     }
@@ -153,16 +141,13 @@ pub(crate) fn command_line(
         Level::Full => args.push("--dangerously-bypass-approvals-and-sandbox".into()),
         Level::Ask => unreachable!("run_once refuses level ask"),
     }
-    for name in &options.disabled_mcp_servers {
-        config(&mut args, format!("mcp_servers.{name}.enabled=false"));
+    for setting in codex::servers_off(options) {
+        config(&mut args, setting);
     }
-    if profile.level != Level::None {
-        match (profile.web, settings_none) {
-            (false, _) => config(&mut args, "web_search=\"disabled\"".into()),
-            (true, true) => config(&mut args, "web_search=\"live\"".into()),
-            // The user's config decides.
-            (true, false) => {}
-        }
+    if profile.level != Level::None
+        && let Some(web) = codex::web_search(profile)
+    {
+        config(&mut args, web);
     }
     let mut files = Vec::new();
     if let Some(schema) = &spec.answer_schema {

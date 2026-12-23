@@ -71,13 +71,11 @@ pub(crate) const PROMPT_FILE: &str = "prompt.txt";
 /// The session's export, in the run's folder.
 pub(crate) const EXPORT_FILE: &str = "export.json";
 /// The config of a run with the user's settings, in the run's folder.
-pub(crate) const CONFIG_FILE: &str = "devin-config.json";
+const CONFIG_FILE: &str = "devin-config.json";
 /// Where level `none`'s config goes in the run's isolated home.
 const NONE_CONFIG: &str = ".config/devin/config.json";
 /// The user's config, under the user's home.
-pub(crate) const USER_CONFIG: &str = ".config/devin/config.json";
-/// The variable that moves Devin's session store.
-pub(crate) const SESSIONS_DIR: &str = "DEVIN_SESSIONS_DIR";
+const USER_CONFIG: &str = ".config/devin/config.json";
 
 /// The hook script of [`DevinOptions::reject`]: the tool call's JSON on stdin and the rules as
 /// arguments; it exits 2, naming the rule, for a call a rule names, and 0 for any other.
@@ -208,10 +206,7 @@ pub(crate) fn command_line(
         args.push(format!("--resume={session}"));
     }
     args.extend(options.extra_args_unchecked.iter().cloned());
-    let mut env = BTreeMap::new();
-    if let Some(dir) = &options.sessions_dir {
-        env.insert(SESSIONS_DIR.into(), dir.display().to_string());
-    }
+    let env = crate::cli::devin::env(options);
     let answer_file = options.answer_file.as_ref().map(|f| dirs.start.join(f));
     let mut outputs = vec![folder.join(EXPORT_FILE)];
     outputs.extend(answer_file.clone());
@@ -259,7 +254,7 @@ pub(crate) fn user_config_file(
 /// `auto` and `full` those added to the user's; [`DevinOptions::deny`] and
 /// [`DevinOptions::reject`] added to the user's deny rules, and `reject`'s hook to its hooks, which
 /// runs the [`reject_file`] beside `written`.
-pub(crate) fn user_config(
+fn user_config(
     path: &Path,
     written: &Path,
     spec: &RunSpec,

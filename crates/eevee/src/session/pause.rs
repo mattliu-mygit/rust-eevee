@@ -295,7 +295,8 @@ impl Pausable {
         options: &TurnOptions,
     ) -> Result<(mpsc::Receiver<Event>, Arc<Done>), Error> {
         // Refused before a paused session resumes for it.
-        let (wire, name) = super::wire_of(&self.spec);
+        let wire = self.spec.agent.wire();
+        let name = (self.spec.agent.cli()).map_or("the ACP agent", crate::registry::Cli::binary);
         super::check_options(wire, name, options)?;
         // Codex's own refusal of a turn naming no effort after one that named one, kept across
         // the app-servers a pause ends and a resume starts.
@@ -360,7 +361,7 @@ impl Pausable {
     /// session first when it is paused, as a turn would; the resume's statuses go first in the
     /// next turn's events.
     pub(super) fn codex_models(&self) -> Result<Vec<super::ModelInfo>, Error> {
-        if super::wire_of(&self.spec).0 != super::Wire::Codex {
+        if self.spec.agent.wire() != super::Wire::Codex {
             return Err(Error::refused(
                 "model/list is Codex's: this session runs another agent",
             ));

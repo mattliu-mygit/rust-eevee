@@ -164,6 +164,7 @@
 
 pub mod archive;
 pub mod atif;
+mod cli;
 pub mod env;
 pub mod error;
 pub mod events;
