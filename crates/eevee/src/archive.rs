@@ -76,7 +76,7 @@ impl RunsIn<'_> {
             RunsIn::Provider {
                 start_in: Some(start),
             } => start.to_path_buf(),
-            RunsIn::Provider { start_in: None } => crate::provider::run::carried_workdir(),
+            RunsIn::Provider { start_in: None } => crate::provider::prepare::carried_workdir(),
             RunsIn::Local(folder) => folder.canonicalize().map_err(|e| {
                 Error::new(
                     Kind::Failed,
@@ -662,7 +662,7 @@ fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut beside = path.as_os_str().to_owned();
     beside.push(format!(
         ".{}.partial",
-        crate::provider::run::random_hex().map_err(std::io::Error::other)?
+        crate::provider::random_hex().map_err(std::io::Error::other)?
     ));
     let beside = PathBuf::from(beside);
     let written = (|| {

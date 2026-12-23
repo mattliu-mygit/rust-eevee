@@ -156,7 +156,7 @@ fn relay_argv(secret: &str, sockets: &[SocketBridge]) -> Vec<String> {
     let mut argv: Vec<String> = [
         "sh",
         "-c",
-        super::run::UNSET,
+        super::scripts::UNSET,
         "sh",
         secret,
         "perl",
@@ -196,7 +196,7 @@ pub(crate) fn start(
     let request = ExecRequest {
         argv: relay_argv(secret, sockets),
         cwd: Some("/".into()),
-        env: super::run::step_env("bridge", Default::default()),
+        env: super::steps::step_env("bridge", Default::default()),
         timeout_seconds,
         stdin: true,
     };
@@ -682,7 +682,7 @@ mod tests {
             [
                 "sh",
                 "-c",
-                super::super::run::UNSET,
+                super::super::scripts::UNSET,
                 "sh",
                 "CLAUDE_CODE_OAUTH_TOKEN"
             ]

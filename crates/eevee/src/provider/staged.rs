@@ -32,7 +32,7 @@ use eevee_sandbox::error::Error as SandboxError;
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 
-use super::run::Command;
+use super::exec::Command;
 
 /// The most one chunk holds: 16 MiB of the compressed file, about 21 MiB of output in base64.
 pub(crate) const CHUNK: u64 = 16 * 1024 * 1024;
@@ -51,11 +51,21 @@ pub(crate) const STAGE: &str = include_str!("scripts/stage.sh");
 /// those bytes in base64; exits 125 when the file isn't there.
 pub(crate) const CHUNK_SCRIPT: &str = include_str!("scripts/chunk-script.sh");
 
+/// Why [`STAGE`] exited `code` before it ran the redaction, for the run's message: 125 when the
+/// image lacks a tool it uses or its folder can't be made; `None` for any other code, the
+/// redaction's own.
+pub(crate) fn stage_failed(code: i32) -> Option<&'static str> {
+    (code == 125).then_some(
+        "the step that stages its session exited 125: the image needs gzip, tee, sha256sum, \
+         base64, wc, and cut, and /tmp must take a folder of eevee's",
+    )
+}
+
 /// How a step ended and what it printed on stdout, or the provider's error at the step it
 /// failed at (`start`, `run`, ...).
 pub(crate) type Ran = Result<(Command, Vec<u8>), (&'static str, SandboxError)>;
 
-/// Runs one of eevee's own steps: its name ([`super::run::STEP_VAR`]) and its argv.
+/// Runs one of eevee's own steps: its name ([`super::steps::STEP_VAR`]) and its argv.
 type Run<'a> = dyn FnMut(&'static str, Vec<String>) -> Ran + 'a;
 
 /// Why reading the staged output back failed.

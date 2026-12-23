@@ -339,7 +339,7 @@ pub fn environment_request(
             ));
         }
     };
-    crate::provider::run::environment_request(spec, placement, cli, lifetime.as_secs())
+    crate::provider::prepare::environment_request(spec, placement, cli, lifetime.as_secs())
 }
 
 /// Runs `spec`'s agent once on `prompt`, until it ends, `spec.timeout` passes, or `cancel` is

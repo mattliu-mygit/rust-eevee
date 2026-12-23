@@ -7,6 +7,8 @@
 //! a structured login (JSON or TOML) is replaced, not only `key = value` lines; and the script
 //! reads no `HOME`.
 
+use std::path::Path;
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
@@ -583,6 +585,65 @@ pub(crate) fn too_large(stdout: &[u8]) -> Option<(u64, String)> {
     let line = std::str::from_utf8(stdout).ok()?.strip_suffix('\n')?;
     let (size, path) = line.strip_prefix("too-large ")?.split_once(' ')?;
     Some((size.parse().ok()?, path.to_string()))
+}
+
+/// Why the redaction of `files` and `trees` (relative to `/`, as [`redact_command`] got them)
+/// for the CLI `name` exited `code`, not 0, having printed `stdout` in `form`, as the run's
+/// message: what failed, never what a file held. A save's code 125 is its staging step's
+/// ([`super::staged::stage_failed`]).
+pub(crate) fn failed(
+    name: &str,
+    code: i32,
+    stdout: &[u8],
+    form: Form,
+    files: &[&str],
+    trees: &[&str],
+) -> String {
+    let unread = |why: String| format!("{name}'s output couldn't be read without its login: {why}");
+    let large = too_large(stdout);
+    match code {
+        3 if !trees.is_empty() => format!(
+            "{name}'s session holds its login, or a value of it the redaction would replace, so \
+             eevee keeps no archive of it: a session can't be redacted without breaking it"
+        ),
+        2 if large.as_ref().is_some_and(|(_, path)| {
+            (trees.iter()).any(|tree| Path::new(path).starts_with(tree.trim_start_matches('/')))
+        }) =>
+        {
+            let (size, path) = large.expect("matched above");
+            format!(
+                "{name}'s session at /{path} holds {size} bytes, over the {SESSION_LIMIT} bytes \
+                 (256 MiB) its archive may hold"
+            )
+        }
+        2 => unread(match large {
+            Some((size, path)) => format!(
+                "/{path} is {size} bytes, over the {REDACT_LIMIT} bytes (64 MiB) the redaction \
+                 reads of one file"
+            ),
+            None => "the redaction printed something unexpected".into(),
+        }),
+        1 if !trees.is_empty() => {
+            let paths: Vec<String> = (trees.iter())
+                .map(|tree| format!("/{}", tree.trim_start_matches('/')))
+                .collect();
+            unread(format!(
+                "the redaction exited 1; each of {} must be a plain file or missing, and \
+                 {name}'s session at {} hold only folders and plain files, no link",
+                files.join(", "),
+                paths.join(", ")
+            ))
+        }
+        code if form == Form::Raw
+            && let Some(why) = super::staged::stage_failed(code) =>
+        {
+            unread(why.into())
+        }
+        code => unread(format!(
+            "the redaction exited {code}; each of {} must be a plain file or missing",
+            files.join(", ")
+        )),
+    }
 }
 
 #[cfg(test)]

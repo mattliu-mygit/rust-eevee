@@ -197,7 +197,7 @@ pub(crate) fn save(save: &Path, files: &[SessionFile], mtime: u64) -> Result<(),
         )
     })?;
     let mut partial = name.to_os_string();
-    partial.push(format!(".{}.partial", super::run::random_hex()?));
+    partial.push(format!(".{}.partial", super::random_hex()?));
     let partial = save.with_file_name(partial);
     let written = (|| {
         let file = File::create(&partial)?;

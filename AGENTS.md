@@ -167,7 +167,7 @@ Some rules look odd until you see what they close:
   run folder must not sit inside the workdir, and an answer file that already exists is refused,
   since an earlier run's answer could become this one's. A provider run that starts in its snapshot
   (`ProviderPlacement::start_in`), which this machine can't see, has the same checks made in the
-  environment just before its CLI starts (`START_CHECK` in `src/provider/run.rs`), read by the
+  environment just before its CLI starts (`START_CHECK` in `src/provider/scripts.rs`), read by the
   step's exit code only; so does a run's own workdir after before commands, which could leave
   config there (a clone's `.codex/`), its emptiness included. A check is only as good as the
   moment it runs, so each before command runs in a session of its own whose every process is

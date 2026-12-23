@@ -9,13 +9,61 @@
 //! ([`crate::registry::Cli::hosts`]) and the spec's `additions.hosts`.
 
 pub(crate) mod bridge;
+pub(crate) mod environment;
+mod exec;
 mod full;
 pub(crate) mod login;
+pub(crate) mod prepare;
 pub(crate) mod redact;
+mod retry;
 pub(crate) mod run;
+mod scripts;
 pub(crate) mod session;
+pub(crate) mod session_env;
 mod staged;
+mod steps;
 pub(crate) mod user;
+
+use std::fs::File;
+use std::path::Path;
+use std::time::Duration;
+
+use crate::error::{Error, Kind};
+
+/// `duration` in whole seconds, rounded up.
+fn whole_seconds(duration: Duration) -> u64 {
+    duration.as_secs_f64().ceil() as u64
+}
+
+/// `path`, absolute in the environment, relative to `/`.
+fn relative(path: &Path) -> String {
+    path_text(path).trim_start_matches('/').to_string()
+}
+
+fn path_text(path: &Path) -> String {
+    path.display().to_string()
+}
+
+fn now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 16 random hex digits.
+pub(crate) fn random_hex() -> Result<String, Error> {
+    use std::io::Read;
+    let mut bytes = [0u8; 8];
+    File::open("/dev/urandom")
+        .and_then(|mut random| random.read_exact(&mut bytes))
+        .map_err(|e| Error::new(Kind::Failed, format!("can't read /dev/urandom: {e}")))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn refused(message: String) -> Error {
+    Error::new(Kind::Refused, message)
+}
 
 #[cfg(test)]
 mod tests {

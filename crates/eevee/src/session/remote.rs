@@ -1,5 +1,5 @@
 //! A session's agent on a provider ([`ProviderProcess`]): a long-running command in the
-//! session's environment ([`Remote`], `provider::run::SessionEnvironment`), one for the
+//! session's environment ([`Remote`], `provider::session_env::SessionEnvironment`), one for the
 //! session's life or, for Claude, one per turn, its stdin held open for the session's
 //! messages, its stdout and stderr each coming back through the redactor there
 //! (`provider::redact::REDACT_STREAM`), a line at a time, with the login replaced. The agent
@@ -26,8 +26,9 @@ use eevee_sandbox::types::Stream;
 use super::process::AgentProcess;
 use crate::error::{Error, Kind, tail};
 use crate::once::CommandLine;
+use crate::provider::environment::Notes;
 use crate::provider::redact::{STREAM_FAILED, STREAM_LINE_CAP, STREAM_OVER_CAP};
-use crate::provider::run::{Notes, SessionEnvironment};
+use crate::provider::session_env::SessionEnvironment;
 use crate::registry::Cli;
 use crate::spec::{ProviderPlacement, RunSpec};
 

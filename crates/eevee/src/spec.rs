@@ -767,7 +767,7 @@ fn check_start(spec: &RunSpec, placement: &ProviderPlacement) -> Result<(), Erro
 /// Whether the plain absolute `path` is `/`, the folder holding the run's folders (`/tmp`), or
 /// in a run's folder (`/tmp/eevee-run-…`), where eevee puts the run's own files.
 fn holds_or_in_run_folder(path: &Path) -> bool {
-    let prefix = Path::new(crate::provider::run::ROOT_PREFIX);
+    let prefix = Path::new(crate::provider::prepare::ROOT_PREFIX);
     let parent = prefix.parent().expect("the run's folder has a parent");
     let name = prefix
         .file_name()
@@ -854,7 +854,7 @@ fn check_sockets(spec: &RunSpec, placement: &ProviderPlacement) -> Result<(), Er
                 "additions.sockets: {} is, holds, or is in the run's folder ({}…), whose files \
                  are eevee's own",
                 socket.env_path,
-                crate::provider::run::ROOT_PREFIX
+                crate::provider::prepare::ROOT_PREFIX
             )));
         }
         if sockets[..index]
@@ -924,7 +924,7 @@ fn check_mounts(placement: &ProviderPlacement) -> Result<(), Error> {
                 "placement.mounts: {} is, holds, or is in the run's folder ({}…), where eevee \
                  puts the run's own files",
                 at.display(),
-                crate::provider::run::ROOT_PREFIX
+                crate::provider::prepare::ROOT_PREFIX
             )));
         }
         if let Some(other) = placement.mounts[..index]
@@ -965,7 +965,7 @@ fn check_mounts(placement: &ProviderPlacement) -> Result<(), Error> {
                 "placement.outputs: {} is, holds, or is in the run's folder ({}…), whose files \
                  are eevee's own",
                 output.display(),
-                crate::provider::run::ROOT_PREFIX
+                crate::provider::prepare::ROOT_PREFIX
             )));
         }
         if let Some(mount) = placement
@@ -1553,7 +1553,7 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
         // path, though none may be put in the run's folder, which holds the workdir.
         let there = match (&spec.placement, file.is_absolute()) {
             (Placement::Provider(_), false) => Some(
-                Path::new(&format!("{}0", crate::provider::run::ROOT_PREFIX))
+                Path::new(&format!("{}0", crate::provider::prepare::ROOT_PREFIX))
                     .join("work")
                     .join(file),
             ),
@@ -1575,7 +1575,7 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
                     "devin's answer file {} must be a plain absolute path outside the run's \
                      folder ({}…)",
                     file.display(),
-                    crate::provider::run::ROOT_PREFIX
+                    crate::provider::prepare::ROOT_PREFIX
                 )));
             }
             if let Some(mount) = mount_putting(placement, file) {

@@ -180,6 +180,43 @@ pub fn apart_refusal(id: u32, code: i32) -> Option<String> {
     Some(format!("uid {id} isn't kept apart there: {why}"))
 }
 
+/// Why [`AGENT_SETUP`] didn't ready the agent's user, by its exit code.
+pub(crate) enum Unready {
+    /// The agent's user couldn't be kept apart from eevee's steps there: why.
+    Refused(String),
+    /// 24: the agent's user couldn't be given its paths.
+    Unowned,
+    /// Any other code: the step itself failed.
+    Failed,
+}
+
+/// What [`AGENT_SETUP`] exiting `code` means: the agent's user is ready at 0.
+pub(crate) fn setup_result(code: i32) -> Result<(), Unready> {
+    let refused = |why: &str| Err(Unready::Refused(why.to_string()));
+    match code {
+        0 => Ok(()),
+        20 => refused(
+            "eevee's steps there don't run as root, so they can't switch users; use an image \
+             whose user is root",
+        ),
+        21 => refused(
+            "the switch to that user failed there; the image needs `setpriv` (util-linux) on its \
+             PATH, or perl's POSIX on x86-64 or arm64, and eevee's steps running as root",
+        ),
+        22 => Err(Unready::Refused(format!(
+            "the switch to that user didn't take there: its user, group, or groups weren't \
+             {AGENT_ID} alone"
+        ))),
+        23 => refused(
+            "that user could still open the output of eevee's processes there \
+             (/proc/<pid>/fd/1) for writing",
+        ),
+        25 => refused("the image has no `id` on the agent's PATH, which the switch's check needs"),
+        24 => Err(Unready::Unowned),
+        _ => Err(Unready::Failed),
+    }
+}
+
 /// The command that runs [`AGENT_SETUP`] for the login in the secret `secret`, giving the agent's
 /// user `paths`, each relative to `/`.
 pub(crate) fn setup_command(secret: &str, paths: &[String]) -> Vec<String> {
