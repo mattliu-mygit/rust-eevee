@@ -970,27 +970,6 @@ fn the_stream_becomes_events() {
     );
 }
 
-/// Whether a process `pid` still runs (a zombie counts as gone).
-fn alive(pid: i32) -> bool {
-    let out = std::process::Command::new("/bin/ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output_locked()
-        .unwrap();
-    let stat = String::from_utf8_lossy(&out.stdout);
-    !stat.trim().is_empty() && !stat.trim().starts_with('Z')
-}
-
-fn gone_soon(pid: i32) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(5) {
-        if !alive(pid) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    false
-}
-
 /// After the stream: saves a chat in the run's home, as Cursor does, starts a child, writes both
 /// process ids, and waits.
 const SLEEPER: &str = "here=\"$(dirname \"$0\")/..\"\n\
@@ -999,17 +978,6 @@ const SLEEPER: &str = "here=\"$(dirname \"$0\")/..\"\n\
      echo $! > \"$here/child.pid\"\n\
      echo $$ > \"$here/leader.pid\"\n\
      wait";
-
-fn pids(setup: &Setup) -> (i32, i32) {
-    let read = |name: &str| -> i32 {
-        std::fs::read_to_string(setup.path().join(name))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap()
-    };
-    (read("leader.pid"), read("child.pid"))
-}
 
 /// Cancels `spec`'s run once the stand-in has started its child.
 fn cancelled(setup: &Setup, spec: &RunSpec) -> eevee::error::Error {
@@ -1055,9 +1023,9 @@ fn timeout_and_cancel_end_it_and_clean_its_session() {
     let error = run(&spec, "Go.").unwrap_err();
     assert_eq!(error.kind, Kind::Timeout, "{error}");
     assert!(started.elapsed() < Duration::from_secs(10));
-    let (leader, child) = pids(&setup);
-    assert!(gone_soon(leader), "agent outlived its timeout");
-    assert!(gone_soon(child), "agent's child outlived its timeout");
+    let (leader, child) = support::kill::leader_and_child(setup.path());
+    support::kill::assert_gone_soon(leader, "agent outlived its timeout");
+    support::kill::assert_gone_soon(child, "agent's child outlived its timeout");
     let home = PathBuf::from(setup.read("home-path").unwrap());
     assert!(!home.exists(), "the isolated home outlived its run");
     assert_eq!(std::fs::read_dir(setup.workdir()).unwrap().count(), 0);
@@ -1073,9 +1041,9 @@ fn timeout_and_cancel_end_it_and_clean_its_session() {
     let setup = Setup::with_then("cursor-cancel", SLEEPER);
     let error = cancelled(&setup, &setup.spec());
     assert_eq!(error.kind, Kind::Cancelled, "{error}");
-    let (leader, child) = pids(&setup);
-    assert!(gone_soon(leader), "agent outlived its cancel");
-    assert!(gone_soon(child), "agent's child outlived its cancel");
+    let (leader, child) = support::kill::leader_and_child(setup.path());
+    support::kill::assert_gone_soon(leader, "agent outlived its cancel");
+    support::kill::assert_gone_soon(child, "agent's child outlived its cancel");
     let home = PathBuf::from(setup.read("home-path").unwrap());
     assert!(!home.exists(), "the isolated home outlived its run");
     assert_eq!(

@@ -22,6 +22,7 @@ use eevee::session::{Answer, CodexServer, ModelInfo, Session, Turn, TurnOptions}
 use eevee::spec::{Agent, CodexOptions, Effort, Level, McpServer, Profile, RunSpec, Settings};
 use eevee_os::spawn::Spawn;
 use serde_json::{Value, json};
+use support::kill::gone;
 use support::{Folder, bare_stand_in};
 
 /// How long a test waits for an event before it fails.
@@ -301,10 +302,6 @@ fn read_events(path: &Path) -> Vec<Event> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
-}
-
-fn gone(pid: i32) -> bool {
-    unsafe { libc::kill(pid, 0) == -1 }
 }
 
 #[track_caller]
@@ -2158,7 +2155,7 @@ fn an_agent_exiting_mid_turn_fails_the_turn_while_a_child_holds_its_stdout() {
     let turn = session.turn("crash").unwrap();
     let events = until(&turn, ended);
     let took = started.elapsed();
-    unsafe { libc::kill(support::sleeper_pid(&pid_file), libc::SIGKILL) };
+    unsafe { libc::kill(support::kill::sleeper_pid(&pid_file), libc::SIGKILL) };
     assert!(
         matches!(events.last(), Some(Event::TurnEnded { reason: EndReason::Failed, error: Some(e) })
             if e.contains("exited during the turn")),

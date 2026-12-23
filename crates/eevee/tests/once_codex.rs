@@ -21,11 +21,11 @@ use eevee::events::{
 use eevee::once::{Outcome, Usage, run_once, run_once_on};
 use eevee::session::CodexServer;
 use eevee::spec::{Agent, CodexOptions, Effort, Level, Profile, RunSpec, Settings};
-use eevee_os::spawn::Spawn;
 use serde_json::{Value, json};
+use support::kill::{assert_gone_soon, sleeper_pid};
 use support::{
-    Folder, Recorded, assert_ends_soon, assert_same_command_line, bare_stand_in, detached_sleeper,
-    recording_stand_in, sleeper_pid, stand_in,
+    Folder, Recorded, assert_same_command_line, bare_stand_in, detached_sleeper,
+    recording_stand_in, stand_in,
 };
 
 fn fixture(name: &str) -> PathBuf {
@@ -1126,27 +1126,6 @@ fn the_stream_becomes_events() {
     assert_eq!(outcome.session_id.as_deref(), Some("t-failed"));
 }
 
-/// Whether a process `pid` still runs (a zombie counts as gone).
-fn alive(pid: i32) -> bool {
-    let out = std::process::Command::new("/bin/ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output_locked()
-        .unwrap();
-    let stat = String::from_utf8_lossy(&out.stdout);
-    !stat.trim().is_empty() && !stat.trim().starts_with('Z')
-}
-
-fn gone_soon(pid: i32) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(5) {
-        if !alive(pid) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    false
-}
-
 /// A stand-in that writes its argv, its home, and a session file in `$CODEX_HOME/sessions` when
 /// the run isn't ephemeral, as Codex does, then starts a child, writes both process ids, and
 /// waits.
@@ -1162,17 +1141,6 @@ const SLEEPER: &str = "here=\"${0%/*}/..\"\n\
      printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"s-slow\"}' '{\"type\":\"turn.started\"}'\n\
      wait";
 
-fn pids(setup: &Setup) -> (i32, i32) {
-    let read = |name: &str| -> i32 {
-        std::fs::read_to_string(setup.path().join(name))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap()
-    };
-    (read("leader.pid"), read("child.pid"))
-}
-
 #[test]
 fn timeout_and_cancel_end_it_and_clean_its_session() {
     // A timeout ends an ephemeral run, which leaves no session: its isolated home is gone.
@@ -1184,9 +1152,9 @@ fn timeout_and_cancel_end_it_and_clean_its_session() {
     let error = run(&spec, "Go.").unwrap_err();
     assert_eq!(error.kind, Kind::Timeout, "{error}");
     assert!(started.elapsed() < Duration::from_secs(10));
-    let (leader, child) = pids(&setup);
-    assert!(gone_soon(leader), "codex outlived its timeout");
-    assert!(gone_soon(child), "codex's child outlived its timeout");
+    let (leader, child) = support::kill::leader_and_child(setup.path());
+    support::kill::assert_gone_soon(leader, "codex outlived its timeout");
+    support::kill::assert_gone_soon(child, "codex's child outlived its timeout");
     let argv = std::fs::read_to_string(setup.path().join("argv")).unwrap();
     assert!(argv.lines().any(|arg| arg == "--ephemeral"), "{argv}");
     let home = std::fs::read_to_string(setup.path().join("home")).unwrap();
@@ -1219,9 +1187,9 @@ fn timeout_and_cancel_end_it_and_clean_its_session() {
         run_once(&spec, "Go.", &cancel, Some(&sender)).unwrap_err()
     });
     assert_eq!(error.kind, Kind::Cancelled, "{error}");
-    let (leader, child) = pids(&setup);
-    assert!(gone_soon(leader), "codex outlived its cancel");
-    assert!(gone_soon(child), "codex's child outlived its cancel");
+    let (leader, child) = support::kill::leader_and_child(setup.path());
+    support::kill::assert_gone_soon(leader, "codex outlived its cancel");
+    support::kill::assert_gone_soon(child, "codex's child outlived its cancel");
     let argv = std::fs::read_to_string(setup.path().join("argv")).unwrap();
     assert!(!argv.lines().any(|arg| arg == "--ephemeral"), "{argv}");
     assert!(codex_home.join("sessions/s-slow.jsonl").exists());
@@ -1261,7 +1229,7 @@ fn commands_it_detached_end_with_the_run() {
         &format!("/bin/cat '{}'", fixture("answer.jsonl").display()),
     );
     let _ = run(&setup.spec(), "Go.");
-    assert_ends_soon(
+    assert_gone_soon(
         sleeper_pid(&setup.path().join("sleeper.pid")),
         "after the run ended",
     );
@@ -1273,7 +1241,7 @@ fn commands_it_detached_end_with_the_run() {
     spec.timeout = Duration::from_millis(1500);
     support::warm_version(&spec);
     assert_eq!(run(&spec, "Go.").unwrap_err().kind, Kind::Timeout);
-    assert_ends_soon(
+    assert_gone_soon(
         sleeper_pid(&setup.path().join("sleeper.pid")),
         "after a timeout",
     );
@@ -1294,7 +1262,7 @@ fn commands_it_detached_end_with_the_run() {
         run_once(&setup.spec(), "Go.", &cancel, None).unwrap_err()
     });
     assert_eq!(error.kind, Kind::Cancelled, "{error}");
-    assert_ends_soon(sleeper_pid(&pid_file), "after a cancel");
+    assert_gone_soon(sleeper_pid(&pid_file), "after a cancel");
 
     // The version check before the run.
     let setup = Setup::bare("codex-detached-version");
@@ -1309,7 +1277,7 @@ fn commands_it_detached_end_with_the_run() {
         ),
     );
     let _ = run(&setup.spec(), "Go.");
-    assert_ends_soon(
+    assert_gone_soon(
         sleeper_pid(&setup.path().join("sleeper.pid")),
         "after the version check",
     );

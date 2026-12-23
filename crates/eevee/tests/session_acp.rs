@@ -20,7 +20,8 @@ use eevee::events::{
 use eevee::session::{Answer, Session, Turn, TurnOptions};
 use eevee::spec::{Agent, CursorOptions, DevinOptions, Level, RunSpec, Settings};
 use serde_json::{Value, json};
-use support::{Folder, assert_ends_soon, detached_sleeper, sleeper_pid, stand_in};
+use support::kill::{assert_gone_soon, gone, sleeper_pid};
+use support::{Folder, detached_sleeper, stand_in};
 
 /// How long a test waits for an event before it fails.
 const WAIT: Duration = Duration::from_secs(15);
@@ -747,11 +748,6 @@ fn a_loaded_session_keeps_its_model_under_a_name_it_doesnt_offer() {
     );
 }
 
-/// Whether process `pid` is gone.
-fn gone(pid: i32) -> bool {
-    unsafe { libc::kill(pid, 0) == -1 }
-}
-
 /// Starts a turn whose agent ignores `SIGTERM` and starts a child, and returns their ids.
 fn agent_and_child(setup: &Setup, session: &Session) -> (Turn, i32, i32) {
     let turn = session.turn("Start children").unwrap();
@@ -862,8 +858,8 @@ fn stop_ends_the_commands_the_agent_and_its_cleanup_detached() {
     until(&turn, ended);
     drop(turn);
     session.stop().unwrap();
-    assert_ends_soon(sleeper_pid(&agent_pid), "the agent's, after the stop");
-    assert_ends_soon(sleeper_pid(&rm_pid), "devin rm's, after the stop");
+    assert_gone_soon(sleeper_pid(&agent_pid), "the agent's, after the stop");
+    assert_gone_soon(sleeper_pid(&rm_pid), "devin rm's, after the stop");
 }
 
 #[test]

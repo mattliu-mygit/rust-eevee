@@ -22,6 +22,7 @@ use eevee::session::{Answer, ClaudeApplied, Session, Turn, TurnOptions};
 use eevee::spec::{Agent, ClaudeOptions, Effort, Level, McpServer, RunSpec, Settings};
 use eevee_os::spawn::Spawn;
 use serde_json::{Value, json};
+use support::kill::gone;
 use support::{Folder, stand_in};
 
 /// How long a test waits for an event before it fails.
@@ -810,11 +811,6 @@ fn claude_compaction_becomes_compacted() {
             end(EndReason::Completed, None),
         ]
     );
-}
-
-/// Whether process `pid` is gone.
-fn gone(pid: i32) -> bool {
-    unsafe { libc::kill(pid, 0) == -1 }
 }
 
 /// Starts a turn whose Claude ignores `SIGTERM` and starts a child, and returns their ids.
@@ -1821,7 +1817,7 @@ fn an_agent_exiting_mid_turn_fails_the_turn_while_a_child_holds_its_stdout() {
     let turn = session.turn("crash").unwrap();
     let events = until(&turn, ended);
     let took = started.elapsed();
-    unsafe { libc::kill(support::sleeper_pid(&pid_file), libc::SIGKILL) };
+    unsafe { libc::kill(support::kill::sleeper_pid(&pid_file), libc::SIGKILL) };
     assert!(
         matches!(events.last(), Some(Event::TurnEnded { reason: EndReason::Failed, error: Some(e) })
             if e.contains("exited during the turn")),

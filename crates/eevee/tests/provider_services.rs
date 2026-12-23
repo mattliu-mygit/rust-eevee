@@ -16,7 +16,6 @@ use std::time::Duration;
 
 use eevee::error::{Kind, Stage};
 use eevee::spec::{Level, Login, Placement};
-use eevee_os::spawn::Spawn;
 use provider::*;
 
 /// A Claude stand-in that reads its prompt, runs `then`, and replays a short answer.
@@ -25,14 +24,6 @@ fn claude_then(then: &str) -> String {
         "cat >/dev/null\n{then}\ncat '{}'",
         fixture("claude/text-blocks.jsonl").display()
     )
-}
-
-fn alive(pid: &str) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", pid.trim()])
-        .status_locked()
-        .unwrap()
-        .success()
 }
 
 #[test]
@@ -90,11 +81,10 @@ fn services_start_after_the_before_commands_and_run_until_the_run_ends() {
         "{methods:?}"
     );
     // Stopped with the environment.
-    let pid = std::fs::read_to_string(&pid).unwrap();
+    let pid = support::kill::sleeper_pid(&pid);
     assert!(
-        !alive(&pid),
-        "the service's process {} still runs",
-        pid.trim()
+        support::kill::gone(pid),
+        "the service's process {pid} still runs"
     );
     assert!(world.environments().is_empty());
     // Without the login's variable, and what it printed never came back.

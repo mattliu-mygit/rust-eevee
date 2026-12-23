@@ -26,6 +26,7 @@ use eevee_sandbox::client::Provider;
 use eevee_sandbox::types::{CreateRequest, EnvironmentDefinition, Network, Resources, SnapshotId};
 use serde_json::{Value, json};
 
+use crate::support::kill::gone;
 use crate::support::{Folder, stand_in};
 use eevee_os::spawn::Spawn;
 
@@ -389,12 +390,6 @@ pub fn step_of(exec: &Value) -> Option<&str> {
     exec["env"]["EEVEE_STEP"].as_str()
 }
 
-/// Whether process `pid` still runs (or is yet to be reaped).
-fn alive(pid: i32) -> bool {
-    // SAFETY: kill(2) with signal 0 sends nothing and touches no memory of ours.
-    unsafe { libc::kill(pid, 0) == 0 }
-}
-
 /// Stops each provider double in `pids` (the proxy's `$PROXY_LOG/pids`: its pid and the fake's
 /// on each line) by SIGTERM, which makes it close the fake's stdin, so the fake stops its
 /// commands and exits; waits up to 10 seconds for both; kills what is left; and returns it.
@@ -409,10 +404,10 @@ pub fn stop_providers(pids: &Path) -> Vec<i32> {
         unsafe { libc::kill(pair[0], libc::SIGTERM) };
     }
     let until = std::time::Instant::now() + Duration::from_secs(10);
-    while pids.iter().any(|&pid| alive(pid)) && std::time::Instant::now() < until {
+    while pids.iter().any(|&pid| !gone(pid)) && std::time::Instant::now() < until {
         std::thread::sleep(Duration::from_millis(20));
     }
-    let left: Vec<i32> = pids.into_iter().filter(|&pid| alive(pid)).collect();
+    let left: Vec<i32> = pids.into_iter().filter(|&pid| !gone(pid)).collect();
     for &pid in &left {
         // SAFETY: as in `alive`.
         unsafe { libc::kill(pid, libc::SIGKILL) };

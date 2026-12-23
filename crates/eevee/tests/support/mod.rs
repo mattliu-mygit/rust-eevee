@@ -4,11 +4,11 @@
 
 #![allow(dead_code)]
 
+pub mod kill;
 pub mod spec;
 #[allow(unused_imports)]
 pub use spec::{path_env, spec};
 
-use eevee_os::spawn::Spawn;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -333,40 +333,9 @@ pub fn detached_sleeper(pid_file: &Path, lingering: bool) -> String {
     )
 }
 
-/// The pid a [`detached_sleeper`] wrote.
-pub fn sleeper_pid(pid_file: &Path) -> i32 {
-    std::fs::read_to_string(pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap()
-}
-
-/// Asserts the process `pid` ends within 5 seconds (a zombie counts as ended); kills it before
-/// failing, so a failed test leaves nothing running.
-#[track_caller]
-pub fn assert_ends_soon(pid: i32, what: &str) {
-    let running = || {
-        let out = std::process::Command::new("/bin/ps")
-            .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output_locked()
-            .unwrap();
-        let stat = String::from_utf8_lossy(&out.stdout);
-        !stat.trim().is_empty() && !stat.trim().starts_with('Z')
-    };
-    let start = std::time::Instant::now();
-    while running() {
-        if start.elapsed() > std::time::Duration::from_secs(5) {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-            panic!("{what}: process {pid} still runs");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-}
-
 /// Rewrites the stand-in `bin/name` so that, before its last `exec`, the first one to run
 /// detaches a sleeper into a session of its own that keeps the stand-in's stdout and stderr
-/// open, and writes its pid to `pid_file` ([`sleeper_pid`]): a pipe that outlives the agent.
+/// open, and writes its pid to `pid_file` ([`kill::sleeper_pid`]): a pipe that outlives the agent.
 #[allow(dead_code)]
 pub fn holding_stdout(bin: &Path, name: &str, pid_file: &Path) {
     let path = bin.join(name);

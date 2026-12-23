@@ -329,7 +329,7 @@ fn a_cancel_mid_transfer_ends_both_sides() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let relay: i32 = result(&world, "relay-pid").parse().unwrap();
-    support::assert_ends_soon(relay, "the relay");
+    support::kill::assert_gone_soon(relay, "the relay");
     assert!(world.environments().is_empty());
 }
 

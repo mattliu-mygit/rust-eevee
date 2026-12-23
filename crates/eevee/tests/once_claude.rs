@@ -16,7 +16,6 @@ use eevee::error::Kind;
 use eevee::events::{AgentInfo, EndReason, Event, StepStatus, TokenCounts, ToolCall, ToolKind};
 use eevee::once::{Outcome, Usage, run_once};
 use eevee::spec::{Agent, ClaudeOptions, Effort, Level, Profile, RunSpec, Settings};
-use eevee_os::spawn::Spawn;
 use serde_json::{Value, json};
 use support::{Folder, Recorded, assert_same_command_line, recording_stand_in, stand_in};
 
@@ -1279,27 +1278,6 @@ fn a_messages_text_blocks_join_with_a_blank_line_as_it_streams() {
     assert_eq!(outcome.answer, "First part.\n\nSecond part.");
 }
 
-/// Whether a process `pid` still runs (a zombie counts as gone).
-fn alive(pid: i32) -> bool {
-    let out = std::process::Command::new("/bin/ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output_locked()
-        .unwrap();
-    let stat = String::from_utf8_lossy(&out.stdout);
-    !stat.trim().is_empty() && !stat.trim().starts_with('Z')
-}
-
-fn gone_soon(pid: i32) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(5) {
-        if !alive(pid) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    false
-}
-
 /// A stand-in that starts a child, writes both process ids, and waits.
 const SLEEPER: &str = "here=\"${0%/*}/..\"\n\
      /bin/sleep 30 &\n\
@@ -1307,17 +1285,6 @@ const SLEEPER: &str = "here=\"${0%/*}/..\"\n\
      echo $$ > \"$here/leader.pid\"\n\
      printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-slow\"}'\n\
      wait";
-
-fn pids(setup: &Setup) -> (i32, i32) {
-    let read = |name: &str| -> i32 {
-        std::fs::read_to_string(setup.path().join(name))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap()
-    };
-    (read("leader.pid"), read("child.pid"))
-}
 
 #[test]
 fn a_timeout_kills_the_process_group() {
@@ -1340,9 +1307,9 @@ fn a_timeout_kills_the_process_group() {
     for file in [&transcript.raw, &transcript.events, &transcript.stderr] {
         assert!(file.exists(), "{}", file.display());
     }
-    let (leader, child) = pids(&setup);
-    assert!(gone_soon(leader), "the CLI outlived its timeout");
-    assert!(gone_soon(child), "the CLI's child outlived its timeout");
+    let (leader, child) = support::kill::leader_and_child(setup.path());
+    support::kill::assert_gone_soon(leader, "the CLI outlived its timeout");
+    support::kill::assert_gone_soon(child, "the CLI's child outlived its timeout");
 }
 
 #[test]
@@ -1363,9 +1330,9 @@ fn cancel_stops_it() {
     });
     assert_eq!(error.kind, Kind::Cancelled, "{error}");
     assert_eq!(error.exit_code, None);
-    let (leader, child) = pids(&setup);
-    assert!(gone_soon(leader), "the CLI outlived its cancel");
-    assert!(gone_soon(child), "the CLI's child outlived its cancel");
+    let (leader, child) = support::kill::leader_and_child(setup.path());
+    support::kill::assert_gone_soon(leader, "the CLI outlived its cancel");
+    support::kill::assert_gone_soon(child, "the CLI's child outlived its cancel");
 
     // The events file says how the turn ended.
     let runs: Vec<PathBuf> = std::fs::read_dir(setup.path().join("transcripts"))
