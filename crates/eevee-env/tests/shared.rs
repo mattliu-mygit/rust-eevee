@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use eevee_env::from_store::{FromStore, Mount, Report, SessionPlacement, TopUp, session_from};
 use eevee_env::runner::{Failure, Hooks, Labels, Role, Runner};
-use eevee_env::shared::{BuildFailed, Stores};
+use eevee_env::shared::{AfterFailure, BuildFailed, NotBuilt, Stores};
 use eevee_env::stores::{Git, Kept, Lookup, PACK_MOST, ROOT, Store, Target};
 use eevee_env::{EnvironmentFile, Format, Minter};
 use eevee_os::spawn::Spawn;
@@ -576,7 +576,10 @@ fn a_build_stops_waiting_at_its_limit_and_builds_when_the_one_it_waited_for_left
     flock(libc::LOCK_EX);
     let stores = world.stores().build_wait(Duration::from_millis(500));
     let started = Instant::now();
-    let why = stores.build(repo).unwrap_err();
+    let why = stores
+        .build(repo, AfterFailure::HoldOff)
+        .unwrap_err()
+        .to_string();
     assert!(why.contains("still runs after"), "{why}");
     assert!(started.elapsed() >= Duration::from_millis(500));
     assert!(stores.index().read().unwrap().is_empty());
@@ -599,6 +602,133 @@ fn a_build_stops_waiting_at_its_limit_and_builds_when_the_one_it_waited_for_left
 }
 
 /// The fake provider on the world's state, in this process, as a product starts it.
+/// The record of repo's last build.
+fn build_record(world: &World, repo: &str) -> Value {
+    let path = world
+        .0
+        .join("state/stores/repos")
+        .join(repo)
+        .join("build.json");
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn a_failed_build_holds_off_the_same_file_until_forced_changed_or_past_its_time() {
+    let world = World::new("held-off");
+    let repo = "example-org/example-repo";
+    world.commit(repo, &[("go.sum", "one\n")]);
+    let failing = json!({"image": "registry.example.com/tools:1",
+                         "setup": "cd head && echo broken setup >&2 && exit 7",
+                         "store": {"lockfiles": ["go.sum"]}});
+    world.environment(repo, failing.clone());
+    let out = world.eevee_env(&["store", "build", repo]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(!text(&out).contains("held off"), "{}", text(&out));
+    let failed = build_record(&world, repo);
+    assert_eq!(failed["ok"], false, "{failed}");
+
+    // The same file again, soon: held off without building, naming the failure, with its own exit
+    // code and prefix; the record is still the failed build's.
+    for args in [["store", "build", repo], ["store", "rebuild", repo]] {
+        let out = world.eevee_env(&args);
+        assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            said.starts_with(&format!("eevee-env: held off: {repo}: its last build ("))
+                && said.contains(failed["run"].as_str().unwrap())
+                && said.contains(
+                    "so it builds again in 6 hours, or now with eevee-env store build --force"
+                )
+                && said.contains(failed["error"].as_str().unwrap()),
+            "{said}"
+        );
+        assert_eq!(build_record(&world, repo), failed);
+    }
+    let folder = world.0.join("state/stores/repos").join(repo);
+    assert!(
+        !folder.join("build.log").exists(),
+        "rebuild started a build"
+    );
+
+    // --force builds anyway.
+    let out = world.eevee_env(&["store", "build", "--force", repo]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(!text(&out).contains("held off"), "{}", text(&out));
+    let forced = build_record(&world, repo);
+    assert_ne!(forced["run"], failed["run"], "--force built again");
+    assert_eq!(forced["ok"], false);
+
+    // A changed file builds at once.
+    let mut fixed = failing.clone();
+    fixed["setup"] = json!("cd head && cat go.sum");
+    world.environment(repo, fixed);
+    let out = world.eevee_env(&["store", "build", repo]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(world.stores().index().read().unwrap().len(), 1);
+
+    // Past its time, the same file builds again.
+    world.environment(repo, failing);
+    let stores = world.stores().retry_after(2);
+    match stores.build(repo, AfterFailure::HoldOff) {
+        Err(NotBuilt::Failed(why)) => assert!(!why.contains("held off"), "{why}"),
+        other => panic!("the changed file builds: {other:?}"),
+    }
+    let failed = build_record(&world, repo);
+    match stores.build(repo, AfterFailure::HoldOff) {
+        Err(NotBuilt::HeldOff(held)) => {
+            assert_eq!(held.run, failed["run"].as_str().unwrap());
+            assert_eq!(held.retry_at, held.ended_at + 2);
+            assert_eq!(held.error, failed["error"].as_str().unwrap());
+        }
+        other => panic!("held off: {other:?}"),
+    }
+    assert_eq!(build_record(&world, repo), failed);
+    std::thread::sleep(Duration::from_millis(2100));
+    match stores.build(repo, AfterFailure::HoldOff) {
+        Err(NotBuilt::Failed(why)) => assert!(!why.contains("held off"), "{why}"),
+        other => panic!("it builds past its time: {other:?}"),
+    }
+    assert_ne!(build_record(&world, repo)["run"], failed["run"]);
+}
+
+#[test]
+fn a_build_that_waited_for_one_that_failed_says_that_failure_and_builds_nothing() {
+    let world = World::new("wait-failed");
+    let repo = "example-org/example-repo";
+    world.commit(repo, &[("go.sum", "one\n")]);
+    // Long enough that the second build starts while the first runs.
+    world.environment(
+        repo,
+        json!({"image": "registry.example.com/tools:1",
+               "setup": "sleep 3 && exit 7",
+               "store": {"lockfiles": ["go.sum"]}}),
+    );
+    let outs: Vec<Output> = std::thread::scope(|scope| {
+        let builds: Vec<_> = (0..2)
+            .map(|_| scope.spawn(|| world.eevee_env(&["store", "build", "--force", repo])))
+            .collect();
+        builds.into_iter().map(|b| b.join().unwrap()).collect()
+    });
+    let said: Vec<String> = outs.iter().map(text).collect();
+    for out in &outs {
+        assert_eq!(out.status.code(), Some(1), "{said:?}");
+    }
+    let run = build_record(&world, repo)["run"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let waiter: Vec<&String> = said
+        .iter()
+        .filter(|t| t.contains("waited for the build of its store that ran"))
+        .collect();
+    assert_eq!(waiter.len(), 1, "{said:?}");
+    assert!(
+        waiter[0].contains(&format!("({run}, ended")) && waiter[0].contains("which failed"),
+        "the second says the first's failure: {}",
+        waiter[0]
+    );
+}
+
 fn fake_provider(world: &World) -> Arc<Provider> {
     let env = [
         (

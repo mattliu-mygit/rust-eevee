@@ -29,7 +29,10 @@
 //! ([`crate::stores::Index::sync`]), starts [`Stores::build`] in a session of its own, one per
 //! repository at a time (a `flock` on `build.lock`; a build that finds it held waits for that
 //! build and says what it did); a build that failed waits [`RETRY_AFTER`]
-//! before the same state builds again. Then it evicts ([`Stores::evict`]). A build is
+//! before the same state builds again. Then it evicts ([`Stores::evict`]). [`Stores::build`]
+//! (`eevee-env store build`) holds off the same way on its own, from the build's record, which
+//! outlives every process: when the last build, from the same environment file, failed less than
+//! [`RETRY_AFTER`] ago, it builds nothing and returns [`NotBuilt::HeldOff`], unless forced. A build is
 //! [`build`] in eevee's layout ([`crate::stores::CHECKOUT`],
 //! [`crate::stores::ARCHIVES`], [`crate::stores::SETTINGS_FILE`]), with
 //! [`crate::stores::VARIABLE`] set, its environments labelled `product=eevee-env`, `job=store`,
@@ -85,7 +88,7 @@ use crate::prepare::Layout;
 use crate::runner::{Checkout, Command as Run, Failure, Hooks, Labels, Prepare, Put, Role, Runner};
 use crate::stores::{
     self, ARCHIVES, Branch, CHECKOUT, Doomed, Due, Git, Index, Kept, LastBuild, PARTS, Policy,
-    ROOT, SETTINGS_FILE, Spared, Store, Target, VARIABLE, digest, recipe_key,
+    ROOT, SETTINGS_FILE, Spared, Store, Target, VARIABLE, digest, hex, recipe_key,
 };
 use eevee_os::fs::write_atomic;
 use eevee_os::signals::stopping;
@@ -100,7 +103,8 @@ pub const SECTION: &str = "stores";
 pub const BUDGET_GB: f64 = 50.0;
 /// `[stores] remote` when the config leaves it out; `{repo}` is the repository's `owner/name`.
 pub const REMOTE: &str = "https://github.com/{repo}.git";
-/// How long after a build failed a sync waits to build the same recipe and lockfiles again.
+/// How long after a build failed the same state builds again: a sync waits this long to build the
+/// same recipe and lockfiles, and [`Stores::build`] to build from the same environment file.
 pub const RETRY_AFTER: i64 = 6 * 3600;
 /// How long a store's build may take, from its environment's create to its snapshot.
 pub const BUILD_LIMIT: Duration = Duration::from_secs(60 * 60);
@@ -139,6 +143,12 @@ pub struct Environment {
 /// Reads the environment file at path, taking out `generated` (notes a tool that wrote it left),
 /// with format; an error names the path.
 pub fn read_environment(path: &Path, format: &Format) -> Result<Environment, String> {
+    read_environment_digest(path, format).map(|(env, _)| env)
+}
+
+/// [`read_environment`], with a digest of what the file says besides `generated`, which a build
+/// records to know the file it built from.
+fn read_environment_digest(path: &Path, format: &Format) -> Result<(Environment, String), String> {
     let at = |why: String| format!("{}: {why}", path.display());
     let text = fs::read_to_string(path).map_err(|e| at(format!("can't read it: {e}")))?;
     let mut value: Value =
@@ -147,12 +157,17 @@ pub fn read_environment(path: &Path, format: &Format) -> Result<Environment, Str
         .as_object_mut()
         .and_then(|o| o.remove("generated"))
         .is_some();
-    let file = EnvironmentFile::parse(&value.to_string(), format).map_err(|e| at(e.message))?;
-    Ok(Environment {
-        path: path.to_path_buf(),
-        file,
-        generated,
-    })
+    let text = value.to_string();
+    let file = EnvironmentFile::parse(&text, format).map_err(|e| at(e.message))?;
+    let digest = hex(&Sha256::digest(text.as_bytes())[..8]);
+    Ok((
+        Environment {
+            path: path.to_path_buf(),
+            file,
+            generated,
+        },
+        digest,
+    ))
 }
 
 /// What every product's usage file says, together.
@@ -175,6 +190,8 @@ pub struct Stores {
     /// How recently a store was used for eviction to spare it ([`Stores::recent_use`]).
     pub(crate) recent: i64,
     build_wait: Duration,
+    /// How long after a build failed the same state builds again ([`Stores::retry_after`]).
+    retry_after: i64,
     git_limit: Duration,
     clone_limit: Duration,
 }
@@ -200,6 +217,7 @@ impl Stores {
             config,
             recent: stores::RECENT_USE,
             build_wait: BUILD_WAIT,
+            retry_after: RETRY_AFTER,
             git_limit: stores::GIT_LIMIT,
             clone_limit: stores::CLONE_LIMIT,
         }
@@ -216,6 +234,13 @@ impl Stores {
     /// ([`Stores::build`]), such as a test's.
     pub fn build_wait(mut self, wait: Duration) -> Stores {
         self.build_wait = wait.min(BUILD_WAIT);
+        self
+    }
+
+    /// Builds the same state again only seconds after a build of it failed, fewer than
+    /// [`RETRY_AFTER`], such as a test's: in a sync, and in [`Stores::build`].
+    pub fn retry_after(mut self, seconds: i64) -> Stores {
+        self.retry_after = seconds.clamp(0, RETRY_AFTER);
         self
     }
 
@@ -293,6 +318,19 @@ impl Stores {
             return Ok(None);
         }
         read_environment(&path, format).map(Some)
+    }
+
+    /// [`Stores::environment`], with the digest of the file a build records.
+    fn environment_digest(
+        &self,
+        repo: &str,
+        format: &Format,
+    ) -> Result<Option<(Environment, String)>, String> {
+        let path = self.environment_path(repo)?;
+        if !path.exists() {
+            return Ok(None);
+        }
+        read_environment_digest(&path, format).map(Some)
     }
 
     /// The repositories with an environment file, in order.
@@ -586,7 +624,7 @@ impl Stores {
         let last = self.build_record(repo).map(BuildRecord::last);
         let why = match self
             .index()
-            .sync(target, &branch, last.as_ref(), now, RETRY_AFTER)
+            .sync(target, &branch, last.as_ref(), now, self.retry_after)
         {
             Err(e) => return (e.to_string(), true),
             Ok(Due::Fits(store)) => {
@@ -601,8 +639,8 @@ impl Stores {
             Ok(Due::Failed(error)) => {
                 return (
                     format!(
-                        "its last build failed, so it builds again {} hours after: {error}",
-                        RETRY_AFTER / 3600
+                        "its last build failed, so it builds again {} after: {error}",
+                        span(self.retry_after, true)
                     ),
                     false,
                 );
@@ -621,8 +659,10 @@ impl Stores {
         }
     }
 
-    /// Starts `<me> store build <repo>` in a session of its own, which outlives the caller, its
-    /// output in the repository's `build.log`.
+    /// Starts `<me> store build --force <repo>` in a session of its own, which outlives the
+    /// caller, its output in the repository's `build.log`. It builds even when the repository's
+    /// last build failed recently: whether that holds it off is the caller's to check first, as a
+    /// sync does by the default branch's state and `store rebuild` by [`Stores::held`].
     pub fn spawn_build(&self, me: &[String], repo: &str) -> Result<(), String> {
         self.ready()?;
         let dir = self.repo_folder(repo)?;
@@ -636,7 +676,7 @@ impl Stores {
             ])
             .arg(dir.join("build.log"))
             .args(me)
-            .args(["store", "build", repo])
+            .args(["store", "build", "--force", repo])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -656,13 +696,48 @@ impl Stores {
         }
     }
 
+    /// Why repo's next build would be held off ([`NotBuilt::HeldOff`]): its last build, from the
+    /// environment file as it is now, failed less than [`RETRY_AFTER`] ago, after it read the
+    /// default branch. None when it would build: the file changed since, the time is past, its
+    /// last build didn't fail or failed earlier, as when git couldn't reach the remote, or it ran
+    /// before builds recorded their file. An error when the file can't be read.
+    pub fn held(&self, repo: &str) -> Result<Option<HeldOff>, String> {
+        Ok(match self.environment_digest(repo, &Format::default())? {
+            Some((_, file)) => self.held_from(repo, &file, stores::now()),
+            None => None,
+        })
+    }
+
+    /// [`Stores::held`] for the file whose digest is file, at now.
+    fn held_from(&self, repo: &str, file: &str, now: i64) -> Option<HeldOff> {
+        let record = self.build_record(repo)?;
+        let ended_at = record.ended_at?;
+        let held = record.ok == Some(false)
+            && record.file.as_deref() == Some(file)
+            && record.lockfiles.is_some()
+            && now - ended_at < self.retry_after;
+        held.then(|| HeldOff {
+            repo: repo.to_string(),
+            run: record.run,
+            ended_at,
+            retry_at: ended_at + self.retry_after,
+            error: record.error.unwrap_or_default(),
+            now,
+        })
+    }
+
     /// Builds a store of repo from its default branch's newest commit on the remote, then
     /// evicts. Returns what it did, a line for the build and one for each store eviction deleted.
     ///
     /// When another build of repo runs, it builds nothing: it waits for that build to end, at most
     /// [`BUILD_WAIT`], and returns what it did, so the caller finds its store in the index, or its
     /// error. When that build left no end in its record, as when it was killed, this one builds.
-    pub fn build(&self, repo: &str) -> Result<Vec<String>, String> {
+    ///
+    /// With [`AfterFailure::HoldOff`], it builds nothing when its last build, from the same
+    /// environment file, failed less than [`RETRY_AFTER`] ago ([`Stores::held`]): it returns
+    /// [`NotBuilt::HeldOff`], which says that failure. [`AfterFailure::Build`] builds anyway, as
+    /// after fixing what the file doesn't hold, such as a secret.
+    pub fn build(&self, repo: &str, after_failure: AfterFailure) -> Result<Vec<String>, NotBuilt> {
         self.ready()?;
         let dir = self.repo_folder(repo)?;
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -677,21 +752,27 @@ impl Stores {
             Err(fs::TryLockError::WouldBlock) => {
                 self.wait_for_build(repo, &lock)?;
                 if let Some(said) = self.what_it_built(repo) {
-                    return said;
+                    return said.map_err(NotBuilt::Failed);
                 }
             }
-            Err(fs::TryLockError::Error(e)) => return Err(e.to_string()),
+            Err(fs::TryLockError::Error(e)) => return Err(e.to_string().into()),
         }
-        let env = match self.environment(repo, &Format::default())? {
-            Some(env) if env.file.store.is_some() => env,
-            Some(_) => return Err(format!("{repo}: its environment file names no store")),
+        let (env, file) = match self.environment_digest(repo, &Format::default())? {
+            Some((env, file)) if env.file.store.is_some() => (env, file),
+            Some(_) => return Err(format!("{repo}: its environment file names no store").into()),
             None => {
                 return Err(format!(
                     "{repo}: it has no environment file at {}",
                     self.environment_path(repo)?.display()
-                ));
+                )
+                .into());
             }
         };
+        if after_failure == AfterFailure::HoldOff
+            && let Some(held) = self.held_from(repo, &file, stores::now())
+        {
+            return Err(NotBuilt::HeldOff(held));
+        }
         let spec = self.provider()?.ok_or_else(|| {
             format!(
                 "{repo}: [{SECTION}] build in {} names no provider to build its store on",
@@ -703,6 +784,7 @@ impl Stores {
         let mut record = BuildRecord {
             run: run.clone(),
             recipe: recipe_key(&env.file).unwrap_or_default(),
+            file: Some(file),
             started_at: started,
             provider: spec.name.clone(),
             ..BuildRecord::default()
@@ -737,7 +819,7 @@ impl Stores {
             Ok(_) => Ok(lines),
             Err(why) => {
                 lines.insert(0, format!("{repo}: {why}"));
-                Err(lines.join("\n"))
+                Err(lines.join("\n").into())
             }
         }
     }
@@ -1321,6 +1403,83 @@ pub fn build(
     Ok(store)
 }
 
+/// Whether [`Stores::build`] holds off after a recent failure of the same environment file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterFailure {
+    /// Builds nothing, and says that failure ([`NotBuilt::HeldOff`]).
+    HoldOff,
+    /// Builds anyway (`eevee-env store build --force`).
+    Build,
+}
+
+/// Why [`Stores::build`] built no store.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NotBuilt {
+    /// It didn't start, since the repository's last build, from the same environment file,
+    /// failed less than [`RETRY_AFTER`] ago.
+    HeldOff(HeldOff),
+    /// It ran and failed, the build it waited for failed, or it couldn't run; with why, and a line
+    /// for each store eviction deleted after it.
+    Failed(String),
+}
+
+impl std::fmt::Display for NotBuilt {
+    /// [`HeldOff`]'s words, which start with [`HeldOff::PREFIX`], or the failure's.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotBuilt::HeldOff(held) => write!(f, "{held}"),
+            NotBuilt::Failed(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+impl std::error::Error for NotBuilt {}
+
+impl From<String> for NotBuilt {
+    /// A failure with why.
+    fn from(why: String) -> NotBuilt {
+        NotBuilt::Failed(why)
+    }
+}
+
+/// A repository's last build failed recently, from the environment file as it is now, so the
+/// next build waits ([`Stores::held`], [`NotBuilt::HeldOff`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeldOff {
+    pub repo: String,
+    /// The run of the build that failed, as `eevee-env store status --json` records it.
+    pub run: String,
+    /// When it ended, and when the same file builds again, in Unix seconds.
+    pub ended_at: i64,
+    pub retry_at: i64,
+    /// Why it failed.
+    pub error: String,
+    /// When this was found, in Unix seconds, which the words count from.
+    pub now: i64,
+}
+
+impl HeldOff {
+    /// What its words start with, so a product can tell it from a failure in what `eevee-env`
+    /// says, where it follows `eevee-env: ` on standard error. `eevee-env store build` also exits
+    /// [`crate::cli::HELD_OFF`].
+    pub const PREFIX: &str = "held off: ";
+}
+
+impl std::fmt::Display for HeldOff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}{}: its last build ({}) failed {}, from the same environment file, so it builds again in {}, or now with eevee-env store build --force; it failed with: {}",
+            HeldOff::PREFIX,
+            self.repo,
+            self.run,
+            ago(self.now - self.ended_at),
+            span(self.retry_at - self.now, true),
+            self.error
+        )
+    }
+}
+
 /// A repository's last build, as its `build.json` records it: written as the build starts, again
 /// once it knows the default branch's state, and once more as it ends.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1328,6 +1487,10 @@ struct BuildRecord {
     run: String,
     /// The recipe ([`recipe_key`]) it builds.
     recipe: String,
+    /// The digest of the environment file it builds from; None in a record of a build before
+    /// builds recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
     /// Unix seconds.
     started_at: i64,
     provider: String,
@@ -1499,13 +1662,23 @@ fn failure_text(failure: &Failure) -> String {
 
 /// seconds as "3 minutes ago" and so on.
 pub fn ago(seconds: i64) -> String {
+    format!("{} ago", span(seconds, false))
+}
+
+/// seconds as "3 minutes" and so on, counted down to the unit, or up when up, as for a time to
+/// wait.
+fn span(seconds: i64, up: bool) -> String {
+    let count = |s: i64, unit: i64| match up {
+        true => (s + unit - 1) / unit,
+        false => s / unit,
+    };
     let (n, unit) = match seconds.max(0) {
         s if s < 120 => (s, "second"),
-        s if s < 7200 => (s / 60, "minute"),
-        s if s < 2 * 86400 => (s / 3600, "hour"),
-        s => (s / 86400, "day"),
+        s if s < 7200 => (count(s, 60), "minute"),
+        s if s < 2 * 86400 => (count(s, 3600), "hour"),
+        s => (count(s, 86400), "day"),
     };
-    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
 /// repo's owner and name, refusing what isn't `owner/name` of letters, digits, and `._-`.

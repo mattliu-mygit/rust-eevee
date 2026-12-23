@@ -210,7 +210,7 @@ pub fn digest(lockfiles: &BTreeMap<String, String>) -> String {
     hex(&Sha256::digest(json!(lockfiles).to_string().as_bytes())[..8])
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

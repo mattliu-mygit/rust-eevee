@@ -1990,11 +1990,24 @@ The commands:
   environment file (below) from the lockfiles on its default branch's newest commit, through
   eevee's clone of it, naming the image, or a placeholder to replace without `--image`. It never
   writes over a file there, and writes none for a branch with no lockfile a step installs from.
-- `eevee-env store build <owner/name>` builds now in this process; `rebuild` starts that in a
-  session of its own; `evict` evicts only; `status [--json]` lists each repository's stores and
-  last build. A build that finds another build of the repository running, such as a sync's,
-  builds nothing: it waits for that build to end, up to 70 minutes, and says the store it built,
-  which the index then holds, or why it failed.
+- `eevee-env store build [--force] <owner/name>` builds now in this process; `rebuild [--force]`
+  starts that in a session of its own; `evict` evicts only; `status [--json]` lists each
+  repository's stores and last build. A build that finds another build of the repository
+  running, such as a sync's, builds nothing: it waits for that build to end, up to 70 minutes,
+  and says the store it built, which the index then holds, or why it failed, without building
+  again.
+- A build holds off after a failure on its own, as a sync does: when the repository's last build,
+  from the same environment file, failed less than 6 hours ago, `store build` and `store rebuild`
+  build nothing. They say that failure, when it was, and when the file builds again, on standard
+  error starting with `eevee-env: held off: `, and exit 3, where any other failure exits 1. A
+  product that runs `store build` for a store its work needs can call it on every turn: a build
+  that keeps failing runs once per 6 hours, across restarts, since the hold reads the build's
+  record in `<state>`. A changed environment file builds at once. A build that failed before it read the default branch, such as when git couldn't reach
+  the remote, holds nothing off. `--force` builds anyway, for a fix the file doesn't hold, such as
+  a secret's value. In Rust, `Stores::build(repo, AfterFailure::HoldOff)` returns
+  `Err(NotBuilt::HeldOff(held))`, whose fields say the failed run, its error, when it ended, and
+  `retry_at`; `AfterFailure::Build` is `--force`, and `Stores::held(repo)` says whether the next
+  build would be held off. A sync's builds are forced, since the sync applied its own rule.
 
 A build checks the default branch out at `/workspace/head`, runs the store's setup there with
 `EEVEE_STORE=1`, its steps' settings in `/workspace/.eevee-setup-env`, and keeps `store.archive`
