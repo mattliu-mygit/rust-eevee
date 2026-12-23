@@ -84,6 +84,23 @@ fn a_failed_write_leaves_no_temporary_file() {
 }
 
 #[test]
+fn a_file_name_as_long_as_the_system_takes_is_written() {
+    // The temporary file's name holds the target's, so it must be cut short to fit too; a name
+    // cut inside a character would be refused by a file system that takes only UTF-8, as APFS.
+    let folder = tempdir().unwrap();
+    for name in ["c".repeat(255), "é".repeat(127)] {
+        let atomic = folder.path().join(&name);
+        write_atomic(&atomic, b"old").unwrap();
+        write_atomic(&atomic, b"new").unwrap();
+        assert_eq!(fs::read_to_string(&atomic).unwrap(), "new");
+        fs::remove_file(&atomic).unwrap();
+        write_new(&atomic, b"new").unwrap();
+        assert_eq!(fs::read_to_string(&atomic).unwrap(), "new");
+    }
+    assert_eq!(names(folder.path()), ["c".repeat(255), "é".repeat(127)]);
+}
+
+#[test]
 fn write_new_never_replaces_a_file() {
     let folder = tempdir().unwrap();
     let path = folder.path().join("environment.json");
