@@ -1,5 +1,5 @@
 //! Runs in the product's own environment (`ProviderPlacement::environment`): a product restores a
-//! snapshot once, in an environment it makes with `once::environment_request`'s request, and its
+//! snapshot once, in an environment it makes itself ([`products_request`]), and its
 //! runs use that environment instead of each creating one. eevee creates nothing, never retries
 //! in another environment, and when a run ends removes only the run's folder, the login's file
 //! with it, leaving the environment and its snapshot's folder to the product.
@@ -81,7 +81,7 @@ fn runs_share_the_products_environment_which_stays_without_their_folders() {
 
     // The product's environment, made from eevee's request: the snapshot, the CLI's hosts, and
     // its login secret.
-    let request = eevee::once::environment_request(&spec, Duration::from_secs(900)).unwrap();
+    let request = products_request(&spec, 900);
     assert_eq!(request.from_snapshot, Some(SnapshotId(snapshot.clone())));
     assert_eq!(request.definition.workdir, SNAPSHOT_FOLDER);
     assert_eq!(request.definition.lifetime_seconds, 900);
@@ -307,8 +307,6 @@ fn an_environment_without_its_snapshot_or_for_a_session_is_refused() {
     let error = served.check().unwrap_err();
     assert_eq!(error.kind, Kind::Refused);
     assert!(error.message.contains("services"), "{}", error.message);
-    let error = eevee::once::environment_request(&spec, Duration::from_secs(60)).unwrap_err();
-    assert_eq!(error.kind, Kind::Refused);
 
     // A session that carries its session pauses by deleting its environment, so it can't use
     // the product's (one without carry can: `tests/provider_session_live.rs`).
@@ -339,7 +337,7 @@ fn a_run_whose_provider_stops_reading_ends_by_its_timeout_in_the_products_enviro
         unreachable!()
     };
     placement.from_snapshot = Some(snapshot);
-    let request = eevee::once::environment_request(&spec, Duration::from_secs(900)).unwrap();
+    let request = products_request(&spec, 900);
     let EnvironmentId(id) = provider.create(&request).unwrap();
     let Placement::Provider(placement) = &mut spec.placement else {
         unreachable!()
@@ -389,7 +387,7 @@ echo printed
         unreachable!()
     };
     placement.from_snapshot = Some(snapshot);
-    let request = eevee::once::environment_request(&spec, Duration::from_secs(900)).unwrap();
+    let request = products_request(&spec, 900);
     let EnvironmentId(id) = provider.create(&request).unwrap();
     let Placement::Provider(placement) = &mut spec.placement else {
         unreachable!()
@@ -433,7 +431,7 @@ fn a_passing_provider_error_before_the_cli_is_retried_in_the_same_environment() 
         unreachable!()
     };
     placement.from_snapshot = Some(snapshot);
-    let request = eevee::once::environment_request(&spec, Duration::from_secs(900)).unwrap();
+    let request = products_request(&spec, 900);
     let EnvironmentId(id) = provider.create(&request).unwrap();
     let Placement::Provider(placement) = &mut spec.placement else {
         unreachable!()
@@ -463,7 +461,7 @@ fn the_removal_after_a_run_retries_a_passing_error() {
     };
     placement.from_snapshot = Some(snapshot);
     placement.outputs = vec!["/outputs/review.txt".into()];
-    let request = eevee::once::environment_request(&spec, Duration::from_secs(900)).unwrap();
+    let request = products_request(&spec, 900);
     let EnvironmentId(id) = provider.create(&request).unwrap();
     let Placement::Provider(placement) = &mut spec.placement else {
         unreachable!()

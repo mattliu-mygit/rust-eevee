@@ -2188,7 +2188,7 @@ fn a_paused_codex_session_resumes_for_its_model_list_and_its_next_turn_says_so()
 }
 
 /// A snapshot holding `repo/file`, and an environment the product made from it with
-/// `once::environment_request`'s request, which `spec`'s placement then names; returns both.
+/// its own request (`products_request`), which `spec`'s placement then names; returns both.
 fn products_environment(
     world: &World,
     provider: &std::sync::Arc<eevee_sandbox::client::Provider>,
@@ -2220,7 +2220,7 @@ fn products_environment(
     let SnapshotId(snapshot) = provider.snapshot(&setup).unwrap();
     provider.delete(&setup).unwrap();
     placement(spec).from_snapshot = Some(snapshot.clone());
-    let request = eevee::once::environment_request(spec, Duration::from_secs(900)).unwrap();
+    let request = products_request(spec, 900);
     let EnvironmentId(id) = provider.create(&request).unwrap();
     placement(spec).environment = Some(id.clone());
     (snapshot, id)

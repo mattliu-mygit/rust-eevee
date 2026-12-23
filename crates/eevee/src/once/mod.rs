@@ -55,6 +55,9 @@ pub(crate) mod claude;
 pub(crate) mod codex;
 pub(crate) mod cursor;
 pub(crate) mod devin;
+mod status;
+
+pub use status::{SignedIn, signed_in, status_env};
 
 /// A CLI's command line after the binary, the variables it sets on top of the run's
 /// environment, the file it writes its answer to, when it writes one, the files it reads that the
@@ -134,34 +137,6 @@ pub(crate) fn command_line(
 pub const NO_TOOLS: &str = "You have no tools in this call. Any tool request is denied and \
 ends the call with no answer. Answer from the text below alone.";
 
-/// Writes into `home`, an isolated home for `cli`, the files a level `none` run with
-/// `settings: none` puts in its home, with the same code [`run_once`] uses: Devin's config
-/// (every tool denied, and `setup_complete`, which keeps its first-run banner off stdout) and
-/// Cursor's `cli-config.json` (the user's own settings under `user_home`, which may hold its
-/// sign-in details, with every tool denied). Claude and Codex have none. For a product's
-/// sign-in check, which runs the CLI's own status command in the home its runs get. Refused for
-/// the user's own home, which this would overwrite.
-pub fn write_none_home(cli: Cli, home: &RunHome, user_home: &Path) -> Result<(), Error> {
-    if !home.is_isolated() {
-        return Err(Error::refused(format!(
-            "{}'s level none files go only in an isolated home, not the user's",
-            cli.binary()
-        )));
-    }
-    let files = match cli {
-        Cli::Devin => {
-            let (path, text) = devin::none_home_file(home.path())?;
-            vec![(path, text.into_bytes())]
-        }
-        Cli::Cursor => vec![cursor::none_home_file(
-            home.path(),
-            &cursor::user_settings(user_home),
-        )?],
-        Cli::Claude | Cli::Codex => Vec::new(),
-    };
-    write_files(&files)
-}
-
 /// Adds [`crate::spec::DevinOptions::reject`]'s `rules` to the Devin config `config` as eevee does
 /// to a run's: to its deny rules, and their hook to its `PreToolUse` hooks, and writes the file
 /// the hook runs at `script` (the rules and the hook's `perl`, as eevee writes `devin-reject.pl`
@@ -187,31 +162,6 @@ pub fn add_devin_reject(
         return Ok(());
     }
     write_files(&[(script.to_path_buf(), devin::reject_script(rules).into())])
-}
-
-/// The home and environment a product's sign-in check for `cli` runs the CLI's own status
-/// command with: those its level `none` runs with `settings: none` get, from the parent
-/// environment `parent_env` (such as [`crate::env::process_env`]), whose `HOME` is the user's.
-/// For Codex, Devin, and Cursor that is a fresh isolated home linking only the CLI's stored
-/// login, with [`write_none_home`]'s files written, removed when the returned [`RunHome`] is
-/// dropped; for Claude, which always runs in the user's home, that home. The environment is the
-/// run's ([`crate::env::run_env_from`] with no additions): platform essentials, `HOME` the
-/// returned home, and the CLI's login variables.
-pub fn status_env(
-    cli: Cli,
-    parent_env: &BTreeMap<String, String>,
-) -> Result<(RunHome, BTreeMap<String, String>), Error> {
-    let user_home = user_home_in(parent_env);
-    let home = match cli {
-        Cli::Claude => RunHome::user_at(&user_home),
-        Cli::Codex | Cli::Devin | Cli::Cursor => {
-            let home = RunHome::isolated_for(parent_env, cli, None)?;
-            write_none_home(cli, &home, &user_home)?;
-            home
-        }
-    };
-    let env = run_env_from(&home, cli, &crate::spec::Additions::default(), parent_env);
-    Ok((home, env))
 }
 
 /// The JSON in `text`'s one code fence, as Devin and Cursor often write their answer: tagged
@@ -348,41 +298,6 @@ pub struct Usage {
     pub cost_usd: Option<f64>,
 }
 
-/// The create request of the environment a [`run_once`] of `spec` would make, which a product
-/// makes itself and names in [`crate::spec::ProviderPlacement::environment`] to share one
-/// environment between runs and its own commands: from the placement's snapshot, image, and
-/// resources, reaching the CLI's hosts and the spec's, with the CLI's login secret, the
-/// placement's other secrets, and its labels, living `lifetime`. Refused for a spec
-/// [`RunSpec::check`] refuses, one not on a provider, one without `from_snapshot`, and secrets
-/// a run would refuse.
-pub fn environment_request(
-    spec: &RunSpec,
-    lifetime: std::time::Duration,
-) -> Result<eevee_sandbox::types::CreateRequest, Error> {
-    let Placement::Provider(placement) = &spec.placement else {
-        return Err(Error::refused(
-            "environment_request is for a run on a provider",
-        ));
-    };
-    if placement.from_snapshot.is_none() {
-        return Err(Error::refused(
-            "environment_request needs placement.from_snapshot, the snapshot the environment is \
-             made from",
-        ));
-    }
-    let mut checked = spec.clone();
-    if let Placement::Provider(p) = &mut checked.placement {
-        p.environment = None;
-    }
-    checked.check()?;
-    let Some(cli) = spec.agent.cli() else {
-        return Err(Error::refused(
-            "environment_request is for run_once's CLIs; an ACP agent runs as a session",
-        ));
-    };
-    crate::provider::prepare::environment_request(spec, placement, cli, lifetime.as_secs())
-}
-
 /// Runs `spec`'s agent once on `prompt`, until it ends, `spec.timeout` passes, or `cancel` is
 /// set, on this machine or in a provider's environment, as `spec.placement` says. Events go to
 /// `events` as they are read. Checks the spec first ([`RunSpec::check`]), and refuses what this
@@ -508,7 +423,7 @@ fn run_here(
     let user_home = user_home_in(&parent);
     let home = match (cli, spec.profile.settings) {
         (Cli::Codex | Cli::Devin | Cli::Cursor, Settings::None) => {
-            RunHome::isolated_from(&parent, cli, &spec.workdir)?
+            RunHome::isolated(&parent, cli, Some(&spec.workdir))?
         }
         _ => RunHome::user_at(&user_home),
     };

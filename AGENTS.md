@@ -125,14 +125,15 @@ Where each mapping came from, and what pins it:
 | `run_once` on a provider: secret logins, hosts, redaction, retries, and cleanup | the experiment calls' secret mode, login preambles, and in-environment redaction | `tests/provider_login.rs`, `tests/provider_run.rs`, and `src/provider/redact.rs`'s unit tests |
 | A placement's other secrets (`ProviderPlacement::secrets`), for runs and sessions | new in eevee, for a chat app's repository tasks, whose agent pushes its branch | `tests/provider_secrets.rs`, `tests/provider_session_live.rs`, and `src/provider/redact.rs`'s unit tests |
 | Runs from a snapshot, before commands, services, after commands, session carry, and socket bridges on a provider | new in eevee, for a review tool's agent steps and ask conversations on a provider | `tests/provider_snapshot.rs`, `tests/provider_services.rs`, `tests/provider_after.rs`, `tests/provider_session.rs`, `tests/provider_bridge.rs` |
-| Runs in the product's own environment (`ProviderPlacement::environment`, `once::environment_request`), and sessions there without carry, which never pause and bring their after commands' outputs back once at `Session::finish` | new in eevee, for a review tool that restores its snapshot once per review, and streams its agent step's tool calls live | `tests/provider_shared.rs` |
+| Runs in the product's own environment (`ProviderPlacement::environment`), and sessions there without carry, which never pause and bring their after commands' outputs back once at `Session::finish` | new in eevee, for a review tool that restores its snapshot once per review, and streams its agent step's tool calls live | `tests/provider_shared.rs` |
 | ACP sessions (Devin, Cursor, custom agents) | an experiment-planning chat's ACP client | `tests/session_acp.rs` with `tests/fixtures/acp-agent` |
 | Sessions on a provider (Devin, Claude, Codex): the line redactor, the agent's own user, pausing to session carry (`src/session/pause.rs`), a carried session's after commands and outputs at each save, and `Session::finish`'s `bridges_failed` | new in eevee, for a review tool's ask conversations on a provider | `tests/provider_session_live.rs`, `src/provider/redact.rs`'s and `src/provider/user.rs`'s unit tests (the latter in a Linux container when `docker` has `debian:bookworm-slim`) |
 | Claude sessions | a desktop chat app's Claude adapter (stream-json control protocol) | `tests/session_claude.rs` with `tests/fixtures/claude-session` |
 | Codex sessions, and one app-server shared by many (`CodexServer`) with its model list, which each session reads too (`Session::codex_models`, also on a provider) and checks a turn's effort against, as `once::run_once_on` checks a one-shot run's on this machine | the desktop chat app's `codex app-server` adapter | `tests/session_codex.rs` with `tests/fixtures/codex-app-server` and the recorded protocol in `tests/fixtures/codex-app/`; on a provider, `tests/provider_session_live.rs`; `run_once_on`, `tests/once_codex.rs` |
 | Streams read into events | each CLI's recorded streams in `tests/fixtures/{claude,codex,cursor,devin}/` | `tests/once_*.rs`, `tests/session_claude.rs` |
 | ATIF from events | the experiment calls' per-CLI ATIF converters | the ATIF goldens (below), in `src/atif.rs`'s unit tests |
-| The minimal environment and isolated homes | the experiment calls' environment allowlist and per-CLI login homes | `tests/env.rs`, and the golden record's environment and home trees |
+| A sign-in check (`once::status_env`, `once::signed_in`) | an experiment tool's check of each CLI's login, with a desktop chat app's output cap | `tests/sign_in.rs` |
+| The minimal environment and isolated homes | the experiment calls' environment allowlist and per-CLI login homes | `src/env.rs`'s and `src/home.rs`'s unit tests, `tests/env.rs`, and the golden record's environment and home trees |
 
 Each module's docs (`src/once/*.rs`, `src/session/*.rs`, `src/streams/*.rs`) give the exact
 command line or protocol per level; keep them current with the code.
@@ -276,7 +277,7 @@ change to `src/provider/` (`README.md`'s "Running on a provider" says why for us
   made and deletes: the guard removes only the run's folder and outputs there (a session's end
   first stops every process of its agent's user there), and what a run's CLI left running stays, so a later run there can't rely on its start check's view of the
   snapshot's folder; the README says to share one only between runs the product trusts alike.
-  Its hosts, login secret, and other secrets are those of the `once::environment_request` it was made with, not
+  Its hosts, login secret, and other secrets are those of the create request it was made with, not
   each run's, so the product makes one per CLI and set of hosts, and names the request's secrets
   in each run there, since a run's redaction replaces only the secrets it names.
 - **Each environment reaches only its CLI's hosts and `additions.hosts`.** A host is added to a

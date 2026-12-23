@@ -501,8 +501,11 @@ pub struct ProviderPlacement {
     pub from_snapshot: Option<String>,
     /// An environment the product already made from `from_snapshot` and keeps, which the run uses
     /// instead of creating its own, so several runs, and the product's own commands, can share
-    /// one restore of a snapshot. `None` creates one, as before. Make it with
-    /// [`crate::once::environment_request`]'s request, and delete it once its runs end. Its
+    /// one restore of a snapshot. `None` creates one. Make it from `from_snapshot`, with
+    /// [`SNAPSHOT_FOLDER`] as its workdir, reaching the CLI's hosts
+    /// ([`crate::registry::Cli::hosts`]) and `additions.hosts`, with the CLI's login secret
+    /// ([`crate::registry::Cli::secret`]) and [`ProviderPlacement::secrets`], and delete it once
+    /// its runs end. Its
     /// network, secrets, image, and resources are the request's it was made with, not each run's:
     /// make one per CLI and per set of hosts, and give each run there the request's
     /// [`ProviderPlacement::secrets`], which its redaction replaces. A run there names, in `NO_PROXY`, the hosts that

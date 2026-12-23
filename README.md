@@ -449,15 +449,21 @@ custom ACP agent's spec names; the variables a CLI's own options set (such as Cl
 isolated home, `additions.env` may not set `HOME`, `CODEX_HOME`, `DEVIN_SESSIONS_DIR`,
 `XDG_CONFIG_HOME`, or `XDG_DATA_HOME`, which would point the CLI back at the user's files.
 
-A product that checks a CLI's sign-in by running the CLI's own status command can run it where
-its runs sign in: `once::status_env(cli, parent_env)` returns the home and environment a level
-`none` run gets. For Codex, Devin, and Cursor that is an isolated home, removed when dropped,
-holding the files a level `none` run puts there (Devin's config, which keeps its first-run banner
-off stdout, and Cursor's settings, the user's own with every tool denied), from the same code
-`run_once` uses; Claude's is the user's home. Its parts are public too: `RunHome::isolated_from`,
-`once::write_none_home`, and `env::run_env_from`. Each takes the parent environment, or the
-user's home in it, explicitly; `env::process_env()` is this process's. `once::NO_TOOLS` is the line
-Devin's and Cursor's level `none` prompts open with.
+A product checks whether a CLI is signed in, before it offers it, where its runs sign in:
+`once::status_env(cli, parent_env)` returns the home and environment a level `none` run gets. For
+Codex, Devin, and Cursor that is an isolated home, removed when dropped, holding the files a level
+`none` run puts there (Devin's config, which keeps its first-run banner off stdout, and Cursor's
+settings, the user's own with every tool denied), from the same code `run_once` uses; Claude's is
+the user's home. `once::signed_in(cli, &env)` then runs the CLI's own status command with that
+environment, plus anything the product adds to its runs, while the product keeps the home:
+`claude auth status --json`, `codex login status`, `devin models`, or `agent status`, from an
+empty folder, for at most 15 s and 16 KiB of output, with no model call. It returns
+`SignedIn::Yes`, `SignedIn::No { why }` with the CLI's own words, or `SignedIn::Unknown { why }`
+when the command didn't say (it timed out, printed too much, or Claude's JSON had no `loggedIn`),
+and fails with `Kind::CliMissing` or `Kind::CliVersion` for a CLI no run would start. Codex's
+command only reads its saved file, so an expired Codex login still reads as signed in.
+`env::process_env()` is this process's environment. `once::NO_TOOLS` is the line Devin's and
+Cursor's level `none` prompts open with.
 
 The parent is this process's environment unless the spec gives one of its own in `parent_env`,
 such as the environment of the user's login shell. eevee then filters that map instead, by the
@@ -784,10 +790,10 @@ permissions, and what the `folders` hold.
 
 Each run from a snapshot restores it, which for a large snapshot takes most of a run's setup. A
 product that runs several things in the same checkouts, such as an agent and its own test
-commands, can restore it once: it makes the environment itself, with the request
-`eevee::once::environment_request(&spec, lifetime)` gives (the snapshot, image, and resources,
-the CLI's hosts and the spec's, the CLI's login secret, and the placement's other `secrets`),
-names it in the placement's `environment`, keeping `from_snapshot`, and deletes it once its runs
+commands, can restore it once: it makes the environment itself (from the snapshot, with the
+placement's image and resources, `SNAPSHOT_FOLDER` as its workdir, an allowlist of the CLI's
+hosts, `Cli::hosts`, and the spec's, and the CLI's login secret, `Cli::secret`, and the
+placement's other `secrets`), names it in the placement's `environment`, keeping `from_snapshot`, and deletes it once its runs
 end. The environment's network, secrets, image, and resources are those of the request it was
 made with, not each run's, so make one per CLI and set of hosts. Every command there has all of
 its secrets, but a run's redaction replaces only those the run names, so give each run there the
@@ -1237,7 +1243,7 @@ once, and a service on the environment's own addresses, such as a database's HTT
 server that prints `0.0.0.0` as its address, still answers. A request to the environment's own host
 name, which eevee doesn't know, goes to the dead proxy; use `localhost`. eevee's environments always
 use an allowlist; an environment of the product's own (`ProviderPlacement::environment`) is taken to
-allow what `once::environment_request` would. A network of `off` would get only those addresses
+allow the CLI's hosts and the spec's. A network of `off` would get only those addresses
 direct, and an `open` one none of these, as nothing there is blocked. A product that sets any of
 `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, or `ALL_PROXY` (either case) in `additions.env` chose its
 own proxy, and eevee sets none of them. Programs that ignore these variables, such as Node's own
@@ -1430,7 +1436,7 @@ session, as it does a run.
 #     placement: &mut eevee::spec::ProviderPlacement,
 #     environment: String,
 # ) -> Result<(), eevee::error::Error> {
-placement.environment = Some(environment); // made from once::environment_request's request
+placement.environment = Some(environment); // the product's own, made from the snapshot
 placement.outputs = vec!["/out/findings.json".into()];
 spec.after = vec!["./scripts/collect-findings > /out/findings.json".into()];
 spec.placement = eevee::spec::Placement::Provider(placement.clone());

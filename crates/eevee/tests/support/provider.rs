@@ -512,3 +512,45 @@ pub fn snapshot_of(provider: &Provider, install: &str) -> String {
     provider.delete(&setup).unwrap();
     snapshot
 }
+
+/// The create request a product makes for its own environment from `spec`'s snapshot
+/// (`ProviderPlacement::environment`), as Whooper builds it: the placement's image and
+/// resources, the snapshot's folder as its workdir, the CLI's hosts and the spec's, the CLI's
+/// login secret and the placement's others, and its labels, living `lifetime_seconds`.
+pub fn products_request(spec: &RunSpec, lifetime_seconds: u64) -> CreateRequest {
+    let Placement::Provider(placement) = &spec.placement else {
+        panic!("a product's environment is on a provider")
+    };
+    let cli = match spec.agent {
+        Agent::Claude { .. } => eevee::registry::Cli::Claude,
+        Agent::Codex { .. } => eevee::registry::Cli::Codex,
+        Agent::Devin { .. } => eevee::registry::Cli::Devin,
+        Agent::Cursor { .. } => eevee::registry::Cli::Cursor,
+        Agent::Acp { .. } => panic!("an ACP agent runs only as a session"),
+    };
+    let home = spec.parent_env.as_ref().and_then(|env| env.get("HOME"));
+    let mut hosts = cli
+        .hosts(Path::new(home.map_or("/nonexistent", String::as_str)))
+        .unwrap();
+    hosts.extend(spec.additions.hosts.iter().cloned());
+    CreateRequest {
+        definition: EnvironmentDefinition {
+            image: placement.image.clone(),
+            install: None,
+            workdir: SNAPSHOT_FOLDER.into(),
+            resources: Resources {
+                cpu: placement.cpu.clone(),
+                memory: placement.memory.clone(),
+            },
+            lifetime_seconds,
+            network: Network::Allow { hosts },
+            secrets: std::iter::once(cli.secret().to_string())
+                .chain(placement.secrets.iter().cloned())
+                .collect(),
+            services: None,
+        },
+        labels: placement.labels.clone(),
+        idempotency_key: format!("products-{}", placement.from_snapshot.clone().unwrap()),
+        from_snapshot: placement.from_snapshot.clone().map(SnapshotId),
+    }
+}

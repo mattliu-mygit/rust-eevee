@@ -180,17 +180,6 @@ pub(super) fn reads_stdin(cli: Cli) -> bool {
     cli != Cli::Devin
 }
 
-/// [`crate::once::environment_request`]: the request [`create_request`] makes for a run from a
-/// snapshot, whose workdir is the snapshot's folder whatever the run's layout.
-pub(crate) fn environment_request(
-    spec: &RunSpec,
-    placement: &ProviderPlacement,
-    cli: Cli,
-    lifetime: u64,
-) -> Result<CreateRequest, Error> {
-    create_request(spec, placement, cli, &Layout::new(false)?, lifetime)
-}
-
 /// The create request: the placement's image and resources, the CLI's hosts (Devin's from the
 /// user's own login, which names its servers) and the spec's, the CLI's secret and the
 /// placement's others, and the caller's

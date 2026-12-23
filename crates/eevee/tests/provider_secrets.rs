@@ -125,18 +125,4 @@ fn secrets_that_would_take_a_variable_are_refused_before_anything_is_created() {
     let message = refusal(&["GH_TOKEN"], &mut spec);
     assert!(message.contains("additions.env sets GH_TOKEN"), "{message}");
     assert!(world.sent("create").is_empty(), "nothing was created");
-
-    // The product's own environment's request takes them, with the same refusals.
-    let mut spec = with_gh(&world, &provider);
-    placement(&mut spec).from_snapshot = Some("snap-1".into());
-    let request =
-        eevee::once::environment_request(&spec, std::time::Duration::from_secs(600)).unwrap();
-    assert_eq!(
-        request.definition.secrets,
-        ["CLAUDE_CODE_OAUTH_TOKEN", "GH_TOKEN"]
-    );
-    placement(&mut spec).secrets = vec!["GH_TOKEN".into(), "GH_TOKEN".into()];
-    let error =
-        eevee::once::environment_request(&spec, std::time::Duration::from_secs(600)).unwrap_err();
-    assert_eq!(error.kind, Kind::Refused, "{error}");
 }

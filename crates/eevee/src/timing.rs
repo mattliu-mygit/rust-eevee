@@ -1,11 +1,12 @@
 //! eevee's fixed waits, which a test process may shorten. Hidden from the docs: a product's runs
 //! keep [`Timing::PRODUCTION`].
 //!
-//! eevee waits fixed times for a CLI or a provider that stops answering: 10 s for `--version`, a
-//! minute for a login step or the redaction, 30 s for a cancelled command's or turn's end. A test
-//! of each such case would wait it out, so a test process may set other waits once, with [`set`],
-//! before anything reads them. eevee's own tests do (`tests/support/mod.rs`), and a product's
-//! tests may, such as to shorten `version_check` for a stand-in that never answers `--version`.
+//! eevee waits fixed times for a CLI or a provider that stops answering: 10 s for `--version`,
+//! 15 s for a sign-in check's status command, a minute for a login step or the redaction, 30 s for
+//! a cancelled command's or turn's end. A test of each such case would wait it out, so a test
+//! process may set other waits once, with [`set`], before anything reads them. eevee's own tests
+//! do (`tests/support/mod.rs`), and a product's tests may, such as to shorten `version_check` for
+//! a stand-in that never answers `--version`.
 //! Only code in the process can set them: no variable, file, or argument does, so nothing outside
 //! a product changes how long its runs wait.
 
@@ -18,6 +19,9 @@ use std::time::Duration;
 pub struct Timing {
     /// How long a CLI's `--version` may run ([`crate::version::TIMEOUT`], 10 s).
     pub version_check: Duration,
+    /// How long a CLI's status command may run in a sign-in check
+    /// ([`crate::once::signed_in`], 15 s).
+    pub login_check: Duration,
     /// How long a provider run's login step, its redaction, and its relay's start may each take
     /// (60 s), sent to the provider in whole seconds.
     pub step_timeout: Duration,
@@ -37,6 +41,7 @@ pub struct Timing {
 impl Timing {
     pub const PRODUCTION: Timing = Timing {
         version_check: crate::version::TIMEOUT,
+        login_check: Duration::from_secs(15),
         step_timeout: Duration::from_secs(60),
         run_cancel_grace: Duration::from_secs(30),
         delete_wait: Duration::from_secs(5),

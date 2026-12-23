@@ -145,9 +145,6 @@ pub enum Kind {
     /// couldn't read its version from `--version`; the message names the version found and the
     /// minimum, or says what it read. Returned before the CLI runs, on this machine only.
     CliVersion,
-    /// Reserved, never returned yet: the CLI has no stored login. Today a missing login shows as
-    /// `Failed`, with the CLI's own stderr.
-    LoginMissing,
     /// The CLI said something its adapter can't read.
     Protocol,
     /// The spec asks for something its placement doesn't allow, such as level `Full` locally.
@@ -161,7 +158,9 @@ pub enum Kind {
     /// message says why, never what, and [`Error::exit_code`] is the CLI's status. A product can
     /// tell it from a CLI that exited without a result (`Failed`): the CLI may have answered.
     Unreadable,
-    /// The CLI or the run failed for another reason; the message says why.
+    /// The CLI or the run failed for another reason; the message says why. A CLI with no stored
+    /// login fails this way, with its own stderr; a product asks first with
+    /// [`crate::once::signed_in`].
     Failed,
     /// The provider failed, with the contract's kind.
     Sandbox(ErrorKind),
@@ -172,7 +171,6 @@ impl fmt::Display for Kind {
         f.write_str(match self {
             Kind::CliMissing => "cli_missing",
             Kind::CliVersion => "cli_version",
-            Kind::LoginMissing => "login_missing",
             Kind::Protocol => "protocol",
             Kind::Refused => "refused",
             Kind::AnswerInvalid => "answer_invalid",
