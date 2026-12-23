@@ -8,7 +8,9 @@ field, as the recorded protocol of the session it is ported from has it (codex-a
 notification, `thread/start` (thread-1, thread-2, ...) and `thread/resume` (the thread
 `missing-thread` fails), `turn/start` (turn-1, turn-2, ...; `turn/started` comes before its
 response, as in the recording), `turn/steer` and `turn/interrupt` while a turn holds, and the
-client's answers to its own requests. What a turn does depends on its text:
+client's answers to its own requests. What a turn does depends on its text; the forms that
+start with a word ("replay", "mcp", "elicit") are read from its last line, since eevee puts a
+new thread's system prompt before its first turn's text:
 
 - "replay NAME": replays the server's side of codex-app/NAME.jsonl after its
   `turn/start`, reading one client message for each of the recording's client lines.
@@ -469,19 +471,20 @@ def turn(start):
     TURN = "turn-%d" % TURNS
     THREAD = start["params"].get("threadId", THREAD)
     words = start["params"]["input"][0]["text"]
-    if words.startswith("replay "):
-        replay(words.split(" ", 1)[1], start)
+    last = words.rsplit("\n", 1)[-1]
+    if last.startswith("replay "):
+        replay(last.split(" ", 1)[1], start)
         return
     if "late" in words:
         time.sleep(1)
     notify("turn/started", {"threadId": THREAD, "turn": {"id": TURN, "items": [],
                                                          "status": "inProgress"}})
     answer(start, {"turn": {"id": TURN, "items": [], "status": "inProgress"}})
-    if words.startswith("mcp "):
-        call_mcp(words)
+    if last.startswith("mcp "):
+        call_mcp(last)
         return
-    if words.startswith("elicit "):
-        elicit(words)
+    if last.startswith("elicit "):
+        elicit(last)
         return
     if "crash" in words:
         sys.stderr.write("crashed on purpose\n")

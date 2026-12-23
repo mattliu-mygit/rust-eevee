@@ -1636,6 +1636,42 @@ fn ask_with_greet(setup: &Setup) -> RunSpec {
     spec
 }
 
+#[test]
+fn a_new_threads_first_turn_reads_its_request_after_the_system_prompt() {
+    // eevee puts the system prompt before a new thread's first turn, so the stand-in takes a
+    // request from the turn's last line, as a product's test needs to call its tools.
+    let setup = Setup::new("codex-session-mcp-system");
+    let mut spec = ask_with_greet(&setup);
+    spec.system_prompt = Some("You help with notes.\nUse your tools.".into());
+    let session = Session::start(&spec).unwrap();
+    let turn = session.turn(r#"mcp chat greet {"name": "Ada"}"#).unwrap();
+    let events = until(&turn, asked);
+    assert!(
+        matches!(
+            events.last(),
+            Some(Event::ApprovalRequested { request_id, .. }) if request_id == "string:elicit-1"
+        ),
+        "{events:?}"
+    );
+    turn.respond("string:elicit-1", Answer::Option("accept".into()))
+        .unwrap();
+    let events = until(&turn, ended);
+    assert_eq!(
+        events[events.len() - 2..],
+        [
+            message("msg-mcp", "The tool said: Hello, Ada"),
+            end(EndReason::Completed, None)
+        ]
+    );
+    session.stop().unwrap();
+    let (_, read) = setup.last_run();
+    let text = read.iter().find(|m| m["method"] == "turn/start").unwrap();
+    assert_eq!(
+        text["params"]["input"][0]["text"],
+        json!("You help with notes.\nUse your tools.\n\nmcp chat greet {\"name\": \"Ada\"}")
+    );
+}
+
 fn mcp_option(id: &str, label: &str, kind: ApprovalKind) -> ApprovalOption {
     ApprovalOption {
         option_id: id.into(),
