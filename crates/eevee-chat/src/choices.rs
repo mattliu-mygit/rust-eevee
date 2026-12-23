@@ -6,8 +6,8 @@
 //!   `claude-opus-5-5-medium-fast`, so its option's `model` is the whole id. Devin lists each
 //!   variant's context window, which its option keeps ([`ModelOption::window`]).
 //! - Codex: its app-server's `model/list` ([`CodexServer::models`]), a family for each model
-//!   Codex doesn't hide, an option for each effort it supports, or one without an effort when it
-//!   lists none.
+//!   Codex doesn't hide, an option for each effort it supports that eevee knows, or one without
+//!   an effort when none is left.
 //! - Claude Code lists no models, so its list is eevee's own: the aliases its `--model` takes
 //!   (`opus`, `sonnet`, `haiku`, and `fable`, which Claude Code 2.1.314's help names), each with
 //!   the efforts its `--effort` takes. It is never read, kept, or stale.
@@ -35,10 +35,11 @@ use eevee::session::{CodexServer, ModelInfo};
 use eevee::spec::{
     Additions, Agent, CodexOptions, Level, Login, Placement, Profile, RunSpec, Settings,
 };
+use eevee_os::fs::write_atomic;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::{Error, Result, now_ms, random_hex};
+use crate::{Error, Result, now_ms};
 
 /// How long a kept list is fresh: an hour.
 pub const FRESH_FOR: Duration = Duration::from_secs(60 * 60);
@@ -243,19 +244,12 @@ fn read(
         fetched_ms: now_ms(),
         families,
     };
-    std::fs::create_dir_all(dir)
-        .map_err(|e| Error::failed(format!("can't create {}: {e}", dir.display())))?;
     let path = dir.join(format!("{}.json", ai.name()));
-    // Written beside it under a name of its own, then renamed over it, so another process
-    // reading or writing it at once sees one whole list.
-    let writing = dir.join(format!(".{}.json.{}", ai.name(), random_hex(8)?));
     let json = serde_json::to_vec(&kept).expect("a list encodes");
-    std::fs::write(&writing, json)
-        .and_then(|()| std::fs::rename(&writing, &path))
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&writing);
-            Error::failed(format!("can't write {}: {e}", path.display()))
-        })?;
+    // Written whole, so another process reading or writing it at once sees one whole list; only
+    // the user whose product reads it needs it.
+    write_atomic(&path, &json, 0o600)
+        .map_err(|e| Error::failed(format!("can't write {}: {e}", path.display())))?;
     Ok(kept.choices(ai, false))
 }
 
@@ -350,7 +344,10 @@ fn codex_spec(folder: &Path) -> RunSpec {
     }
 }
 
-/// Codex's models as the page reads them: a family for each one Codex doesn't hide.
+/// Codex's models as the page reads them: a family for each one Codex doesn't hide, with an
+/// option for each effort it lists that eevee can apply ([`crate::choice::apply`]). Codex may
+/// list one eevee doesn't know, such as `none`, which a chat couldn't run, so it is left out; a
+/// model with no effort left has one option without an effort, Codex's default.
 pub(crate) fn codex(models: &[ModelInfo]) -> Vec<ModelFamily> {
     (models.iter().filter(|model| !model.hidden))
         .map(|model| {
@@ -368,9 +365,12 @@ pub(crate) fn codex(models: &[ModelInfo]) -> Vec<ModelFamily> {
                 },
                 window: None,
             };
-            let options = match model.supported_efforts.as_slice() {
+            let efforts: Vec<&String> = (model.supported_efforts.iter())
+                .filter(|effort| crate::choice::effort(effort).is_ok())
+                .collect();
+            let options = match efforts.as_slice() {
                 [] => vec![option(None)],
-                efforts => efforts.iter().map(Some).map(option).collect(),
+                efforts => efforts.iter().copied().map(Some).map(option).collect(),
             };
             ModelFamily {
                 id: model.id.clone(),
@@ -499,6 +499,46 @@ mod tests {
                 {"model": "swe-1-6", "effort": null, "fast": false, "label": "SWE-1.6",
                  "window": null},
             ]}])
+        );
+    }
+
+    #[test]
+    fn codexs_list_leaves_out_efforts_eevee_cant_apply() {
+        let model = |id: &str, efforts: &[&str]| ModelInfo {
+            id: id.into(),
+            display_name: None,
+            supported_efforts: efforts.iter().map(|e| e.to_string()).collect(),
+            default_effort: None,
+            hidden: false,
+            is_default: false,
+        };
+        let families = codex(&[
+            model("m-1", &["none", "low", "high"]),
+            model("m-2", &["none"]),
+        ]);
+        let options: Vec<(&str, Option<&str>)> = (families.iter())
+            .flat_map(|family| &family.options)
+            .map(|o| (o.model.as_str(), o.effort.as_deref()))
+            .collect();
+        assert_eq!(
+            options,
+            [("m-1", Some("low")), ("m-1", Some("high")), ("m-2", None)]
+        );
+        let list = Choices {
+            ai: Ai::Codex,
+            fetched_at: rfc3339(0),
+            stale: false,
+            families,
+        };
+        let none = crate::choice::Choice {
+            ai: Ai::Codex,
+            model: Some("m-1".into()),
+            effort: Some("none".into()),
+            context_budget: None,
+        };
+        assert_eq!(
+            none.unoffered(&list).as_deref(),
+            Some("codex's m-1 takes no effort none")
         );
     }
 

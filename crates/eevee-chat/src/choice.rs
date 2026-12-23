@@ -209,7 +209,7 @@ pub fn apply(settings: &serde_json::Value, spec: &mut RunSpec) -> Result<(), Str
 }
 
 /// The effort named `name`, as Claude's `--effort` and Codex's efforts write it.
-fn effort(name: &str) -> Result<Effort, String> {
+pub(crate) fn effort(name: &str) -> Result<Effort, String> {
     Ok(match name {
         "minimal" => Effort::Minimal,
         "low" => Effort::Low,
