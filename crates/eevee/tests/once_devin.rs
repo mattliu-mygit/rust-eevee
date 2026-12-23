@@ -1775,22 +1775,56 @@ fn a_rejected_rule_the_hook_cant_evaluate_is_refused() {
 
 #[test]
 fn a_products_own_config_takes_rejected_rules_as_a_run_does() {
+    let folder = Folder::new("devin-product-reject");
+    // The script goes where the product says, which may be a folder not made yet.
+    let script = folder.path().join("it's hooks/reject.pl");
     let mut config = json!({"permissions": {"deny": ["Exec(sudo)"]}, "hooks": {"Stop": []}});
-    eevee::once::add_devin_reject(&mut config, &strings(&["Exec(pkill)"])).unwrap();
+    let rules = strings(&["Exec(pkill)", "Write(~/it's/**)"]);
+    eevee::once::add_devin_reject(&mut config, &rules, &script).unwrap();
     assert_eq!(
         config["permissions"]["deny"],
-        json!(["Exec(sudo)", "Exec(pkill)"])
+        json!(["Exec(sudo)", "Exec(pkill)", "Write(~/it's/**)"])
     );
     assert_eq!(config["hooks"]["Stop"], json!([]));
+    // A short command naming the file, as a run's config has, never the script itself.
+    assert_eq!(
+        config["hooks"]["PreToolUse"],
+        json!([{"matcher": "", "hooks": [{"type": "command",
+            "command": format!("exec perl '{}'", script.display().to_string().replace('\'', r"'\''"))}]}])
+    );
+    let text = std::fs::read_to_string(&script).unwrap();
+    assert!(
+        text.contains("\n@ARGV = ('Exec(pkill)', 'Write(~/it\\'s/**)');\n"),
+        "{text}"
+    );
+    // The command, run as Devin runs a hook, rejects the calls the rules name and no others.
     let command = config["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap();
-    assert!(command.starts_with("exec perl -e '"), "{command}");
-    assert!(command.ends_with(" -- 'Exec(pkill)'"), "{command}");
-    // No rules change nothing.
+    let hook = |call: Value| {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", command])
+            .current_dir(folder.path())
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn_locked()
+            .unwrap();
+        use std::io::Write;
+        (child.stdin.take().unwrap())
+            .write_all(call.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap().status.code().unwrap()
+    };
+    let exec = |command: &str| json!({"tool_name": "exec", "tool_input": {"command": command}});
+    assert_eq!(hook(exec("make && pkill -f server")), 2);
+    assert_eq!(hook(exec("make test")), 0);
+
+    // No rules change nothing and write nothing.
     let mut config = json!({"permissions": []});
-    eevee::once::add_devin_reject(&mut config, &[]).unwrap();
+    let unused = folder.path().join("unused.pl");
+    eevee::once::add_devin_reject(&mut config, &[], &unused).unwrap();
     assert_eq!(config, json!({"permissions": []}));
+    assert!(!unused.exists());
 
     for (mut config, rule, words) in [
         (
@@ -1816,10 +1850,12 @@ fn a_products_own_config_takes_rejected_rules_as_a_run_does() {
             vec!["hooks.PreToolUse"],
         ),
     ] {
-        let error = eevee::once::add_devin_reject(&mut config, &[rule.into()]).unwrap_err();
+        let error =
+            eevee::once::add_devin_reject(&mut config, &[rule.into()], &unused).unwrap_err();
         assert_eq!(error.kind, Kind::Refused, "{error}");
         for word in words {
             assert!(error.message.contains(word), "{word:?} in {error}");
         }
+        assert!(!unused.exists(), "{rule}");
     }
 }

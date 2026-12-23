@@ -411,8 +411,9 @@ shell command's paths. It is a
 `perl` script using only Perl's base modules, written with the rules as `devin-reject.pl` beside
 the config, and the hook's command is `exec perl '<that file>'`: Devin shows the command in its
 notice when the hook rejects a call, which a chat shows the user. A product that starts Devin with
-a config it writes itself adds the same with `eevee::once::add_devin_reject`, whose hook holds the
-script and the rules in its command, since eevee writes no file there. Claude Code needs none, since a call its deny rules
+a config it writes itself adds the same with `eevee::once::add_devin_reject(&mut config, &rules,
+&script)`, which writes the file at the path `script` the product gives and names it in the hook
+the same way. Claude Code needs none, since a call its deny rules
 refuse comes back to Claude as an error and the turn goes on.
 
 Every CLI's options also hold `extra_args_unchecked`, appended to the command line as given: an

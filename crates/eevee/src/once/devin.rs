@@ -328,19 +328,19 @@ fn with_rules(
     permissions["allow"] = Value::Array(allow);
     permissions["deny"] = Value::Array(deny);
     let hook = written.with_file_name(REJECT_FILE);
-    add_reject(&mut config, &options.reject, Some(&hook), unusable)?;
+    add_reject(&mut config, &options.reject, &hook, unusable)?;
     Ok(config)
 }
 
 /// Adds [`DevinOptions::reject`]'s `rules` to the JSON object `config`: to its deny rules, and
-/// their hook to its `PreToolUse` hooks, which runs the [`reject_file`] at `hook`, else the
-/// script and the rules all in its command. Devin runs hooks first, so the hook rejects their
+/// their hook to its `PreToolUse` hooks, which runs the file at `hook` holding
+/// [`reject_script`]. Devin runs hooks first, so the hook rejects their
 /// calls and the turn goes on; as deny rules they still stop a call the hook lets through, such
 /// as every call when `perl` can't run it. `unusable` says why a config can't take them.
 pub(crate) fn add_reject(
     config: &mut Value,
     rules: &[String],
-    hook: Option<&Path>,
+    hook: &Path,
     unusable: &dyn Fn(String) -> Error,
 ) -> Result<(), Error> {
     if rules.is_empty() {
@@ -374,47 +374,31 @@ pub(crate) fn add_reject(
     else {
         return Err(unusable("has hooks.PreToolUse that isn't a list".into()));
     };
-    pre.push(reject_hook(rules, hook));
+    // Devin shows the command in its notice when the hook rejects a call, which the agent's
+    // chat may show, so it names a file rather than holding the script.
+    let command = format!("exec perl {}", sh_quote(&hook.display().to_string()));
+    pre.push(json!({"matcher": "", "hooks": [{"type": "command", "command": command}]}));
     Ok(())
 }
 
-/// The `PreToolUse` hook that rejects the calls [`DevinOptions::reject`]'s `rules` name: `perl`
-/// running the [`reject_file`] at `hook`, else Perl's [`REJECT_SCRIPT`] with the rules as its
-/// arguments, all in the command, for a config eevee doesn't write (`add_devin_reject`). Devin
-/// shows the command in its notice when the hook rejects a call, which the agent's chat may
-/// show, so eevee's own configs name a file.
-fn reject_hook(rules: &[String], hook: Option<&Path>) -> Value {
-    let command = match hook {
-        Some(file) => format!("exec perl {}", sh_quote(&file.display().to_string())),
-        None => {
-            let mut command = format!("exec perl -e {} --", sh_quote(REJECT_SCRIPT));
-            for rule in rules {
-                command.push(' ');
-                command.push_str(&sh_quote(rule));
-            }
-            command
-        }
-    };
-    json!({"matcher": "", "hooks": [{"type": "command", "command": command}]})
+/// The file the hook of [`DevinOptions::reject`]'s `rules` runs, beside the Devin config at
+/// `config`: its path, and its [`reject_script`]. None without rules.
+pub(crate) fn reject_file(config: &Path, rules: &[String]) -> Option<(PathBuf, String)> {
+    (!rules.is_empty()).then(|| (config.with_file_name(REJECT_FILE), reject_script(rules)))
 }
 
-/// The file the hook of [`DevinOptions::reject`]'s `rules` runs, beside the Devin config at
-/// `config`: its path, and [`REJECT_SCRIPT`] after a line that gives it the rules as its
-/// arguments. None without rules.
-pub(crate) fn reject_file(config: &Path, rules: &[String]) -> Option<(PathBuf, String)> {
-    if rules.is_empty() {
-        return None;
-    }
+/// The hook's file for `rules`: [`REJECT_SCRIPT`] after a line that gives it the rules as its
+/// arguments.
+pub(crate) fn reject_script(rules: &[String]) -> String {
     // In Perl's single quotes only `\` and `'` need a backslash.
     let quoted: Vec<String> = (rules.iter())
         .map(|rule| format!("'{}'", rule.replace('\\', "\\\\").replace('\'', "\\'")))
         .collect();
-    let text = format!(
+    format!(
         "# The rules of a Devin run's reject hook, written by eevee, then the hook.\n\
          @ARGV = ({});\n{REJECT_SCRIPT}",
         quoted.join(", ")
-    );
-    Some((config.with_file_name(REJECT_FILE), text))
+    )
 }
 
 /// `text` as one word of `sh`.

@@ -119,19 +119,31 @@ pub fn write_none_home(cli: Cli, home: &RunHome, user_home: &Path) -> Result<(),
 }
 
 /// Adds [`crate::spec::DevinOptions::reject`]'s `rules` to the Devin config `config` as eevee does
-/// to a run's: to its deny rules, and their hook to its `PreToolUse` hooks. For a product that
-/// starts Devin with a config it writes itself, such as an ACP client of its own. Rules `reject`
-/// refuses are refused, and so is a config that isn't a JSON object, or whose `permissions`,
-/// `permissions.deny`, `hooks`, or `hooks.PreToolUse` isn't the kind Devin reads; `config` may
-/// then hold some of the rules.
-pub fn add_devin_reject(config: &mut serde_json::Value, rules: &[String]) -> Result<(), Error> {
+/// to a run's: to its deny rules, and their hook to its `PreToolUse` hooks, and writes the file
+/// the hook runs at `script` (the rules and the hook's `perl`, as eevee writes `devin-reject.pl`
+/// beside a run's config). The hook's command is `exec perl '<script>'`, which Devin shows when
+/// the hook rejects a call. For a product that starts Devin with a config it writes itself, such
+/// as an ACP client of its own; `script` must stay until Devin is done with the config. No rules
+/// change nothing and write nothing. Rules `reject` refuses are refused, and so is a config that
+/// isn't a JSON object, or whose `permissions`, `permissions.deny`, `hooks`, or
+/// `hooks.PreToolUse` isn't the kind Devin reads, with nothing written; `config` may then hold
+/// some of the rules.
+pub fn add_devin_reject(
+    config: &mut serde_json::Value,
+    rules: &[String],
+    script: &Path,
+) -> Result<(), Error> {
     crate::spec::check_reject(rules)?;
-    devin::add_reject(config, rules, None, &|why| {
+    devin::add_reject(config, rules, script, &|why| {
         Error::new(
             Kind::Refused,
             format!("devin: the config can't take options.reject: it {why}"),
         )
-    })
+    })?;
+    if rules.is_empty() {
+        return Ok(());
+    }
+    write_files(&[(script.to_path_buf(), devin::reject_script(rules).into())])
 }
 
 /// The home and environment a product's sign-in check for `cli` runs the CLI's own status
