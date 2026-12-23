@@ -1,6 +1,7 @@
 //! The host against stand-in Devin and Cursor (eevee's `acp-agent`, as `devin` and as `agent`)
 //! and Codex (`codex-app-server`), as `chat_claude.rs` runs it against Claude: a message gets
-//! the agent's answer and the next continues the agent's session; messages sent while a turn
+//! the agent's answer and the next continues the agent's session, on the same Devin unless
+//! the chat gives its session up once idle (`release_idle`); messages sent while a turn
 //! runs queue, a stop holds them, and a steer runs next, or on Codex goes into the running
 //! turn; the agent's approvals and questions wait for the answer the user confirmed; and the
 //! agent calls the product's tools.
@@ -11,12 +12,13 @@ mod support;
 mod common;
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
-use common::{NOT_CONFIRMED, World, item, needs_you, notes, option, queue, queued, said};
+use common::{NOT_CONFIRMED, WAIT, World, item, needs_you, notes, option, queue, queued, said};
 use eevee::spec::{Agent, CodexOptions, CursorOptions, DevinOptions, Level, Settings};
 use eevee_chat::deny::Places;
 use eevee_chat::format::{Chat, Item, Status};
-use eevee_chat::store::{Reply, Steer};
+use eevee_chat::store::{Reply, Steer, Store};
 use eevee_chat::tools::{CHAT_VAR, ToolServer};
 use eevee_chat::{ChatConfig, ChatId, Kind, actions};
 use eevee_sandbox::spawn::Spawn;
@@ -186,6 +188,49 @@ fn devin_answers_continues_its_session_and_calls_the_products_tools() {
                 .into()
         )
     );
+}
+
+#[test]
+fn with_release_idle_devin_stops_once_its_turn_ends_and_the_next_message_resumes_its_session() {
+    for release in [false, true] {
+        let world = World::new("chat-devin-release");
+        let mut config = world.devin();
+        config.release_idle = release;
+        let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
+        let claimed = || world.store.read(&chat).unwrap().head.claim.is_some();
+        world.with_host(&config, || {
+            actions::send(&world.store, &chat, "Hello?").unwrap();
+            world.ended(&chat, 1);
+            let pid = world.logged("started")[0]["pid"].as_i64().unwrap() as libc::pid_t;
+            // SAFETY: signal 0 only asks whether the process is there.
+            let running = || unsafe { libc::kill(pid, 0) } == 0;
+            if release {
+                // The session stops before the claim goes.
+                let since = Instant::now();
+                while claimed() {
+                    assert!(since.elapsed() < WAIT, "still claimed");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(!running(), "Devin {pid} still runs");
+            } else {
+                // Some polls on, the idle chat still holds its session.
+                std::thread::sleep(Duration::from_millis(100));
+                assert!(claimed() && running(), "Devin {pid} stopped");
+            }
+            actions::send(&world.store, &chat, "Again").unwrap();
+            let read = world.ended(&chat, 2);
+            assert_eq!(turn(&read, 2).last(), Some(&item("ended", "Completed", "")));
+        });
+        let session = world.store.read(&chat).unwrap().head.session_id.unwrap();
+        if release {
+            // A second Devin, which loaded the first one's session.
+            assert_eq!(world.argvs().len(), 2, "{:?}", world.argvs());
+            assert_eq!(world.logged("load")[0]["params"]["sessionId"], session);
+        } else {
+            assert_eq!(world.argvs().len(), 1, "{:?}", world.argvs());
+            assert!(world.logged("load").is_empty());
+        }
+    }
 }
 
 #[test]

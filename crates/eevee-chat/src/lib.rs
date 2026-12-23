@@ -18,7 +18,8 @@
 //!   tables. The store is the only place a chat lives: actions and the host share nothing else.
 //! - [`host::run`], on a thread of the product's long-lived process, polls the store, claims each
 //!   chat with a message waiting, and runs it on a thread of its own, which keeps the chat's
-//!   eevee session between messages and writes what the agent says back to the store.
+//!   eevee session between messages, unless the product has it given up once the chat is idle
+//!   ([`ChatConfig::release_idle`]), and writes what the agent says back to the store.
 //!
 //! - The product's own tools ([`tools`]), which the agent calls without asking, are served
 //!   over MCP from the product's binary, with a built-in `propose` that points the user at one
@@ -127,11 +128,19 @@ pub struct ChatConfig {
     /// The base deny list, with the product's places ([`deny`]), which the agent is refused at
     /// every level.
     pub deny: Option<deny::Places>,
+    /// Whether a chat gives up its session, stopping its agent's process, and its claim as
+    /// soon as a turn ends with no message waiting, rather than keeping them for the next
+    /// message (`false`, the default). For a product whose agent must not run between requests,
+    /// such as a Devin session holding the user's settings in a folder the product removes once
+    /// a request ends; Claude Code runs only for each turn anyway. The next message opens the
+    /// session again, resuming the session id the store keeps.
+    pub release_idle: bool,
 }
 
 impl ChatConfig {
     /// A config running `spec`'s sessions one chat at a time, polling the store every 250 ms,
-    /// with a 50 ms tick, and no tools, reads, or deny list.
+    /// with a 50 ms tick, no tools, reads, or deny list, and each chat keeping its session
+    /// between messages.
     pub fn new(
         spec: impl Fn(&ChatId, &serde_json::Value) -> std::result::Result<RunSpec, String>
         + Send
@@ -146,6 +155,7 @@ impl ChatConfig {
             tools: None,
             reads: false,
             deny: None,
+            release_idle: false,
         }
     }
 

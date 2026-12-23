@@ -43,7 +43,8 @@
 //! does the turn's end.
 //!
 //! A chat's thread gives up its claim, stopping its session, when the host stops, when the host
-//! needs its place for another chat while it is idle, and when the store fails, which also
+//! needs its place for another chat while it is idle, as soon as a turn ends with no message
+//! waiting when [`ChatConfig::release_idle`] says so, and when the store fails, which also
 //! interrupts its turn and leaves the chat as the failure found it, such as still running. A
 //! turn the host's stop interrupted ends with a note saying so, its queue held. A host stopped
 //! any other way, such as a crash, leaves its chats claimed, and the next host to start takes
@@ -216,7 +217,9 @@ impl Chat<'_> {
         self.store.update(self.id, Change::Host { host, step })
     }
 
-    /// Runs each waiting message's turn until the host halts or wants the chat back.
+    /// Runs each waiting message's turn until the host halts or wants the chat back, or, with
+    /// [`ChatConfig::release_idle`], until no message waits. The session stops as this returns,
+    /// before the claim is given up.
     fn hold(&self, woken: &Receiver<()>, signals: &Signals, halt: &AtomicBool) -> Result<()> {
         let leaving = || halt.load(Ordering::SeqCst) || signals.release.load(Ordering::SeqCst);
         let mut session: Option<Open> = None;
@@ -231,6 +234,9 @@ impl Chat<'_> {
                 signals.idle.store(false, Ordering::SeqCst);
                 self.take_turn(&mut session, signals, halt)?;
                 continue;
+            }
+            if self.config.release_idle {
+                return Ok(());
             }
             signals.idle.store(true, Ordering::SeqCst);
             loop {
