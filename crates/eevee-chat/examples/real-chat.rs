@@ -32,7 +32,7 @@ use eevee_chat::deny::Places;
 use eevee_chat::format::{Asked, Item, Status};
 use eevee_chat::store::{FileStore, Reply};
 use eevee_chat::tools::ToolServer;
-use eevee_chat::{ChatConfig, ChatId, actions, host};
+use eevee_chat::{ChatId, Host, Opening, Plan, Product, actions, host};
 
 fn main() {
     let usage = "usage: [REAL_CHAT_LEVEL=ask|auto] real-chat <path to chat-tools> \
@@ -49,8 +49,6 @@ fn main() {
     let store = FileStore::new(&state).unwrap();
     println!("state: {}\nworkdir: {}", state.display(), workdir.display());
 
-    let transcripts = store.clone();
-    let spec_workdir = workdir.clone();
     let (agent, settings) = match cli.as_str() {
         "claude" => (
             Agent::Claude {
@@ -90,43 +88,46 @@ fn main() {
     // Codex at auto with the user's settings runs their MCP servers outside its sandbox, so eevee-chat
     // refuses it the deny list (`session_spec`); that check runs without one.
     let deny = !(cli == "codex" && level == Level::Auto);
-    let mut config = ChatConfig::new(move |chat: &ChatId, _: &serde_json::Value| {
-        Ok(RunSpec {
-            agent: agent.clone(),
-            profile: Profile {
-                level,
-                settings,
-                folders: Vec::new(),
-                network: true,
-                web,
-                effort: None,
-                keep_session: true,
-            },
-            workdir: spec_workdir.clone(),
-            placement: Placement::Local,
-            login: Login::Stored,
-            additions: Additions::default(),
-            system_prompt: None,
-            answer_schema: None,
-            resume: None,
-            timeout: Duration::from_secs(600),
-            transcript_dir: transcripts.folder(chat).join("transcript"),
-            allow_full_locally: false,
-            parent_env: None,
-            before: Vec::new(),
-            services: Vec::new(),
-            after: Vec::new(),
-        })
+    let mut plan = Plan::new(RunSpec {
+        agent,
+        profile: Profile {
+            level,
+            settings,
+            folders: Vec::new(),
+            network: true,
+            web,
+            effort: None,
+            keep_session: true,
+        },
+        workdir: workdir.clone(),
+        placement: Placement::Local,
+        login: Login::Stored,
+        additions: Additions::default(),
+        system_prompt: None,
+        answer_schema: None,
+        resume: None,
+        timeout: Duration::from_secs(600),
+        // Each chat's, as it opens.
+        transcript_dir: std::path::PathBuf::new(),
+        allow_full_locally: false,
+        parent_env: None,
+        before: Vec::new(),
+        services: Vec::new(),
+        after: Vec::new(),
     });
-    config.tools = Some(ToolServer {
+    plan.tools = vec![ToolServer {
         name: "chat".into(),
         command: vec![tools.display().to_string(), state.display().to_string()],
-    });
-    config.reads = true;
-    config.deny = deny.then(|| Places {
+    }];
+    plan.reads = true;
+    plan.deny = deny.then(|| Places {
         plugin_state: state.clone(),
         writable: Vec::new(),
     });
+    let product = HandCheck {
+        plan,
+        store: store.clone(),
+    };
 
     let chat = actions::new_chat(
         &store,
@@ -140,11 +141,26 @@ fn main() {
     );
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let running = scope.spawn(|| host::run(&store, &config, &stop));
+        let running = scope.spawn(|| host::run(&store, &product, &Host::default(), &stop));
         talk(&store, &chat);
         stop.store(true, Ordering::SeqCst);
         running.join().unwrap().unwrap();
     });
+}
+
+/// The example's product: every chat's session opens with `plan`, its transcript in the chat's
+/// folder.
+struct HandCheck {
+    plan: Plan,
+    store: FileStore,
+}
+
+impl Product for HandCheck {
+    fn open(&self, opening: &Opening) -> Result<Plan, String> {
+        let mut plan = self.plan.clone();
+        plan.spec.transcript_dir = self.store.folder(opening.chat).join("transcript");
+        Ok(plan)
+    }
 }
 
 /// Sends each line typed, printing the chat's items as they settle, until an empty line.

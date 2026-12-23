@@ -18,8 +18,10 @@
 //!   tables. The store is the only place a chat lives: actions and the host share nothing else.
 //! - [`host::run`], on a thread of the product's long-lived process, polls the store, claims each
 //!   chat with a message waiting, and runs it on a thread of its own, which keeps the chat's
-//!   eevee session between messages, unless the product has it given up once the chat is idle
-//!   ([`ChatConfig::release_idle`]), and writes what the agent says back to the store.
+//!   eevee session between messages and writes what the agent says back to the store. The host
+//!   takes only what holds for every chat ([`Host`]: how many run at once, how often it polls);
+//!   the product's [`Product`] gives each chat's session its own [`Plan`] as it opens (its spec,
+//!   tools, how long it lives, what it says) and hears when it closes.
 //!
 //! - The product's own tools ([`tools`]), which the agent calls without asking, are served
 //!   over MCP from the product's binary, with a built-in `propose` that points the user at one
@@ -40,6 +42,7 @@ pub mod tools;
 
 use std::fmt;
 use std::io::Read;
+use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -49,7 +52,7 @@ use eevee::spec::{Agent, Level, McpServer, RunSpec};
 use serde::{Deserialize, Serialize};
 
 /// The variable the host sets to the chat's id in every chat session's environment
-/// ([`ChatConfig::session_spec`]), which the agent's CLI passes on to the commands the agent
+/// ([`Plan::session_spec`]), which the agent's CLI passes on to the commands the agent
 /// runs, so a product's command can tell it was started by a chat's agent
 /// ([`started_by_agent`]).
 pub const AGENT_VAR: &str = "EEVEE_CHAT_AGENT";
@@ -64,7 +67,7 @@ pub const AGENT_VAR: &str = "EEVEE_CHAT_AGENT";
 /// to, as most would. It isn't a boundary: an agent can unset the variable first, and Codex leaves
 /// it out of its commands when the user's Codex config narrows `shell_environment_policy`
 /// (`inherit = "core"` or `"none"`, or an `include_only` without it). At `full` the boundary is
-/// the deny list ([`ChatConfig::deny`]).
+/// the deny list ([`Plan::deny`]).
 pub fn started_by_agent() -> bool {
     std::env::var_os(AGENT_VAR).is_some()
 }
@@ -121,15 +124,69 @@ impl HostId {
     }
 }
 
-/// What turns a chat's settings into what its session opens with ([`ChatConfig::spec`]).
-pub type MakeSpec =
-    dyn Fn(&ChatId, &serde_json::Value) -> std::result::Result<Opening, String> + Send + Sync;
+/// A product's chats: what each chat's session opens with ([`Product::open`]), and what the
+/// product does once it closes ([`Product::closed`]). The host ([`host::run`]) calls both on the
+/// chat's own thread, so one chat's slow `open` holds up no other chat.
+pub trait Product: Send + Sync {
+    /// The chat's session is about to open: at its first turn, at a turn after the session
+    /// closed, or again, with [`Opening::resume_failed`], once the stored session couldn't be
+    /// resumed. Returns what the session opens with; an `Err` ends the turn failed with its
+    /// message, and the chat keeps its stored session id, so its next message tries to resume
+    /// that session again.
+    fn open(&self, opening: &Opening) -> std::result::Result<Plan, String>;
 
-/// What a chat's session opens with: its spec, and what the product says as it opens. A
-/// product whose spec step says nothing returns its [`RunSpec`] alone (`From<RunSpec>`).
+    /// The chat's session has closed, `why` saying how, its agent stopped. The host calls it
+    /// once for each span that starts with an `open` returning a [`Plan`], before it gives up
+    /// the chat: when the session that plan, or a retry's, opened ends, or when none opened,
+    /// such as when the agent couldn't start (then [`Closed::Failed`]). An `open` that returned
+    /// `Err` with no plan before it in the span gets none: what it set up is its own to undo.
+    /// The product lets go here what its plan's session needed, such as a daemon or a folder.
+    fn closed(&self, _chat: &ChatId, _why: Closed) {}
+}
+
+/// What the host tells [`Product::open`].
+pub struct Opening<'a> {
+    pub chat: &'a ChatId,
+    /// The product's settings, as [`actions::new_chat`] got them.
+    pub settings: &'a serde_json::Value,
+    /// Whether the host resumes the chat's stored session with the plan, rather than starting
+    /// a new one.
+    pub resuming: bool,
+    /// Why the stored session couldn't be resumed, when the host calls `open` again for a new
+    /// session: such as a session its CLI no longer has, or, on a provider, the provider's
+    /// error (`eevee::error::Kind::Sandbox`) or a time limit (`Timeout`). The plan then
+    /// starts a new session, with a note saying the earlier messages are gone, so a product
+    /// whose failure may pass returns `Err` instead, which fails only this message and keeps
+    /// the stored session for the next. A CLI that isn't installed fails the turn without this
+    /// call.
+    pub resume_failed: Option<&'a eevee::error::Error>,
+    /// The working folder of the session's last turn ([`store::Head::workdir`]).
+    pub last_workdir: Option<&'a Path>,
+    /// Shows the user `text` while `open` runs, such as "Rebuilding the environment (2 of 5)",
+    /// as a note after the user's message, which each call replaces and which stays once the
+    /// session has opened.
+    pub progress: &'a dyn Fn(&str),
+}
+
+/// What a chat's session opens with ([`Product::open`]): its spec, what the host adds to it
+/// ([`Plan::session_spec`]), how long the session lives, and what the product says as it opens.
 #[derive(Clone, Debug)]
-pub struct Opening {
+pub struct Plan {
+    /// The session's spec. The host sets its `resume` from the session id the store keeps.
     pub spec: RunSpec,
+    /// The servers of the product's tools, which the agent calls without asking.
+    pub tools: Vec<tools::ToolServer>,
+    /// Whether the agent runs the read-only command preset ([`reads`]) without asking.
+    pub reads: bool,
+    /// The base deny list, with the product's places ([`deny`]), which the agent is refused at
+    /// every level.
+    pub deny: Option<deny::Places>,
+    /// How long the session lives once its turns end.
+    pub keep: Keep,
+    /// Whether a turn the user stopped closes the session ([`Closed::Stopped`]) rather than
+    /// keeping it as [`Plan::keep`] says, such as a session on a provider whose environment
+    /// should go now. A steer isn't a stop.
+    pub close_on_stop: bool,
     /// A line the agent reads before the user's message of the turn that opens the session,
     /// such as "Your earlier edits to the checkouts didn't carry over". The chat neither shows
     /// nor keeps it: the user's item holds the message alone.
@@ -139,24 +196,49 @@ pub struct Opening {
     pub notes: Vec<String>,
 }
 
-impl From<RunSpec> for Opening {
-    fn from(spec: RunSpec) -> Opening {
-        Opening {
-            spec,
-            agent_note: None,
-            notes: Vec::new(),
-        }
-    }
+/// How long a chat's session lives once a turn ends ([`Plan::keep`]). However long, it closes
+/// when the host stops, or gives the chat's place to another chat waiting while it is idle
+/// ([`Host::concurrency`]), and after a turn that failed; the next message opens it again,
+/// resuming the session id the store keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keep {
+    /// Closes once a turn ends with no message waiting: for a product whose agent must not run
+    /// between requests, such as a Devin session holding the user's settings in a folder the
+    /// product removes once a request ends. Claude Code runs only for each turn anyway.
+    UntilTurnEnds,
+    /// Closes once no turn has run for this long.
+    UntilIdle(Duration),
+    /// Stays open between turns, so an agent that runs one process for its session (Devin's,
+    /// Cursor's) isn't started and loaded again for each message.
+    WhileHostRuns,
 }
 
-/// What the product's host runs its chats with.
-pub struct ChatConfig {
-    /// Turns a chat's settings, the JSON the product gave [`actions::new_chat`], into the spec
-    /// of the session the chat runs on, with what the product says as it opens ([`Opening`]);
-    /// an `Err` ends the chat's turn failed with its message. The host calls it each time the
-    /// chat's session opens, not for each turn, and sets the spec's `resume` itself, from the
-    /// session id the store keeps.
-    pub spec: Box<MakeSpec>,
+/// How a chat's session closed ([`Product::closed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Closed {
+    /// A turn ended with no message waiting, and the plan keeps the session
+    /// [`Keep::UntilTurnEnds`].
+    TurnEnded,
+    /// The user stopped the session's last turn, and the plan keeps the session
+    /// [`Keep::UntilTurnEnds`] or closes it on a stop ([`Plan::close_on_stop`]).
+    Stopped,
+    /// No turn ran for the plan's [`Keep::UntilIdle`] time.
+    Idle,
+    /// The host gave the chat's place to another chat waiting ([`Host::concurrency`]).
+    Displaced,
+    /// The host stopped, or another host took the chat.
+    HostStopped,
+    /// The store no longer has the chat, such as one the product deleted.
+    Gone,
+    /// The session failed: its turn failed or couldn't start, no session opened, or the store
+    /// failed.
+    Failed,
+}
+
+/// What a host runs every chat with; what differs between chats is each one's [`Plan`].
+#[derive(Clone, Debug)]
+pub struct Host {
     /// How many chats the host runs at once, each holding its session (at least 1). Another
     /// chat with a message waiting waits until a running one ends its turn and gives up its
     /// session.
@@ -169,47 +251,37 @@ pub struct ChatConfig {
     /// host is stopping, and the longest the agent's text waits before it is written to the
     /// store.
     pub tick: Duration,
-    /// The server of the product's tools, which every chat's agent gets, and calls without
-    /// asking ([`ChatConfig::session_spec`]).
-    pub tools: Option<tools::ToolServer>,
-    /// Whether the agent runs the read-only command preset ([`reads`]) without asking.
-    pub reads: bool,
-    /// The base deny list, with the product's places ([`deny`]), which the agent is refused at
-    /// every level.
-    pub deny: Option<deny::Places>,
-    /// Whether a chat gives up its session, stopping its agent's process, and its claim as
-    /// soon as a turn ends with no message waiting, rather than keeping them for the next
-    /// message (`false`, the default). For a product whose agent must not run between requests,
-    /// such as a Devin session holding the user's settings in a folder the product removes once
-    /// a request ends; Claude Code runs only for each turn anyway. The next message opens the
-    /// session again, resuming the session id the store keeps.
-    pub release_idle: bool,
 }
 
-impl ChatConfig {
-    /// A config running `spec`'s sessions one chat at a time, polling the store every 250 ms,
-    /// with a 50 ms tick, no tools, reads, or deny list, and each chat keeping its session
-    /// between messages.
-    pub fn new<S: Into<Opening>>(
-        spec: impl Fn(&ChatId, &serde_json::Value) -> std::result::Result<S, String>
-        + Send
-        + Sync
-        + 'static,
-    ) -> ChatConfig {
-        ChatConfig {
-            spec: Box::new(move |chat, settings| spec(chat, settings).map(Into::into)),
+impl Default for Host {
+    /// One chat at a time, polling the store every 250 ms, with a 50 ms tick.
+    fn default() -> Host {
+        Host {
             concurrency: 1,
             poll: Duration::from_millis(250),
             tick: Duration::from_millis(50),
-            tools: None,
+        }
+    }
+}
+
+impl Plan {
+    /// A plan opening `spec` with no tools, reads, deny list, or notes, kept while the host
+    /// runs.
+    pub fn new(spec: RunSpec) -> Plan {
+        Plan {
+            spec,
+            tools: Vec::new(),
             reads: false,
             deny: None,
-            release_idle: false,
+            keep: Keep::WhileHostRuns,
+            close_on_stop: false,
+            agent_note: None,
+            notes: Vec::new(),
         }
     }
 
-    /// What `chat`'s session opens with: [`ChatConfig::spec`]'s, its spec with the product's tool
-    /// server, the read-only preset, and the deny list added, as each CLI takes them:
+    /// The spec `chat`'s session opens with: the plan's, with its tool servers, the read-only
+    /// preset, and the deny list added, as each CLI takes them:
     ///
     /// | | Tools | Reads | Deny list |
     /// | --- | --- | --- | --- |
@@ -218,23 +290,18 @@ impl ChatConfig {
     /// | Codex | the thread's config, approved (`approved_mcp_servers`) | none: its sandbox decides | none: Codex asks at `ask`, and its sandbox holds at `auto` with `profile.network` off; refused otherwise |
     /// | Cursor, other ACP agents | ACP's `mcpServers`, each call following the level | none | refused |
     ///
-    /// The tool server gets the chat's id in [`tools::CHAT_VAR`]. Reads a CLI can't take are
+    /// Each tool server gets the chat's id in [`tools::CHAT_VAR`]. Reads a CLI can't take are
     /// left out, which only means it asks more; a deny list a CLI can't take refuses the
-    /// session, as does a server name other than letters, digits, `-`, and `_`, or one the
-    /// spec's servers already use. Every CLI's environment gets the chat's id in [`AGENT_VAR`],
-    /// replacing any the product's spec set. With the deny list, a folder of `profile.folders` that holds,
-    /// is, or lies in the product's state folder refuses the session too ([`deny`] says why).
-    pub fn session_spec(
-        &self,
-        chat: &ChatId,
-        settings: &serde_json::Value,
-    ) -> std::result::Result<Opening, String> {
-        let mut opening = (self.spec)(chat, settings)?;
-        let spec = &mut opening.spec;
+    /// session, as does a server name other than letters, digits, `-`, and `_`, or one another
+    /// server already uses. Every CLI's environment gets the chat's id in [`AGENT_VAR`],
+    /// replacing any the plan's spec set. With the deny list, a folder of `profile.folders`
+    /// that holds, is, or lies in the product's state folder refuses the session too ([`deny`]
+    /// says why).
+    pub fn session_spec(&self, chat: &ChatId) -> std::result::Result<RunSpec, String> {
+        let mut spec = self.spec.clone();
         (spec.additions.env).insert(AGENT_VAR.to_string(), chat.to_string());
-        let server = self.tools.as_ref().map(|server| &server.name);
-        if let Some(server) = &self.tools {
-            let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+        for server in &self.tools {
             if server.name.is_empty() || !server.name.bytes().all(plain) {
                 return Err(format!(
                     "the tool server's name {:?} isn't letters, digits, - and _",
@@ -256,13 +323,14 @@ impl ChatConfig {
         if let Some(places) = &self.deny {
             places.check_folders(&spec.profile.folders)?;
         }
+        let names = self.tools.iter().map(|server| &server.name);
         let workdir = spec.workdir.clone();
         let (level, network) = (spec.profile.level, spec.profile.network);
         match &mut spec.agent {
             Agent::Claude { options, .. } => {
                 options
                     .allowed_tools
-                    .extend(server.map(|n| format!("mcp__{n}")));
+                    .extend(names.map(|n| format!("mcp__{n}")));
                 if self.reads {
                     options.allowed_tools.extend(reads::claude());
                 }
@@ -273,7 +341,7 @@ impl ChatConfig {
                 }
             }
             Agent::Devin { options, .. } => {
-                options.allow.extend(server.map(|n| format!("mcp__{n}__*")));
+                options.allow.extend(names.map(|n| format!("mcp__{n}__*")));
                 if self.reads {
                     options.allow.extend(reads::devin());
                 }
@@ -284,7 +352,7 @@ impl ChatConfig {
             // Codex has no rules by tool, command, or path: only its own asking at `ask`, or
             // its sandbox at `auto` with the network off, stops what the deny list is for.
             Agent::Codex { options, .. } => {
-                options.approved_mcp_servers.extend(server.cloned());
+                options.approved_mcp_servers.extend(names.cloned());
                 let unheld = match level {
                     Level::Full => Some("at level full"),
                     Level::Auto if network => Some("at level auto with profile.network on"),
@@ -307,7 +375,7 @@ impl ChatConfig {
             }
             Agent::Cursor { .. } | Agent::Acp { .. } => {}
         }
-        Ok(opening)
+        Ok(spec)
     }
 }
 
@@ -382,50 +450,47 @@ mod tests {
         Additions, ClaudeOptions, CodexOptions, CursorOptions, DevinOptions, Login, Placement,
         Profile, Settings,
     };
-    use serde_json::json;
     use std::path::PathBuf;
 
-    /// A config whose chats run `agent` at `level`, with the tool server `chat`, the reads, and
-    /// the deny list of a state folder that doesn't exist.
-    fn config(agent: Agent, level: Level) -> ChatConfig {
-        let mut config = ChatConfig::new(move |_: &ChatId, _: &serde_json::Value| {
-            Ok(RunSpec {
-                agent: agent.clone(),
-                profile: Profile {
-                    level,
-                    settings: Settings::User,
-                    folders: Vec::new(),
-                    network: true,
-                    web: true,
-                    effort: None,
-                    keep_session: true,
-                },
-                workdir: PathBuf::from("/work"),
-                placement: Placement::Local,
-                login: Login::Stored,
-                additions: Additions::default(),
-                system_prompt: None,
-                answer_schema: None,
-                resume: None,
-                timeout: Duration::from_secs(60),
-                transcript_dir: PathBuf::from("/transcript"),
-                allow_full_locally: false,
-                parent_env: None,
-                before: Vec::new(),
-                services: Vec::new(),
-                after: Vec::new(),
-            })
+    /// A plan running `agent` at `level`, with the tool server `chat`, the reads, and the deny
+    /// list of a state folder that doesn't exist.
+    fn plan(agent: Agent, level: Level) -> Plan {
+        let mut plan = Plan::new(RunSpec {
+            agent,
+            profile: Profile {
+                level,
+                settings: Settings::User,
+                folders: Vec::new(),
+                network: true,
+                web: true,
+                effort: None,
+                keep_session: true,
+            },
+            workdir: PathBuf::from("/work"),
+            placement: Placement::Local,
+            login: Login::Stored,
+            additions: Additions::default(),
+            system_prompt: None,
+            answer_schema: None,
+            resume: None,
+            timeout: Duration::from_secs(60),
+            transcript_dir: PathBuf::from("/transcript"),
+            allow_full_locally: false,
+            parent_env: None,
+            before: Vec::new(),
+            services: Vec::new(),
+            after: Vec::new(),
         });
-        config.tools = Some(tools::ToolServer {
+        plan.tools = vec![tools::ToolServer {
             name: "chat".into(),
             command: vec!["/bin/plugin".into(), "mcp".into()],
-        });
-        config.reads = true;
-        config.deny = Some(deny::Places {
+        }];
+        plan.reads = true;
+        plan.deny = Some(deny::Places {
             plugin_state: PathBuf::from("/nonexistent-state"),
             writable: Vec::new(),
         });
-        config
+        plan
     }
 
     fn has(rules: &[String], rule: &str) -> bool {
@@ -435,7 +500,7 @@ mod tests {
     #[test]
     fn claude_gets_the_server_allowed_the_reads_and_the_deny_list() {
         let chat = ChatId::new().unwrap();
-        let config = config(
+        let plan = plan(
             Agent::Claude {
                 model: None,
                 options: ClaudeOptions {
@@ -445,7 +510,7 @@ mod tests {
             },
             Level::Ask,
         );
-        let spec = config.session_spec(&chat, &json!({})).unwrap().spec;
+        let spec = plan.session_spec(&chat).unwrap();
         let Agent::Claude { options, .. } = &spec.agent else {
             panic!("{spec:?}");
         };
@@ -484,10 +549,7 @@ mod tests {
             model: None,
             options: DevinOptions::default(),
         };
-        let spec = config(agent, Level::Ask)
-            .session_spec(&chat, &json!({}))
-            .unwrap()
-            .spec;
+        let spec = plan(agent, Level::Ask).session_spec(&chat).unwrap();
         let Agent::Devin { options, .. } = &spec.agent else {
             panic!("{spec:?}");
         };
@@ -515,18 +577,40 @@ mod tests {
         spec.check().unwrap();
     }
 
-    /// `config` with `change` made to each spec it makes.
-    fn with(
-        mut config: ChatConfig,
-        change: impl Fn(&mut RunSpec) + Send + Sync + 'static,
-    ) -> ChatConfig {
-        let spec = config.spec;
-        config.spec = Box::new(move |chat, settings| {
-            let mut made = spec(chat, settings)?;
-            change(&mut made.spec);
-            Ok(made)
-        });
-        config
+    #[test]
+    fn each_tool_server_is_added_and_allowed() {
+        let chat = ChatId::new().unwrap();
+        let server = |name: &str| tools::ToolServer {
+            name: name.into(),
+            command: vec![format!("/bin/{name}")],
+        };
+        let claude = Agent::Claude {
+            model: None,
+            options: ClaudeOptions::default(),
+        };
+        let codex = Agent::Codex {
+            model: None,
+            options: CodexOptions::default(),
+        };
+        for agent in [claude, codex] {
+            let mut plan = plan(agent, Level::Ask);
+            plan.tools = vec![server("one"), server("two")];
+            let spec = plan.session_spec(&chat).unwrap();
+            let names: Vec<&str> = (spec.additions.mcp_servers.iter())
+                .map(|s| s.name.as_str())
+                .collect();
+            assert_eq!(names, ["one", "two"]);
+            match &spec.agent {
+                Agent::Claude { options, .. } => {
+                    assert!(has(&options.allowed_tools, "mcp__one"));
+                    assert!(has(&options.allowed_tools, "mcp__two"));
+                }
+                Agent::Codex { options, .. } => {
+                    assert_eq!(options.approved_mcp_servers, ["one", "two"]);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -536,10 +620,7 @@ mod tests {
             model: None,
             options: CodexOptions::default(),
         };
-        let spec = config(codex.clone(), Level::Ask)
-            .session_spec(&chat, &json!({}))
-            .unwrap()
-            .spec;
+        let spec = plan(codex.clone(), Level::Ask).session_spec(&chat).unwrap();
         // No rules to add; eevee's Codex session puts the server in its thread's config,
         // approved, so its tools run without asking.
         let Agent::Codex { options, .. } = &spec.agent else {
@@ -559,10 +640,9 @@ mod tests {
             (Level::Full, false, Some("codex: at level full")),
             (Level::Full, true, Some("codex: at level full")),
         ] {
-            let mut config = with(config(codex.clone(), level), move |spec| {
-                spec.profile.network = network;
-            });
-            let made = config.session_spec(&chat, &json!({}));
+            let mut plan = plan(codex.clone(), level);
+            plan.spec.profile.network = network;
+            let made = plan.session_spec(&chat);
             match refused {
                 None => assert!(made.is_ok(), "{level:?} {network}: {made:?}"),
                 Some(why) => {
@@ -571,8 +651,8 @@ mod tests {
                     assert!(refused.contains("profile.network false"), "{refused}");
                 }
             }
-            config.deny = None;
-            assert!(config.session_spec(&chat, &json!({})).is_ok());
+            plan.deny = None;
+            assert!(plan.session_spec(&chat).is_ok());
         }
     }
 
@@ -584,10 +664,9 @@ mod tests {
             options: ClaudeOptions::default(),
         };
         let folders = |folder: &str| {
-            let folder = PathBuf::from(folder);
-            with(config(claude.clone(), Level::Ask), move |spec| {
-                spec.profile.folders = vec![PathBuf::from("/data"), folder.clone()];
-            })
+            let mut plan = plan(claude.clone(), Level::Ask);
+            plan.spec.profile.folders = vec![PathBuf::from("/data"), PathBuf::from(folder)];
+            plan
         };
         for folder in [
             "/nonexistent-state",
@@ -596,22 +675,22 @@ mod tests {
             "/nonexistent-state/work/c1",
             "/",
         ] {
-            let refused = folders(folder).session_spec(&chat, &json!({})).unwrap_err();
+            let refused = folders(folder).session_spec(&chat).unwrap_err();
             assert!(
                 refused.contains("holds, is, or lies in"),
                 "{folder}: {refused}"
             );
         }
         for folder in ["data", "/data/../nonexistent-state"] {
-            let refused = folders(folder).session_spec(&chat, &json!({})).unwrap_err();
+            let refused = folders(folder).session_spec(&chat).unwrap_err();
             assert!(refused.contains("without `..`"), "{folder}: {refused}");
         }
         for folder in ["/nonexistent-state-2", "/data/nonexistent-state"] {
-            assert!(folders(folder).session_spec(&chat, &json!({})).is_ok());
+            assert!(folders(folder).session_spec(&chat).is_ok());
         }
-        let mut config = folders("/nonexistent-state/chats");
-        config.deny = None;
-        assert!(config.session_spec(&chat, &json!({})).is_ok());
+        let mut plan = folders("/nonexistent-state/chats");
+        plan.deny = None;
+        assert!(plan.session_spec(&chat).is_ok());
     }
 
     #[test]
@@ -627,11 +706,11 @@ mod tests {
                 env: BTreeMap::new(),
             },
         ] {
-            let mut config = config(agent, Level::Ask);
-            let refused = config.session_spec(&chat, &json!({})).unwrap_err();
+            let mut plan = plan(agent, Level::Ask);
+            let refused = plan.session_spec(&chat).unwrap_err();
             assert!(refused.contains("deny"), "{refused}");
-            config.deny = None;
-            let spec = config.session_spec(&chat, &json!({})).unwrap().spec;
+            plan.deny = None;
+            let spec = plan.session_spec(&chat).unwrap();
             assert_eq!(spec.additions.mcp_servers.len(), 1);
         }
     }
@@ -643,28 +722,29 @@ mod tests {
             model: None,
             options: ClaudeOptions::default(),
         };
-        let mut config = config(claude, Level::Ask);
+        let mut plan = plan(claude, Level::Ask);
         for name in ["", "my tools", "a__b(", "x/y"] {
-            config.tools.as_mut().unwrap().name = name.into();
-            let refused = config.session_spec(&chat, &json!({})).unwrap_err();
+            plan.tools[0].name = name.into();
+            let refused = plan.session_spec(&chat).unwrap_err();
             assert!(refused.contains("isn't letters"), "{refused}");
         }
-        config.tools.as_mut().unwrap().name = "chat".into();
-        let spec = config.spec;
-        config.spec = Box::new(move |chat, settings| {
-            let mut made = spec(chat, settings)?;
-            made.spec.additions.mcp_servers.push(McpServer {
-                name: "chat".into(),
-                command: vec!["other".into()],
-                env: BTreeMap::new(),
-            });
-            Ok(made)
+        plan.tools[0].name = "chat".into();
+        // Taken by the spec's own server, or by another of the plan's.
+        let mut taken = plan.clone();
+        taken.spec.additions.mcp_servers.push(McpServer {
+            name: "chat".into(),
+            command: vec!["other".into()],
+            env: BTreeMap::new(),
         });
-        let refused = config.session_spec(&chat, &json!({})).unwrap_err();
-        assert!(
-            refused.contains("already has an MCP server named chat"),
-            "{refused}"
-        );
+        let mut twice = plan.clone();
+        twice.tools.push(plan.tools[0].clone());
+        for plan in [taken, twice] {
+            let refused = plan.session_spec(&chat).unwrap_err();
+            assert!(
+                refused.contains("already has an MCP server named chat"),
+                "{refused}"
+            );
+        }
     }
 
     #[test]
@@ -674,13 +754,10 @@ mod tests {
             model: None,
             options: ClaudeOptions::default(),
         };
-        let mut config = with(config(claude.clone(), Level::Ask), |spec| {
-            spec.additions
-                .env
-                .insert(AGENT_VAR.into(), "the product's".into());
-        });
-        (config.tools, config.reads, config.deny) = (None, false, None);
-        let spec = config.session_spec(&chat, &json!({})).unwrap().spec;
+        let mut plan = plan(claude.clone(), Level::Ask);
+        (plan.spec.additions.env).insert(AGENT_VAR.into(), "the product's".into());
+        (plan.tools, plan.reads, plan.deny) = (Vec::new(), false, None);
+        let spec = plan.session_spec(&chat).unwrap();
         assert_eq!(spec.agent, claude);
         assert!(spec.additions.mcp_servers.is_empty());
         // But for the variable marking the agent's environment, the host's.

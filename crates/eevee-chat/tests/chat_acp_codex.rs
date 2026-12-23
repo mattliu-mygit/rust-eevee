@@ -1,8 +1,8 @@
 //! The host against stand-in Devin and Cursor (eevee's `acp-agent`, as `devin` and as `agent`)
 //! and Codex (`codex-app-server`), as `chat_claude.rs` runs it against Claude: a message gets
 //! the agent's answer and the next continues the agent's session, on the same Devin unless
-//! the chat gives its session up once idle (`release_idle`); messages sent while a turn
-//! runs queue, a stop holds them, and a steer runs next, or on Codex goes into the running
+//! the chat's plan closes its session once its turn ends, once idle, or on a stop
+//! (`Plan::keep`, `Plan::close_on_stop`); messages sent while a turn runs queue, a stop holds them, and a steer runs next, or on Codex goes into the running
 //! turn; the agent's approvals and questions wait for the answer the user confirmed; and the
 //! agent calls the product's tools.
 
@@ -14,13 +14,15 @@ mod common;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use common::{NOT_CONFIRMED, WAIT, World, item, needs_you, notes, option, queue, queued, said};
+use common::{
+    Chats, NOT_CONFIRMED, WAIT, World, item, needs_you, notes, option, queue, queued, said,
+};
 use eevee::spec::{Agent, CodexOptions, CursorOptions, DevinOptions, Level, Settings};
 use eevee_chat::deny::Places;
 use eevee_chat::format::{Chat, Item, Status};
 use eevee_chat::store::{Reply, Steer, Store};
 use eevee_chat::tools::{CHAT_VAR, ToolServer};
-use eevee_chat::{AGENT_VAR, ChatConfig, ChatId, Kind, actions};
+use eevee_chat::{AGENT_VAR, ChatId, Closed, Keep, Kind, actions};
 use eevee_sandbox::spawn::Spawn;
 use serde_json::{Value, json};
 
@@ -30,29 +32,30 @@ const GREETED: &str =
     "The tool said: Hello, Ada, from the chat's tool, which the chat's agent started.";
 
 impl World {
-    /// The host's config for chats of `agent` at `ask`, with the tool server `chat`, the reads,
-    /// and, when `deny`, the deny list.
-    fn of(&self, agent: Agent, deny: bool) -> ChatConfig {
+    /// The host's chats of `agent` at `ask`, with the tool server `chat`, the reads, and, when
+    /// `deny`, the deny list.
+    fn of(&self, agent: Agent, deny: bool) -> Chats {
         let state = self.root.join("state");
-        let mut config = self.config(1, move |_, base| {
+        let chats = self.config(1, move |_, base| {
             Ok(base.spec(agent.clone(), Level::Ask, Settings::User))
         });
-        config.tools = Some(ToolServer {
-            name: "chat".into(),
-            command: vec![
-                env!("CARGO_BIN_EXE_chat-tools").into(),
-                state.display().to_string(),
-            ],
-        });
-        config.reads = true;
-        config.deny = deny.then(|| Places {
-            plugin_state: state,
-            writable: Vec::new(),
-        });
-        config
+        chats.planning(move |_, plan| {
+            plan.tools = vec![ToolServer {
+                name: "chat".into(),
+                command: vec![
+                    env!("CARGO_BIN_EXE_chat-tools").into(),
+                    state.display().to_string(),
+                ],
+            }];
+            plan.reads = true;
+            plan.deny = deny.then(|| Places {
+                plugin_state: state.clone(),
+                writable: Vec::new(),
+            });
+        })
     }
 
-    fn devin(&self) -> ChatConfig {
+    fn devin(&self) -> Chats {
         let agent = Agent::Devin {
             model: Some("devin-model".into()),
             options: DevinOptions::default(),
@@ -61,7 +64,7 @@ impl World {
     }
 
     /// Cursor takes no deny rules from eevee, so its chats run without the deny list.
-    fn cursor(&self) -> ChatConfig {
+    fn cursor(&self) -> Chats {
         let agent = Agent::Cursor {
             model: Some("cursor-model".into()),
             options: CursorOptions::default(),
@@ -69,7 +72,7 @@ impl World {
         self.of(agent, false)
     }
 
-    fn codex(&self) -> ChatConfig {
+    fn codex(&self) -> Chats {
         let agent = Agent::Codex {
             model: None,
             options: CodexOptions::default(),
@@ -196,71 +199,149 @@ fn devin_answers_continues_its_session_and_calls_the_products_tools() {
     );
 }
 
+/// The pid of the `n`th Devin the stand-ins started, and whether it still runs.
+fn devin_runs(world: &World, n: usize) -> bool {
+    let pid = world.logged("started")[n]["pid"].as_i64().unwrap() as libc::pid_t;
+    // SAFETY: signal 0 only asks whether the process is there.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Waits until `chat` has no claim.
+#[track_caller]
+fn unclaimed(world: &World, chat: &ChatId) {
+    let since = Instant::now();
+    while world.store.read(chat).unwrap().head.claim.is_some() {
+        assert!(since.elapsed() < WAIT, "still claimed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
-fn with_release_idle_devin_stops_once_its_turn_ends_and_the_next_message_resumes_its_session() {
-    for release in [false, true] {
-        let world = World::new("chat-devin-release");
-        let mut config = world.devin();
-        config.release_idle = release;
+fn devin_keeps_its_session_as_its_plan_says_and_the_next_message_resumes_it() {
+    let idle = Duration::from_millis(500);
+    for keep in [
+        Keep::WhileHostRuns,
+        Keep::UntilTurnEnds,
+        Keep::UntilIdle(idle),
+    ] {
+        let world = World::new("chat-devin-keep");
+        let config = world.devin().planning(move |_, plan| plan.keep = keep);
         let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
         let claimed = || world.store.read(&chat).unwrap().head.claim.is_some();
         world.with_host(&config, || {
             actions::send(&world.store, &chat, "Hello?").unwrap();
             world.ended(&chat, 1);
-            let pid = world.logged("started")[0]["pid"].as_i64().unwrap() as libc::pid_t;
-            // SAFETY: signal 0 only asks whether the process is there.
-            let running = || unsafe { libc::kill(pid, 0) } == 0;
-            if release {
-                // The session stops before the claim goes.
-                let since = Instant::now();
-                while claimed() {
-                    assert!(since.elapsed() < WAIT, "still claimed");
-                    std::thread::sleep(Duration::from_millis(10));
+            let ended = Instant::now();
+            match keep {
+                Keep::WhileHostRuns => {
+                    // Some polls on, the idle chat still holds its session.
+                    std::thread::sleep(Duration::from_millis(100));
+                    assert!(claimed() && devin_runs(&world, 0), "Devin stopped");
                 }
-                assert!(!running(), "Devin {pid} still runs");
-            } else {
-                // Some polls on, the idle chat still holds its session.
-                std::thread::sleep(Duration::from_millis(100));
-                assert!(claimed() && running(), "Devin {pid} stopped");
+                Keep::UntilTurnEnds => {
+                    // The session stops before the claim goes.
+                    unclaimed(&world, &chat);
+                    assert!(!devin_runs(&world, 0), "Devin still runs");
+                }
+                Keep::UntilIdle(idle) => {
+                    unclaimed(&world, &chat);
+                    assert!(
+                        ended.elapsed() >= idle,
+                        "closed after {:?}",
+                        ended.elapsed()
+                    );
+                    assert!(!devin_runs(&world, 0), "Devin still runs");
+                }
             }
             actions::send(&world.store, &chat, "Again").unwrap();
             let read = world.ended(&chat, 2);
             assert_eq!(turn(&read, 2).last(), Some(&item("ended", "Completed", "")));
+            if keep == Keep::UntilTurnEnds {
+                // A turn the user stopped closes it as stopped.
+                unclaimed(&world, &chat);
+                world.running(&chat, "slow", |_| world.logged("prompt").len() == 3);
+                actions::stop(&world.store, &chat).unwrap();
+                world.ended(&chat, 3);
+                unclaimed(&world, &chat);
+            }
         });
         let session = world.store.read(&chat).unwrap().head.session_id.unwrap();
-        if release {
-            // A second Devin, which loaded the first one's session.
-            assert_eq!(world.argvs().len(), 2, "{:?}", world.argvs());
-            assert_eq!(world.logged("load")[0]["params"]["sessionId"], session);
-        } else {
-            assert_eq!(world.argvs().len(), 1, "{:?}", world.argvs());
-            assert!(world.logged("load").is_empty());
+        let closes: Vec<Closed> = config.closes().into_iter().map(|(_, why)| why).collect();
+        match keep {
+            Keep::WhileHostRuns => {
+                assert_eq!(world.argvs().len(), 1, "{:?}", world.argvs());
+                assert!(world.logged("load").is_empty());
+                assert_eq!(closes, [Closed::HostStopped]);
+            }
+            Keep::UntilTurnEnds => {
+                // Each message's Devin loaded the first one's session.
+                assert_eq!(world.argvs().len(), 3, "{:?}", world.argvs());
+                assert_eq!(world.logged("load")[0]["params"]["sessionId"], session);
+                assert_eq!(
+                    closes,
+                    [Closed::TurnEnded, Closed::TurnEnded, Closed::Stopped]
+                );
+            }
+            Keep::UntilIdle(_) => {
+                assert_eq!(world.argvs().len(), 2, "{:?}", world.argvs());
+                assert_eq!(world.logged("load")[0]["params"]["sessionId"], session);
+                assert_eq!(closes, [Closed::Idle, Closed::HostStopped]);
+            }
         }
     }
 }
 
 #[test]
+fn a_plan_that_closes_on_stop_ends_its_session_at_a_stop_but_not_a_steer() {
+    let world = World::new("chat-devin-close-on-stop");
+    let config = world.devin().planning(|_, plan| plan.close_on_stop = true);
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
+    world.with_host(&config, || {
+        // "slow" holds its turn until cancelled.
+        world.running(&chat, "slow", |_| world.logged("prompt").len() == 1);
+        actions::steer(&world.store, &chat, Steer::Text("Now".into())).unwrap();
+        world.ended(&chat, 2);
+        assert!(config.closes().is_empty(), "{:?}", config.closes());
+        world.running(&chat, "slow", |_| world.logged("prompt").len() == 3);
+        actions::stop(&world.store, &chat).unwrap();
+        world.ended(&chat, 3);
+        // The session closed with the stopped turn; the chat keeps its claim until idle.
+        let since = Instant::now();
+        while config.closes().is_empty() {
+            assert!(since.elapsed() < WAIT, "never closed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!devin_runs(&world, 0), "Devin still runs");
+        actions::send(&world.store, &chat, "Hello?").unwrap();
+        world.ended(&chat, 4);
+    });
+    // A second Devin resumed the session for the message after the stop.
+    let session = world.store.read(&chat).unwrap().head.session_id.unwrap();
+    assert_eq!(world.argvs().len(), 2, "{:?}", world.argvs());
+    assert_eq!(world.logged("load")[0]["params"]["sessionId"], session);
+    let closes: Vec<Closed> = config.closes().into_iter().map(|(_, why)| why).collect();
+    assert_eq!(closes, [Closed::Stopped, Closed::HostStopped]);
+}
+
+#[test]
 fn an_opening_says_its_notes_and_a_session_resumed_elsewhere_tells_the_agent() {
     let world = World::new("chat-devin-opening");
-    let mut config = world.devin();
-    // Each message opens the session again: the first starts it, the rest resume it.
-    config.release_idle = true;
     let moved = world.root.join("moved");
     std::fs::create_dir_all(&moved).unwrap();
     let opens = std::sync::atomic::AtomicUsize::new(0);
-    let made = config.spec;
-    config.spec = Box::new({
+    let config = world.devin().planning({
         let moved = moved.clone();
-        move |chat, settings| {
-            let mut opening = made(chat, settings)?;
+        move |opening, plan| {
+            // Each message opens the session again: the first starts it, the rest resume it.
+            plan.keep = Keep::UntilTurnEnds;
             let n = opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            assert_eq!(opening.resuming, n > 1);
             // The third and fourth open in another folder.
             if n >= 3 {
-                opening.spec.workdir = moved.clone();
+                plan.spec.workdir = moved.clone();
             }
-            opening.agent_note = Some(format!("Opening {n}."));
-            opening.notes = vec![format!("Opened {n}.")];
-            Ok(opening)
+            plan.agent_note = Some(format!("Opening {n}."));
+            plan.notes = vec![format!("Opened {n}.")];
         }
     });
     let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
@@ -312,13 +393,9 @@ fn an_opening_says_its_notes_and_a_session_resumed_elsewhere_tells_the_agent() {
 #[test]
 fn a_turn_past_its_timeout_ends_failed_saying_so_and_the_next_message_runs() {
     let world = World::new("chat-devin-timeout");
-    let mut config = world.devin();
-    let made = config.spec;
-    config.spec = Box::new(move |chat, settings| {
-        let mut opening = made(chat, settings)?;
-        opening.spec.timeout = Duration::from_secs(1);
-        Ok(opening)
-    });
+    let config = world
+        .devin()
+        .planning(|_, plan| plan.spec.timeout = Duration::from_secs(1));
     let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
     world.with_host(&config, || {
         // "slow" holds its turn until eevee cancels it at the timeout.
@@ -336,6 +413,9 @@ fn a_turn_past_its_timeout_ends_failed_saying_so_and_the_next_message_runs() {
         let read = world.ended(&chat, 2);
         assert_eq!(turn(&read, 2).last(), Some(&item("ended", "Completed", "")));
     });
+    // The failed turn closed its session; the next opened another.
+    let closes: Vec<Closed> = config.closes().into_iter().map(|(_, why)| why).collect();
+    assert_eq!(closes, [Closed::Failed, Closed::HostStopped]);
 }
 
 #[test]

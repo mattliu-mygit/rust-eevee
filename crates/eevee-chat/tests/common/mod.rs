@@ -6,13 +6,14 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use eevee::spec::{Additions, Agent, Level, Login, Placement, Profile, RunSpec, Settings};
 use eevee_chat::format::{Asked, Chat, Item, Status};
-use eevee_chat::store::{FileStore, Reply};
-use eevee_chat::{ChatConfig, ChatId, actions, host};
+use eevee_chat::store::{FileStore, Reply, Store};
+use eevee_chat::{ChatId, Closed, Host, Opening, Plan, Product, actions, host};
 use serde_json::Value;
 
 use crate::support::{Folder, stand_in};
@@ -91,24 +92,38 @@ impl World {
         }
     }
 
-    /// The host's config, polling and ticking fast, whose chats run the spec `spec` makes of
-    /// their settings and a [`Base`] spec.
+    /// What the host runs, polling and ticking fast, whose chats' sessions open as `open` plans
+    /// them from the opening and a [`Base`] spec.
+    pub fn chats(
+        &self,
+        concurrency: usize,
+        open: impl Fn(&Opening, Base) -> Result<Plan, String> + Send + Sync + 'static,
+    ) -> Chats {
+        Chats {
+            product: Planner {
+                open: Box::new(open),
+                closes: Mutex::default(),
+                root: self.root.clone(),
+                store: self.store.clone(),
+            },
+            host: Host {
+                concurrency,
+                poll: Duration::from_millis(5),
+                tick: Duration::from_millis(10),
+            },
+        }
+    }
+
+    /// [`World::chats`] whose plans are the spec `spec` makes of the chat's settings and a
+    /// [`Base`] spec, and nothing else.
     pub fn config(
         &self,
         concurrency: usize,
         spec: impl Fn(&Value, Base) -> Result<RunSpec, String> + Send + Sync + 'static,
-    ) -> ChatConfig {
-        let (root, store) = (self.root.clone(), self.store.clone());
-        let mut config = ChatConfig::new(move |chat: &ChatId, settings: &Value| {
-            spec(
-                settings,
-                Base::new(&root, store.folder(chat).join("transcript")),
-            )
-        });
-        config.concurrency = concurrency;
-        config.poll = Duration::from_millis(5);
-        config.tick = Duration::from_millis(10);
-        config
+    ) -> Chats {
+        self.chats(concurrency, move |opening, base| {
+            spec(opening.settings, base).map(Plan::new)
+        })
     }
 
     /// What the stand-ins logged, in order.
@@ -133,9 +148,14 @@ impl World {
             .collect()
     }
 
-    /// Runs `body` while a host runs the store's chats with `config`, then stops the host and
+    /// Runs `body` while a host runs the store's chats as `chats` says, then stops the host and
     /// waits for it to return.
-    pub fn with_host<T>(&self, config: &ChatConfig, body: impl FnOnce() -> T) -> T {
+    pub fn with_host<T>(&self, chats: &Chats, body: impl FnOnce() -> T) -> T {
+        self.with_host_on(&self.store, chats, body)
+    }
+
+    /// [`World::with_host`] with the host on `store`.
+    pub fn with_host_on<T>(&self, store: &dyn Store, chats: &Chats, body: impl FnOnce() -> T) -> T {
         /// Stops the host when dropped, also when `body` panics, so the test ends.
         struct Stop<'a>(&'a AtomicBool);
         impl Drop for Stop<'_> {
@@ -145,7 +165,7 @@ impl World {
         }
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| {
-            let running = scope.spawn(|| host::run(&self.store, config, &stop));
+            let running = scope.spawn(|| chats.run(store, &stop));
             let result = {
                 let _stop = Stop(&stop);
                 body()
@@ -190,6 +210,62 @@ impl World {
         let text = actions::answer_text(&self.store, chat, request, &reply).unwrap();
         let fingerprint = actions::fingerprint(&text);
         actions::answer_apply(&self.store, chat, request, reply, &fingerprint).unwrap();
+    }
+}
+
+type Open = dyn Fn(&Opening, Base) -> Result<Plan, String> + Send + Sync;
+
+/// The test's product, as the host gets it, and the host's settings.
+pub struct Chats {
+    pub product: Planner,
+    pub host: Host,
+}
+
+impl Chats {
+    /// These chats, with `change` made to each plan.
+    pub fn planning(self, change: impl Fn(&Opening, &mut Plan) + Send + Sync + 'static) -> Chats {
+        let Chats { product, host } = self;
+        let open = product.open;
+        Chats {
+            product: Planner {
+                open: Box::new(move |opening, base| {
+                    let mut plan = open(opening, base)?;
+                    change(opening, &mut plan);
+                    Ok(plan)
+                }),
+                ..product
+            },
+            host,
+        }
+    }
+
+    /// Runs the host on `store` until `stop` is set.
+    pub fn run(&self, store: &dyn Store, stop: &AtomicBool) -> eevee_chat::Result<()> {
+        host::run(store, &self.product, &self.host, stop)
+    }
+
+    /// Each close the product was told of, in order.
+    pub fn closes(&self) -> Vec<(ChatId, Closed)> {
+        self.product.closes.lock().unwrap().clone()
+    }
+}
+
+/// The test's product: plans each session with its `open`, and records each close.
+pub struct Planner {
+    open: Box<Open>,
+    closes: Mutex<Vec<(ChatId, Closed)>>,
+    root: PathBuf,
+    store: FileStore,
+}
+
+impl Product for Planner {
+    fn open(&self, opening: &Opening) -> Result<Plan, String> {
+        let transcript = self.store.folder(opening.chat).join("transcript");
+        (self.open)(opening, Base::new(&self.root, transcript))
+    }
+
+    fn closed(&self, chat: &ChatId, why: Closed) {
+        self.closes.lock().unwrap().push((chat.clone(), why));
     }
 }
 

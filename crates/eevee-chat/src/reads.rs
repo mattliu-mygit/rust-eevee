@@ -1,5 +1,5 @@
 //! The read-only command preset: commands an agent runs without asking at `ask` and `auto`
-//! ([`crate::ChatConfig::reads`]), so it can look around the machine, such as `du -sh
+//! ([`crate::Plan::reads`]), so it can look around the machine, such as `du -sh
 //! ~/.cache`, while everything else follows its level. Rendered per CLI: Claude Code's
 //! `--allowedTools` rules and Devin's allow rules; Codex has no rules by command, and its
 //! sandbox decides what runs.

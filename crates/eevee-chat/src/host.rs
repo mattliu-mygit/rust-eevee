@@ -1,32 +1,43 @@
 //! The host: runs chats' turns on eevee sessions, inside the product's long-lived process.
 //!
-//! [`run`] polls the store's change counter every [`ChatConfig::poll`]. When it moves, the host
+//! [`run`] polls the store's change counter every [`Host::poll`]. When it moves, the host
 //! lists the active chats ([`Store::active`]). Of the chats with a message waiting, it wakes the
 //! thread of each one it already holds, and claims each other one ([`Store::claim`]) while it
-//! holds fewer than [`ChatConfig::concurrency`], starting a thread for it. The rest stay
+//! holds fewer than [`Host::concurrency`], starting a thread for it. The rest stay
 //! waiting; to make room, the host asks one of its idle chats to give up its claim, and claims
 //! the waiting chat once that chat's thread has ended.
 //!
-//! A chat's thread owns the chat's eevee [`Session`] and each [`eevee::session::Turn`], and
-//! keeps the session between messages, so an agent that runs one process for its session
-//! (Devin's, Cursor's) isn't started and loaded again for each message. For each waiting
-//! message it starts the turn, writes the agent's messages and tool steps to the store as they
-//! come (each as it starts, then at most once a [`ChatConfig::tick`]), and ends the turn with
-//! how it ended, each step keeping the last status its CLI reported. A session opens at the chat's first turn on
-//! this thread: it resumes the session id the store keeps, else starts one and records its id,
-//! and records the working folder it runs in ([`Head::workdir`]). As it opens, the product's
-//! notes ([`crate::Opening`]) go into the chat after the user's message, and the agent reads
-//! the opening's agent note before the message, which the chat keeps as the user sent it. A
-//! session resumed in another working folder than its last turn's also tells the agent first:
-//! "Your working folder is now <folder>; paths from earlier in this conversation may no longer
-//! exist."
-//! When the agent can't resume the session, or start a turn on it, such as a session its CLI no
-//! longer has, the message runs on a new session instead, with a note saying the earlier
-//! messages are gone; a CLI that isn't installed fails the turn.
+//! A chat's thread owns the chat's eevee [`Session`] and each [`eevee::session::Turn`]. For each
+//! waiting message it starts the turn, writes the agent's messages and tool steps to the store
+//! as they come (each as it starts, then at most once a [`Host::tick`]), and ends the turn with
+//! how it ended, each step keeping the last status its CLI reported.
+//!
+//! A session opens at a turn when the chat has none open. The thread asks the product for the
+//! session's [`Plan`] ([`Product::open`]), the progress it shows meanwhile a note of the turn;
+//! then it resumes the session id the store keeps, else starts one and records its id, and
+//! records the working folder it runs in ([`Head::workdir`]). As it opens, the plan's notes go
+//! into the chat after the user's message, and the agent reads the plan's agent note before the
+//! message, which the chat keeps as the user sent it. A session resumed in another working
+//! folder than its last turn's also tells the agent first: "Your working folder is now \<folder\>;
+//! paths from earlier in this conversation may no longer exist." When the agent can't resume
+//! the session, or start a turn on it, such as a session its CLI no longer has, the thread asks
+//! the product again, saying why ([`Opening::resume_failed`]): the plan it returns runs the
+//! message on a new session, with a note saying the earlier messages are gone, and an `Err`
+//! fails the message, the stored session kept for the next. A CLI that isn't installed fails
+//! the turn.
+//!
 //! A turn that runs past its spec's `timeout`, which eevee ends interrupted, as a stop, ends
 //! failed instead, its error saying "timed out after 30 min", so a product doesn't take it for
-//! the user's stop. A session whose turn fails, or that couldn't start a turn, is dropped, and
-//! the next message opens it again.
+//! the user's stop.
+//!
+//! A session closes, stopping its agent, as its plan keeps it ([`Keep`]): once a turn ends with
+//! no message waiting, once it has been idle for a while, or not until the host stops; and after
+//! a turn the user stopped when the plan says so ([`Plan::close_on_stop`]). It closes too after
+//! a turn that failed or couldn't start, when the host needs the chat's place for another chat
+//! while it is idle, when the host stops, and when the store fails, which also interrupts its
+//! turn and leaves the chat as the failure found it, such as still running. Each close tells the
+//! product why ([`Product::closed`]), once the agent has stopped. The next message opens the
+//! session again. A thread with no session open gives up its claim once no message waits.
 //!
 //! When the user stops or steers a running turn, the store says the chat is stopping
 //! ([`Change::Stop`], [`Change::Steer`]): the polling loop tells the chat's thread, which
@@ -50,11 +61,13 @@
 //! when the user stops the turn, or the host does, the interrupt answers it cancelled, and so
 //! does the turn's end.
 //!
-//! A chat's thread gives up its claim, stopping its session, when the host stops, when the host
-//! needs its place for another chat while it is idle, as soon as a turn ends with no message
-//! waiting when [`ChatConfig::release_idle`] says so, and when the store fails, which also
-//! interrupts its turn and leaves the chat as the failure found it, such as still running. A
-//! turn the host's stop interrupted ends with a note saying so, its queue held. A host stopped
+//! The agent's [`Event::Status`] lines, such as a provider session's "resuming: starting the
+//! environment", don't reach the chat: they also carry an ACP agent's plan at each change,
+//! retries, and compaction, which would crowd the chat with notes, and a provider session's
+//! "paused" comes between turns, where no turn reads it. A product whose session takes long to
+//! open says so with [`Opening::progress`].
+//!
+//! A turn the host's stop interrupted ends with a note saying so, its queue held. A host stopped
 //! any other way, such as a crash, leaves its chats claimed, and the next host to start takes
 //! them back ([`run`]).
 
@@ -67,24 +80,31 @@ use std::time::{Duration, Instant};
 
 use eevee::events::{ApprovalKind, EndReason, Event};
 use eevee::session::{Answer, Session, Turn};
-use eevee::spec::Agent;
+use eevee::spec::{Agent, RunSpec};
 
 use crate::format::{Asked, Item, QueueItem, Status};
 use crate::store::{Change, Head, Reply, STOPPED, Steer, Step, Store, note};
 use crate::{
-    ChatConfig, ChatId, Error, HostId, Kind, Opening, Result, actions, now_ms, random_hex,
+    ChatId, Closed, Error, Host, HostId, Keep, Kind, Opening, Plan, Product, Result, actions,
+    now_ms, random_hex,
 };
 
-/// Runs the store's chats as [`crate::host`] describes until `stop` is set, then interrupts
-/// every running turn, waits for each to end, gives up every claim, and returns `Ok`. A store
-/// that fails while the host polls it ends the host the same way, returning the store's error.
+/// Runs the store's chats as [`crate::host`] describes, each session as `product` plans it,
+/// until `stop` is set, then interrupts every running turn, waits for each to end, gives up
+/// every claim, and returns `Ok`. A store that fails while the host polls it ends the host the
+/// same way, returning the store's error.
 ///
 /// A store has one host at a time, as each product runs one in its long-lived process. So a
 /// host that starts takes every chat another host claimed as left by a host that died
 /// ([`Change::Recover`]): a turn left running ends with a note, and a waiting message runs
 /// here. A second host on the same store would take the first one's chats from under it, so
 /// a product that ever runs two needs a lock that keeps the second from starting.
-pub fn run(store: &dyn Store, config: &ChatConfig, stop: &AtomicBool) -> Result<()> {
+pub fn run(
+    store: &dyn Store,
+    product: &dyn Product,
+    config: &Host,
+    stop: &AtomicBool,
+) -> Result<()> {
     if config.concurrency == 0 {
         return Err(Error::refused(
             "a host runs at least one chat at a time".into(),
@@ -93,14 +113,28 @@ pub fn run(store: &dyn Store, config: &ChatConfig, stop: &AtomicBool) -> Result<
     for (chat, _) in store.active()? {
         store.update(&chat, Change::Recover)?;
     }
-    let host = HostId::new()?;
-    // Set once the polling ends, for whatever reason: every chat's thread then ends.
-    let halt = AtomicBool::new(false);
+    let shared = Shared {
+        store,
+        product,
+        config,
+        host: HostId::new()?,
+        // Set once the polling ends, for whatever reason: every chat's thread then ends.
+        halt: AtomicBool::new(false),
+    };
     std::thread::scope(|scope| {
-        let result = poll(scope, store, config, stop, &host, &halt);
-        halt.store(true, Ordering::SeqCst);
+        let result = poll(scope, &shared, stop);
+        shared.halt.store(true, Ordering::SeqCst);
         result
     })
+}
+
+/// What the polling loop and every chat's thread share.
+struct Shared<'a> {
+    store: &'a dyn Store,
+    product: &'a dyn Product,
+    config: &'a Host,
+    host: HostId,
+    halt: AtomicBool,
 }
 
 /// A chat this host holds, and its thread.
@@ -127,12 +161,10 @@ struct Signals {
 
 fn poll<'scope, 'env>(
     scope: &'scope Scope<'scope, 'env>,
-    store: &'env dyn Store,
-    config: &'env ChatConfig,
+    shared: &'env Shared<'env>,
     stop: &AtomicBool,
-    host: &'env HostId,
-    halt: &'env AtomicBool,
 ) -> Result<()> {
+    let store = shared.store;
     let mut held: Vec<Held<'scope>> = Vec::new();
     let mut seen = None;
     while !stop.load(Ordering::SeqCst) {
@@ -158,9 +190,9 @@ fn poll<'scope, 'env>(
                         // Full when a wake is already pending, which is enough.
                         let _ = holding.wake.try_send(());
                     }
-                    (Status::Waiting, None) if held.len() < config.concurrency => {
-                        if store.claim(&chat, host)? {
-                            held.push(start(scope, store, config, host, halt, chat));
+                    (Status::Waiting, None) if held.len() < shared.config.concurrency => {
+                        if store.claim(&chat, &shared.host)? {
+                            held.push(start(scope, shared, chat));
                         }
                     }
                     (Status::Waiting, None) => {
@@ -175,7 +207,7 @@ fn poll<'scope, 'env>(
                 }
             }
         }
-        std::thread::sleep(config.poll);
+        std::thread::sleep(shared.config.poll);
     }
     Ok(())
 }
@@ -183,10 +215,7 @@ fn poll<'scope, 'env>(
 /// Starts the thread of `chat`, which this host has just claimed.
 fn start<'scope, 'env>(
     scope: &'scope Scope<'scope, 'env>,
-    store: &'env dyn Store,
-    config: &'env ChatConfig,
-    host: &'env HostId,
-    halt: &'env AtomicBool,
+    shared: &'env Shared<'env>,
     chat: ChatId,
 ) -> Held<'scope> {
     let (wake, woken) = mpsc::sync_channel(1);
@@ -194,15 +223,10 @@ fn start<'scope, 'env>(
     let thread = scope.spawn({
         let (chat, signals) = (chat.clone(), Arc::clone(&signals));
         move || {
-            let chat = Chat {
-                store,
-                config,
-                host,
-                id: &chat,
-            };
+            let chat = Chat { shared, id: &chat };
             // A store that fails here would most likely fail the release too, and nothing
             // reads this thread's errors, so the chat stays as the failure left it.
-            let _ = chat.hold(&woken, &signals, halt);
+            let _ = chat.hold(&woken, &signals);
             let _ = chat.step(Step::Release);
         }
     });
@@ -216,99 +240,156 @@ fn start<'scope, 'env>(
 
 /// A chat this host holds, as its thread sees it.
 struct Chat<'a> {
-    store: &'a dyn Store,
-    config: &'a ChatConfig,
-    host: &'a HostId,
+    shared: &'a Shared<'a>,
     id: &'a ChatId,
+}
+
+/// A chat's session while it is open, and whether the product holds a plan it hasn't been told
+/// the close of ([`Product::closed`]).
+#[derive(Default)]
+struct Life {
+    open: Option<Open>,
+    planned: bool,
 }
 
 impl Chat<'_> {
     fn step(&self, step: Step) -> Result<()> {
-        let host = self.host.clone();
-        self.store.update(self.id, Change::Host { host, step })
+        let host = self.shared.host.clone();
+        self.shared
+            .store
+            .update(self.id, Change::Host { host, step })
     }
 
-    /// Runs each waiting message's turn until the host halts or wants the chat back, or, with
-    /// [`ChatConfig::release_idle`], until no message waits. The session stops as this returns,
+    fn halted(&self) -> bool {
+        self.shared.halt.load(Ordering::SeqCst)
+    }
+
+    /// Closes the chat's session, if one is open, stopping its agent, and tells the product
+    /// `why`, if it holds a plan.
+    fn close(&self, life: &mut Life, why: Closed) {
+        life.open = None;
+        if std::mem::take(&mut life.planned) {
+            self.shared.product.closed(self.id, why);
+        }
+    }
+
+    /// Runs each waiting message's turn until the host halts or wants the chat back, or the
+    /// chat has no session open and no message waits, closing the session as it returns,
     /// before the claim is given up.
-    fn hold(&self, woken: &Receiver<()>, signals: &Signals, halt: &AtomicBool) -> Result<()> {
-        let leaving = || halt.load(Ordering::SeqCst) || signals.release.load(Ordering::SeqCst);
-        let mut session: Option<Open> = None;
-        // Checked before each turn too, so a chat the host wants back for another waiting chat
-        // gives it up after its turn even when its own next message is waiting.
-        while !leaving() {
-            let head = self.store.read(self.id)?.head;
-            if head.claim.as_ref() != Some(self.host) {
+    fn hold(&self, woken: &Receiver<()>, signals: &Signals) -> Result<()> {
+        let mut life = Life::default();
+        let held = self.turns(&mut life, woken, signals);
+        // Each way `turns` returns `Ok` has closed the session already.
+        if let Err(error) = &held {
+            let why = match error.kind {
+                Kind::NotFound => Closed::Gone,
+                _ => Closed::Failed,
+            };
+            self.close(&mut life, why);
+        }
+        held
+    }
+
+    fn turns(&self, life: &mut Life, woken: &Receiver<()>, signals: &Signals) -> Result<()> {
+        let release = || signals.release.load(Ordering::SeqCst);
+        loop {
+            // Checked before each turn too, so a chat the host wants back for another waiting
+            // chat gives it up after its turn even when its own next message is waiting.
+            if self.halted() {
+                self.close(life, Closed::HostStopped);
+                return Ok(());
+            }
+            if release() {
+                self.close(life, Closed::Displaced);
+                return Ok(());
+            }
+            let head = self.shared.store.read(self.id)?.head;
+            if head.claim.as_ref() != Some(&self.shared.host) {
+                self.close(life, Closed::HostStopped);
                 return Ok(());
             }
             if head.status == Status::Waiting {
                 signals.idle.store(false, Ordering::SeqCst);
-                self.take_turn(&mut session, signals, halt)?;
+                self.take_turn(life, signals)?;
                 continue;
             }
-            if self.config.release_idle {
+            let Some(open) = &life.open else {
                 return Ok(());
-            }
+            };
+            let deadline = match open.keep {
+                Keep::UntilTurnEnds => {
+                    let why = match open.stopped {
+                        true => Closed::Stopped,
+                        false => Closed::TurnEnded,
+                    };
+                    self.close(life, why);
+                    return Ok(());
+                }
+                Keep::UntilIdle(idle) => Some(open.ended + idle),
+                Keep::WhileHostRuns => None,
+            };
             signals.idle.store(true, Ordering::SeqCst);
             loop {
-                match woken.recv_timeout(self.config.tick) {
+                match woken.recv_timeout(self.shared.config.tick) {
                     Ok(()) => break,
-                    Err(RecvTimeoutError::Timeout) if !leaving() => {}
-                    Err(_) => return Ok(()),
+                    // The polling loop has ended, so the host is stopping.
+                    Err(RecvTimeoutError::Disconnected) => {
+                        self.close(life, Closed::HostStopped);
+                        return Ok(());
+                    }
+                    Err(RecvTimeoutError::Timeout) if self.halted() || release() => break,
+                    Err(RecvTimeoutError::Timeout)
+                        if deadline.is_some_and(|at| Instant::now() >= at) =>
+                    {
+                        self.close(life, Closed::Idle);
+                        return Ok(());
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
                 }
             }
         }
-        Ok(())
     }
 
-    /// Runs the turn of the chat's waiting message on `session`, opening it if there is none,
-    /// and leaves it there unless the turn failed. Nothing when the message no longer waits, as
-    /// the user stopped it.
-    fn take_turn(
-        &self,
-        session: &mut Option<Open>,
-        signals: &Signals,
-        halt: &AtomicBool,
-    ) -> Result<()> {
+    /// Runs the turn of the chat's waiting message on its session, opening one if none is
+    /// open, and keeps it open unless the turn failed, or the user stopped it and the plan
+    /// closes the session on a stop. Nothing when the message no longer waits, as the user
+    /// stopped it.
+    fn take_turn(&self, life: &mut Life, signals: &Signals) -> Result<()> {
         match self.step(Step::Start) {
             Err(error) if error.kind == Kind::Refused => return Ok(()),
             started => started?,
         }
         // Read once started, so the message is the one the turn runs.
-        let stored = self.store.read(self.id)?;
+        let stored = self.shared.store.read(self.id)?;
         let text = stored.items.iter().rev().find_map(|item| match item {
             Item::User { text, .. } => Some(text.as_str()),
             _ => None,
         });
-        let failed = |error: String| {
-            self.step(Step::End {
+        let failed = |life: &mut Life, error: String| {
+            let ended = self.step(Step::End {
                 reason: EndReason::Failed,
                 error: Some(error),
-            })
+            });
+            self.close(life, Closed::Failed);
+            ended
         };
         // Only a store that broke its rules waits with no message; the turn ends, so the chat
         // isn't claimed and started again at every poll.
         let Some(text) = text else {
-            return failed("no message waits".into());
+            return failed(life, "no message waits".into());
         };
-        let (open, turn, renewed) = match session.take() {
+        let (mut open, turn, renewed) = match life.open.take() {
             Some(open) => match open.session.turn(text) {
                 Ok(turn) => (open, turn, None),
-                Err(error) => return failed(error.to_string()),
+                Err(error) => {
+                    drop(open);
+                    return failed(life, error.to_string());
+                }
             },
-            None => {
-                let opening = match self.config.session_spec(self.id, &stored.head.settings) {
-                    Ok(opening) => opening,
-                    Err(error) => return failed(error),
-                };
-                for said in &opening.notes {
-                    self.step(Step::Item(note(said)?))?;
-                }
-                match self.open(&stored.head, opening, text) {
-                    Ok(opened) => opened,
-                    Err(error) => return failed(error),
-                }
-            }
+            None => match self.open(life, &stored.head, text) {
+                Ok(opened) => opened,
+                Err(error) => return failed(life, error),
+            },
         };
         if let Some(why) = renewed {
             self.step(Step::Item(note(&why)?))?;
@@ -321,7 +402,7 @@ impl Chat<'_> {
         if stored.head.workdir.as_ref() != Some(&open.workdir) {
             self.step(Step::Workdir(open.workdir.clone()))?;
         }
-        let (mut reason, mut error, halted) = self.drain(&turn, open.steers, signals, halt)?;
+        let (mut reason, mut error, halted) = self.drain(&turn, open.steers, signals)?;
         // eevee ends a turn past its spec's timeout interrupted, as a stop, which a product reads
         // as the user's; the chat ends it failed, saying so. Such a turn's end came with an
         // error, and its wait, which says it timed out, is over once its end is told.
@@ -337,57 +418,97 @@ impl Chat<'_> {
         if halted && reason == EndReason::Interrupted {
             self.step(Step::Item(note(STOPPED)?))?;
         }
+        // A turn stopping for a steer is the steered message's to follow; any other the store
+        // has stopping is the user's stop.
+        let stopped = !halted && reason == EndReason::Interrupted && {
+            let head = self.shared.store.read(self.id)?.head;
+            head.status == Status::Stopping && !head.steering
+        };
+        drop(turn);
         self.step(Step::End { reason, error })?;
-        if reason != EndReason::Failed {
-            *session = Some(open);
+        if reason == EndReason::Failed {
+            drop(open);
+            self.close(life, Closed::Failed);
+            return Ok(());
+        }
+        (open.ended, open.stopped) = (Instant::now(), stopped);
+        let close = stopped && open.close_on_stop;
+        life.open = Some(open);
+        if close {
+            self.close(life, Closed::Stopped);
         }
         Ok(())
     }
 
-    /// The chat's session, opened as `opening` says, with the turn of `text` started on it: the
-    /// one its head names, resumed, else a new one. When resuming it or starting its turn
-    /// fails, but for a CLI that isn't installed, a new one, and the note saying why. The agent
-    /// reads the opening's agent note before `text`, and before both, on a session resumed in
-    /// another working folder than its last turn's, a line saying so ([`moved`]).
+    /// The plan the product gives `chat`'s session, with the progress it shows meanwhile in
+    /// one note of the turn, and its notes written; once the product has returned one, `life`
+    /// holds its plan.
+    fn plan(
+        &self,
+        life: &mut Life,
+        head: &Head,
+        resuming: bool,
+        resume_failed: Option<&eevee::error::Error>,
+        progress: &dyn Fn(&str),
+    ) -> std::result::Result<Plan, String> {
+        let plan = self.shared.product.open(&Opening {
+            chat: self.id,
+            settings: &head.settings,
+            resuming,
+            resume_failed,
+            last_workdir: head.workdir.as_deref(),
+            progress,
+        })?;
+        life.planned = true;
+        for said in &plan.notes {
+            let said = note(said).and_then(|item| self.step(Step::Item(item)));
+            said.map_err(|e| e.message)?;
+        }
+        Ok(plan)
+    }
+
+    /// The chat's session, opened as the product plans it, with the turn of `text` started on
+    /// it: the one its head names, resumed, else a new one. When resuming it or starting its
+    /// turn fails, but for a CLI that isn't installed, a new one as the product plans it again,
+    /// and the note saying why. The agent reads the plan's agent note before `text`, and before
+    /// both, on a session resumed in another working folder than its last turn's, a line saying
+    /// so ([`moved`]).
     fn open(
         &self,
+        life: &mut Life,
         head: &Head,
-        opening: Opening,
         text: &str,
-    ) -> Result<(Open, Turn, Option<String>), String> {
-        let Opening {
-            spec, agent_note, ..
-        } = opening;
-        let opened = |session: Session, text: &str| {
-            let turn = session.turn(text)?;
-            let open = Open {
-                session,
-                steers: matches!(spec.agent, Agent::Codex { .. }),
-                workdir: spec.workdir.clone(),
-                timeout: spec.timeout,
+    ) -> std::result::Result<(Open, Turn, Option<String>), String> {
+        // The progress note: one item, which each call replaces. A store that fails to write
+        // it fails the turn's next write too.
+        let shown = random_hex(8).map_err(|e| e.message)?;
+        let progress = |said: &str| {
+            let item = Item::Note {
+                id: shown.clone(),
+                text: said.to_string(),
             };
-            Ok::<_, eevee::error::Error>((open, turn))
+            let _ = self.step(Step::Item(item));
         };
-        let fresh = told(&[agent_note.as_deref()], text);
         let Some(id) = &head.session_id else {
-            let (open, turn) = Session::start(&spec)
-                .and_then(|session| opened(session, &fresh))
-                .map_err(|e| e.to_string())?;
+            let plan = self.plan(life, head, false, None, &progress)?;
+            let (open, turn) = begin(&plan, self.id, text)?;
             return Ok((open, turn, None));
         };
+        let plan = self.plan(life, head, true, None, &progress)?;
+        let spec = plan.session_spec(self.id)?;
         let elsewhere = head.workdir.as_ref().filter(|was| **was != spec.workdir);
         let line = elsewhere.map(|_| moved(&spec.workdir));
-        let resumed = told(&[line.as_deref(), agent_note.as_deref()], text);
-        let error = match Session::resume(&spec, id).and_then(|s| opened(s, &resumed)) {
+        let resumed = Session::resume(&spec, id)
+            .and_then(|session| opened(&plan, &spec, session, line.as_deref(), text));
+        let error = match resumed {
             Ok((open, turn)) => return Ok((open, turn, None)),
             Err(error) if error.kind == eevee::error::Kind::CliMissing => {
                 return Err(error.to_string());
             }
             Err(error) => error,
         };
-        let (open, turn) = Session::start(&spec)
-            .and_then(|session| opened(session, &fresh))
-            .map_err(|e| e.to_string())?;
+        let plan = self.plan(life, head, false, Some(&error), &progress)?;
+        let (open, turn) = begin(&plan, self.id, text)?;
         let why = format!(
             "The agent couldn't resume this chat's session ({}), so this message starts a new \
              one, without the earlier messages.",
@@ -405,7 +526,6 @@ impl Chat<'_> {
         turn: &Turn,
         mut steers: bool,
         signals: &Signals,
-        halt: &AtomicBool,
     ) -> Result<(EndReason, Option<String>, bool)> {
         let mut pieces = Pieces::default();
         let mut asked: Vec<Request> = Vec::new();
@@ -413,12 +533,12 @@ impl Chat<'_> {
         let mut written = Instant::now();
         let (reason, error) = loop {
             if !interrupted {
-                halted = halt.load(Ordering::SeqCst);
+                halted = self.halted();
                 interrupted = halted;
                 // The polling loop's signal may be from an earlier turn's stop, so the store
                 // has the last word.
                 if !halted && signals.stop.swap(false, Ordering::SeqCst) {
-                    let head = self.store.read(self.id)?.head;
+                    let head = self.shared.store.read(self.id)?.head;
                     let steered = (head.queue.first()).filter(|_| steers && head.steering);
                     match steered {
                         Some(message) => {
@@ -437,7 +557,7 @@ impl Chat<'_> {
                     let _ = turn.interrupt();
                 }
             }
-            match turn.events().recv_timeout(self.config.tick) {
+            match turn.events().recv_timeout(self.shared.config.tick) {
                 Ok(Event::TurnEnded { reason, error }) => break (reason, error),
                 Ok(Event::MessageDelta { message_id, text }) => {
                     if let Item::Assistant {
@@ -539,7 +659,7 @@ impl Chat<'_> {
             }
             // A piece that started is written at once, so it stands before what the turn adds
             // next, such as the approval of its call or the card its call proposes.
-            if pieces.started || written.elapsed() >= self.config.tick {
+            if pieces.started || written.elapsed() >= self.shared.config.tick {
                 pieces.write(self)?;
                 written = Instant::now();
             }
@@ -554,7 +674,7 @@ impl Chat<'_> {
     /// the store holds it, and drops every other answer with a note. A guided answer then
     /// steers the turn with the user's guidance.
     fn answer(&self, turn: &Turn, asked: &mut Vec<Request>, signals: &Signals) -> Result<()> {
-        let head = self.store.read(self.id)?.head;
+        let head = self.shared.store.read(self.id)?.head;
         for waiting in head.waiting {
             let Some(given) = waiting.answer else {
                 continue;
@@ -612,7 +732,8 @@ impl Chat<'_> {
             // The guidance is the user's message steering the turn: the turn stops, and the
             // guidance runs next.
             if let Some(text) = guided {
-                self.store
+                self.shared
+                    .store
                     .update(self.id, Change::Steer(Steer::Text(text)))?;
                 signals.stop.store(true, Ordering::SeqCst);
             }
@@ -640,18 +761,54 @@ impl Chat<'_> {
         );
         self.step(Step::Item(note(&why)?))?;
         let again = Steer::Text(message.text.clone());
-        self.store.update(self.id, Change::Steer(again))?;
+        self.shared.store.update(self.id, Change::Steer(again))?;
         Ok(false)
     }
 }
 
 /// A chat's open session, whether its agent takes a steered message into its running turn
-/// (Codex), rather than stopping it, the working folder it runs in, and its turns' time limit.
+/// (Codex), rather than stopping it, the working folder it runs in, its turns' time limit, how
+/// its plan keeps it, and when its last turn ended and whether the user stopped it.
 struct Open {
     session: Session,
     steers: bool,
     workdir: PathBuf,
     timeout: Duration,
+    keep: Keep,
+    close_on_stop: bool,
+    ended: Instant,
+    stopped: bool,
+}
+
+/// `plan`'s new session for `chat`, with the turn of `text` started on it.
+fn begin(plan: &Plan, chat: &ChatId, text: &str) -> std::result::Result<(Open, Turn), String> {
+    let spec = plan.session_spec(chat)?;
+    Session::start(&spec)
+        .and_then(|session| opened(plan, &spec, session, None, text))
+        .map_err(|e| e.to_string())
+}
+
+/// `session`, opened with `plan`'s `spec`, with the turn of `text` started on it, which the
+/// agent reads after `line`, when there is one, and the plan's agent note.
+fn opened(
+    plan: &Plan,
+    spec: &RunSpec,
+    session: Session,
+    line: Option<&str>,
+    text: &str,
+) -> std::result::Result<(Open, Turn), eevee::error::Error> {
+    let turn = session.turn(&told(&[line, plan.agent_note.as_deref()], text))?;
+    let open = Open {
+        session,
+        steers: matches!(spec.agent, Agent::Codex { .. }),
+        workdir: spec.workdir.clone(),
+        timeout: spec.timeout,
+        keep: plan.keep,
+        close_on_stop: plan.close_on_stop,
+        ended: Instant::now(),
+        stopped: false,
+    };
+    Ok((open, turn))
 }
 
 /// `limit` for people: whole minutes as "30 min", any other as seconds, "90 s".

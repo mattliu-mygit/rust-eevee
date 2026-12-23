@@ -20,7 +20,7 @@ use crate::format::{Asked, Chat, FORMAT, Item, Status};
 use crate::store::{Change, Given, Reply, Steer, Store};
 use crate::{ChatId, Error, Result};
 
-/// Makes an idle chat holding the product's `settings`, which [`crate::ChatConfig::spec`] turns
+/// Makes an idle chat holding the product's `settings`, which [`crate::Product::open`] turns
 /// into its session's spec, and `context`, a line saying what the chat is for, such as "Example
 /// request: book a table for two", which the text the user confirms an answer with names
 /// ([`answer_text`]); returns its id. Refused for a context that is only white space, longer

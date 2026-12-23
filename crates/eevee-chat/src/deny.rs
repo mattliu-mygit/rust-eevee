@@ -1,8 +1,12 @@
 //! The base deny list: what a chat's agent is refused without asking, at every level
-//! ([`crate::ChatConfig::deny`]). At `full`, where nothing asks, these rules are all that stops
+//! ([`crate::Plan::deny`]). At `full`, where nothing asks, these rules are all that stops
 //! the agent. It is Whooper's list (`src/agent/deny.rs`) with Golem's additions (`chat/deny.rs`),
 //! less what is either product's own: the product names its state folder, and the entries of it
 //! the agent may write ([`Places`]).
+//!
+//! The base lists, [`COMMANDS`] and [`HOME`], are public, so a product that runs agents outside
+//! a chat, such as a review's, refuses them the same; the rules about a chat's own places (the
+//! product's state and `chats` in it, and the workdir's agent config) come with [`Places`].
 //!
 //! The rules are of two kinds. A command is refused by the words it starts with, as each CLI's
 //! rules match a command (Devin's `Exec(git push)`, Claude Code's `Bash(git push *)`). A file or
@@ -24,7 +28,7 @@
 //! writes in the workdir and its commands off the network, so a push, a GitHub write, or `ssh`
 //! fails. At `auto` with the network on, `git push`, `gh pr merge`, and `ssh host` would run
 //! without asking, and at `full` anything would, so a chat there is refused
-//! ([`crate::ChatConfig::session_spec`]).
+//! ([`crate::Plan::session_spec`]).
 //!
 //! On every CLI, the folders the agent may use besides its workdir (`profile.folders`: Claude
 //! Code's `--add-dir`, the writable roots of Codex's sandbox) keep clear of the product's state
@@ -33,8 +37,9 @@
 
 use std::path::{Component, Path, PathBuf};
 
-/// The commands refused, by the words they start with.
-const COMMANDS: &[&str] = &[
+/// The commands refused, by the words they start with, such as `git push` for `git push origin
+/// main`.
+pub const COMMANDS: &[&str] = &[
     // Running as another user.
     "sudo",
     "su",
@@ -113,8 +118,8 @@ const COMMANDS: &[&str] = &[
 /// config (`~/.config`, and the agent CLIs' own folders, whose settings, hooks, and instructions
 /// load in every later session), the Mac's settings, the shells' startup files, git's global
 /// config, and the installed skills. `~/.claude/projects`, where agents keep memory notes, stays
-/// writable. A folder ends with `/`.
-const HOME: &[&str] = &[
+/// writable. Each is relative to the home folder, and a folder ends with `/`.
+pub const HOME: &[&str] = &[
     ".ssh/",
     ".config/",
     "Library/",

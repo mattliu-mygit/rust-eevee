@@ -1,10 +1,10 @@
 //! The product's own tools for its chats' agent, served over MCP from the product's binary.
 //!
 //! A product declares its tools ([`Tool`]: a name, a description, a JSON schema of the input,
-//! and the function that runs it) and gives the host the command line that serves them
-//! ([`ToolServer`], such as `["/path/to/product", "mcp"]`). The host adds that server to each
-//! chat's session, with the chat's id in [`CHAT_VAR`], and lets the agent call its tools without
-//! asking ([`crate::ChatConfig::session_spec`] says how, per CLI). The agent's CLI starts the
+//! and the function that runs it) and names the command line that serves them in each chat's
+//! plan ([`ToolServer`], such as `["/path/to/product", "mcp"]`; [`crate::Plan::tools`]). The
+//! host adds that server to the chat's session, with the chat's id in [`CHAT_VAR`], and lets the agent call its tools without
+//! asking ([`crate::Plan::session_spec`] says how, per CLI). The agent's CLI starts the
 //! command, whose `main` opens the product's store and calls [`serve`]:
 //!
 //! ```no_run

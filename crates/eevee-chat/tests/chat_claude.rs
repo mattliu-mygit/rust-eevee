@@ -17,19 +17,21 @@ mod common;
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use common::{
-    NOT_ASKED, NOT_CONFIRMED, STOPPED, World, item, needs_you, notes, option, queue, queued, said,
+    Base, Chats, NOT_ASKED, NOT_CONFIRMED, STOPPED, World, item, needs_you, notes, option, queue,
+    queued, said,
 };
 use eevee::events::{ApprovalKind, ApprovalOption};
-use eevee::spec::{Agent, ClaudeOptions, Level, Settings};
-use eevee_chat::deny::Places;
+use eevee::spec::{Agent, ClaudeOptions, Level, RunSpec, Settings};
+use eevee_chat::deny::{COMMANDS, HOME, Places};
 use eevee_chat::format::{Asked, Item, Status};
-use eevee_chat::store::{Change, Reply, Steer, Step, Store};
+use eevee_chat::store::{Change, Head, Reply, Steer, Step, Store, Stored};
 use eevee_chat::tools::{CHAT_VAR, ToolServer};
-use eevee_chat::{ChatConfig, ChatId, HostId, Kind, actions, host};
+use eevee_chat::{ChatId, Closed, HostId, Kind, Plan, actions};
 use eevee_sandbox::spawn::Spawn;
 use serde_json::{Value, json};
 
@@ -37,22 +39,10 @@ use serde_json::{Value, json};
 const HOST_VAR: &str = "EEVEE_CHAT_TEST_HOST";
 
 impl World {
-    /// The host's config: a chat's settings `{"model": M}` run Claude on model M at `ask`, and
+    /// The host's chats: a chat's settings `{"model": M}` run Claude on model M at `ask`, and
     /// `{"refuse": why}` make no spec.
-    fn claude(&self, concurrency: usize) -> ChatConfig {
-        self.config(concurrency, |settings, base| {
-            if let Some(why) = settings["refuse"].as_str() {
-                return Err(why.to_string());
-            }
-            let agent = Agent::Claude {
-                model: settings["model"].as_str().map(str::to_string),
-                options: ClaudeOptions {
-                    partial_messages: true,
-                    ..ClaudeOptions::default()
-                },
-            };
-            Ok(base.spec(agent, Level::Ask, Settings::None))
-        })
+    fn claude(&self, concurrency: usize) -> Chats {
+        self.config(concurrency, claude)
     }
 
     /// The `behavior` of each answer the stand-in read to its permission prompts, in order.
@@ -73,6 +63,35 @@ impl World {
             said(read).contains(&item("assistant", "Working", "streaming true"))
         });
     }
+}
+
+/// The spec of a chat whose settings are `{"model": M}`: Claude on model M at `ask`; settings
+/// `{"refuse": why}` make none.
+fn claude(settings: &Value, base: Base) -> Result<RunSpec, String> {
+    if let Some(why) = settings["refuse"].as_str() {
+        return Err(why.to_string());
+    }
+    let agent = Agent::Claude {
+        model: settings["model"].as_str().map(str::to_string),
+        options: ClaudeOptions {
+            partial_messages: true,
+            ..ClaudeOptions::default()
+        },
+    };
+    Ok(base.spec(agent, Level::Ask, Settings::None))
+}
+
+/// Has `chat` run, by a host that has gone, on a session Claude doesn't have.
+fn on_a_missing_session(world: &World, chat: &ChatId) {
+    let gone = HostId::new().unwrap();
+    assert!(world.store.claim(chat, &gone).unwrap());
+    let by = |step| Change::Host {
+        host: gone.clone(),
+        step,
+    };
+    let session = Step::Session("missing-session".into());
+    world.store.update(chat, by(session)).unwrap();
+    world.store.update(chat, by(Step::Release)).unwrap();
 }
 
 /// The items of a turn the agent answered "Hello.".
@@ -155,15 +174,7 @@ fn a_session_the_agent_cant_resume_goes_on_in_a_new_one_with_a_note() {
     let config = world.claude(1);
     let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
     // The chat ran on a session Claude no longer has.
-    let gone = HostId::new().unwrap();
-    assert!(world.store.claim(&chat, &gone).unwrap());
-    let by = |step| Change::Host {
-        host: gone.clone(),
-        step,
-    };
-    let session = Step::Session("missing-session".into());
-    world.store.update(&chat, by(session)).unwrap();
-    world.store.update(&chat, by(Step::Release)).unwrap();
+    on_a_missing_session(&world, &chat);
     world.with_host(&config, || {
         actions::send(&world.store, &chat, "Hello?").unwrap();
         let read = world.ended(&chat, 1);
@@ -224,6 +235,7 @@ fn stopping_the_host_interrupts_a_running_turn() {
     );
     assert_eq!(queue(&read), (vec!["More"], true));
     assert_eq!(world.store.read(&chat).unwrap().head.claim, None);
+    assert_eq!(config.closes(), [(chat, Closed::HostStopped)]);
 }
 
 #[test]
@@ -600,6 +612,17 @@ fn a_host_running_one_chat_at_a_time_answers_each_in_turn() {
         );
     });
     assert_eq!(world.argvs().len(), 4);
+    // Each chat's session closed as it gave its place up, in the order the host claimed them,
+    // and the last, the first chat's, as the host stopped.
+    let mut closes = config.closes();
+    assert_eq!(closes.pop(), Some((chats[0].clone(), Closed::HostStopped)));
+    assert!(closes.iter().all(|(_, why)| *why == Closed::Displaced));
+    let mut displaced: Vec<ChatId> = closes.into_iter().map(|(chat, _)| chat).collect();
+    displaced.retain(|chat| *chat != chats[0]);
+    displaced.sort();
+    let mut others = chats[1..].to_vec();
+    others.sort();
+    assert_eq!(displaced, others);
 }
 
 #[test]
@@ -720,7 +743,7 @@ fn host_process_for_the_crash_test() {
     };
     support::use_test_timing();
     let world = World::at(PathBuf::from(root));
-    host::run(&world.store, &world.claude(1), &AtomicBool::new(false)).unwrap();
+    (world.claude(1).run(&world.store, &AtomicBool::new(false))).unwrap();
 }
 
 #[test]
@@ -792,18 +815,22 @@ fn a_host_killed_mid_turn_leaves_the_turn_for_the_next_to_end() {
 fn the_agent_calls_the_products_tools_without_asking_and_proposes() {
     let world = World::new("chat-claude-tools");
     let state = world.root.join("state");
-    let mut config = world.claude(1);
-    config.tools = Some(ToolServer {
-        name: "chat".into(),
-        command: vec![
-            env!("CARGO_BIN_EXE_chat-tools").into(),
-            state.display().to_string(),
-        ],
-    });
-    config.reads = true;
-    config.deny = Some(Places {
-        plugin_state: state.clone(),
-        writable: Vec::new(),
+    let config = world.claude(1).planning({
+        let state = state.clone();
+        move |_, plan| {
+            plan.tools = vec![ToolServer {
+                name: "chat".into(),
+                command: vec![
+                    env!("CARGO_BIN_EXE_chat-tools").into(),
+                    state.display().to_string(),
+                ],
+            }];
+            plan.reads = true;
+            plan.deny = Some(Places {
+                plugin_state: state.clone(),
+                writable: Vec::new(),
+            });
+        }
     });
     let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
     world.with_host(&config, || {
@@ -887,4 +914,238 @@ fn the_agent_calls_the_products_tools_without_asking_and_proposes() {
     for rule in ["Bash(sudo *)", "Edit(~/.ssh/**)", chats.as_str()] {
         assert!(denied.contains(&rule), "no {rule} in {denied:?}");
     }
+    // The base lists, which a product may take for agents outside a chat, are all there.
+    for command in COMMANDS {
+        let rule = format!("Bash({command} *)");
+        assert!(denied.contains(&rule.as_str()), "no {rule} in {denied:?}");
+    }
+    for path in HOME {
+        let rule = match path.strip_suffix('/') {
+            Some(folder) => format!("Edit(~/{folder}/**)"),
+            None => format!("Edit(~/{path})"),
+        };
+        assert!(denied.contains(&rule.as_str()), "no {rule} in {denied:?}");
+    }
+}
+
+#[test]
+fn each_chat_gets_the_tool_servers_its_plan_names() {
+    let world = World::new("chat-claude-tools-per-chat");
+    let state = world.root.join("state");
+    let config = world.claude(1).planning(move |opening, plan| {
+        plan.tools = vec![ToolServer {
+            name: opening.settings["tools"].as_str().unwrap().into(),
+            command: vec![
+                env!("CARGO_BIN_EXE_chat-tools").into(),
+                state.display().to_string(),
+            ],
+        }];
+    });
+    let greeted =
+        "The tool said: Hello, Ada, from the chat's tool, which the chat's agent started.";
+    let mut servers = Vec::new();
+    world.with_host(&config, || {
+        for (n, name) in ["alpha", "beta"].into_iter().enumerate() {
+            let chat = actions::new_chat(&world.store, json!({"tools": name}), None).unwrap();
+            let call = format!(r#"mcp {name} greet {{"name": "Ada"}}"#);
+            actions::send(&world.store, &chat, &call).unwrap();
+            // Called without asking: the turn didn't wait on the user.
+            assert_eq!(
+                said(&world.ended(&chat, 1)),
+                [
+                    item("user", &call, ""),
+                    item("step", &format!("mcp__{name}__greet"), "Completed"),
+                    item("assistant", greeted, "streaming false"),
+                    item("ended", "Completed", ""),
+                ]
+            );
+            let argv = &world.argvs()[n];
+            let at = argv.iter().position(|a| a == "--mcp-config").unwrap();
+            let config: Value = serde_json::from_str(&argv[at + 1]).unwrap();
+            let named: Vec<String> = (config["mcpServers"].as_object().unwrap().keys())
+                .cloned()
+                .collect();
+            servers.push(named);
+        }
+    });
+    assert_eq!(servers, [["alpha"], ["beta"]]);
+}
+
+/// What an `open` was told: whether it resumes, and why a resume failed.
+type Opened = (bool, Option<String>);
+
+#[test]
+fn a_session_that_cant_resume_is_planned_again_and_an_err_keeps_it_for_the_next_message() {
+    let world = World::new("chat-claude-replan");
+    let opened: Arc<Mutex<Vec<Opened>>> = Arc::default();
+    let refuse = Arc::new(AtomicBool::new(true));
+    let config = world.chats(1, {
+        let (opened, refuse) = (Arc::clone(&opened), Arc::clone(&refuse));
+        move |opening, base| {
+            let failed = opening.resume_failed.map(|e| e.message.clone());
+            opened.lock().unwrap().push((opening.resuming, failed));
+            if opening.resume_failed.is_some() && refuse.load(Ordering::SeqCst) {
+                return Err("The provider is down; try again.".into());
+            }
+            Ok(Plan::new(claude(opening.settings, base)?))
+        }
+    });
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
+    on_a_missing_session(&world, &chat);
+    world.with_host(&config, || {
+        // The product's Err fails the message, and the chat keeps the session for the next.
+        actions::send(&world.store, &chat, "Hello?").unwrap();
+        assert_eq!(
+            said(&world.ended(&chat, 1)),
+            [
+                item("user", "Hello?", ""),
+                item("ended", "Failed", "The provider is down; try again."),
+            ]
+        );
+        let kept = world.store.read(&chat).unwrap().head.session_id;
+        assert_eq!(kept.as_deref(), Some("missing-session"));
+        // Its plan goes on in a new session.
+        refuse.store(false, Ordering::SeqCst);
+        actions::send(&world.store, &chat, "Again").unwrap();
+        let read = world.ended(&chat, 2);
+        let [_, note, answer, ended] = said(&read)[2..].to_vec().try_into().unwrap();
+        assert!(note.1.contains("couldn't resume"), "{note:?}");
+        assert_eq!(
+            [answer, ended],
+            [
+                item("assistant", "Hello.", "streaming false"),
+                item("ended", "Completed", "")
+            ]
+        );
+    });
+    let opened = opened.lock().unwrap().clone();
+    assert_eq!(opened.len(), 4, "{opened:?}");
+    for (n, (resuming, failed)) in opened.iter().enumerate() {
+        // Each message's open resumes; the open again says why it couldn't.
+        assert_eq!(*resuming, n % 2 == 0, "{opened:?}");
+        let failed = failed.as_deref().unwrap_or_default();
+        assert_eq!(
+            failed.contains("No conversation found"),
+            n % 2 == 1,
+            "{opened:?}"
+        );
+    }
+    let session = world.store.read(&chat).unwrap().head.session_id.unwrap();
+    assert_ne!(session, "missing-session");
+    assert_eq!(
+        config.closes(),
+        [(chat.clone(), Closed::Failed), (chat, Closed::HostStopped)]
+    );
+}
+
+#[test]
+fn a_plans_progress_shows_while_the_session_opens() {
+    let world = World::new("chat-claude-progress");
+    let (go, ready) = mpsc::channel::<()>();
+    let ready = Mutex::new(ready);
+    let config = world.chats(1, move |opening, base| {
+        (opening.progress)("Getting ready");
+        let _ = ready.lock().unwrap().recv();
+        (opening.progress)("Ready");
+        Ok(Plan::new(claude(opening.settings, base)?))
+    });
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
+    world.with_host(&config, || {
+        actions::send(&world.store, &chat, "Hello?").unwrap();
+        world.wait(&chat, |read| {
+            read.status == Status::Running
+                && said(read)
+                    == [
+                        item("user", "Hello?", ""),
+                        item("note", "Getting ready", ""),
+                    ]
+        });
+        go.send(()).unwrap();
+        // Each step of the progress replaced the last.
+        let read = world.ended(&chat, 1);
+        assert_eq!(
+            said(&read)[..2],
+            [item("user", "Hello?", ""), item("note", "Ready", "")]
+        );
+        assert_eq!(said(&read)[2..], hello("Hello?")[1..]);
+    });
+}
+
+/// The world's file store, from which `forget` takes a chat, as a product's delete does: reading
+/// or changing it is `NotFound`, and the host sees it waiting, so its thread looks.
+struct Forgetting {
+    store: eevee_chat::store::FileStore,
+    gone: Mutex<Option<ChatId>>,
+    forgot: AtomicU64,
+}
+
+impl Forgetting {
+    fn forget(&self, chat: &ChatId) {
+        *self.gone.lock().unwrap() = Some(chat.clone());
+        self.forgot.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn there(&self, chat: &ChatId) -> eevee_chat::Result<()> {
+        if self.gone.lock().unwrap().as_ref() == Some(chat) {
+            return Err(eevee_chat::Error::not_found(format!("no chat {chat}")));
+        }
+        Ok(())
+    }
+}
+
+impl Store for Forgetting {
+    fn create(&self, settings: Value, context: Option<String>) -> eevee_chat::Result<ChatId> {
+        self.store.create(settings, context)
+    }
+
+    fn read(&self, chat: &ChatId) -> eevee_chat::Result<Stored> {
+        self.there(chat)?;
+        self.store.read(chat)
+    }
+
+    fn update(&self, chat: &ChatId, change: Change) -> eevee_chat::Result<()> {
+        self.there(chat)?;
+        self.store.update(chat, change)
+    }
+
+    fn active(&self) -> eevee_chat::Result<Vec<(ChatId, Head)>> {
+        let mut active = self.store.active()?;
+        for (chat, head) in &mut active {
+            if self.there(chat).is_err() {
+                head.status = Status::Waiting;
+            }
+        }
+        Ok(active)
+    }
+
+    fn claim(&self, chat: &ChatId, host: &HostId) -> eevee_chat::Result<bool> {
+        self.store.claim(chat, host)
+    }
+
+    fn changes(&self) -> eevee_chat::Result<u64> {
+        Ok(self.store.changes()? + self.forgot.load(Ordering::SeqCst))
+    }
+}
+
+#[test]
+fn a_chat_the_store_no_longer_has_closes_its_session_as_gone() {
+    let world = World::new("chat-claude-gone");
+    let config = world.claude(1);
+    let store = Forgetting {
+        store: world.store.clone(),
+        gone: Mutex::default(),
+        forgot: AtomicU64::new(0),
+    };
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
+    world.with_host_on(&store, &config, || {
+        actions::send(&world.store, &chat, "Hello?").unwrap();
+        world.ended(&chat, 1);
+        store.forget(&chat);
+        let since = std::time::Instant::now();
+        while config.closes().is_empty() {
+            assert!(since.elapsed() < common::WAIT, "never closed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    assert_eq!(config.closes(), [(chat, Closed::Gone)]);
 }
