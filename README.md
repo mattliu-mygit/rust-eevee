@@ -486,11 +486,7 @@ this machine for now.
 ### Choosing and starting a provider
 
 The config file, `~/.config/eevee/config.toml` or the file `$EEVEE_CONFIG` names, says which
-provider runs each of a product's jobs. A file left at its path before the rename,
-`~/.config/execution-providers/config.toml`, is no longer read: while there is none at the new
-path, loading the config fails with an error naming both paths, so jobs don't quietly run locally,
-until it is moved. The variable's old name, `EXECUTION_PROVIDERS_CONFIG`, set while
-`EEVEE_CONFIG` isn't, fails the same way until it is renamed.
+provider runs each of a product's jobs.
 
 ```toml
 default = "local"

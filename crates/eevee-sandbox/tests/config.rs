@@ -562,95 +562,15 @@ fn load_reads_the_config_under_home_by_default() {
 }
 
 #[test]
-fn a_config_left_at_the_old_path_is_an_error() {
-    if in_child() {
-        let home = std::env::var("HOME").unwrap();
-        let error = Config::load().unwrap_err();
-        assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
-        let old = Path::new(&home).join(".config/execution-providers/config.toml");
-        let new = Path::new(&home).join(".config/eevee/config.toml");
-        assert!(
-            error.message.contains(&old.display().to_string()),
-            "{error:?}"
-        );
-        assert!(
-            error.message.contains(&new.display().to_string()),
-            "{error:?}"
-        );
-        assert!(error.message.contains("move"), "{error:?}");
-        // Once the file is at the new path, the old one is ignored.
-        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
-        std::fs::write(&new, EXAMPLE).unwrap();
-        assert_eq!(
-            another_product_review_from_load().as_deref(),
-            Some("coreweave")
-        );
-        return;
-    }
-    let home = Folder::new();
-    let old = home.0.join(".config/execution-providers");
-    std::fs::create_dir_all(&old).unwrap();
-    std::fs::write(old.join("config.toml"), EXAMPLE).unwrap();
-    run_in_child(
-        "a_config_left_at_the_old_path_is_an_error",
-        &[("HOME", &home.0)],
-        &["EEVEE_CONFIG"],
-    );
-}
-
-#[test]
-fn the_old_config_variable_is_an_error_until_renamed() {
-    if in_child() {
-        if std::env::var_os("EEVEE_CONFIG").is_some() {
-            // Once EEVEE_CONFIG is set, it is the one read.
-            assert_eq!(
-                another_product_review_from_load().as_deref(),
-                Some("coreweave")
-            );
-            return;
-        }
-        let error = Config::load().unwrap_err();
-        assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
-        assert!(
-            error.message.contains("EXECUTION_PROVIDERS_CONFIG"),
-            "{error:?}"
-        );
-        assert!(error.message.contains("EEVEE_CONFIG"), "{error:?}");
-        assert!(error.message.contains("rename"), "{error:?}");
-        return;
-    }
-    let home = Folder::new();
-    let (_folder, path, _config) = load(EXAMPLE);
-    run_in_child(
-        "the_old_config_variable_is_an_error_until_renamed",
-        &[("HOME", &home.0), ("EXECUTION_PROVIDERS_CONFIG", &path)],
-        &["EEVEE_CONFIG"],
-    );
-    run_in_child(
-        "the_old_config_variable_is_an_error_until_renamed",
-        &[
-            ("HOME", &home.0),
-            ("EXECUTION_PROVIDERS_CONFIG", &path),
-            ("EEVEE_CONFIG", &path),
-        ],
-        &[],
-    );
-}
-
-#[test]
 fn a_config_path_that_is_a_link_to_nothing_is_an_error() {
     if in_child() {
-        // The old file is still there, and the new path links nowhere: neither runs every job
-        // locally.
+        // The path links nowhere, which doesn't run every job locally.
         let error = Config::load().unwrap_err();
         assert_eq!(error.kind, ErrorKind::Invalid, "{error:?}");
         assert!(error.message.contains("link"), "{error:?}");
         return;
     }
     let home = Folder::new();
-    let old = home.0.join(".config/execution-providers");
-    std::fs::create_dir_all(&old).unwrap();
-    std::fs::write(old.join("config.toml"), EXAMPLE).unwrap();
     let new = home.0.join(".config/eevee");
     std::fs::create_dir_all(&new).unwrap();
     std::os::unix::fs::symlink(home.0.join("nowhere.toml"), new.join("config.toml")).unwrap();
@@ -660,6 +580,6 @@ fn a_config_path_that_is_a_link_to_nothing_is_an_error() {
     run_in_child(
         "a_config_path_that_is_a_link_to_nothing_is_an_error",
         &[("HOME", &home.0)],
-        &["EEVEE_CONFIG", "EXECUTION_PROVIDERS_CONFIG"],
+        &["EEVEE_CONFIG"],
     );
 }

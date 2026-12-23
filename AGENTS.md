@@ -77,10 +77,8 @@ skipping a tool that isn't installed; install `shellcheck` before changing a scr
   `<state>/stores` writes the index, builds, and evicts; products report what they use in
   `usage/` (README's "Stores on a machine"). Tests never use the real state or config: they set
   `EEVEE_STATE` and `EEVEE_CONFIG`.
-- Config file: `~/.config/eevee/config.toml`, or the file `$EEVEE_CONFIG` names; a leftover
-  `~/.config/execution-providers/config.toml` with none at the new path, or
-  `$EXECUTION_PROVIDERS_CONFIG` without `$EEVEE_CONFIG`, is an error; `default` and any job set
-  to `local` mean the product's own code path, not a provider.
+- Config file: `~/.config/eevee/config.toml`, or the file `$EEVEE_CONFIG` names; `default` and
+  any job set to `local` mean the product's own code path, not a provider.
 - Nothing is pushed or published without the owner's say-so.
 - The repository holds no internal or work details, in files or in history: no employer or work
   internals, organizations, hostnames, or people; no personal paths such as `/Users/<name>`; no
