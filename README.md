@@ -1957,7 +1957,7 @@ change's code: everything started from the store would run what the change insta
   older recipe, so a changed recipe whose build fails leaves the repository the store it had.
   `evict` runs it and then deletes the product's other snapshots (`Kept`, such as ones its work
   keeps for later) while the total is over budget; `make_room` frees about a snapshot's size when
-  a provider answers `quota`. Both ask the product to delete each (`Doomed`), since it owns the
+  a provider answers `quota`, sparing what eviction spares (`Spared::spares` and `last_good`). Both ask the product to delete each (`Doomed`), since it owns the
   provider and the records.
 
 ### Stores on a machine
@@ -2076,8 +2076,8 @@ budget, it asks the products to delete the snapshots they keep, least recently u
   `Stores::requests(product)` lists those eviction asked it to delete; the product deletes those
   it no longer needs, since only it knows.
 - `Stores::make_room(provider, needed, report, delete_kept)` frees room at once when the
-  provider has none for a snapshot: old stores (as their owner) and then the product's own kept
-  snapshots, which `delete_kept` deletes.
+  provider has none for a snapshot: stores eviction wouldn't spare (as their owner) and then the
+  product's own kept snapshots, which `delete_kept` deletes.
 
 **Permissions.** Only the user who owns `<state>/stores` writes the index, builds, and evicts:
 its first sync or build makes the folder, and `Index::change` refuses any other user, naming the

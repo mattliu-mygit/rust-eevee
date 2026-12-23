@@ -3,7 +3,6 @@
 //! from a store: a sandbox the runner opens, an eevee session placed on it, or a near miss topped
 //! up in a setup environment of the product's own.
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -182,8 +181,9 @@ impl Stores {
 
     /// Makes room for a snapshot of about needed bytes on provider, which answered that it has
     /// no room ([`stores::make_room`]), for a product, which reports what it uses and keeps now:
-    /// deletes stores there past their repository's newest that nothing uses, when this user owns
-    /// them, then has delete_kept delete product's kept snapshots, by index in report's `kept`,
+    /// deletes stores there that eviction would spare none of ([`Stores::evict`]: in use, just
+    /// used, a repository's last good store, or one whose file can't be read now), when this
+    /// user owns them, then has delete_kept delete product's kept snapshots, by index in report's `kept`,
     /// saying whether it did. A line for each deleted or not.
     pub fn make_room(
         &self,
@@ -200,9 +200,10 @@ impl Stores {
         });
         let mut usage = self.usage();
         usage.in_use.extend(report.in_use.iter().cloned());
+        let (policies, unknown) = self.policies(&stores);
         let spared = Spared {
             in_use: usage.in_use,
-            unknown: BTreeSet::new(),
+            unknown,
             recent: self.recent,
         };
         let owner = self.owner();
@@ -214,6 +215,7 @@ impl Stores {
             &report.kept,
             provider,
             needed,
+            &policies,
             &spared,
             now,
             &mut |doomed| match doomed {

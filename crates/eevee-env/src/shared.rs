@@ -924,26 +924,7 @@ impl Stores {
         self.ready()?;
         let stores = self.read()?;
         let usage = self.usage();
-        let mut policies = BTreeMap::new();
-        let mut unknown = BTreeSet::new();
-        let repos: BTreeSet<String> = self
-            .repos()
-            .into_iter()
-            .chain(stores.iter().map(|s| s.repo.clone()))
-            .collect();
-        for repo in repos {
-            match self.environment(&repo, &Format::default()) {
-                Ok(Some(env)) => {
-                    if let Some(policy) = Policy::of(&env.file) {
-                        policies.insert(repo, policy);
-                    }
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    unknown.insert(repo);
-                }
-            }
-        }
+        let (policies, unknown) = self.policies(&stores);
         let spared = Spared {
             in_use: usage.in_use.clone(),
             unknown,
@@ -982,6 +963,35 @@ impl Stores {
             self.write_requests(product, asked.remove(product).unwrap_or_default())?;
         }
         Ok(lines)
+    }
+
+    /// Each repository's policy ([`Policy::of`] its environment file), of those with a file and
+    /// those with stores, and the repositories whose file can't be read now, whose stores stay.
+    pub(crate) fn policies(
+        &self,
+        stores: &[Store],
+    ) -> (BTreeMap<String, Policy>, BTreeSet<String>) {
+        let mut policies = BTreeMap::new();
+        let mut unknown = BTreeSet::new();
+        let repos: BTreeSet<String> = self
+            .repos()
+            .into_iter()
+            .chain(stores.iter().map(|s| s.repo.clone()))
+            .collect();
+        for repo in repos {
+            match self.environment(&repo, &Format::default()) {
+                Ok(Some(env)) => {
+                    if let Some(policy) = Policy::of(&env.file) {
+                        policies.insert(repo, policy);
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    unknown.insert(repo);
+                }
+            }
+        }
+        (policies, unknown)
     }
 
     /// Writes requests/<product>.json, the snapshots eviction asks product to delete.

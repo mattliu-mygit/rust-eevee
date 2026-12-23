@@ -32,7 +32,8 @@
 //! a total size budget across them and the product's other snapshots ([`Kept`]), never one in use
 //! or just used, nor a repository's last good store ([`last_good`]): its newest, which stays until
 //! its replacement is built and recorded, however the replacement's build ends; [`make_room`]
-//! frees about a snapshot's size when the provider has no room for one.
+//! frees about a snapshot's size when the provider has no room for one, sparing the same stores
+//! ([`Spared::spares`], [`last_good`]).
 //!
 //! Git runs on the product's clone ([`Git`]): a blob-less clone works, as lockfiles are compared
 //! by blob ID, which git reads from the commits' folders alone.
@@ -690,7 +691,7 @@ impl Policy {
     }
 }
 
-/// What [`choose`] spares.
+/// What [`choose`] and [`make_room`] spare, besides each repository's [`last_good`] store.
 #[derive(Clone, Debug, Default)]
 pub struct Spared {
     /// The snapshots of stores work uses now.
@@ -700,6 +701,16 @@ pub struct Spared {
     pub unknown: BTreeSet<String>,
     /// How recently, in seconds before now, a store was used for it to stay ([`RECENT_USE`]).
     pub recent: i64,
+}
+
+impl Spared {
+    /// Whether store stays at now: work uses it, it was used within `recent`, or its repository's
+    /// policy can't be read.
+    pub fn spares(&self, store: &Store, now: i64) -> bool {
+        self.in_use.contains(&store.snapshot)
+            || now - store.used() < self.recent
+            || self.unknown.contains(&store.repo)
+    }
 }
 
 /// The stores to delete, by index in stores: a repository's beyond its keep, least recently used
@@ -713,11 +724,6 @@ pub fn choose(
     budget: u64,
     now: i64,
 ) -> Vec<usize> {
-    let is_spared = |s: &Store| {
-        spared.in_use.contains(&s.snapshot)
-            || now - s.used() < spared.recent
-            || spared.unknown.contains(&s.repo)
-    };
     let newest = last_good(stores, policies);
     let mut order: Vec<usize> = (0..stores.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(stores[i].used()));
@@ -735,7 +741,7 @@ pub fn choose(
             }
             None => last,
         };
-        if !keep && !is_spared(s) {
+        if !keep && !spared.spares(s, now) {
             doomed.insert(i);
         }
     }
@@ -748,7 +754,7 @@ pub fn choose(
             break;
         }
         let s = &stores[i];
-        if doomed.contains(&i) || is_spared(s) || newest.get(s.repo.as_str()) == Some(&i) {
+        if doomed.contains(&i) || spared.spares(s, now) || newest.get(s.repo.as_str()) == Some(&i) {
             continue;
         }
         doomed.insert(i);
@@ -1242,36 +1248,30 @@ pub fn largest(stores: &[Store], kept: &[Kept]) -> u64 {
 }
 
 /// Makes room for a snapshot of about needed bytes (without needed, the largest known) on
-/// provider, which had none: has delete remove, until they free needed bytes, stores there past
-/// their repository's newest, least recently used first, never one spared; then kept snapshots
-/// there that nothing uses, least recently used first. delete says whether it deleted it. Returns how
-/// many delete was asked for.
+/// provider, which had none: has delete remove, until they free needed bytes, stores there,
+/// least recently used first, never one spared nor a repository's last good store
+/// ([`last_good`]), which eviction keeps too; then kept snapshots there that nothing uses, least
+/// recently used first. delete says whether it deleted it. Returns how many delete was asked
+/// for.
+#[allow(clippy::too_many_arguments)]
 pub fn make_room(
     stores: &[Store],
     kept: &[Kept],
     provider: &str,
     needed: Option<u64>,
+    policies: &BTreeMap<String, Policy>,
     spared: &Spared,
     now: i64,
     delete: &mut dyn FnMut(Doomed) -> bool,
 ) -> usize {
     let needed = needed.unwrap_or_else(|| largest(stores, kept)).max(1);
-    let mut newest: BTreeMap<&str, &Store> = BTreeMap::new();
-    for s in stores.iter().filter(|s| s.provider == provider) {
-        if newest
-            .get(s.repo.as_str())
-            .is_none_or(|n| n.built_at < s.built_at)
-        {
-            newest.insert(&s.repo, s);
-        }
-    }
+    let last = last_good(stores, policies);
     let mut old: Vec<usize> = (0..stores.len())
         .filter(|&i| {
             let s = &stores[i];
             s.provider == provider
-                && !spared.in_use.contains(&s.snapshot)
-                && now - s.used() >= spared.recent
-                && newest.get(s.repo.as_str()).map(|n| &n.snapshot) != Some(&s.snapshot)
+                && !spared.spares(s, now)
+                && last.get(s.repo.as_str()) != Some(&i)
         })
         .collect();
     old.sort_by_key(|&i| stores[i].used());
@@ -1710,6 +1710,13 @@ mod tests {
             sized("a", "k", "a-older", now - 9 * day, now - 9 * day, 10),
             sized("a", "k", "a-used", now - 8 * day, now - 60, 10),
         ];
+        let policies = BTreeMap::from([(
+            "a".to_string(),
+            Policy {
+                keep: 1,
+                recipe: "k".into(),
+            },
+        )]);
         let others = vec![
             kept("p", Some(5), false, true),
             kept("p", Some(5), true, true),
@@ -1722,10 +1729,19 @@ mod tests {
         };
         let run = |needed: Option<u64>, failing: &[Doomed]| {
             let mut asked = vec![];
-            make_room(&stores, &others, "p", needed, &spared, now, &mut |d| {
-                asked.push(d);
-                !failing.contains(&d)
-            });
+            make_room(
+                &stores,
+                &others,
+                "p",
+                needed,
+                &policies,
+                &spared,
+                now,
+                &mut |d| {
+                    asked.push(d);
+                    !failing.contains(&d)
+                },
+            );
             asked
         };
         // The oldest first, never the newest or one just used; 10 bytes is enough.
@@ -1743,6 +1759,54 @@ mod tests {
         );
         // Without needed, the largest snapshot known.
         assert_eq!(run(None, &[]), [Doomed::Store(2)]);
+    }
+
+    #[test]
+    fn making_room_spares_what_eviction_spares_after_a_recipe_flips_back() {
+        let now = 1_000_000;
+        let day = 86400;
+        // The recipe went from k to new, whose store was built, and back to k: new's store is the
+        // newest, but k's is the one work starts from and eviction keeps.
+        let stores = vec![
+            sized("a", "k", "a-k", now - 5 * day, now - 5 * day, 10),
+            sized("a", "new", "a-new", now - 2 * day, now - 2 * day, 10),
+        ];
+        let policies = BTreeMap::from([(
+            "a".to_string(),
+            Policy {
+                keep: 1,
+                recipe: "k".into(),
+            },
+        )]);
+        assert_eq!(last_good(&stores, &policies).get("a"), Some(&0));
+        let asked = |spared: &Spared| {
+            let mut asked = vec![];
+            make_room(
+                &stores,
+                &[],
+                "p",
+                Some(100),
+                &policies,
+                spared,
+                now,
+                &mut |d| {
+                    asked.push(d);
+                    true
+                },
+            );
+            asked
+        };
+        let spared = Spared {
+            recent: RECENT_USE,
+            ..Spared::default()
+        };
+        let unknown = Spared {
+            unknown: BTreeSet::from(["a".to_string()]),
+            ..spared.clone()
+        };
+        // Nor are the stores of a repository whose environment file can't be read now deleted.
+        let got = (asked(&spared), asked(&unknown));
+        assert_eq!(got, (vec![Doomed::Store(1)], vec![]));
     }
 
     #[test]
@@ -1814,7 +1878,7 @@ mod tests {
         });
         assert_eq!(asked, [Doomed::Kept(1), Doomed::Kept(2)]);
         let mut asked = vec![];
-        make_room(&[], &others, "p", Some(15), &spared, now, &mut |d| {
+        make_room(&[], &others, "p", Some(15), &none, &spared, now, &mut |d| {
             asked.push(d);
             true
         });
