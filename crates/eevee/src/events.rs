@@ -64,18 +64,20 @@ pub enum Event {
         plan: Option<String>,
         /// What the agent asks to do, as the CLI names it: Claude's tool (`Bash`); Codex's
         /// request (`command execution`, `input to a running command`, `network access`, `file
-        /// change`, `permission request`); an ACP agent's permission rule (Devin's
-        /// `cognition.ai/permissionRule`), else its tool call's title. `null` when it names none.
+        /// change`, `permission request`, `MCP tool call`); an ACP agent's permission rule
+        /// (Devin's `cognition.ai/permissionRule`), else its tool call's title. `null` when it
+        /// names none.
         operation: Option<String>,
         /// What the request covers, as the source names it: the file Claude's call names, the
-        /// file an ACP agent's call touches, or Codex's reason (its words, not a path).
+        /// file an ACP agent's call touches, Codex's reason (its words, not a path), or the MCP
+        /// server whose tool Codex asks to call.
         scope: Option<String>,
         /// The request's particulars, as the source keeps them, `kind` naming their shape:
         /// `{"kind": "commandExecution", "command", "cwd"}`, `{"kind": "networkAccess", "host",
         /// "protocol", "command", "cwd"}`, `{"kind": "fileChange", "changes": [{"path",
         /// "change": {"kind": "add" | "delete" | "update", "move_path"}}], "grant_root",
-        /// "reason"}`, or `{"kind": "permissionProfile", "cwd", "profile"}`; `null` when it has
-        /// none of these.
+        /// "reason"}`, `{"kind": "permissionProfile", "cwd", "profile"}`, or `{"kind":
+        /// "mcpToolCall", "server", "tool", "arguments"}`; `null` when it has none of these.
         #[ts(type = "unknown")]
         details: serde_json::Value,
     },

@@ -2212,9 +2212,11 @@ happens, sessions, and transcripts. Each product keeps:
 - its own tools, passed to a run as additions: variables, and MCP servers (which ACP, Claude,
   and Codex sessions start, Codex's in each thread's config; `run_once` refuses them for now).
   Real codex-cli 0.162.1 lists a thread-config server's tools and, at `ask` (`untrusted`), asks
-  before each call through `mcpServer/elicitation/request`, which eevee doesn't take yet, so the
-  turn fails; with the server's `default_tools_approval_mode = "approve"`
-  (`CodexOptions::approved_mcp_servers`) it calls them without asking. Files are in the spec but
+  before each call to it or to a server of the user's config through
+  `mcpServer/elicitation/request`, which comes as an approval (operation `MCP tool call`); with
+  the server's `default_tools_approval_mode = "approve"`
+  (`CodexOptions::approved_mcp_servers`) it calls them without asking. An MCP server's own
+  elicitation, a form asking for input or a link to open, is declined with a status event. Files are in the spec but
   not built yet, so a run that names any is refused;
 - any conversation runtime of its own (queues, context budget, compaction, handoff), which calls
   eevee underneath, and any bridge into an async runtime.

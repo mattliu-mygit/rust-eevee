@@ -17,7 +17,8 @@
 //! → {method: "turn/steer", id, params: {threadId, expectedTurnId, input}}
 //! → {method: "turn/interrupt", id, params: {threadId, turnId}}
 //! ← {method: "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" |
-//!    "item/permissions/requestApproval" | "item/tool/requestUserInput", id, params}
+//!    "item/permissions/requestApproval" | "item/tool/requestUserInput" |
+//!    "mcpServer/elicitation/request", id, params}
 //!                                                       → {id, result} or {id, error}
 //! ```
 //!
@@ -43,11 +44,9 @@
 //! approval policy says, unless [`CodexOptions::approved_mcp_servers`] names the server, whose
 //! table then has `default_tools_approval_mode = "approve"`, with which Codex calls its tools
 //! without asking (a name not among the spec's servers is refused). At `ask` (`untrusted`)
-//! Codex 0.162.1 asks before an unapproved server's tool call with
-//! `mcpServer/elicitation/request` (`serverName`, a `message` such as `Allow the chat MCP server
-//! to run tool "greet"?`, and `_meta.codex_approval_kind = "mcp_tool_call"` with the tool's
-//! `tool_params`), which eevee doesn't take yet, so the turn fails as below; mapping it to an
-//! approval is a later change. The thread's policy is per level:
+//! Codex 0.162.1 asks before the tool call of a server it doesn't approve, a server of the
+//! user's config included, with `mcpServer/elicitation/request`, which eevee takes as an
+//! approval (below). The thread's policy is per level:
 //!
 //! | Level  | `approvalPolicy` | `sandbox`            |
 //! | ------ | ---------------- | -------------------- |
@@ -117,12 +116,32 @@
 //!
 //! Each request of Codex's becomes an [`Event::ApprovalRequested`] (request id `string:<id>` or
 //! `number:<id>`, as the source keeps the two apart) offering `accept` and `decline`, with the
-//! operation, scope (Codex's reason), and particulars the source gives it, or, for user input,
+//! operation, scope (Codex's reason), and particulars the source gives it; an MCP tool call's
+//! (below) with its own; or, for user input,
 //! an [`Event::QuestionAsked`] whose answers go by question id: text in order, or
 //! [`Answer::Answers`], several per question, every question's. Only an
 //! `accept` approves: a permissions request is granted exactly the profile it asked for (read
 //! as the source reads it, so a field it doesn't know makes the request invalid), for the turn.
 //! `decline`, and an explicit cancel, decline; a cancelled question is answered with an error.
+//!
+//! An `mcpServer/elicitation/request` (`McpServerElicitationRequestParams` of Codex's
+//! `app-server generate-json-schema`: `threadId`, `turnId`, `serverName`, and an MCP
+//! elicitation by `mode`) is Codex asking before an MCP tool call when it is a `form` whose
+//! `_meta.codex_approval_kind` is `mcp_tool_call` and whose `requestedSchema` has no fields,
+//! as Codex's own clients tell it apart. Its title is Codex's `message` (`Allow the chat MCP
+//! server to run tool "greet"?`), its operation `MCP tool call`, its scope the server's name,
+//! and its particulars `{"kind": "mcpToolCall", "server", "tool", "arguments"}` (`_meta`'s
+//! `tool_name`, which Codex 0.162.1 doesn't send, and `tool_params`). It offers `accept`
+//! (`{action: "accept"}`), `accept_session` and `accept_always` when `_meta.persist` names
+//! `session` and `always` (`{action: "accept", _meta: {persist}}`: for the rest of the
+//! session, and for good, which Codex records in its config, the user's own with `settings:
+//! user`), and `decline` (`{action: "decline"}`: Codex skips the call, telling the model the
+//! user rejected it, and the turn goes on), which a cancel answers too. Any other elicitation
+//! (a form with fields, a link to open, or another kind of Codex's) is an MCP server asking
+//! for input nobody here can give: it is declined at once, and an [`Event::Status`] says so,
+//! naming the server; the turn goes on. One Codex ties to no turn (`turnId` null) is refused as
+//! any request naming none.
+//!
 //! Requests a turn's end leaves waiting get JSON-RPC errors, as the source sends them: "Turn
 //! completed before a response", "Turn was cancelled", "Owning root was cancelled", "Child turn
 //! completed before a response"; a request that comes while the turn is cancelled, or names no
@@ -164,6 +183,12 @@ const AGENT: &str = "codex";
 const SOURCE: &str = "codex";
 const ACCEPT: &str = "accept";
 const DECLINE: &str = "decline";
+/// An MCP tool call's approval for the rest of the session, and for good: Codex's `persist`.
+const ACCEPT_SESSION: &str = "accept_session";
+const ACCEPT_ALWAYS: &str = "accept_always";
+/// Codex's request that asks before an MCP server's tool call, or forwards a server's own
+/// elicitation.
+const ELICITATION: &str = "mcpServer/elicitation/request";
 /// The oldest Codex version a context budget is set on, the one the source sets it on; it is set
 /// on every version from this one through Codex's last tested one, whose config still has
 /// `model_auto_compact_token_limit` and whose `thread/start` and `thread/resume` still take a
@@ -188,11 +213,12 @@ const CONFIRM: Duration = Duration::from_secs(1);
 /// How many answered request ids are remembered, so one used again is caught.
 const REMEMBERED: usize = 256;
 /// The requests eevee takes.
-pub(super) const KNOWN_REQUESTS: [&str; 4] = [
+pub(super) const KNOWN_REQUESTS: [&str; 5] = [
     "item/commandExecution/requestApproval",
     "item/fileChange/requestApproval",
     "item/tool/requestUserInput",
     "item/permissions/requestApproval",
+    ELICITATION,
 ];
 /// Notifications whose content their items repeat once completed.
 const REPEATED: [&str; 5] = [
@@ -838,6 +864,12 @@ enum Asked {
     Approval,
     Permissions(Value),
     Input(Vec<String>),
+    /// An MCP tool call's approval, and whether Codex offered to keep it for the session and
+    /// for good.
+    McpTool {
+        session: bool,
+        always: bool,
+    },
 }
 
 impl Pending {
@@ -858,18 +890,42 @@ impl Pending {
                 json!({"permissions": {}, "scope": "turn"})
             }
             (Asked::Permissions(_), Answer::Cancel) => json!({"permissions": {}, "scope": "turn"}),
+            (Asked::McpTool { session, always }, Answer::Option(option)) => {
+                match (option.as_str(), session, always) {
+                    (ACCEPT, _, _) => json!({"action": "accept"}),
+                    (ACCEPT_SESSION, true, _) => {
+                        json!({"action": "accept", "_meta": {"persist": "session"}})
+                    }
+                    (ACCEPT_ALWAYS, _, true) => {
+                        json!({"action": "accept", "_meta": {"persist": "always"}})
+                    }
+                    (DECLINE, _, _) => json!({"action": "decline"}),
+                    _ => {
+                        let offered = mcp_options(*session, *always);
+                        let ids: Vec<&str> = offered.iter().map(|o| o.option_id.as_str()).collect();
+                        return Err(format!(
+                            "the request offers {}, not {option}",
+                            ids.join(", ")
+                        ));
+                    }
+                }
+            }
+            (Asked::McpTool { .. }, Answer::Cancel) => json!({"action": "decline"}),
             (Asked::Approval | Asked::Permissions(_), Answer::Option(option)) => {
                 return Err(format!(
                     "the request offers {ACCEPT} and {DECLINE}, not {option}"
                 ));
             }
-            (Asked::Approval | Asked::Permissions(_), Answer::Text(_)) => {
+            (Asked::Approval | Asked::Permissions(_) | Asked::McpTool { .. }, Answer::Text(_)) => {
                 return Err("an approval takes one of its options, not text".into());
             }
             (Asked::Input(_), Answer::Cancel) => {
                 return Ok(self.rejected("The user cancelled the request"));
             }
-            (Asked::Approval | Asked::Permissions(_), Answer::Answers(_)) => {
+            (
+                Asked::Approval | Asked::Permissions(_) | Asked::McpTool { .. },
+                Answer::Answers(_),
+            ) => {
                 return Err("an approval takes one of its options, not answers".into());
             }
             (Asked::Input(_), Answer::Option(_)) => {
@@ -1421,6 +1477,22 @@ impl Conn {
             .is_some_and(|active| active.cancelled_at.is_some())
         {
             self.send(rejection(&id, -32004, "Turn is being cancelled"));
+            return;
+        }
+        if method == ELICITATION
+            && let Some(what) = not_a_tool_approval(&params)
+        {
+            // Nobody can answer a form or a link here: decline it, which the server sees as the
+            // user's no, rather than leave the turn waiting.
+            self.send(json!({"id": id, "result": {"action": "decline"}}));
+            let server = params["serverName"].as_str().unwrap_or("unnamed");
+            let mut text = format!(
+                "Declined the {server} MCP server's request, {what}, which eevee can't answer"
+            );
+            if let Some(message) = params["message"].as_str().filter(|m| !m.is_empty()) {
+                text.push_str(&format!(": {message}"));
+            }
+            state.emit(Event::Status { text });
             return;
         }
         let parsed = asked(method, &params, &key, reader(state), &thread);
@@ -2235,6 +2307,45 @@ fn asked(
                 Asked::Permissions(requested),
             ))
         }
+        ELICITATION => {
+            let server = string(params, "serverName")?;
+            let message = string(params, "message")?;
+            let meta = &params["_meta"];
+            let tool = optional(meta, "tool_name")?;
+            let arguments = meta.get("tool_params").filter(|a| !a.is_null());
+            if arguments.is_some_and(|a| !a.is_object()) {
+                return Err("tool_params that aren't an object".into());
+            }
+            let persist = |mode: &str| match &meta["persist"] {
+                Value::String(text) => text == mode,
+                Value::Array(modes) => modes.iter().any(|m| m == mode),
+                _ => false,
+            };
+            let (session, always) = (persist("session"), persist("always"));
+            let mut detail = Map::new();
+            detail.insert("server".into(), json!(server));
+            if let Some(tool) = &tool {
+                detail.insert("tool".into(), json!(tool));
+            }
+            if let Some(arguments) = arguments {
+                detail.insert("arguments".into(), arguments.clone());
+            }
+            Ok((
+                Event::ApprovalRequested {
+                    request_id: key.to_string(),
+                    // Codex's own words, which name the server and the tool.
+                    title: message,
+                    detail: serde_json::to_string_pretty(&Value::Object(detail)).ok(),
+                    options: mcp_options(session, always),
+                    plan: None,
+                    operation: Some("MCP tool call".into()),
+                    scope: Some(server.clone()),
+                    details: json!({"kind": "mcpToolCall", "server": server, "tool": tool,
+                                    "arguments": arguments}),
+                },
+                Asked::McpTool { session, always },
+            ))
+        }
         "item/tool/requestUserInput" => {
             string(params, "itemId")?;
             let (questions, ids) = user_input(params)?;
@@ -2248,6 +2359,53 @@ fn asked(
         }
         other => Err(format!("an unknown request {other}")),
     }
+}
+
+/// What an elicitation is when it isn't Codex asking before an MCP tool call, which eevee takes
+/// as an approval: a form with fields, a link, or a request of another kind; `None` for the
+/// approval, which Codex marks `codex_approval_kind = "mcp_tool_call"` and sends as a form
+/// with no fields, as its own clients tell them apart.
+fn not_a_tool_approval(params: &Value) -> Option<String> {
+    let mode = params["mode"].as_str().unwrap_or_default();
+    let kind = params["_meta"]["codex_approval_kind"].as_str();
+    let schema = &params["requestedSchema"];
+    let fields = schema["properties"].as_object().map(Map::len);
+    match (mode, kind) {
+        ("url", _) => Some("a link to open".into()),
+        ("form", Some("mcp_tool_call")) if schema["type"] == "object" && fields == Some(0) => None,
+        ("form" | "openai/form" | "openaiForm", Some(kind)) if kind != "mcp_tool_call" => {
+            Some(format!("a {kind} request"))
+        }
+        ("form" | "openai/form" | "openaiForm", _) => Some("a form asking for input".into()),
+        _ => Some(format!("of an unknown mode {mode:?}")),
+    }
+}
+
+/// The options of an MCP tool call's approval: once, for the session and for good when Codex
+/// offers them, and not at all.
+fn mcp_options(session: bool, always: bool) -> Vec<ApprovalOption> {
+    let option = |id: &str, label: &str, kind| ApprovalOption {
+        option_id: id.into(),
+        label: label.into(),
+        kind,
+    };
+    let mut options = vec![option(ACCEPT, "Allow", ApprovalKind::AllowOnce)];
+    if session {
+        options.push(option(
+            ACCEPT_SESSION,
+            "Allow for this session",
+            ApprovalKind::AllowAlways,
+        ));
+    }
+    if always {
+        options.push(option(
+            ACCEPT_ALWAYS,
+            "Always allow",
+            ApprovalKind::AllowAlways,
+        ));
+    }
+    options.push(option(DECLINE, "Deny", ApprovalKind::RejectOnce));
+    options
 }
 
 /// A user-input request's questions, read as the source reads them, and their ids.

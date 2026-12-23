@@ -1743,30 +1743,212 @@ fn product_mcp_servers_go_in_each_threads_config() {
     server.stop();
 }
 
-#[test]
-fn an_unapproved_servers_tool_call_at_ask_fails_the_turn() {
-    // At `ask` Codex asks before the tool call with a request eevee doesn't take yet.
-    let setup = Setup::new("codex-session-mcp-ask");
+/// An MCP server, in Python, whose one tool `greet` says hello to its `name`.
+const GREET_SERVER: &str = r#"import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    if "id" not in message:
+        continue
+    method = message["method"]
+    if method == "tools/list":
+        result = {"tools": [{"name": "greet", "inputSchema": {"type": "object"}}]}
+    elif method == "tools/call":
+        name = message["params"]["arguments"]["name"]
+        result = {"content": [{"type": "text", "text": "Hello, " + name}]}
+    else:
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+"#;
+
+/// A spec at `ask` whose thread has the MCP server `chat`, [`GREET_SERVER`], unapproved.
+fn ask_with_greet(setup: &Setup) -> RunSpec {
+    let server = setup.folder.path().join("greet-server.py");
+    std::fs::write(&server, GREET_SERVER).unwrap();
     let mut spec = setup.spec();
     spec.profile.level = Level::Ask;
     spec.additions.mcp_servers = vec![McpServer {
         name: "chat".into(),
-        command: vec!["chat-tools".into()],
+        command: vec![python().display().to_string(), server.display().to_string()],
         env: BTreeMap::new(),
     }];
-    let session = Session::start(&spec).unwrap();
-    let turn = session.turn(r#"mcp chat greet {"name": "Ada"}"#).unwrap();
-    let events = until(&turn, ended);
-    assert!(
-        matches!(events.last(), Some(Event::TurnEnded { reason: EndReason::Failed, error: Some(e) }) if e.contains("mcpServer/elicitation/request")),
-        "{events:?}"
+    spec
+}
+
+fn mcp_option(id: &str, label: &str, kind: ApprovalKind) -> ApprovalOption {
+    ApprovalOption {
+        option_id: id.into(),
+        label: label.into(),
+        kind,
+    }
+}
+
+#[test]
+fn an_unapproved_servers_tool_call_at_ask_is_an_approval() {
+    // At `ask` Codex asks before the tool call with an MCP elicitation, which comes as an
+    // approval naming the server and the tool, with the options Codex offers.
+    let setup = Setup::new("codex-session-mcp-ask");
+    let session = Session::start(&ask_with_greet(&setup)).unwrap();
+    let greet = r#"mcp chat greet {"name": "Ada"}"#;
+    let turn = session.turn(greet).unwrap();
+    let events = until(&turn, asked);
+    assert_eq!(
+        events.last().unwrap(),
+        &Event::ApprovalRequested {
+            request_id: "string:elicit-1".into(),
+            title: r#"Allow the chat MCP server to run tool "greet"?"#.into(),
+            detail: pretty(json!({"server": "chat", "arguments": {"name": "Ada"}})),
+            options: vec![
+                mcp_option("accept", "Allow", ApprovalKind::AllowOnce),
+                mcp_option(
+                    "accept_session",
+                    "Allow for this session",
+                    ApprovalKind::AllowAlways
+                ),
+                mcp_option("accept_always", "Always allow", ApprovalKind::AllowAlways),
+                mcp_option("decline", "Deny", ApprovalKind::RejectOnce),
+            ],
+            plan: None,
+            operation: Some("MCP tool call".into()),
+            scope: Some("chat".into()),
+            details: json!({"kind": "mcpToolCall", "server": "chat", "tool": null,
+                            "arguments": {"name": "Ada"}}),
+        }
     );
-    setup.wait_read(|m| m["method"] == "turn/interrupt");
+    // The turn waits for the answer, and takes only one of the options.
+    assert_eq!(
+        turn.events().recv_timeout(Duration::from_millis(300)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    for answer in [
+        Answer::Option("cancel".into()),
+        Answer::Text(vec!["yes".into()]),
+    ] {
+        let error = turn.respond("string:elicit-1", answer).unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+    }
+    turn.respond("string:elicit-1", Answer::Option("accept".into()))
+        .unwrap();
+    let events = until(&turn, ended);
+    assert_eq!(
+        events[events.len() - 2..],
+        [
+            message("msg-mcp", "The tool said: Hello, Ada"),
+            end(EndReason::Completed, None)
+        ]
+    );
     assert_eq!(
         setup.answers_to(json!("elicit-1")),
-        [json!({"id": "elicit-1",
-                "error": {"code": -32601, "message": "Unsupported server request"}})]
+        [json!({"id": "elicit-1", "result": {"action": "accept"}})]
     );
+
+    // Each option is Codex's answer: for the session and for good keep the approval, and a
+    // decline, or a cancel, skips the call while the turn goes on.
+    for (n, option, result, said) in [
+        (
+            2,
+            Answer::Option("accept_session".into()),
+            json!({"action": "accept", "_meta": {"persist": "session"}}),
+            "The tool said: Hello, Ada",
+        ),
+        (
+            3,
+            Answer::Option("accept_always".into()),
+            json!({"action": "accept", "_meta": {"persist": "always"}}),
+            "The tool said: Hello, Ada",
+        ),
+        (
+            4,
+            Answer::Option("decline".into()),
+            json!({"action": "decline"}),
+            r#"The call was not made: {"action": "decline"}"#,
+        ),
+        (
+            5,
+            Answer::Cancel,
+            json!({"action": "decline"}),
+            r#"The call was not made: {"action": "decline"}"#,
+        ),
+    ] {
+        let turn = session.turn(greet).unwrap();
+        until(&turn, asked);
+        turn.respond(&format!("string:elicit-{n}"), option).unwrap();
+        let events = until(&turn, ended);
+        assert_eq!(
+            events[events.len() - 2..],
+            [message("msg-mcp", said), end(EndReason::Completed, None)],
+            "{n}"
+        );
+        assert_eq!(
+            setup.answers_to(json!(format!("elicit-{n}"))),
+            [json!({"id": format!("elicit-{n}"), "result": result})]
+        );
+    }
+    session.stop().unwrap();
+
+    // Only what Codex offers: without `persist`, allowing once or denying.
+    let setup = Setup::new("codex-session-mcp-ask-once");
+    let mut spec = ask_with_greet(&setup);
+    spec.additions
+        .env
+        .insert("STAND_IN_PERSIST".into(), "null".into());
+    let session = Session::start(&spec).unwrap();
+    let turn = session.turn(greet).unwrap();
+    let events = until(&turn, asked);
+    let Some(Event::ApprovalRequested { options, .. }) = events.last() else {
+        panic!("{events:?}");
+    };
+    assert_eq!(
+        options,
+        &[
+            mcp_option("accept", "Allow", ApprovalKind::AllowOnce),
+            mcp_option("decline", "Deny", ApprovalKind::RejectOnce),
+        ]
+    );
+    for option in ["accept_session", "accept_always"] {
+        let error = turn
+            .respond("string:elicit-1", Answer::Option(option.into()))
+            .unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+        assert!(error.message.contains("accept, decline"), "{error}");
+    }
+    turn.respond("string:elicit-1", Answer::Option("decline".into()))
+        .unwrap();
+    until(&turn, ended);
+    session.stop().unwrap();
+}
+
+#[test]
+fn an_mcp_servers_own_elicitation_is_declined() {
+    // A form asking for data, or a link to open, is no approval: it is declined at once, and a
+    // status says so, while the turn goes on.
+    let setup = Setup::new("codex-session-elicit");
+    let session = Session::start(&setup.spec()).unwrap();
+    for (n, words, asked) in [
+        (1, "elicit form", "a form asking for input: Who are you?"),
+        (2, "elicit url", "a link to open: Sign in to continue."),
+    ] {
+        let turn = session.turn(words).unwrap();
+        let events = until(&turn, ended);
+        let (what, message_text) = asked.split_once(": ").unwrap();
+        assert_eq!(
+            events[1..],
+            [
+                Event::Status {
+                    text: format!(
+                        "Declined the notes MCP server's request, {what}, which eevee can't \
+                         answer: {message_text}"
+                    )
+                },
+                message("msg-elicit", r#"Answered: {"action": "decline"}"#),
+                end(EndReason::Completed, None),
+            ],
+            "{words}"
+        );
+        assert_eq!(
+            setup.answers_to(json!(format!("elicit-{n}"))),
+            [json!({"id": format!("elicit-{n}"), "result": {"action": "decline"}})]
+        );
+    }
     session.stop().unwrap();
 }
 

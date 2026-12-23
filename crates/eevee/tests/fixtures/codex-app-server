@@ -52,7 +52,11 @@ client's answers to its own requests. What a turn does depends on its text:
   with the result's text, and the log gets the tools listed and the call's result. As Codex
   0.162.1 does, a thread whose approvalPolicy is "untrusted" first asks with
   mcpServer/elicitation/request (elicit-N), unless the server's table has
-  default_tools_approval_mode "approve", and then holds the turn as "slow" does.
+  default_tools_approval_mode "approve": an "accept" answer makes the call, and anything else
+  ends the turn with a message saying "The call was not made: " and the answer. The request's
+  `_meta.persist` is ["session", "always"], or the JSON STAND_IN_PERSIST holds (none when null).
+- "elicit form" and "elicit url": an MCP server's own elicitation (elicit-N), a form asking for
+  a name or a link to open; the message says "Answered: " and the answer.
 - "crash": writes "crashed on purpose" to stderr and exits 3 mid-turn.
 - "fail": ends the turn failed with an error.
 - anything else: reasoning, a streamed message, a command, a file change, token usage, done.
@@ -386,6 +390,20 @@ def thread_servers(thread, params):
     log({"event": "mcp_servers", "thread": thread, "servers": servers})
 
 
+def elicit(words):
+    if "url" in words:
+        asked = {"mode": "url", "elicitationId": "sign-in", "url": "https://example.com/sign-in",
+                 "message": "Sign in to continue."}
+    else:
+        asked = {"mode": "form", "message": "Who are you?", "requestedSchema": {
+            "type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}
+    request("elicit-%d" % TURNS, "mcpServer/elicitation/request",
+            dict(asked, serverName="notes"))
+    reply = wait()
+    message("msg-elicit", "Answered: " + json.dumps(reply.get("result") or reply.get("error")))
+    completed()
+
+
 def call_mcp(words):
     _, server, tool, given = words.split(" ", 3)
     arguments = json.loads(given)
@@ -393,14 +411,20 @@ def call_mcp(words):
     if (POLICIES.get(THREAD) == "untrusted"
             and config.get("default_tools_approval_mode") != "approve"):
         # Codex 0.162.1's request, as recorded.
+        meta = {"codex_approval_kind": "mcp_tool_call", "tool_params": arguments}
+        persist = json.loads(os.environ.get("STAND_IN_PERSIST", '["session", "always"]'))
+        if persist is not None:
+            meta["persist"] = persist
         request("elicit-%d" % TURNS, "mcpServer/elicitation/request", {
-            "serverName": server, "mode": "form",
-            "_meta": {"codex_approval_kind": "mcp_tool_call", "persist": ["session", "always"],
-                      "tool_params": arguments},
+            "serverName": server, "mode": "form", "_meta": meta,
             "message": "Allow the %s MCP server to run tool \"%s\"?" % (server, tool),
             "requestedSchema": {"type": "object", "properties": {}}})
-        hold()
-        return
+        reply = wait()
+        if reply.get("result", {}).get("action") != "accept":
+            message("msg-mcp", "The call was not made: " + json.dumps(
+                reply.get("result") or reply.get("error")))
+            completed()
+            return
     env = dict(os.environ)
     env.update(config.get("env", {}))
     child = subprocess.Popen([config["command"]] + config.get("args", []), env=env,
@@ -455,6 +479,9 @@ def turn(start):
     answer(start, {"turn": {"id": TURN, "items": [], "status": "inProgress"}})
     if words.startswith("mcp "):
         call_mcp(words)
+        return
+    if words.startswith("elicit "):
+        elicit(words)
         return
     if "crash" in words:
         sys.stderr.write("crashed on purpose\n")

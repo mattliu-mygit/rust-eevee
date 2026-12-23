@@ -304,21 +304,21 @@
           ]
         },
         "operation": {
-          "description": "What the agent asks to do, as the CLI names it: Claude's tool, Codex's request (command execution, input to a running command, network access, file change, permission request), an ACP agent's permission rule, else its tool call's title.",
+          "description": "What the agent asks to do, as the CLI names it: Claude's tool, Codex's request (command execution, input to a running command, network access, file change, permission request, MCP tool call), an ACP agent's permission rule, else its tool call's title.",
           "type": [
             "string",
             "null"
           ]
         },
         "scope": {
-          "description": "What the request covers, as the source names it: the file Claude's call names, the file an ACP agent's call touches, or Codex's reason (its words, not a path).",
+          "description": "What the request covers, as the source names it: the file Claude's call names, the file an ACP agent's call touches, Codex's reason (its words, not a path), or the MCP server whose tool Codex asks to call.",
           "type": [
             "string",
             "null"
           ]
         },
         "details": {
-          "description": "The request's particulars, kind naming their shape (commandExecution, networkAccess, fileChange, permissionProfile); null when it has none of these."
+          "description": "The request's particulars, kind naming their shape (commandExecution, networkAccess, fileChange, permissionProfile, mcpToolCall); null when it has none of these."
         }
       },
       "additionalProperties": false
