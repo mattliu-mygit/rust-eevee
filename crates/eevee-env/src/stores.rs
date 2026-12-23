@@ -121,11 +121,12 @@ pub struct Store {
     pub last_used_at: i64,
     /// What the store's setup printed on its standard output.
     pub setup_output: String,
-    /// The folder under the root its archives are in, [`ARCHIVES`] for a store eevee built. None
-    /// for one a product recorded before eevee built stores, whose layout that product knows.
-    pub archives: Option<String>,
-    /// The file its setup's steps wrote their settings to, [`SETTINGS_FILE`] for a store eevee
-    /// built; None as for `archives`.
+    /// The folder under the root its archives are in, as its build's layout names it:
+    /// [`ARCHIVES`] for a store [`crate::shared::Stores`] built.
+    pub archives: String,
+    /// The file its setup's steps wrote their settings to: [`SETTINGS_FILE`] for a store
+    /// [`crate::shared::Stores`] built, None for one whose build named none
+    /// ([`crate::shared::Build::settings_file`]).
     pub settings_file: Option<String>,
 }
 
@@ -137,16 +138,10 @@ impl Store {
             "snapshot": self.snapshot,
             "path": self.path, "image": self.image, "size_bytes": self.size_bytes,
             "built_at": self.built_at, "last_used_at": self.last_used_at,
-            "setup_output": self.setup_output,
+            "setup_output": self.setup_output, "archives": self.archives,
         });
-        // A store recorded without them is written back without them, unchanged.
-        for (key, value) in [
-            ("archives", &self.archives),
-            ("settings_file", &self.settings_file),
-        ] {
-            if let Some(value) = value {
-                v[key] = json!(value);
-            }
+        if let Some(settings_file) = &self.settings_file {
+            v["settings_file"] = json!(settings_file);
         }
         v
     }
@@ -163,15 +158,15 @@ impl Store {
                 .iter()
                 .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
                 .collect(),
-            invalidated: text("invalidated").unwrap_or_default(),
+            invalidated: text("invalidated")?,
             snapshot: text("snapshot")?,
-            path: text("path").unwrap_or_default(),
-            image: text("image").unwrap_or_default(),
-            size_bytes: v["size_bytes"].as_u64().unwrap_or_default(),
+            path: text("path")?,
+            image: text("image")?,
+            size_bytes: v["size_bytes"].as_u64()?,
             built_at: v["built_at"].as_i64()?,
-            last_used_at: v["last_used_at"].as_i64().unwrap_or_default(),
-            setup_output: text("setup_output").unwrap_or_default(),
-            archives: text("archives"),
+            last_used_at: v["last_used_at"].as_i64()?,
+            setup_output: text("setup_output")?,
+            archives: text("archives")?,
             settings_file: text("settings_file"),
         })
     }
@@ -201,11 +196,10 @@ pub struct Target<'a> {
 pub fn recipe_key(file: &EnvironmentFile) -> Option<String> {
     let recipe = file.store.as_ref()?;
     let setup = file.store_setup().map(|s| s.to_value());
-    // A recipe from before archives and pruning hashes as it did, so its stores keep fitting.
-    let text = match (recipe.archive.is_empty(), recipe.prune) {
-        (true, _) => json!([file.image, setup, recipe.lockfiles]),
-        (false, false) => json!([file.image, setup, recipe.lockfiles, recipe.archive]),
-        (false, true) => json!([file.image, setup, recipe.lockfiles, recipe.archive, "prune"]),
+    let text = if recipe.prune {
+        json!([file.image, setup, recipe.lockfiles, recipe.archive, "prune"])
+    } else {
+        json!([file.image, setup, recipe.lockfiles, recipe.archive])
     }
     .to_string();
     Some(hex(&Sha256::digest(text.as_bytes())[..8]))
@@ -1357,7 +1351,7 @@ mod tests {
             built_at: 0,
             last_used_at: 0,
             setup_output: String::new(),
-            archives: None,
+            archives: ARCHIVES.into(),
             settings_file: None,
         }
     }
@@ -1389,11 +1383,10 @@ mod tests {
         let key =
             |text: &str| recipe_key(&EnvironmentFile::parse(text, &Format::default()).unwrap());
         assert_eq!(key(r#"{"image": "i"}"#), None);
-        // A string setup hashes as the products that shipped stores before this crate hashed it,
-        // so their stores keep fitting.
+        // A string setup hashes as itself, and a recipe without archives as an empty list.
         assert_eq!(
             key(r#"{"image": "i", "setup": "make", "store": {"lockfiles": ["a.lock"]}}"#).unwrap(),
-            hex(&Sha256::digest(br#"["i","make",["a.lock"]]"#)[..8])
+            hex(&Sha256::digest(br#"["i","make",["a.lock"],[]]"#)[..8])
         );
         let a = key(
             r#"{"image": "i", "setup": {"steps": [{"uses": "go"}]}, "store": {"lockfiles": ["a"]}}"#,

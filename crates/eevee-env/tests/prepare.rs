@@ -411,63 +411,6 @@ fn an_environment_without_zstd_gets_gzip_archives_and_unpacks_them_in_place_with
 }
 
 #[test]
-fn a_store_archived_before_compression_still_checks_out_and_is_archived_again_compressed() {
-    let dir = folder("plain");
-    let shm = folder("plain-shm");
-    let layout = Layout::new(".store", "head", "base", "eevee").unwrap();
-    let head = store_repo(&dir);
-    // A store's archives as eevee kept them before: one plain tar each, of the folder from its
-    // parent, beside the folder's path.
-    sh(
-        &dir,
-        "mkdir -p head/node_modules/p .cargo/registry .store && echo pad > head/node_modules/p/index.js && \
-         echo crate > .cargo/registry/c && tar -cf .store/1.tar -C head node_modules && \
-         printf 'head/node_modules\\n' > .store/1.path && tar -cf .store/2.tar .cargo && \
-         printf '.cargo\\n' > .store/2.path && rm -rf head/node_modules .cargo",
-        &[],
-        &[],
-    );
-    sh(
-        &dir,
-        &layout.checkout(),
-        &["none", &head, "", "memory"],
-        &[("EEVEE_SHM", &shm)],
-    );
-    let deps = std::fs::read_link(dir.join("head/node_modules")).unwrap();
-    assert!(deps.starts_with(&shm), "{deps:?}");
-    assert_eq!(
-        std::fs::read_to_string(dir.join("head/node_modules/p/index.js")).unwrap(),
-        "pad\n"
-    );
-    assert_eq!(
-        std::fs::read_to_string(dir.join(".cargo/registry/c")).unwrap(),
-        "crate\n"
-    );
-    assert_eq!(sh(&dir, "git -C head status --porcelain", &[], &[]), "");
-    // Archived again, each becomes a compressed tar of its folder from the root.
-    sh(&dir, &layout.rearchive(), &[], &[]);
-    assert!(!dir.join("head/node_modules").exists() && !deps.exists());
-    assert!(!dir.join(".store/1.tar").exists());
-    assert!(listing(&dir, ".store/1.tar.zst").contains("head/node_modules/p/index.js"));
-    assert!(listing(&dir, ".store/2.tar.zst").contains(".cargo/registry/c"));
-    // And checks out again, in place this time.
-    let none = dir.join("no-shm");
-    sh(
-        &dir,
-        &layout.checkout(),
-        &["none", "", ""],
-        &[("EEVEE_SHM", &none)],
-    );
-    assert_eq!(
-        std::fs::read_to_string(dir.join("head/node_modules/p/index.js")).unwrap(),
-        "pad\n"
-    );
-    assert!(!dir.join("head/node_modules").is_symlink());
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&shm);
-}
-
-#[test]
 fn folders_that_share_hardlinks_are_archived_together_and_unpacked_with_the_links() {
     let dir = folder("links");
     let shm = folder("links-shm");

@@ -537,8 +537,8 @@ fn a_store_builds_from_a_commit_with_its_setup_and_archives_and_goes_in_the_inde
         json!([]),
         file(
             r#"{"image": "registry.example.com/tools:1",
-                "setup": "cd repo && mkdir -p deps && echo \"store=$EXAMPLE_STORE $EEVEE_STORE\" > deps/x && cat go.sum",
-                "store": {"lockfiles": ["go.sum"], "archive": ["repo/deps"], "variable": "EXAMPLE_STORE"}}"#,
+                "setup": "cd repo && mkdir -p deps && echo \"store=$EEVEE_STORE\" > deps/x && cat go.sum",
+                "store": {"lockfiles": ["go.sum"], "archive": ["repo/deps"]}}"#,
         ),
     );
     let index = Index::new(world.0.join("stores/index.json"));
@@ -592,10 +592,10 @@ fn a_store_builds_from_a_commit_with_its_setup_and_archives_and_goes_in_the_inde
         .current_dir(&files)
         .output_locked()
         .unwrap();
-    assert_eq!(String::from_utf8_lossy(&tar.stdout), "store=1 1\n");
+    assert_eq!(String::from_utf8_lossy(&tar.stdout), "store=1\n");
     assert_eq!(
-        (store.archives.as_deref(), store.settings_file.as_deref()),
-        (Some("archives"), None)
+        (store.archives.as_str(), store.settings_file.as_deref()),
+        ("archives", None)
     );
     assert_eq!(hooks.count("deleted"), 1);
 }

@@ -29,7 +29,7 @@ for f in @ARCHIVES@/*.path; do
       if [ -L "$p" ]; then rm "$p"; fi
     done < "$f"
     printf '%s\n' "$@" > "$f"
-    for o in "$n.tar" "$n.tar.gz" "$n.tar.zst"; do
+    for o in "$n.tar.gz" "$n.tar.zst"; do
       if [ "$o" != "$n.tar.$z" ]; then rm -f "$o"; fi
     done
   ) &

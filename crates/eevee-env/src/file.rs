@@ -154,10 +154,6 @@ pub struct StoreRecipe {
     /// Whether the build drops from the archived folders what no work runs: source maps,
     /// packages' own tests, and other platforms' binaries.
     pub prune: bool,
-    /// A variable the build sets to 1 besides [`crate::stores::VARIABLE`], for a setup written
-    /// to test another name, such as one a product set before eevee built stores. It isn't part
-    /// of the recipe's key ([`crate::stores::recipe_key`]).
-    pub variable: Option<String>,
 }
 
 /// How many stores of a repository stay when its store names no keep.
@@ -346,7 +342,7 @@ fn network(object: &Map<String, Value>, key: &str) -> Result<Network, Error> {
 }
 
 /// What store must be.
-pub(crate) const STORE: &str = r#"store must be {"lockfiles": [...], "setup": ..., "keep": ..., "invalidate": [...], "archive": [...], "prune": ...}: lockfiles a list of path globs such as "services/*/go.sum", at least one; setup, if given, a command or {"steps": [...]}; keep, if given, a whole number of stores of at least 1; invalidate, if given, a list of path globs; archive, if given, a list of folders under the workdir, such as ".cache" or "app/node_modules", each a plain relative path the product allows; prune, if given, true or false; variable, if given, a variable's name the build sets to 1 besides EEVEE_STORE"#;
+pub(crate) const STORE: &str = r#"store must be {"lockfiles": [...], "setup": ..., "keep": ..., "invalidate": [...], "archive": [...], "prune": ...}: lockfiles a list of path globs such as "services/*/go.sum", at least one; setup, if given, a command or {"steps": [...]}; keep, if given, a whole number of stores of at least 1; invalidate, if given, a list of path globs; archive, if given, a list of folders under the workdir, such as ".cache" or "app/node_modules", each a plain relative path the product allows; prune, if given, true or false"#;
 
 fn store(value: &Value, format: &Format) -> Result<StoreRecipe, Error> {
     let bad = || Error::new(STORE);
@@ -358,7 +354,6 @@ fn store(value: &Value, format: &Format) -> Result<StoreRecipe, Error> {
         "invalidate",
         "archive",
         "prune",
-        "variable",
     ];
     if !object.keys().all(|k| known.contains(&k.as_str())) {
         return Err(bad());
@@ -399,15 +394,6 @@ fn store(value: &Value, format: &Format) -> Result<StoreRecipe, Error> {
         None => false,
         Some(v) => v.as_bool().ok_or_else(bad)?,
     };
-    let variable = match object.get("variable") {
-        None => None,
-        Some(v) => Some(
-            v.as_str()
-                .filter(|v| secrets::variable_name(v))
-                .ok_or_else(bad)?
-                .to_string(),
-        ),
-    };
     Ok(StoreRecipe {
         setup,
         lockfiles,
@@ -415,7 +401,6 @@ fn store(value: &Value, format: &Format) -> Result<StoreRecipe, Error> {
         invalidate: globs("invalidate").ok_or_else(bad)?,
         archive,
         prune,
-        variable,
     })
 }
 
@@ -603,7 +588,6 @@ mod tests {
                 invalidate: vec![],
                 archive: vec![],
                 prune: false,
-                variable: None,
             })
         );
         let env = parse(
@@ -619,14 +603,6 @@ mod tests {
         );
         assert_eq!(store.archive, [".cache", "app/node_modules"]);
         assert!(store.prune);
-        let env = parse(
-            r#"{"image": "i", "store": {"lockfiles": ["a.lock"], "variable": "EXAMPLE_STORE"}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            env.store.unwrap().variable.as_deref(),
-            Some("EXAMPLE_STORE")
-        );
         for store in [
             r#"{}"#,
             r#"{"lockfiles": []}"#,
@@ -641,8 +617,7 @@ mod tests {
             r#"{"lockfiles": ["a"], "archive": ["."]}"#,
             r#"{"lockfiles": ["a"], "archive": ["app/"]}"#,
             r#"{"lockfiles": ["a"], "prune": "yes"}"#,
-            r#"{"lockfiles": ["a"], "variable": "1X"}"#,
-            r#"{"lockfiles": ["a"], "variable": true}"#,
+            r#"{"lockfiles": ["a"], "variable": "EXAMPLE_STORE"}"#,
             r#""a""#,
         ] {
             let e = parse(&format!(r#"{{"image": "i", "store": {store}}}"#)).unwrap_err();

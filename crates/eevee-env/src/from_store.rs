@@ -246,17 +246,9 @@ pub struct FromStore<'a> {
     pub second: Option<(&'a str, &'a str)>,
 }
 
-/// The store's layout, its second commit's folder `base` unless second names one; refused for a
-/// store recorded before eevee built stores, which holds a product's layout only that product
-/// knows.
+/// The store's layout, its second commit's folder `base` unless second names one.
 fn layout_of(store: &Store, second: Option<&str>) -> Result<Layout, String> {
-    let Some(archives) = store.archives.as_deref() else {
-        return Err(format!(
-            "the store of {} was recorded before eevee built stores, so only the product that built it knows its layout",
-            store.short_commit()
-        ));
-    };
-    Layout::new(archives, CHECKOUT, second.unwrap_or("base"), TAG).map_err(|e| e.message)
+    Layout::new(&store.archives, CHECKOUT, second.unwrap_or("base"), TAG).map_err(|e| e.message)
 }
 
 /// The store's checkout ([`Layout::checkout`]) of from's head over the store's own, with its
@@ -288,8 +280,7 @@ fn shell_line(command: &Run) -> String {
 
 /// What work opened from a store first puts in and runs, as [`runner::Open`]'s `puts` and
 /// `checkout`, in the root: the pack in parts, and the store's checkout ([`Layout::checkout`]) of
-/// the head over the store's own, with the second commit beside it. A store recorded before eevee
-/// built stores holds a product's layout, which only that product knows.
+/// the head over the store's own, with the second commit beside it.
 pub fn checkout_from(from: FromStore) -> Result<(Vec<Put>, Run), String> {
     let command = store_checkout(&from, true)?;
     let puts = vec![Put {

@@ -155,7 +155,7 @@ fn store(snapshot: &str, built_at: i64) -> Store {
         built_at,
         last_used_at: built_at,
         setup_output: String::new(),
-        archives: None,
+        archives: ".eevee-store".into(),
         settings_file: None,
     }
 }
@@ -168,7 +168,7 @@ fn environment_files_live_in_eevees_config_folder_and_products_report_what_they_
         "example-org/example-repo",
         json!({"image": "i", "work_network": {"mode": "allow", "hosts": ["pypi.org"]},
                "generated": {"note": "check it"},
-               "store": {"lockfiles": ["go.sum"], "variable": "OLD_STORE"}}),
+               "store": {"lockfiles": ["go.sum"]}}),
     );
     world.environment("example-org/other", json!({"image": "i"}));
     assert_eq!(
@@ -181,10 +181,7 @@ fn environment_files_live_in_eevees_config_folder_and_products_report_what_they_
         .unwrap();
     assert!(env.generated);
     assert_eq!(env.file.work_hosts, ["pypi.org"]);
-    assert_eq!(
-        env.file.store.unwrap().variable.as_deref(),
-        Some("OLD_STORE")
-    );
+    assert_eq!(env.file.store.unwrap().lockfiles, ["go.sum"]);
     assert!(
         stores
             .environment("example-org/none", &Format::default())
@@ -268,8 +265,8 @@ fn eevee_env_builds_a_store_syncs_and_evicts_past_keep_and_asks_products_to_dele
     world.environment(
         repo,
         json!({"image": "registry.example.com/tools:1",
-               "setup": "cd head && mkdir -p deps && echo \"$EEVEE_STORE $OLD_STORE\" > deps/x && cat go.sum",
-               "store": {"lockfiles": ["go.sum"], "archive": ["head/deps"], "keep": 1, "variable": "OLD_STORE"}}),
+               "setup": "cd head && mkdir -p deps && echo \"$EEVEE_STORE\" > deps/x && cat go.sum",
+               "store": {"lockfiles": ["go.sum"], "archive": ["head/deps"], "keep": 1}}),
     );
     let out = world.eevee_env(&["store", "build", repo]);
     assert!(out.status.success(), "{}", text(&out));
@@ -281,14 +278,14 @@ fn eevee_env_builds_a_store_syncs_and_evicts_past_keep_and_asks_products_to_dele
     let stores = world.stores();
     let built = stores.index().read().unwrap();
     assert_eq!(built.len(), 1);
-    assert_eq!(built[0].archives.as_deref(), Some(".eevee-store"));
+    assert_eq!(built[0].archives, ".eevee-store");
     assert_eq!(
         built[0].settings_file.as_deref(),
         Some("/workspace/.eevee-setup-env")
     );
     assert_eq!(built[0].setup_output, "one");
     let files = world.0.join("provider/snapshots").join(&built[0].snapshot);
-    assert_eq!(archived(&files, "head/deps/x"), "1 1\n");
+    assert_eq!(archived(&files, "head/deps/x"), "1\n");
     let status = world.eevee_env(&["store", "status", "--json"]);
     let status: Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(status["repos"][0]["last_build"]["ok"], true);

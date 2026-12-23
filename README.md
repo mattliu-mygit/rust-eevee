@@ -1969,12 +1969,6 @@ what they keep.
 | What each product uses and keeps | `<state>/stores/usage/<product>.json` |
 | What eviction asks each product to delete | `<state>/stores/requests/<product>.json` |
 
-A repository's folders are its owner and its name, one inside the other. eevee once joined them
-with `-`, as `repos/<owner>-<name>`, so `a-b/c` and `a/b-c` shared one folder and one clone. A
-folder of that form, which holds `build.json` or `clone` itself, is no longer read: eevee clones
-the repository again at the new place, and the index keeps its stores. Delete the old folder, and
-`<owner>-<name>` in `[stores] clones`, to free the space.
-
 eevee's config says where stores are built, how much they and the products' kept snapshots may
 take together, where eevee clones each repository from, and, optionally, where it keeps the
 clones:
@@ -2009,9 +2003,8 @@ The commands:
   which the index then holds, or why it failed.
 
 A build checks the default branch out at `/workspace/head`, runs the store's setup there with
-`EEVEE_STORE=1` (and the recipe's own `store.variable`, for a setup written to test another
-name), its steps' settings in `/workspace/.eevee-setup-env`, and keeps `store.archive` in
-`/workspace/.eevee-store`; the index records those two names with the store. Its environments
+`EEVEE_STORE=1`, its steps' settings in `/workspace/.eevee-setup-env`, and keeps `store.archive`
+in `/workspace/.eevee-store`; the index records those two names with the store. Its environments
 carry the labels `product=eevee-env`, `job=store`, the repository, and the run, and a build first
 deletes what an earlier build of the repository left. A product that ships eevee-env as a library
 runs the same commands with `eevee_env::cli::run(args, stores, me)`, where `me` is its own
@@ -2087,10 +2080,6 @@ sooner, nothing else. To allow fewer writers, make `usage/` before the first syn
 and group you pick, such as 1770 and a group of the products' users. `requests/` is the owner's;
 every user reads it.
 
-A store recorded before eevee built stores, by a product that built its own, has no `archives`
-or `settings_file`: only that product knows its layout, and `checkout_from`, `session_from`, and
-`Stores::prepare` refuse it.
-
 ### Starter environment files
 
 `eevee_env::starter` writes a repository's first environment file for the user to check, from
@@ -2143,9 +2132,7 @@ it holds, and `deps.kib`, their size, the room a checkout needs in memory. A che
 archive through its decompressor into `tar`, with no copy, and fails, naming the archives, when
 the archive is damaged (the decompressor checks its checksum after `tar` has every file) or the
 image lacks `zstd`. The folders share one tar so a file hardlinked into two of them, as pnpm links
-its store's files into `node_modules`, is stored and unpacked once. A store archived before this,
-a plain `<n>.tar` of each folder from its parent, checks out as before, and a near miss archives
-it again compressed; its recipe key is unchanged, so it stays a hit until its lockfiles change.
+its store's files into `node_modules`, is stored and unpacked once.
 
 Measured on CoreWeave in an environment from a Rust repository's store (4 CPUs), with the
 `whooper-review-oss:2` image, which has gzip but no `zstd` CLI (libzstd measured through a small

@@ -121,7 +121,7 @@ fn a_store_is_due_until_one_matches_and_a_lookup_finds_a_hit_a_near_miss_or_a_mi
         built_at: 1,
         last_used_at: 1,
         setup_output: String::new(),
-        archives: None,
+        archives: ".eevee-store".into(),
         settings_file: None,
     };
     index.change(|stores| stores.push(store.clone())).unwrap();
@@ -293,7 +293,7 @@ fn a_fixtures_or_examples_lockfile_neither_makes_a_store_due_nor_rules_one_out()
         built_at: 1,
         last_used_at: 1,
         setup_output: String::new(),
-        archives: None,
+        archives: ".eevee-store".into(),
         settings_file: None,
     };
     index.change(|stores| stores.push(store)).unwrap();

@@ -225,11 +225,9 @@ impl Layout {
     /// tar, all at once, into a folder of its own in `/dev/shm` (or `$EEVEE_SHM`), which is in
     /// memory, linked from where they were, when it has room for them with a quarter to spare,
     /// else in place, and has git ignore those in the checkout. It fails, naming the archives,
-    /// when one is damaged or its decompressor fails or is missing. A store's archives from
-    /// before they were compressed, a plain `<n>.tar` of one folder from its parent, unpack the
-    /// same way, so those stores work until they are rebuilt. With no commit, as from a snapshot
-    /// that holds the checkouts already, it only unpacks, and points the worktree and the
-    /// repository at each other where this environment's root is, which a provider may put
+    /// when one is damaged or its decompressor fails or is missing. With no commit, as from a
+    /// snapshot that holds the checkouts already, it only unpacks, and points the worktree and
+    /// the repository at each other where this environment's root is, which a provider may put
     /// elsewhere than the snapshot's.
     ///
     /// With `memory`, in an environment no snapshot is taken of, the worktree goes in a folder of

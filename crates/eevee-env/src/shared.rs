@@ -1212,8 +1212,7 @@ impl std::fmt::Display for BuildFailed {
 /// branch, which git, a clone of repo, holds, and records it in index: a setup environment from
 /// the image gets the branch's head checked out at the layout's checkout, from a shallow
 /// repository put in parts, runs the store's setup ([`EnvironmentFile::store_setup`]) with every
-/// project (as [`crate::Changes::Everything`]) and [`VARIABLE`] set to 1, with the recipe's own
-/// `variable` if it names one, prunes and archives the
+/// project (as [`crate::Changes::Everything`]) and [`VARIABLE`] set to 1, prunes and archives the
 /// recipe's folders, and is measured and snapshotted (the runner's
 /// [`crate::runner::Runner::prepare`]). The store's setup output is what the setup printed,
 /// empty for nothing.
@@ -1256,10 +1255,10 @@ pub fn build(
     let context = context
         .changes(crate::Changes::Everything)
         .secrets(file.secret_names());
-    let mut script = setup.script(&context);
-    for variable in recipe.variable.iter().map(String::as_str).chain([VARIABLE]) {
-        script = format!("{variable}=1; export {variable}\n{script}");
-    }
+    let script = format!(
+        "{VARIABLE}=1; export {VARIABLE}\n{}",
+        setup.script(&context)
+    );
     let mut after = Vec::new();
     if !recipe.archive.is_empty() {
         if recipe.prune {
@@ -1313,7 +1312,7 @@ pub fn build(
         built_at: now,
         last_used_at: now,
         setup_output: made.shown,
-        archives: Some(build.layout.archives().to_string()),
+        archives: build.layout.archives().to_string(),
         settings_file: build.settings_file.map(str::to_string),
     };
     index
