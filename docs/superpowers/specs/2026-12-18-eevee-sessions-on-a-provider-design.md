@@ -1,5 +1,9 @@
 # eevee sessions on a provider: design
 
+> **Superseded history.** This is a record of how eevee was planned, kept as it was written. The
+> code, `README.md`, `AGENTS.md`, and `docs/contract.md` describe eevee as it is; where this
+> differs, they are right. Don't follow it as instructions.
+
 Status: draft for the owner's approval, 2026-12-18.
 
 ## Why

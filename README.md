@@ -18,9 +18,9 @@ A provider is a program started as `<provider> serve` that speaks JSON-RPC 2.0 o
 stdout to create environments (containers or sandboxes), run commands in them, and move files in
 and out. `docs/contract.md` describes the contract, and `schema/contract-v1.json` validates its
 messages. Products choose a provider per job in `~/.config/eevee/config.toml`, or in the file the
-variable `EEVEE_CONFIG` names. The agent layer's `run_once` runs on this machine or in a
-provider's environment (`Placement::Provider`, see [Running on a provider](#running-on-a-provider));
-sessions run on this machine.
+variable `EEVEE_CONFIG` names. The agent layer's `run_once` and its sessions run on this machine
+or in a provider's environment (`Placement::Provider`, see
+[Running on a provider](#running-on-a-provider) and [Sessions on a provider](#sessions-on-a-provider)).
 
 ## Contents
 
@@ -2211,8 +2211,9 @@ hooks'. Where the product keeps its records, and when it stops, stay its own.
 
 ## What products keep
 
-eevee owns the adapters, logins, isolation profiles and how each maps onto each CLI, where a run
-happens, sessions, and transcripts. Each product keeps:
+eevee owns the adapters, logins and the check that a CLI is signed in, isolation profiles and
+how each maps onto each CLI, where a run happens, sessions, transcripts, and the stand-in CLIs
+tests run. Each product keeps:
 
 - its prompts, and what a job means;
 - its storage: run folders, databases, queues;
@@ -2225,8 +2226,7 @@ happens, sessions, and transcripts. Each product keeps:
   `mcpServer/elicitation/request`, which comes as an approval (operation `MCP tool call`); with
   the server's `default_tools_approval_mode = "approve"`
   (`CodexOptions::approved_mcp_servers`) it calls them without asking. An MCP server's own
-  elicitation, a form asking for input or a link to open, is declined with a status event. Files are in the spec but
-  not built yet, so a run that names any is refused;
+  elicitation, a form asking for input or a link to open, is declined with a status event;
 - any conversation runtime of its own (queues, context budget, compaction, handoff), which calls
   eevee underneath, and any bridge into an async runtime.
 
@@ -2245,7 +2245,7 @@ provider, never a real provider or secret. A product's tests get the same stand-
 `eevee` crate's feature `fake`: `eevee::fake::stand_ins(folder)` writes them, and
 `StandIns::install(bin, python)` puts `claude`, `codex`, `devin`, and `agent` on a `bin/` folder,
 each answering `--version` at eevee's last tested version. `cargo test --doc -p eevee` checks
-the examples in the crate docs and in this README.
+this README's examples and any in the crate docs.
 
 From `providers/coreweave`:
 

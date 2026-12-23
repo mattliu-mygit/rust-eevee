@@ -28,8 +28,9 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 ```
 
-`cargo test --doc -p eevee` checks the crate docs' examples and `README.md`'s Rust examples
-(included as doc tests in `crates/eevee/src/lib.rs`); the full run above includes it.
+`cargo test --doc -p eevee` checks `README.md`'s Rust examples, the one copy of eevee's examples
+(included as doc tests in `crates/eevee/src/lib.rs`), and any in the crate docs; the full run
+above includes it.
 
 For the CoreWeave provider, run these from `providers/coreweave` (its README says how it maps the
 contract onto CoreWeave's SDK):
@@ -418,10 +419,28 @@ adopting a new version of a CLI, check on a real install, by hand and outside th
    its tools there.
 
 Then update the stand-ins, fixtures, module docs, and tests in the same commit as any adapter
-change, and raise the CLI's `last_tested_version` to the version checked, with README's versions
-table. `minimum_version` is the oldest version known to work: lower it only after the same
+change, and raise the CLI's `last_tested_version` to the version checked, then rewrite README's
+versions table with `EEVEE_WRITE_README=1 cargo test -p eevee --test readme`, which fails while it
+is stale. `minimum_version` is the oldest version known to work: lower it only after the same
 checks pass on that older version, and raise it when eevee starts relying on a flag, config key,
 or protocol message an older version lacks, in the commit that starts relying on it. A stand-in
 named after a CLI answers `--version` at the last tested version (`eevee::fake::version_line`,
 which follows `last_tested_version`, and `tests/fixtures/fake-cli`, which records nothing for it;
 update the latter when `last_tested_version` changes).
+
+## Taking a new eevee
+
+The products (Prompting Time, Golem, Rotom, Whooper, and Trubbish) depend on eevee's crates by
+git rev, and all of them move to the same commit in one pass, as soon as a change one of them
+uses lands. For each product:
+
+1. Read what changed since its rev: `git log --oneline <old>..<new>`. A subject with `!` changes
+   something a product calls; its message says what to do instead.
+2. Set the new rev for every eevee crate it depends on, and update its lockfile
+   (`cargo update -p eevee`, and the others it names).
+3. Take the shared test parts from eevee rather than copying them: the stand-in CLIs from
+   `eevee::fake` (a dev-dependency on `eevee` with `features = ["fake"]`; `stand_ins` and
+   `StandIns::install`), and a fake-provider binary whose `main` is
+   `eevee_sandbox::fake::serve_main("<its name>")`.
+4. A product whose page reads events takes `page-types/events.ts` from the same commit.
+5. Run the product's own checks; nothing else needs copying.

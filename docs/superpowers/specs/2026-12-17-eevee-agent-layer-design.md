@@ -1,5 +1,9 @@
 # eevee: one library for running coding agents
 
+> **Superseded history.** This is a record of how eevee was planned, kept as it was written. The
+> code, `README.md`, `AGENTS.md`, and `docs/contract.md` describe eevee as it is; where this
+> differs, they are right. Don't follow it as instructions.
+
 Status: approved in conversation, 2026-12-17. Builds on the execution providers design (the provider
 contract in `docs/contract.md`).
 

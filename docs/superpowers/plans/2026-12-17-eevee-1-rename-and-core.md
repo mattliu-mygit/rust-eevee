@@ -1,5 +1,9 @@
 # eevee plan 1: rename and the agent core
 
+> **Superseded history.** This is a record of how eevee was planned, kept as it was written. The
+> code, `README.md`, `AGENTS.md`, and `docs/contract.md` describe eevee as it is; where this
+> differs, they are right. Don't follow it as instructions.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** The repository is eevee: its sandbox crate is `eevee-sandbox`, and a new `eevee` crate runs Claude Code, Codex CLI, Devin, and Cursor's `agent` on the Mac, one-shot (print mode) or as sessions, behind one interface and one event model.

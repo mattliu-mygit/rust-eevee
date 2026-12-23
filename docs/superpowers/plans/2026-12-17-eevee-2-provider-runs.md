@@ -1,5 +1,9 @@
 # eevee plan 2: one-shot runs on a provider
 
+> **Superseded history.** This is a record of how eevee was planned, kept as it was written. The
+> code, `README.md`, `AGENTS.md`, and `docs/contract.md` describe eevee as it is; where this
+> differs, they are right. Don't follow it as instructions.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** `run_once` runs any CLI in a provider's environment (CoreWeave, the fake, any provider passing conformance) as well as on the Mac, with logins as provider secrets, redaction inside the environment, and every environment deleted on every path.
