@@ -760,16 +760,19 @@ fn others_fail_at_once() {
     assert!(world.environments().is_empty());
 }
 
+/// The message of the refusal `run_once` gives `spec`.
+#[track_caller]
+fn refusal(spec: &RunSpec) -> String {
+    let error = run(spec, "Go.").0.unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    error.message
+}
+
 #[test]
-fn provider_runs_refuse_what_they_cant_keep() {
-    let world = World::new("refused");
-    world.stand_in("claude", "cat >/dev/null");
-    let provider = world.provider();
-    let refusal = |spec: &RunSpec| {
-        let error = run(spec, "Go.").0.unwrap_err();
-        assert_eq!(error.kind, Kind::Refused, "{error}");
-        error.message
-    };
+fn a_provider_run_refuses_what_its_spec_asks_before_asking_the_provider() {
+    // The spec alone decides these, so the provider is a stand-in that runs nothing.
+    let world = World::new("refused-spec");
+    let provider = world.idle_provider();
 
     // The user's settings exist only on this machine.
     let mut spec = world.spec(codex(), Level::Auto, &provider);
@@ -792,8 +795,11 @@ fn provider_runs_refuse_what_they_cant_keep() {
         .env
         .insert("CLAUDE_CODE_OAUTH_TOKEN".into(), "mine".into());
     assert!(refusal(&spec).contains("CLAUDE_CODE_OAUTH_TOKEN"));
-    assert!(world.sent("create").is_empty(), "nothing was created");
+    assert_eq!(world.idle_requests(), "", "the provider was asked nothing");
+}
 
+#[test]
+fn provider_runs_refuse_what_their_provider_cant_keep() {
     // Files over the contract's 64 MiB for one put.
     let world = World::new("refused-size");
     let provider = world.provider();

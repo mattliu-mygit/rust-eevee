@@ -223,6 +223,30 @@ impl World {
         self.provider_with(json!([]), json!({}))
     }
 
+    /// A provider stand-in that only answers `initialize`, with the fake's capabilities, and
+    /// answers every later request `invalid`, after writing it to `log/idle.log`
+    /// ([`World::idle_requests`]): for a run refused before it asks the provider anything. It
+    /// exits once the client closes its stdin, as the client's drop does.
+    pub fn idle_provider(&self) -> Arc<Provider> {
+        let script = r#"log=$0
+IFS= read -r line
+id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+printf '{"jsonrpc":"2.0","id":%s,"result":{"contract_versions":[1],"capabilities":{"snapshots":true,"network_allowlist":true,"services":true,"stdin":true,"max_lifetime_seconds":86400,"max_cpu":null,"max_memory":null}}}\n' "$id"
+while IFS= read -r line; do
+    printf '%s\n' "$line" >>"$log"
+    id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"the stand-in runs nothing","data":{"kind":"invalid"}}}\n' "$id"
+done"#;
+        let log = self.path().join("log/idle.log").display().to_string();
+        let command = ["/bin/sh".to_string(), "-c".into(), script.into(), log];
+        Arc::new(Provider::spawn(&command, &json!({}), &[]).unwrap())
+    }
+
+    /// Every request an [`World::idle_provider`] got after `initialize`.
+    pub fn idle_requests(&self) -> String {
+        std::fs::read_to_string(self.path().join("log/idle.log")).unwrap_or_default()
+    }
+
     /// A spec for `agent` at `level` with `settings: none` on `provider`, labelled `team`.
     pub fn spec(&self, agent: Agent, level: Level, provider: &Arc<Provider>) -> RunSpec {
         let mut spec = crate::support::spec(agent, self.path());
