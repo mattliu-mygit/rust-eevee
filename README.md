@@ -2191,7 +2191,8 @@ lacks, fails at once instead of hanging until the tool's own timeout.
   use it; `open(Open, asked)` takes it or creates one (`work_request` builds the request from the
   file's `work_network` and `work_resources`), then runs the product's checkout and the file's
   `start` command side by side, the start held running (`Sandbox::held`) so what it starts, such
-  as a database, lasts as long as the sandbox. One that doesn't ready is deleted.
+  as a database, lasts as long as the sandbox. One that doesn't ready is deleted, and a checkout
+  that fails ends the start command at once rather than waiting for its end.
 - `env(id, what)` gives the commands of an environment already open: `run`, `printed`,
   `put_parts`, `start_held`. `teardown`, `delete`, and `sweep(labels)` end them.
 

@@ -470,6 +470,31 @@ fn a_sandbox_whose_checkout_fails_is_deleted_and_says_why() {
 }
 
 #[test]
+fn a_failed_checkout_ends_the_open_without_waiting_for_the_start_command() {
+    let world = World::new("checkout-fails-early");
+    let (runner, _hooks) = runner(
+        &world,
+        json!([]),
+        file(r#"{"image": "registry.example.com/tools:1", "start": "sleep 60"}"#),
+    );
+    let from = snapshot(&runner);
+    for start in [Start::Hold, Start::Run] {
+        let mut open = open(&runner, from.clone(), "echo broken; exit 3");
+        open.start = start;
+        open.request.idempotency_key = format!("sandbox-{start:?}");
+        let began = Instant::now();
+        let opened = runner.open(open, None).wait();
+        assert_eq!(
+            opened.err().as_deref(),
+            Some("the checkout exited 3 in the sandbox: broken")
+        );
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(20), "{start:?}: {took:?}");
+    }
+    assert!(runner.provider().list(&job()).unwrap().is_empty());
+}
+
+#[test]
 fn a_sandbox_asked_for_and_discarded_is_deleted_once_created() {
     let world = World::new("discard");
     let (runner, hooks) = runner(

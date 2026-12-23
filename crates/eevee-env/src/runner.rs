@@ -544,6 +544,7 @@ impl Runner {
             runner: self,
             id: id.clone(),
             what: what.to_string(),
+            abandoned: None,
         }
     }
 
@@ -905,7 +906,8 @@ impl Runner {
 
     /// Opens a sandbox on a thread of its own, as open says: takes asked, when it is of the same
     /// snapshot and its create succeeded, else creates one, then runs the checkout and the file's
-    /// `start` command side by side. A sandbox that doesn't ready is deleted.
+    /// `start` command side by side. A sandbox that doesn't ready is deleted; a checkout that fails
+    /// ends the start command at once, rather than waiting for its end.
     pub fn open(self: &Arc<Self>, open: Open, asked: Option<Asked>) -> Opening {
         let runner = Arc::clone(self);
         let asked = match asked {
@@ -935,7 +937,11 @@ impl Runner {
         let id = created
             .map_err(|e| format!("provider {} couldn't create {}: {e}", self.name, open.what))?;
         let lifetime = Duration::from_secs(open.request.definition.lifetime_seconds);
-        let env = self.env(&id, &open.what);
+        let abandoned = AtomicBool::new(false);
+        let env = Env {
+            abandoned: Some(&abandoned),
+            ..self.env(&id, &open.what)
+        };
         // A held start command stays running while the sandbox does, where the provider can keep
         // a command's stdin open, so what it leaves running, such as a database, ends with it as
         // with the sandbox; else it runs to its end.
@@ -959,6 +965,11 @@ impl Runner {
                 ),
                 None => Ok(()),
             };
+            if checked.is_err() {
+                // The sandbox goes: the start command ends now, not at its own end, which may be
+                // as late as its limit.
+                abandoned.store(true, Ordering::SeqCst);
+            }
             let started = started.join().unwrap_or_else(|_| {
                 Err(format!(
                     "the repo's start command's thread panicked in {}",
@@ -1000,11 +1011,24 @@ pub struct Env<'a> {
     runner: &'a Runner,
     id: EnvironmentId,
     what: String,
+    /// Set once the open readying it has failed ([`Runner::open`]): what it runs then ends as at
+    /// a stop.
+    abandoned: Option<&'a AtomicBool>,
 }
 
 impl Env<'_> {
     pub fn id(&self) -> &EnvironmentId {
         &self.id
+    }
+
+    /// Whether to end what runs now: the hooks say to stop, or the open it was for failed.
+    fn stopped(&self) -> bool {
+        self.runner.hooks.stopped() || self.abandoned.is_some_and(|a| a.load(Ordering::SeqCst))
+    }
+
+    /// [`Env::stopped`], or deadline passed.
+    fn stopping(&self, deadline: Instant) -> bool {
+        self.stopped() || Instant::now() >= deadline
     }
 
     /// Runs command, which is doing what, until deadline, the hooks' stop ending it at once,
@@ -1031,7 +1055,7 @@ impl Env<'_> {
             timeout_seconds: left.as_secs().max(1),
             stdin: !command.input.is_empty(),
         };
-        let stopped = || runner.stopping(deadline);
+        let stopped = || self.stopping(deadline);
         if command.input.is_empty() {
             return runner
                 .provider
@@ -1085,7 +1109,7 @@ impl Env<'_> {
     /// The error of a call in this environment: a stop, the time (a command's timeout too), or
     /// the provider's own, doing what in it.
     fn failed(&self, e: SandboxError, deadline: Instant, doing: &str) -> Failure {
-        if self.runner.hooks.stopped() {
+        if self.stopped() {
             Failure::Stopped
         } else if Instant::now() >= deadline || e.kind == ErrorKind::CommandTimeout {
             Failure::Time {
@@ -1118,7 +1142,7 @@ impl Env<'_> {
             bytes,
             runner.part,
             &|| deadline.saturating_duration_since(Instant::now()),
-            &|| runner.stopping(deadline),
+            &|| self.stopping(deadline),
         )
         .map_err(|e| self.failed(e, deadline, doing))
     }
@@ -1228,7 +1252,7 @@ impl Env<'_> {
         };
         let running = runner
             .provider
-            .start_within(&self.id, &request, START_ASK, &|| runner.stopping(deadline))
+            .start_within(&self.id, &request, START_ASK, &|| self.stopping(deadline))
             .map_err(|e| {
                 format!(
                     "provider {} couldn't start the repo's start command: {e}",
@@ -1241,7 +1265,7 @@ impl Env<'_> {
         let ended = std::thread::scope(|scope| {
             scope.spawn(|| {
                 while !started.load(Ordering::SeqCst) {
-                    if runner.hooks.stopped() {
+                    if self.stopped() {
                         let _ = running.cancel();
                         return;
                     }
@@ -1264,7 +1288,7 @@ impl Env<'_> {
             started.store(true, Ordering::SeqCst);
             ended
         });
-        if runner.hooks.stopped() {
+        if self.stopped() {
             let _ = running.cancel();
             return Err(format!(
                 "the repo's start command didn't end in {}: stopped",
