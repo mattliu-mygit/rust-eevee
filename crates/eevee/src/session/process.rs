@@ -1,5 +1,5 @@
 //! The agent process a session talks to: the lines it reads on stdin, the lines it writes on
-//! stdout, its stderr, and how it is stopped. The session's protocol code (`session/mod.rs`
+//! stdout, its stderr, and how it is stopped. The session's protocol code (`session/conn.rs`
 //! and the protocols' modules) sees only [`AgentProcess`], so the same code drives an agent on
 //! this machine ([`LocalProcess`]) or one elsewhere.
 

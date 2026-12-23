@@ -105,11 +105,10 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc};
 
 use serde_json::{Map, Value, json};
 
+use super::conn::{Conn, Done, Pending as Waiting, Reader as AnyReader, State, Wire};
 use super::remote::Remote;
-use super::{
-    Answer, Conn, Done, Link, Pending as Waiting, Reader as AnyReader, Session, State, TurnOptions,
-    Wire, check_options, text_block, transcript_files,
-};
+use super::start::transcript_files;
+use super::{Answer, Link, Session, TurnOptions, check_options, text_block};
 use crate::cli::claude::{Rules, effort_value};
 use crate::env::{parent_of, run_env_from};
 use crate::error::{Error, Kind};
@@ -321,12 +320,7 @@ impl Host {
 
     /// Starts the steered turn of `text` once the turn it interrupted has ended, in a thread of
     /// its own; its events follow on the same channel, and a start that fails ends it.
-    pub(super) fn steer(
-        host: &Weak<Host>,
-        text: String,
-        sender: mpsc::Sender<Event>,
-        done: Arc<Done>,
-    ) {
+    fn steer(host: &Weak<Host>, text: String, sender: mpsc::Sender<Event>, done: Arc<Done>) {
         let Some(host) = host.upgrade() else {
             done.set(Ok(EndReason::Interrupted));
             return;
@@ -436,7 +430,12 @@ impl Host {
             remote.as_ref(),
             Some(&self.transcript),
         )?;
-        let _ = conn.host.set(self.me.clone());
+        // A steered message starts the next turn's Claude, as its source starts one per turn,
+        // once this one has stopped.
+        let me = self.me.clone();
+        let _ = conn.next_turn.set(Box::new(move |text, sender, done| {
+            Host::steer(&me, text, sender, done)
+        }));
         {
             let mut state = conn.lock();
             state.session_id = id;

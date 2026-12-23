@@ -57,16 +57,18 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
+use super::conn::{Conn, Hold, Served, StderrTail, awaited, serve};
 use super::process::AgentProcess;
-use super::{Conn, SETUP_TIMEOUT, Started, TranscriptFiles, codex, protocol};
-use crate::error::{Error, Kind, tail};
+use super::start::{Started, TranscriptFiles, local_start, transcript_files};
+use super::{codex, protocol};
+use crate::error::Error;
 use crate::home::RunHome;
 use crate::once::{Transcript, run_folder};
 use crate::registry::Cli;
 use crate::spec::check::Usage;
 use crate::spec::{Additions, Agent, RunSpec};
 use crate::version::Checked;
-use eevee_os::process::{GRACE, POLL};
+use eevee_os::process::GRACE;
 
 /// What eevee writes to every other session's stderr when it stops the shared app-server for
 /// one session's fault.
@@ -123,7 +125,7 @@ pub struct CodexServer {
     /// Its home, removed (when isolated) once it has stopped.
     home: Mutex<Option<RunHome>>,
     /// The end of its stderr.
-    stderr: Mutex<Vec<u8>>,
+    stderr: StderrTail,
     me: Weak<CodexServer>,
 }
 
@@ -183,7 +185,7 @@ impl CodexServer {
                  Session::start_on",
             ));
         }
-        let (started, transcript, files) = super::local_start(spec, None, None)?;
+        let (started, transcript, files) = local_start(spec, None, None)?;
         let Started {
             mut process,
             home,
@@ -192,11 +194,11 @@ impl CodexServer {
         } = started;
         let TranscriptFiles {
             raw,
-            stderr: mut stderr_file,
+            stderr: stderr_file,
             ..
         } = files;
-        let mut stdout = process.take_stdout();
-        let mut errors = process.take_stderr();
+        let stdout = process.take_stdout();
+        let stderr = process.take_stderr();
         let server = Arc::new_cyclic(|me| CodexServer {
             process,
             state: Mutex::default(),
@@ -207,50 +209,10 @@ impl CodexServer {
             checked,
             user_agent: OnceLock::new(),
             home: Mutex::new(home),
-            stderr: Mutex::default(),
+            stderr: StderrTail::default(),
             me: me.clone(),
         });
-        let reading = Arc::downgrade(&server);
-        std::thread::spawn(move || {
-            let mut line = Vec::new();
-            loop {
-                line.clear();
-                match stdout.read_until(b'\n', &mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => match reading.upgrade() {
-                        Some(server) => server.incoming(&line),
-                        None => return,
-                    },
-                }
-            }
-            if let Some(server) = reading.upgrade() {
-                server.ended();
-            }
-        });
-        let reading = Arc::downgrade(&server);
-        std::thread::spawn(move || {
-            let mut chunk = [0u8; 8192];
-            while let Ok(read @ 1..) = errors.read(&mut chunk) {
-                let _ = stderr_file.write_all(&chunk[..read]);
-                match reading.upgrade() {
-                    Some(server) => server.stderr_chunk(&chunk[..read]),
-                    None => return,
-                }
-            }
-            if let Some(server) = reading.upgrade() {
-                server.stderr_ended();
-            }
-        });
-        let watched = Arc::downgrade(&server);
-        std::thread::spawn(move || {
-            loop {
-                std::thread::sleep(POLL);
-                match watched.upgrade() {
-                    Some(server) if server.watch() => {}
-                    _ => return,
-                }
-            }
-        });
+        serve(&server, Hold::WhileHeld, stdout, stderr, stderr_file);
         match server.call("initialize", codex::initialize_params()) {
             Ok(initialized) => {
                 let agent = initialized["userAgent"].as_str().unwrap_or_default();
@@ -383,7 +345,7 @@ impl CodexServer {
         self.fits(spec)?;
         let me = self.me.upgrade().expect("a server in use");
         let folder = run_folder(spec, Cli::Codex.binary())?;
-        let (transcript, files) = super::transcript_files(&folder, false)?;
+        let (transcript, files) = transcript_files(&folder, false)?;
         let (eof, stdout) = mpsc::channel();
         let (errors, stderr) = mpsc::channel();
         let number = {
@@ -521,29 +483,20 @@ impl CodexServer {
             self.write(&json!({"method": method, "id": id, "params": params}));
             id
         };
-        match answer.recv_timeout(SETUP_TIMEOUT) {
-            Ok(Ok(result)) => Ok(result),
-            Ok(Err(error)) => Err(Error::failed(format!(
-                "codex's app-server refused {method}: {}",
-                super::acp::error_text(&error)
-            ))),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+        awaited(
+            &answer,
+            "codex's app-server",
+            method,
+            || {
                 self.lock().routes.remove(&id);
-                Err(Error::new(
-                    Kind::Timeout,
-                    format!(
-                        "codex's app-server didn't answer {method} within {} s",
-                        SETUP_TIMEOUT.as_secs()
-                    ),
-                ))
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
+            },
+            || {
                 let why = self.lock().closed.clone().unwrap_or_default();
-                Err(Error::failed(format!(
+                Error::failed(format!(
                     "codex's app-server stopped before answering {method}: {why}"
-                )))
-            }
-        }
+                ))
+            },
+        )
     }
 
     /// One line the app-server wrote, for the session it is about.
@@ -642,42 +595,6 @@ impl CodexServer {
         }
     }
 
-    /// A chunk of the app-server's stderr, for every session's.
-    fn stderr_chunk(&self, chunk: &[u8]) {
-        {
-            let mut all = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
-            all.extend_from_slice(chunk);
-            let excess = all.len().saturating_sub(64 * 1024);
-            all.drain(..excess);
-        }
-        for attached in self.lock().sessions.values() {
-            if let Some(stderr) = &attached.stderr {
-                let _ = stderr.send(chunk.to_vec());
-            }
-        }
-    }
-
-    /// The app-server's stderr ended: so do the sessions'.
-    fn stderr_ended(&self) {
-        let gone: Vec<Attached> = {
-            let mut state = self.lock();
-            for attached in state.sessions.values_mut() {
-                attached.stderr = None;
-            }
-            let ended: Vec<u64> = state
-                .sessions
-                .iter()
-                .filter(|(_, attached)| attached.eof.is_none())
-                .map(|(number, _)| *number)
-                .collect();
-            ended
-                .iter()
-                .filter_map(|number| state.sessions.remove(number))
-                .collect()
-        };
-        drop(gone);
-    }
-
     /// The app-server's stdout ended, or its exit was taken as its end: every session's ends,
     /// and the server's own requests fail.
     fn ended(&self) {
@@ -688,7 +605,7 @@ impl CodexServer {
                 return;
             }
             state.ended = true;
-            let stderr = tail(&self.stderr.lock().unwrap_or_else(|e| e.into_inner()));
+            let stderr = self.stderr.text();
             state
                 .closed
                 .get_or_insert_with(|| format!("it exited: {stderr}"));
@@ -787,6 +704,54 @@ impl CodexServer {
             }
         }
         true
+    }
+}
+
+impl Served for CodexServer {
+    fn line(&self, bytes: &[u8]) {
+        self.incoming(bytes);
+    }
+
+    fn stdout_ended(&self) {
+        self.ended();
+    }
+
+    fn stderr_tail(&self) -> &StderrTail {
+        &self.stderr
+    }
+
+    /// A chunk of the app-server's stderr, for every session's.
+    fn stderr(&self, chunk: &[u8]) {
+        for attached in self.lock().sessions.values() {
+            if let Some(stderr) = &attached.stderr {
+                let _ = stderr.send(chunk.to_vec());
+            }
+        }
+    }
+
+    /// The app-server's stderr ended: so do the sessions'.
+    fn stderr_ended(&self) {
+        let gone: Vec<Attached> = {
+            let mut state = self.lock();
+            for attached in state.sessions.values_mut() {
+                attached.stderr = None;
+            }
+            let ended: Vec<u64> = state
+                .sessions
+                .iter()
+                .filter(|(_, attached)| attached.eof.is_none())
+                .map(|(number, _)| *number)
+                .collect();
+            ended
+                .iter()
+                .filter_map(|number| state.sessions.remove(number))
+                .collect()
+        };
+        drop(gone);
+    }
+
+    fn watch(&self) -> bool {
+        CodexServer::watch(self)
     }
 }
 

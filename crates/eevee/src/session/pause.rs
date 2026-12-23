@@ -41,8 +41,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc};
 use std::time::{Duration, Instant};
 
+use super::conn::{Done, Wire};
 use super::remote::Remote;
-use super::{Done, Link, Session, TurnOptions};
+use super::{Link, Session, TurnOptions};
 use crate::error::{Error, Kind};
 use crate::events::Event;
 use crate::once::Transcript;
@@ -300,7 +301,7 @@ impl Pausable {
         super::check_options(wire, name, options)?;
         // Codex's own refusal of a turn naming no effort after one that named one, kept across
         // the app-servers a pause ends and a resume starts.
-        if wire == super::Wire::Codex
+        if wire == Wire::Codex
             && options.effort.is_none()
             && self.spec.profile.effort.is_none()
             && self.sent_effort.load(Ordering::SeqCst)
@@ -361,7 +362,7 @@ impl Pausable {
     /// session first when it is paused, as a turn would; the resume's statuses go first in the
     /// next turn's events.
     pub(super) fn codex_models(&self) -> Result<Vec<super::ModelInfo>, Error> {
-        if self.spec.agent.wire() != super::Wire::Codex {
+        if self.spec.agent.wire() != Wire::Codex {
             return Err(Error::refused(
                 "model/list is Codex's: this session runs another agent",
             ));

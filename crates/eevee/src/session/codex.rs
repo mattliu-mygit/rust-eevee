@@ -163,10 +163,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::codex_server::{CodexServer, ModelInfo};
-use super::{
-    Answer, Conn, Done, Link, Pending as Waiting, Reader as AnyReader, SETUP_TIMEOUT, Session,
-    State, TurnOptions, Wire, check_options, protocol,
-};
+use super::conn::{Conn, Done, Pending as Waiting, Reader as AnyReader, State, Wire};
+use super::{Answer, Link, SETUP_TIMEOUT, Session, TurnOptions, check_options, protocol};
 use crate::cli::codex::{effort_value, network_access, servers_off, web_search, writable_roots};
 use crate::error::{Error, Kind};
 use crate::events::{
