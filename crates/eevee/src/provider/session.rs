@@ -16,7 +16,7 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 
-use crate::error::{Error, Kind};
+use crate::error::Error;
 use crate::registry::{Cli, SessionPath};
 
 /// The most a session may take as a tar (its files, their headers, and their padding): 256 MiB.
@@ -34,18 +34,18 @@ pub(crate) type SessionFile = (PathBuf, Option<Vec<u8>>);
 pub(crate) fn restore(cli: Cli, archive: &Path) -> Result<Vec<SessionFile>, Error> {
     let name = cli.binary();
     let paths = cli.session_paths().ok_or_else(|| {
-        refused(format!(
+        Error::refused(format!(
             "{name} can't carry a session on a provider: eevee doesn't know its session store"
         ))
     })?;
     let unreadable = |e: std::io::Error| {
-        Error::new(
-            Kind::Failed,
-            format!("can't read the session archive {}: {e}", archive.display()),
-        )
+        Error::failed(format!(
+            "can't read the session archive {}: {e}",
+            archive.display()
+        ))
     };
     let holds = |path: &Path, why: &str| {
-        refused(format!(
+        Error::refused(format!(
             "the session archive {} holds {}, {why}; eevee restores only {name}'s session \
              files ({})",
             archive.display(),
@@ -79,7 +79,7 @@ pub(crate) fn restore(cli: Cli, archive: &Path) -> Result<Vec<SessionFile>, Erro
         }
         total = total.saturating_add(entry_size(&path, entry.size()));
         if total > SESSION_LIMIT {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "the session archive {} takes over {SESSION_LIMIT} bytes as a tar, more than \
                  the 256 MiB a session may take",
                 archive.display()
@@ -182,19 +182,16 @@ fn append<W: Write>(
 /// written, so a failure leaves whatever was there.
 pub(crate) fn save(save: &Path, files: &[SessionFile], mtime: u64) -> Result<(), Error> {
     let failed = |e: std::io::Error| {
-        Error::new(
-            Kind::Failed,
-            format!("can't write the session archive {}: {e}", save.display()),
-        )
+        Error::failed(format!(
+            "can't write the session archive {}: {e}",
+            save.display()
+        ))
     };
     let name = save.file_name().ok_or_else(|| {
-        Error::new(
-            Kind::Failed,
-            format!(
-                "can't write the session archive {}: it names no file",
-                save.display()
-            ),
-        )
+        Error::failed(format!(
+            "can't write the session archive {}: it names no file",
+            save.display()
+        ))
     })?;
     let mut partial = name.to_os_string();
     partial.push(format!(".{}.partial", super::random_hex()?));
@@ -217,13 +214,10 @@ pub(crate) fn save(save: &Path, files: &[SessionFile], mtime: u64) -> Result<(),
     Ok(())
 }
 
-fn refused(message: String) -> Error {
-    Error::new(Kind::Refused, message)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::Kind;
 
     #[test]
     fn a_restore_past_the_limit_is_refused_before_its_contents_are_read() {

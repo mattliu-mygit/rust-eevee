@@ -46,7 +46,7 @@ use std::path::Path;
 use serde_json::{Map, Value, json};
 
 use super::CommandLine;
-use crate::error::{Error, Kind};
+use crate::error::Error;
 use crate::spec::{Agent, CodexOptions, Level, Placement, RunSpec, Settings};
 
 /// Level `none`'s deny-by-default permission profile: commands may read only the workdir and
@@ -77,17 +77,17 @@ pub(crate) fn refuse(spec: &RunSpec) -> Result<(), Error> {
     if let Agent::Codex { options, .. } = &spec.agent
         && options.context_budget.is_some()
     {
-        return Err(refused(
+        return Err(Error::refused(
             "codex: run_once takes no context_budget; a thread's auto-compaction limit needs a \
              session",
         ));
     }
     match spec.profile.level {
-        Level::Ask => Err(refused(
+        Level::Ask => Err(Error::refused(
             "codex: level ask needs someone to answer approvals, which run_once hasn't; use a \
              session",
         )),
-        Level::Full if !matches!(spec.placement, Placement::Provider(_)) => Err(refused(
+        Level::Full if !matches!(spec.placement, Placement::Provider(_)) => Err(Error::refused(
             "codex: run_once runs level full only on a provider, even with allow_full_locally",
         )),
         Level::None | Level::ReadOnly | Level::Auto | Level::Full => Ok(()),
@@ -190,12 +190,8 @@ pub(crate) fn command_line(
     let mut files = Vec::new();
     if let Some(schema) = &spec.answer_schema {
         let path = folder.join(SCHEMA_FILE);
-        let text = serde_json::to_string(&strict_schema(schema)).map_err(|e| {
-            Error::new(
-                Kind::Refused,
-                format!("answer_schema can't be written as JSON: {e}"),
-            )
-        })?;
+        let text = serde_json::to_string(&strict_schema(schema))
+            .map_err(|e| Error::refused(format!("answer_schema can't be written as JSON: {e}")))?;
         args.extend(["--output-schema".into(), path.display().to_string()]);
         files.push((path, text.into_bytes()));
     }
@@ -464,8 +460,4 @@ fn local_ref<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
         return None;
     }
     root.pointer(pointer)
-}
-
-fn refused(message: &str) -> Error {
-    Error::new(Kind::Refused, message.into())
 }

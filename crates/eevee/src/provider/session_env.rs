@@ -21,7 +21,7 @@ use super::retry::{GaveUp, Retries};
 use super::session;
 use super::steps::{Commands, Failure, Ops, Setup, Stop, provider_message, step_env, step_seconds};
 use super::user;
-use super::{now_seconds, path_text, random_hex, refused};
+use super::{now_seconds, path_text, random_hex};
 use crate::error::{Error, Kind};
 use crate::once::CommandLine;
 use crate::registry::Cli;
@@ -104,7 +104,7 @@ impl SessionEnvironment {
         notes: Notes,
     ) -> Result<(SessionEnvironment, CommandLine), Error> {
         if placement.environment.is_some() && placement.session.is_some() {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "{}: a session that carries its session (ProviderPlacement::session) pauses by \
                  deleting its environment, so it can't use the product's own \
                  (ProviderPlacement::environment); one without carry can, and never pauses",
@@ -122,13 +122,13 @@ impl SessionEnvironment {
         let provider = &placement.provider;
         let capabilities = provider.capabilities();
         if !capabilities.stdin {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "the provider can't give a command stdin, where {name}'s session reads its \
                  messages"
             )));
         }
         if placement.session.is_some() && !spec.profile.keep_session {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "{name}: a session that carries its session (ProviderPlacement::session) must \
                  keep it (keep_session: true), or there is nothing to resume"
             )));
@@ -309,14 +309,11 @@ impl SessionEnvironment {
                     continue;
                 };
                 keep_output(&folder.join(file), contents.as_deref()).map_err(|e| {
-                    Error::new(
-                        Kind::Failed,
-                        format!(
-                            "couldn't write the session's output {} into {}: {e}",
-                            output.display(),
-                            folder.display()
-                        ),
-                    )
+                    Error::failed(format!(
+                        "couldn't write the session's output {} into {}: {e}",
+                        output.display(),
+                        folder.display()
+                    ))
                 })?;
             }
         }
@@ -441,10 +438,9 @@ impl SessionEnvironment {
             |_, _| {},
         );
         let failed = |why: String| {
-            Err(Error::new(
-                Kind::Failed,
-                format!("couldn't stop what {name} left running there: {why}"),
-            ))
+            Err(Error::failed(format!(
+                "couldn't stop what {name} left running there: {why}"
+            )))
         };
         match ran {
             Ok(Command::Exited(0)) => Ok(()),

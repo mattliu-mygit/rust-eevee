@@ -58,7 +58,7 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 use super::process::AgentProcess;
-use super::{Conn, SETUP_TIMEOUT, Started, TranscriptFiles, codex, failed, protocol, refused};
+use super::{Conn, SETUP_TIMEOUT, Started, TranscriptFiles, codex, protocol};
 use crate::error::{Error, Kind, tail};
 use crate::home::RunHome;
 use crate::once::{Transcript, run_folder};
@@ -174,23 +174,21 @@ impl CodexServer {
     pub fn start(spec: &RunSpec) -> Result<Arc<CodexServer>, Error> {
         spec.check()?;
         let Agent::Codex { model, options } = &spec.agent else {
-            return Err(refused(
-                "a shared app-server runs Codex; this spec runs another agent".into(),
+            return Err(Error::refused(
+                "a shared app-server runs Codex; this spec runs another agent",
             ));
         };
         if !matches!(spec.placement, Placement::Local) {
-            return Err(refused(
+            return Err(Error::refused(
                 "codex: a shared app-server runs only on this machine; on a provider each \
-                 session runs its own"
-                    .into(),
+                 session runs its own",
             ));
         }
         super::refuse(spec)?;
         if spec.resume.is_some() {
-            return Err(refused(
+            return Err(Error::refused(
                 "codex: a shared app-server opens no thread; resume one with \
-                 Session::start_on"
-                    .into(),
+                 Session::start_on",
             ));
         }
         let (started, transcript, files) = super::local_start(spec, Some(Cli::Codex), None, None)?;
@@ -360,7 +358,7 @@ impl CodexServer {
         };
         let args = codex::command_line(spec, model.as_deref(), options);
         if args != self.args {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "codex: a session on a shared app-server can't change its command line: it runs \
                  `codex {}`, and this spec needs `codex {}`",
                 self.args.join(" "),
@@ -378,11 +376,10 @@ impl CodexServer {
             || thread_only(spec) != thread_only(server)
             || spec.parent_env != server.parent_env
         {
-            return Err(refused(
+            return Err(Error::refused(
                 "codex: a session on a shared app-server can't change its environment: its \
                  settings, login, additions but its MCP servers, and parent environment must be \
-                 the server's"
-                    .into(),
+                 the server's",
             ));
         }
         Ok(())
@@ -400,7 +397,7 @@ impl CodexServer {
         let number = {
             let mut state = self.lock();
             if let Some(why) = &state.closed {
-                return Err(failed(format!(
+                return Err(Error::failed(format!(
                     "codex's shared app-server takes no more sessions: {why}"
                 ))
                 .with_transcript(&transcript));
@@ -449,7 +446,7 @@ impl CodexServer {
             .into_iter()
             .any(|(_, other)| !Arc::ptr_eq(&other, conn) && other.codex_knows(id));
         if held || !self.lock().claimed.insert(id.to_string()) {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "codex: the thread {id} already has a session on this app-server"
             )));
         }
@@ -522,7 +519,7 @@ impl CodexServer {
         let id = {
             let mut state = self.lock();
             if let Some(why) = &state.closed {
-                return Err(failed(format!(
+                return Err(Error::failed(format!(
                     "codex's shared app-server takes no more requests: {why}"
                 )));
             }
@@ -534,7 +531,7 @@ impl CodexServer {
         };
         match answer.recv_timeout(SETUP_TIMEOUT) {
             Ok(Ok(result)) => Ok(result),
-            Ok(Err(error)) => Err(failed(format!(
+            Ok(Err(error)) => Err(Error::failed(format!(
                 "codex's app-server refused {method}: {}",
                 super::acp::error_text(&error)
             ))),
@@ -550,7 +547,7 @@ impl CodexServer {
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let why = self.lock().closed.clone().unwrap_or_default();
-                Err(failed(format!(
+                Err(Error::failed(format!(
                     "codex's app-server stopped before answering {method}: {why}"
                 )))
             }

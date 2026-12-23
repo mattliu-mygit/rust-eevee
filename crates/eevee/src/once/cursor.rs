@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 use super::{CommandLine, NO_TOOLS};
-use crate::error::{Error, Kind};
+use crate::error::Error;
 use crate::spec::{CursorOptions, Level, RunSpec};
 
 /// Cursor's settings, under a home.
@@ -47,7 +47,7 @@ fn none_config(user: &Value) -> Value {
 /// [`user_settings`] reads them): its path and contents.
 pub(crate) fn none_home_file(home: &Path, user: &Value) -> Result<(PathBuf, Vec<u8>), Error> {
     let text = serde_json::to_string(&none_config(user))
-        .map_err(|e| failed(format!("can't write Cursor's settings: {e}")))?;
+        .map_err(|e| Error::failed(format!("can't write Cursor's settings: {e}")))?;
     Ok((home.join(CONFIG), text.into_bytes()))
 }
 
@@ -56,13 +56,10 @@ pub(crate) fn none_home_file(home: &Path, user: &Value) -> Result<(PathBuf, Vec<
 pub(crate) fn refuse(spec: &RunSpec) -> Result<(), Error> {
     match spec.profile.level {
         Level::None => Ok(()),
-        level => Err(Error::new(
-            Kind::Refused,
-            format!(
-                "cursor runs only level none in run_once, not {}; ask runs as a session",
-                level.name()
-            ),
-        )),
+        level => Err(Error::refused(format!(
+            "cursor runs only level none in run_once, not {}; ask runs as a session",
+            level.name()
+        ))),
     }
 }
 
@@ -111,8 +108,4 @@ pub(crate) fn stdin(spec: &RunSpec, prompt: &str) -> String {
     }
     parts.push(prompt);
     parts.join("\n\n")
-}
-
-fn failed(message: String) -> Error {
-    Error::new(Kind::Failed, message)
 }

@@ -297,15 +297,14 @@ impl Session {
     pub fn start_on(server: &Arc<CodexServer>, spec: &RunSpec) -> Result<Session, Error> {
         spec.check()?;
         if refuse(spec)? != Some(Cli::Codex) {
-            return Err(refused(
-                "a shared app-server runs Codex sessions; this spec runs another agent".into(),
+            return Err(Error::refused(
+                "a shared app-server runs Codex sessions; this spec runs another agent",
             ));
         }
         if !matches!(spec.placement, Placement::Local) {
-            return Err(refused(
+            return Err(Error::refused(
                 "codex: a session on a shared app-server runs only on this machine; on a \
-                 provider each session runs its own"
-                    .into(),
+                 provider each session runs its own",
             ));
         }
         codex::open_on(server, spec)
@@ -463,14 +462,14 @@ impl Link {
         check_options(Wire::Acp, &conn.name, options)?;
         let mut state = conn.lock();
         if state.stopped {
-            return Err(refused("the session has stopped".into()));
+            return Err(Error::refused("the session has stopped"));
         }
         if let Some(why) = &state.closed {
             return Err(conn.closed_error(why.clone()));
         }
         if state.turn.is_some() {
-            return Err(refused(
-                "a turn is running; interrupt or steer it, or wait for it to end".into(),
+            return Err(Error::refused(
+                "a turn is running; interrupt or steer it, or wait for it to end",
             ));
         }
         let (sender, events) = mpsc::channel();
@@ -487,8 +486,8 @@ impl Link {
         match self {
             Link::Agent(conn) if conn.wire == Wire::Codex => codex::models(conn),
             Link::Carried(carried) => carried.codex_models(),
-            _ => Err(refused(
-                "model/list is Codex's: this session runs another agent".into(),
+            _ => Err(Error::refused(
+                "model/list is Codex's: this session runs another agent",
             )),
         }
     }
@@ -542,10 +541,9 @@ impl Session {
         let remote = self.link.remote();
         let Some(remote) = remote.filter(|_| self.in_product_environment) else {
             if self.in_product_environment {
-                return Err(refused(
+                return Err(Error::refused(
                     "the session has stopped, and its outputs went with the run's folder: \
-                     Session::finish reads them only while the session runs"
-                        .into(),
+                     Session::finish reads them only while the session runs",
                 ));
             }
             let bridges_failed = (self.link.remote())
@@ -602,7 +600,7 @@ impl Session {
         if let Placement::Provider(_) = &spec.placement
             && !matches!(preset, Some(Cli::Devin | Cli::Claude | Cli::Codex))
         {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "{}: its sessions run only on this machine yet; on a provider, Devin's, \
                  Claude's, and Codex's do",
                 preset.map_or("a custom ACP agent", Cli::binary)
@@ -653,7 +651,9 @@ impl Session {
         let opened = match resume {
             Some(id) => {
                 if initialized["agentCapabilities"]["loadSession"] != json!(true) {
-                    return Err(refused(format!("{name} can't load an earlier session")));
+                    return Err(Error::refused(format!(
+                        "{name} can't load an earlier session"
+                    )));
                 }
                 conn.lock().loading = true;
                 let loaded = conn.open(
@@ -662,8 +662,9 @@ impl Session {
                     json!({"sessionId": id, "cwd": workdir, "mcpServers": servers}),
                 );
                 conn.lock().loading = false;
-                let loaded = loaded
-                    .map_err(|e| failed(format!("{name} couldn't load the session {id}: {e}")))?;
+                let loaded = loaded.map_err(|e| {
+                    Error::failed(format!("{name} couldn't load the session {id}: {e}"))
+                })?;
                 if preset == Some(Cli::Devin)
                     && let Agent::Devin {
                         model: Some(model), ..
@@ -732,7 +733,7 @@ impl Turn {
     }
 
     fn steer_turn(&self, text: &str) -> Result<(), Error> {
-        let ended = || refused("the turn has ended; start the next one with Session::turn".into());
+        let ended = || Error::refused("the turn has ended; start the next one with Session::turn");
         let conn = self.link.conn().ok_or_else(ended)?;
         if conn.wire == Wire::Codex {
             return conn.codex_steer(&self.done, text);
@@ -743,12 +744,12 @@ impl Turn {
             .as_mut()
             .filter(|a| Arc::ptr_eq(&a.done, &self.done))
         else {
-            return Err(refused(
-                "the turn has ended; start the next one with Session::turn".into(),
+            return Err(Error::refused(
+                "the turn has ended; start the next one with Session::turn",
             ));
         };
         if active.timed_out {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "the turn timed out after {}s and is ending; start the next one with \
                  Session::turn once it has",
                 conn.timeout.as_secs_f64()
@@ -767,7 +768,7 @@ impl Turn {
     /// doesn't fit it.
     pub fn respond(&self, request_id: &str, answer: Answer) -> Result<(), Error> {
         if self.link.paused() {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "no request {request_id} is waiting: the session is paused, its environment \
                  deleted until the next turn"
             )));
@@ -775,18 +776,18 @@ impl Turn {
         let conn = self
             .link
             .conn()
-            .ok_or_else(|| refused(format!("no request {request_id} is waiting")))?;
+            .ok_or_else(|| Error::refused(format!("no request {request_id} is waiting")))?;
         let mut state = conn.lock();
         let active = state
             .turn
             .as_mut()
             .filter(|a| Arc::ptr_eq(&a.done, &self.done))
-            .ok_or_else(|| refused(format!("no request {request_id} is waiting")))?;
+            .ok_or_else(|| Error::refused(format!("no request {request_id} is waiting")))?;
         let pending = active
             .pending
             .get(request_id)
-            .ok_or_else(|| refused(format!("no request {request_id} is waiting")))?;
-        let reply = pending.reply(&answer).map_err(refused)?;
+            .ok_or_else(|| Error::refused(format!("no request {request_id} is waiting")))?;
+        let reply = pending.reply(&answer).map_err(Error::refused)?;
         active.pending.remove(request_id);
         conn.send(reply);
         Ok(())
@@ -1260,7 +1261,7 @@ fn transcript_files(folder: &Path, resumed: bool) -> Result<(Transcript, Transcr
             .append(resumed)
             .truncate(!resumed)
             .open(path)
-            .map_err(|e| failed(format!("can't write {}: {e}", path.display())))
+            .map_err(|e| Error::failed(format!("can't write {}: {e}", path.display())))
     };
     let files = TranscriptFiles {
         raw: create(&transcript.raw)?,
@@ -1426,12 +1427,13 @@ fn local_start(
                 let config =
                     devin::user_config(&user_home.join(devin::USER_CONFIG), &file, spec, options)?;
                 let mut text = serde_json::to_string_pretty(&config)
-                    .map_err(|e| failed(format!("can't write Devin's config: {e}")))?;
+                    .map_err(|e| Error::failed(format!("can't write Devin's config: {e}")))?;
                 text.push('\n');
                 let hook = devin::reject_file(&file, &options.reject);
                 for (path, text) in [(file.clone(), text)].into_iter().chain(hook) {
-                    std::fs::write(&path, text)
-                        .map_err(|e| failed(format!("can't write {}: {e}", path.display())))?;
+                    std::fs::write(&path, text).map_err(|e| {
+                        Error::failed(format!("can't write {}: {e}", path.display()))
+                    })?;
                 }
                 args.extend(["--config".into(), file.display().to_string()]);
             }
@@ -1469,7 +1471,7 @@ fn local_start(
     }
     let (transcript, files) = transcript_files(&folder, resumed.is_some())?;
     let process = LocalProcess::spawn(&binary, &args, &env, &spec.workdir).map_err(|e| {
-        failed(format!(
+        Error::failed(format!(
             "can't start {name} in {}: {e}",
             spec.workdir.display()
         ))
@@ -1494,7 +1496,7 @@ impl Conn {
     /// Why the agent takes no more requests, `why`: the provider's own error when the provider
     /// ended the agent's command.
     fn closed_error(&self, why: String) -> Error {
-        self.process.lost().unwrap_or_else(|| failed(why))
+        self.process.lost().unwrap_or_else(|| Error::failed(why))
     }
 
     /// Writes `message` to the agent and the raw transcript.
@@ -1550,7 +1552,7 @@ impl Conn {
         self.send(message);
         match receiver.recv_timeout(SETUP_TIMEOUT) {
             Ok(Ok(result)) => Ok(result),
-            Ok(Err(error)) => Err(failed(format!(
+            Ok(Err(error)) => Err(Error::failed(format!(
                 "{what} failed: {}",
                 acp::error_text(&error)
             ))),
@@ -1589,7 +1591,7 @@ impl Conn {
             (Err(error), Some(login)) if acp::needs_login(&error.message) => {
                 self.call("authenticate", json!({"methodId": login}))
                     .map_err(|e| {
-                        failed(format!(
+                        Error::failed(format!(
                             "{}; authenticate with {login}: {}",
                             error.message, e.message
                         ))
@@ -1934,7 +1936,7 @@ impl Conn {
             EndReason::Failed,
             Some(error.clone()),
             None,
-            Err(failed(error)),
+            Err(Error::failed(error)),
         );
     }
 
@@ -2072,7 +2074,7 @@ fn check_options(wire: Wire, name: &str, options: &TurnOptions) -> Result<(), Er
     if let Some(tokens) = options.context_budget
         && !crate::spec::CONTEXT_BUDGETS.contains(&tokens)
     {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "{name}: a turn's context_budget must be 200000, 300000, 400000, or 500000 tokens, \
              not {tokens}"
         )));
@@ -2086,12 +2088,12 @@ fn check_options(wire: Wire, name: &str, options: &TurnOptions) -> Result<(), Er
         Wire::Codex => {}
         Wire::Acp => {
             if options.effort.is_some() {
-                return Err(refused(format!(
+                return Err(Error::refused(format!(
                     "{name}: a turn takes no effort; its model's name carries it"
                 )));
             }
             if options.context_budget.is_some() {
-                return Err(refused(format!(
+                return Err(Error::refused(format!(
                     "{name}: a turn takes no context_budget; it compacts its context on its own"
                 )));
             }
@@ -2117,9 +2119,8 @@ fn refuse(spec: &RunSpec) -> Result<Option<Cli>, Error> {
     let preset = match &spec.agent {
         Agent::Devin { options, .. } => {
             if options.answer_file.is_some() {
-                return Err(refused(
-                    "devin: a session has no answer file; its turns' messages are its answers"
-                        .into(),
+                return Err(Error::refused(
+                    "devin: a session has no answer file; its turns' messages are its answers",
                 ));
             }
             Some(Cli::Devin)
@@ -2130,16 +2131,15 @@ fn refuse(spec: &RunSpec) -> Result<Option<Cli>, Error> {
                 .first()
                 .is_none_or(|program| program.trim().is_empty())
             {
-                return Err(refused("an ACP agent's command must name a program".into()));
+                return Err(Error::refused("an ACP agent's command must name a program"));
             }
             None
         }
         // Each turn runs its own Claude, which resumes the session the last turn saved.
         Agent::Claude { .. } if !spec.profile.keep_session => {
-            return Err(refused(
+            return Err(Error::refused(
                 "claude: a session needs keep_session: true: each turn runs a Claude of its own, \
-                 which resumes the session the turn before saved"
-                    .into(),
+                 which resumes the session the turn before saved",
             ));
         }
         Agent::Claude { .. } => Some(Cli::Claude),
@@ -2149,19 +2149,19 @@ fn refuse(spec: &RunSpec) -> Result<Option<Cli>, Error> {
         }
     };
     if matches!(spec.profile.level, Level::None | Level::ReadOnly) {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "a session runs levels ask, auto, and full; {} has no session yet",
             spec.profile.level.name()
         )));
     }
     if spec.answer_schema.is_some() {
-        return Err(refused(
-            "a session takes no answer_schema: its turns' messages are its answers".into(),
+        return Err(Error::refused(
+            "a session takes no answer_schema: its turns' messages are its answers",
         ));
     }
     if !spec.additions.files.is_empty() {
-        return Err(refused(
-            "a session doesn't write additions.files yet".into(),
+        return Err(Error::refused(
+            "a session doesn't write additions.files yet",
         ));
     }
     Ok(preset)
@@ -2186,7 +2186,7 @@ fn set_mode(conn: &Conn, id: &str, level: Level, mode: &str, opened: &Value) -> 
     let name = &conn.name;
     let modes = acp::modes(opened);
     if !modes.offered.is_empty() && !modes.offered.iter().any(|m| m == mode) {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "{name} doesn't offer the mode {mode} that level {} needs; it offers {}",
             level.name(),
             modes.offered.join(", ")
@@ -2206,7 +2206,7 @@ fn set_mode(conn: &Conn, id: &str, level: Level, mode: &str, opened: &Value) -> 
         )
     };
     set.map(|_| ()).map_err(|e| {
-        refused(format!(
+        Error::refused(format!(
             "{name} refused the mode {mode} that level {} needs: {}",
             level.name(),
             e.message
@@ -2266,14 +2266,6 @@ fn transcript_in(folder: &Path) -> Transcript {
 
 fn text_block(text: &str) -> Value {
     json!({"type": "text", "text": text})
-}
-
-fn refused(message: String) -> Error {
-    Error::new(Kind::Refused, message)
-}
-
-fn failed(message: String) -> Error {
-    Error::new(Kind::Failed, message)
 }
 
 fn protocol(message: String) -> Error {

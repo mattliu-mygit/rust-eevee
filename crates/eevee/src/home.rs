@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::error::{Error, Kind};
+use crate::error::Error;
 use crate::registry::Cli;
 
 /// The folder a run's CLI gets as `HOME`.
@@ -46,11 +46,9 @@ impl RunHome {
         workdir: Option<&Path>,
     ) -> Result<RunHome, Error> {
         if cli == Cli::Claude {
-            return Err(Error::new(
-                Kind::Refused,
+            return Err(Error::refused(
                 "Claude runs in the user's home; its tools are turned off by its \
-                          command line"
-                    .into(),
+                          command line",
             ));
         }
         let root = fresh_folder()?;
@@ -65,26 +63,23 @@ impl RunHome {
         if let Some(workdir) = workdir
             && canonical(&home.root).starts_with(canonical(workdir))
         {
-            return Err(Error::new(
-                Kind::Refused,
-                format!(
-                    "an isolated home would sit inside the workdir {}",
-                    workdir.display()
-                ),
-            ));
+            return Err(Error::refused(format!(
+                "an isolated home would sit inside the workdir {}",
+                workdir.display()
+            )));
         }
         if cli == Cli::Codex {
             let path = home.root.join("home");
             std::fs::DirBuilder::new()
                 .mode(0o700)
                 .create(&path)
-                .map_err(|e| failed(format!("can't create {}: {e}", path.display())))?;
+                .map_err(|e| Error::failed(format!("can't create {}: {e}", path.display())))?;
             home.path = path;
             home.codex_home = Some(home.root.clone());
         }
         for (login, linked) in logins(cli, parent) {
             link_login(&login, &home.root.join(linked)).map_err(|e| {
-                failed(format!(
+                Error::failed(format!(
                     "can't link {}'s login {} into its home: {e}",
                     cli.binary(),
                     login.display()
@@ -195,19 +190,15 @@ fn fresh_folder() -> Result<PathBuf, Error> {
             Ok(()) => return Ok(path),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
-                return Err(failed(format!(
+                return Err(Error::failed(format!(
                     "can't create a home in {}: {e}",
                     base.display()
                 )));
             }
         }
     }
-    Err(failed(format!(
+    Err(Error::failed(format!(
         "can't create a home in {}: every name was taken",
         base.display()
     )))
-}
-
-fn failed(message: String) -> Error {
-    Error::new(Kind::Failed, message)
 }

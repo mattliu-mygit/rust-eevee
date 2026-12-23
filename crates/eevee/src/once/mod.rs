@@ -76,10 +76,10 @@ pub(crate) fn write_files(files: &[(PathBuf, Vec<u8>)]) -> Result<(), Error> {
     for (path, contents) in files {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
-                .map_err(|e| failed(format!("can't create {}: {e}", parent.display())))?;
+                .map_err(|e| Error::failed(format!("can't create {}: {e}", parent.display())))?;
         }
         std::fs::write(path, contents)
-            .map_err(|e| failed(format!("can't write {}: {e}", path.display())))?;
+            .map_err(|e| Error::failed(format!("can't write {}: {e}", path.display())))?;
     }
     Ok(())
 }
@@ -99,7 +99,7 @@ ends the call with no answer. Answer from the text below alone.";
 /// the user's own home, which this would overwrite.
 pub fn write_none_home(cli: Cli, home: &RunHome, user_home: &Path) -> Result<(), Error> {
     if !home.is_isolated() {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "{}'s level none files go only in an isolated home, not the user's",
             cli.binary()
         )));
@@ -135,10 +135,9 @@ pub fn add_devin_reject(
 ) -> Result<(), Error> {
     crate::spec::check_reject(rules)?;
     devin::add_reject(config, rules, script, &|why| {
-        Error::new(
-            Kind::Refused,
-            format!("devin: the config can't take options.reject: it {why}"),
-        )
+        Error::refused(format!(
+            "devin: the config can't take options.reject: it {why}"
+        ))
     })?;
     if rules.is_empty() {
         return Ok(());
@@ -266,7 +265,7 @@ pub(crate) fn run_folder(spec: &RunSpec, name: &str) -> Result<PathBuf, Error> {
         spec.transcript_dir.clone()
     };
     std::fs::create_dir_all(&base)
-        .map_err(|e| failed(format!("can't create {}: {e}", base.display())))?;
+        .map_err(|e| Error::failed(format!("can't create {}: {e}", base.display())))?;
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -280,10 +279,15 @@ pub(crate) fn run_folder(spec: &RunSpec, name: &str) -> Result<PathBuf, Error> {
         match std::fs::DirBuilder::new().mode(0o700).create(&path) {
             Ok(()) => return Ok(path),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(failed(format!("can't create {}: {e}", path.display()))),
+            Err(e) => {
+                return Err(Error::failed(format!(
+                    "can't create {}: {e}",
+                    path.display()
+                )));
+            }
         }
     }
-    Err(failed(format!(
+    Err(Error::failed(format!(
         "can't create a run folder in {}: every name was taken",
         base.display()
     )))
@@ -312,15 +316,14 @@ pub fn environment_request(
     lifetime: std::time::Duration,
 ) -> Result<eevee_sandbox::types::CreateRequest, Error> {
     let Placement::Provider(placement) = &spec.placement else {
-        return Err(refused(
-            "environment_request is for a run on a provider".into(),
+        return Err(Error::refused(
+            "environment_request is for a run on a provider",
         ));
     };
     if placement.from_snapshot.is_none() {
-        return Err(refused(
+        return Err(Error::refused(
             "environment_request needs placement.from_snapshot, the snapshot the environment is \
-             made from"
-                .into(),
+             made from",
         ));
     }
     let mut checked = spec.clone();
@@ -334,8 +337,8 @@ pub fn environment_request(
         Agent::Devin { .. } => Cli::Devin,
         Agent::Cursor { .. } => Cli::Cursor,
         Agent::Acp { .. } => {
-            return Err(refused(
-                "environment_request is for run_once's CLIs; an ACP agent runs as a session".into(),
+            return Err(Error::refused(
+                "environment_request is for run_once's CLIs; an ACP agent runs as a session",
             ));
         }
     };
@@ -359,13 +362,13 @@ pub fn run_once(
 ) -> Result<Outcome, Error> {
     spec.check()?;
     if !spec.additions.files.is_empty() || !spec.additions.mcp_servers.is_empty() {
-        return Err(refused(
-            "run_once doesn't write additions.files or start additions.mcp_servers yet".into(),
+        return Err(Error::refused(
+            "run_once doesn't write additions.files or start additions.mcp_servers yet",
         ));
     }
     let validator = match &spec.answer_schema {
         Some(schema) => Some(jsonschema::validator_for(schema).map_err(|e| {
-            refused(format!(
+            Error::refused(format!(
                 "answer_schema isn't a JSON Schema eevee can check: {e}"
             ))
         })?),
@@ -391,9 +394,8 @@ pub fn run_once(
             (Cli::Cursor, None)
         }
         Agent::Acp { .. } => {
-            return Err(refused(
-                "run_once runs Claude, Codex, Devin, and Cursor; an ACP agent runs as a session"
-                    .into(),
+            return Err(Error::refused(
+                "run_once runs Claude, Codex, Devin, and Cursor; an ACP agent runs as a session",
             ));
         }
     };
@@ -455,24 +457,22 @@ pub fn run_once_on(
 ) -> Result<Outcome, Error> {
     spec.check()?;
     let Agent::Codex { model, .. } = &spec.agent else {
-        return Err(refused(
+        return Err(Error::refused(
             "run_once_on checks a Codex run's effort on a shared app-server; this spec runs \
-             another agent"
-                .into(),
+             another agent",
         ));
     };
     if !matches!(spec.placement, Placement::Local) {
-        return Err(refused(
+        return Err(Error::refused(
             "codex: run_once_on runs only on this machine; on a provider run_once sends the \
-             effort unchecked"
-                .into(),
+             effort unchecked",
         ));
     }
     codex::refuse(spec)?;
     if let Some(effort) = spec.profile.effort {
         let effort = crate::session::codex_effort(effort);
         let Some(model) = model else {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "codex: the effort {effort} is checked against the run's model, and the spec \
                  names none; name the model, or run without an effort"
             )));
@@ -656,7 +656,7 @@ pub(crate) fn finish(
             tail(&stderr)
         );
         shared.ended(EndReason::Failed, Some(message.clone()));
-        return Err(Error::new(Kind::Failed, message)
+        return Err(Error::failed(message)
             .with_transcript(&transcript)
             .with_status(exited.as_ref()));
     };
@@ -782,14 +782,6 @@ pub(crate) fn transcript(cli: Cli, folder: &Path) -> Transcript {
     }
 }
 
-fn refused(message: String) -> Error {
-    Error::new(Kind::Refused, message)
-}
-
-fn failed(message: String) -> Error {
-    Error::new(Kind::Failed, message)
-}
-
 /// A CLI to start.
 struct Process {
     binary: PathBuf,
@@ -837,7 +829,8 @@ impl Shared {
         sender: Option<mpsc::Sender<Event>>,
     ) -> Result<(Arc<Mutex<Shared>>, File), Error> {
         let create = |path: &Path| {
-            File::create(path).map_err(|e| failed(format!("can't write {}: {e}", path.display())))
+            File::create(path)
+                .map_err(|e| Error::failed(format!("can't write {}: {e}", path.display())))
         };
         let shared = Arc::new(Mutex::new(Shared {
             stream,
@@ -859,7 +852,7 @@ impl Shared {
     ) -> Result<(), Error> {
         self.stream = stream;
         self.raw = File::create(&transcript.raw)
-            .map_err(|e| failed(format!("can't write {}: {e}", transcript.raw.display())))?;
+            .map_err(|e| Error::failed(format!("can't write {}: {e}", transcript.raw.display())))?;
         Ok(())
     }
 
@@ -971,7 +964,7 @@ impl Process {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .ended(EndReason::Failed, Some(message.clone()));
-                return Err(failed(message).with_transcript(transcript));
+                return Err(Error::failed(message).with_transcript(transcript));
             }
         };
         let pid = child.id();
@@ -1020,7 +1013,7 @@ impl Process {
                 // Whatever the CLI left running in its group, and below it, goes with it.
                 stop_tree(pid, Duration::ZERO);
                 break Ended::Exited(child.wait().map_err(|e| {
-                    failed(format!("can't wait for {name}: {e}")).with_transcript(transcript)
+                    Error::failed(format!("can't wait for {name}: {e}")).with_transcript(transcript)
                 })?);
             }
             if cancel.load(Ordering::SeqCst) {

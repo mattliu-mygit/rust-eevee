@@ -46,7 +46,7 @@ use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
-use crate::error::{Error, Kind};
+use crate::error::Error;
 use crate::provider::session::{self, SESSION_LIMIT, SessionFile, entry_size};
 use crate::registry::{Cli, SessionPath};
 
@@ -78,13 +78,10 @@ impl RunsIn<'_> {
             } => start.to_path_buf(),
             RunsIn::Provider { start_in: None } => crate::provider::prepare::carried_workdir(),
             RunsIn::Local(folder) => folder.canonicalize().map_err(|e| {
-                Error::new(
-                    Kind::Failed,
-                    format!(
-                        "can't find the folder the session runs in, {}: {e}",
-                        folder.display()
-                    ),
-                )
+                Error::failed(format!(
+                    "can't find the folder the session runs in, {}: {e}",
+                    folder.display()
+                ))
             })?,
         };
         claude_project(&folder).map(Some)
@@ -106,7 +103,7 @@ fn claude_project(folder: &Path) -> Result<String, Error> {
     let text = match (plain, folder.to_str()) {
         (true, Some(text)) => text,
         _ => {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "claude's session can't move to {:?}: the folder it runs in must be a plain \
                  absolute path, in UTF-8, without `..`",
                 folder.display().to_string()
@@ -121,7 +118,7 @@ fn claude_project(folder: &Path) -> Result<String, Error> {
         }
     }
     if name.len() > CLAUDE_PROJECT_LIMIT {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "claude's session can't move to {text}: Claude names the project folder of a path \
              that long with a hash eevee doesn't make (over {CLAUDE_PROJECT_LIMIT} characters)"
         )));
@@ -157,7 +154,7 @@ fn into_project(
             let names: Vec<String> = (many.iter())
                 .map(|held| projects.join(held).display().to_string())
                 .collect();
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "claude's session {id} is in several project folders ({}), none of them \
                  {}, so eevee can't tell which to move there",
                 names.join(", "),
@@ -223,7 +220,7 @@ pub fn pack_session(
         Cli::Claude => claude_roots(home, session_id)?,
         Cli::Codex => codex_roots(home, session_id)?,
         Cli::Devin => {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "{name} keeps every session in one database ({}), so eevee can't pack one \
                  session alone",
                 session::listed(paths)
@@ -232,14 +229,11 @@ pub fn pack_session(
         Cli::Cursor => unreachable!("refused by known"),
     };
     if roots.is_empty() {
-        return Err(Error::new(
-            Kind::Failed,
-            format!(
-                "{name} has no session {session_id} in {} ({})",
-                home.display(),
-                session::listed(paths)
-            ),
-        ));
+        return Err(Error::failed(format!(
+            "{name} has no session {session_id} in {} ({})",
+            home.display(),
+            session::listed(paths)
+        )));
     }
     let mut packing = Packing {
         home,
@@ -300,25 +294,22 @@ pub fn unpack_session(
         session_id,
     )?;
     if !entries.iter().any(|(_, contents)| contents.is_some()) {
-        return Err(Error::new(
-            Kind::Failed,
-            format!(
-                "the session archive {} holds no file of {name}'s session {session_id}",
-                archive.display()
-            ),
-        ));
+        return Err(Error::failed(format!(
+            "the session archive {} holds no file of {name}'s session {session_id}",
+            archive.display()
+        )));
     }
     let failed = |path: &Path, e: std::io::Error| {
-        Error::new(
-            Kind::Failed,
-            format!("can't unpack {name}'s session into {}: {e}", path.display()),
-        )
+        Error::failed(format!(
+            "can't unpack {name}'s session into {}: {e}",
+            path.display()
+        ))
     };
     if !std::fs::metadata(home)
         .map_err(|e| failed(home, e))?
         .is_dir()
     {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "can't unpack {name}'s session into {}: it isn't a folder",
             home.display()
         )));
@@ -327,7 +318,7 @@ pub fn unpack_session(
         let store = home.join(".local/share/devin/cli");
         for file in ["sessions.db", "sessions.db-wal", "sessions.db-shm"] {
             if std::fs::symlink_metadata(store.join(file)).is_ok() {
-                return Err(refused(format!(
+                return Err(Error::refused(format!(
                     "{name}'s session can't be unpacked into {}: it already has {}, which holds \
                      every other {name} session there and the archive's would replace",
                     home.display(),
@@ -340,7 +331,7 @@ pub fn unpack_session(
     for (path, contents) in &entries {
         let below = |(other, _): &SessionFile| other != path && other.starts_with(path);
         if contents.is_some() && entries.iter().any(below) {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "the session archive {} holds {} as a file and something below it",
                 archive.display(),
                 path.display()
@@ -459,7 +450,7 @@ impl Packing<'_> {
             return Ok(());
         }
         if !meta.is_file() {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "{} isn't a folder or a plain file, such as a link; eevee packs only those",
                 full.display()
             )));
@@ -478,7 +469,7 @@ impl Packing<'_> {
     fn grow(&mut self, path: &Path, size: u64) -> Result<(), Error> {
         self.size = self.size.saturating_add(entry_size(path, size));
         if self.size > SESSION_LIMIT {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "the session's files in {} take over {SESSION_LIMIT} bytes as a tar, more than \
                  the 256 MiB a session may take",
                 self.home.display()
@@ -491,7 +482,7 @@ impl Packing<'_> {
 /// `cli`'s session paths, or `Refused` for a CLI whose session store eevee doesn't know.
 fn known(cli: Cli) -> Result<&'static [SessionPath], Error> {
     cli.session_paths().ok_or_else(|| {
-        refused(format!(
+        Error::refused(format!(
             "{} can't pack or unpack a session: eevee doesn't know its session store",
             cli.binary()
         ))
@@ -505,7 +496,7 @@ fn plain_id(cli: Cli, id: &str) -> Result<(), Error> {
         && (id.bytes()).all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
     match plain {
         true => Ok(()),
-        false => Err(refused(format!(
+        false => Err(Error::refused(format!(
             "{}'s session id {id:?} isn't a plain name of letters, digits, `-`, and `_`",
             cli.binary()
         ))),
@@ -682,7 +673,7 @@ fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn not_plain(name: &str, home: &Path, path: &Path) -> Error {
-    refused(format!(
+    Error::refused(format!(
         "{name}'s files in {}: {} is a link or not what eevee expects there (a folder on the \
          way, a folder or a plain file at the end); eevee follows no link",
         home.display(),
@@ -691,11 +682,7 @@ fn not_plain(name: &str, home: &Path, path: &Path) -> Error {
 }
 
 fn unreadable(path: &Path, e: std::io::Error) -> Error {
-    Error::new(Kind::Failed, format!("can't read {}: {e}", path.display()))
-}
-
-fn refused(message: String) -> Error {
-    Error::new(Kind::Refused, message)
+    Error::failed(format!("can't read {}: {e}", path.display()))
 }
 
 fn now_seconds() -> u64 {

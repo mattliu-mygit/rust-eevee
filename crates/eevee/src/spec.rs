@@ -9,7 +9,7 @@ use std::time::Duration;
 use eevee_sandbox::client::Provider;
 use eevee_sandbox::types::labels_problem;
 
-use crate::error::{Error, Kind};
+use crate::error::Error;
 
 /// One run: which agent, how much it may do, where it runs, and what the product adds.
 #[derive(Clone, Debug, PartialEq)]
@@ -67,10 +67,10 @@ pub struct RunSpec {
     /// [`crate::events::Event::Status`] names it, says they were stopped, and points to
     /// `services`. What they leave can't loosen the run: after them, eevee checks the folder
     /// the CLI starts in, as it does a start folder in the snapshot
-    /// ([`ProviderPlacement::start_in`]), and refuses the run ([`Kind::Refused`]) at the project
+    /// ([`ProviderPlacement::start_in`]), and refuses the run ([`Kind::Refused`](crate::error::Kind::Refused)) at the project
     /// config the CLI would load there, a link, an answer file already there, or, for a CLI
     /// that needs one, a workdir no longer empty. Their output goes to a file there, never
-    /// streamed back; one that exits non-zero fails the run with [`Kind::Failed`], quoting the last 4 KiB of their output as the
+    /// streamed back; one that exits non-zero fails the run with [`Kind::Failed`](crate::error::Kind::Failed), quoting the last 4 KiB of their output as the
     /// redaction prints it. A provider's `no_response` or `quota` on one is retried in a new
     /// environment, as for the other steps before the CLI starts. On this machine
     /// they are refused: run them before `run_once` instead.
@@ -85,7 +85,7 @@ pub struct RunSpec {
     /// for each to return before starting the next, so a command that waits until its service
     /// is ready makes the run wait too. What it leaves running is kept, unlike a before
     /// command's. Their output goes to a file there, never streamed back; one that exits
-    /// non-zero fails the run with [`Kind::Failed`], quoting the last 4 KiB of the services'
+    /// non-zero fails the run with [`Kind::Failed`](crate::error::Kind::Failed), quoting the last 4 KiB of the services'
     /// output as the redaction prints it. They count against the run's setup timeout
     /// ([`ProviderPlacement::setup_timeout`]): one that hasn't returned by then ends the run as
     /// its setup's timeout. On this machine they are refused: start them before `run_once`.
@@ -106,10 +106,10 @@ pub struct RunSpec {
     /// and the outputs are read back, so what they write comes back through the redaction like
     /// the CLI's own files. They share the run's [`RunSpec::timeout`] with the CLI's command
     /// and honour its cancel; a CLI that timed out or was cancelled runs none, and commands
-    /// that run out of that time fail the run with [`Kind::Timeout`] at
+    /// that run out of that time fail the run with [`Kind::Timeout`](crate::error::Kind::Timeout) at
     /// [`crate::error::Stage::Readback`], saying so. Their output goes to a file there, never
     /// streamed back; one that exits non-zero fails the run with
-    /// [`Kind::Failed`] at [`crate::error::Stage::Readback`], naming it and quoting the last
+    /// [`Kind::Failed`](crate::error::Kind::Failed) at [`crate::error::Stage::Readback`], naming it and quoting the last
     /// 4 KiB of their output as the redaction prints it, and is never retried, as the CLI has
     /// acted. On this machine they are refused: run them after `run_once`. A session with
     /// session carry runs them before each save instead, as its agent's user, within the
@@ -142,10 +142,9 @@ impl RunSpec {
         if let (Level::Full, Placement::Local) = (self.profile.level, &self.placement)
             && !self.allow_full_locally
         {
-            return Err(refused(
+            return Err(Error::refused(
                 "full needs a provider placement, or allow_full_locally from the user's own \
-                 setting"
-                    .into(),
+                 setting",
             ));
         }
         let provider = matches!(self.placement, Placement::Provider(_));
@@ -302,19 +301,19 @@ fn check_nul(spec: &RunSpec) -> Result<(), Error> {
     // variable's value can be a token, and any value can be megabytes long.
     let carry = "which no command line, path, or variable can carry";
     if let Some((field, _)) = texts.into_iter().find(|(_, text)| text.contains(&0)) {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "{field}: a value holds a NUL byte, {carry}"
         )));
     }
     for (field, values) in maps {
         for (key, value) in values {
             if key.contains('\0') {
-                return Err(refused(format!(
+                return Err(Error::refused(format!(
                     "{field}: a name holds a NUL byte, {carry}"
                 )));
             }
             if value.contains('\0') {
-                return Err(refused(format!(
+                return Err(Error::refused(format!(
                     "{field}: the value of {key:?} holds a NUL byte, {carry}"
                 )));
             }
@@ -333,7 +332,7 @@ fn check_cli_values(spec: &RunSpec) -> Result<(), Error> {
             || value.starts_with('-')
             || value.chars().any(|c| c.is_whitespace() || c.is_control())
         {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "{field} {value:?} is empty, starts with -, or holds whitespace or a control \
                  character; the CLI could read it as a flag"
             )));
@@ -355,7 +354,7 @@ fn check_cli_values(spec: &RunSpec) -> Result<(), Error> {
     }
     let dashed = |field: &str, value: &str| {
         if value.starts_with('-') {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "{field} {value:?} starts with -, which the CLI would read as a flag"
             )));
         }
@@ -387,14 +386,14 @@ fn check_transcript_dir(spec: &RunSpec) -> Result<(), Error> {
     };
     if spec.transcript_dir.as_os_str().is_empty() {
         if !plain(&spec.workdir) || spec.workdir.parent().is_none() {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "transcript_dir is empty, which means the workdir's parent, so workdir {} \
                  must be an absolute path without .., and not /",
                 spec.workdir.display()
             )));
         }
     } else if !plain(&spec.transcript_dir) {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "transcript_dir {} must be an absolute path without ..",
             spec.transcript_dir.display()
         )));
@@ -451,7 +450,7 @@ fn check_utf8(spec: &RunSpec) -> Result<(), Error> {
         );
     }
     match paths.into_iter().find(|(_, path)| path.to_str().is_none()) {
-        Some((field, path)) => Err(refused(format!(
+        Some((field, path)) => Err(Error::refused(format!(
             "{field}: {} isn't valid UTF-8, which a CLI's flags and config need",
             path.display()
         ))),
@@ -466,7 +465,7 @@ fn check_rules(cli: &str, field: &str, rules: &[String]) -> Result<(), Error> {
         .iter()
         .find(|rule| rule.is_empty() || rule.trim() != rule.as_str() || rule.starts_with('-'))
     {
-        Some(rule) => Err(refused(format!(
+        Some(rule) => Err(Error::refused(format!(
             "{cli}: {field} holds the rule {rule:?}, which is empty, has whitespace around it, \
              or starts with -, which the CLI would read as a flag"
         ))),
@@ -478,7 +477,7 @@ fn check_rules(cli: &str, field: &str, rules: &[String]) -> Result<(), Error> {
 pub(crate) fn check_reject(rules: &[String]) -> Result<(), Error> {
     check_rules("devin", "options.reject", rules)?;
     match rules.iter().find(|rule| !rejectable(rule)) {
-        Some(rule) => Err(refused(format!(
+        Some(rule) => Err(Error::refused(format!(
             "devin: options.reject holds the rule {rule:?}; its hook takes only Exec(prefix), \
              Write(glob), and Read(glob), so give any other rule as options.deny"
         ))),
@@ -503,38 +502,33 @@ fn rejectable(rule: &str) -> bool {
 /// a provider's labels fit the contract's rule, and its `additions.hosts` are plain host names.
 fn check_placement(spec: &RunSpec) -> Result<(), Error> {
     match (&spec.placement, &spec.login) {
-        (Placement::Local, _) if !spec.before.is_empty() => Err(refused(
+        (Placement::Local, _) if !spec.before.is_empty() => Err(Error::refused(
             "before commands run only in a provider's environment; on this machine, run them \
-             before the run"
-                .into(),
+             before the run",
         )),
-        (Placement::Local, _) if !spec.services.is_empty() => Err(refused(
+        (Placement::Local, _) if !spec.services.is_empty() => Err(Error::refused(
             "services run only in a provider's environment; on this machine, start them before \
-             the run"
-                .into(),
+             the run",
         )),
-        (Placement::Local, _) if !spec.after.is_empty() => Err(refused(
-            "after commands run on a provider only; on this machine, run them after the run".into(),
+        (Placement::Local, _) if !spec.after.is_empty() => Err(Error::refused(
+            "after commands run on a provider only; on this machine, run them after the run",
         )),
-        (Placement::Local, Login::Secret) => Err(refused(
+        (Placement::Local, Login::Secret) => Err(Error::refused(
             "a secret login needs a provider placement: the provider holds the secret, and this \
-             machine has none to give the CLI"
-                .into(),
+             machine has none to give the CLI",
         )),
-        (Placement::Provider(_), Login::Stored) => Err(refused(
+        (Placement::Provider(_), Login::Stored) => Err(Error::refused(
             "a provider placement needs a secret login: the login stored on this machine doesn't \
-             reach a provider's environment"
-                .into(),
+             reach a provider's environment",
         )),
         (Placement::Provider(_), Login::Secret) if matches!(spec.agent, Agent::Acp { .. }) => {
-            Err(refused(
-                "an ACP agent has no provider secret to sign in with; it runs only on this machine"
-                    .into(),
+            Err(Error::refused(
+                "an ACP agent has no provider secret to sign in with; it runs only on this machine",
             ))
         }
         (Placement::Provider(placement), _) => {
             if let Some(problem) = labels_problem(&placement.labels) {
-                return Err(refused(format!("placement.labels: {problem}")));
+                return Err(Error::refused(format!("placement.labels: {problem}")));
             }
             if let Some(host) = spec
                 .additions
@@ -542,55 +536,51 @@ fn check_placement(spec: &RunSpec) -> Result<(), Error> {
                 .iter()
                 .find(|host| !crate::provider::login::plain_host(host))
             {
-                return Err(refused(format!(
+                return Err(Error::refused(format!(
                     "additions.hosts: {host:?} isn't a plain host name (lowercase letters, \
                      digits, `.`, and `-`, with a dot; no scheme, port, path, or wildcard), as \
                      the provider's allowlist takes it"
                 )));
             }
             if placement.setup_timeout.is_zero() {
-                return Err(refused(
+                return Err(Error::refused(
                     "placement.setup_timeout is zero, which leaves no time to create the \
-                     environment"
-                        .into(),
+                     environment",
                 ));
             }
             if placement.from_snapshot.as_deref() == Some("") {
-                return Err(refused("placement.from_snapshot is empty".into()));
+                return Err(Error::refused("placement.from_snapshot is empty"));
             }
             match placement.environment.as_deref() {
-                Some("") => return Err(refused("placement.environment is empty".into())),
+                Some("") => return Err(Error::refused("placement.environment is empty")),
                 Some(_) if placement.from_snapshot.is_none() => {
-                    return Err(refused(
+                    return Err(Error::refused(
                         "placement.environment names an environment, but from_snapshot names \
-                         no snapshot it was made from"
-                            .into(),
+                         no snapshot it was made from",
                     ));
                 }
                 Some(_) if placement.session.is_some() => {
-                    return Err(refused(
+                    return Err(Error::refused(
                         "placement.environment can't carry a session (placement.session): a \
                          carried run's folder is the same in every run, so two in one \
                          environment would share it, and a carried session pauses by deleting \
-                         its environment"
-                            .into(),
+                         its environment",
                     ));
                 }
                 Some(_)
                     if (placement.mounts.iter())
                         .any(|mount| mount.at.starts_with(SNAPSHOT_FOLDER)) =>
                 {
-                    return Err(refused(format!(
+                    return Err(Error::refused(format!(
                         "placement.environment can't take a mount in {SNAPSHOT_FOLDER}: what it \
                          put over the snapshot's files would stay for the next run there"
                     )));
                 }
                 Some(_) if !spec.services.is_empty() => {
-                    return Err(refused(
+                    return Err(Error::refused(
                         "placement.environment can't start services: one that detaches, as a \
                          database server does, would outlive the run there, and the next run's \
-                         would fail to start; start them in the environment before its runs"
-                            .into(),
+                         would fail to start; start them in the environment before its runs",
                     ));
                 }
                 _ => {}
@@ -616,7 +606,7 @@ fn check_read_only(workdir: &Path, paths: &[PathBuf]) -> Result<(), Error> {
                 .components()
                 .all(|part| matches!(part, std::path::Component::Normal(_)));
         if !plain {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "placement.read_only: {:?} must be a plain path relative to the workdir, \
                  without `..`",
                 path.display().to_string()
@@ -630,7 +620,7 @@ fn check_read_only(workdir: &Path, paths: &[PathBuf]) -> Result<(), Error> {
             let kind = match here.symlink_metadata() {
                 Ok(metadata) => metadata.file_type(),
                 Err(_) => {
-                    return Err(refused(format!(
+                    return Err(Error::refused(format!(
                         "placement.read_only: {} isn't in the workdir {}",
                         path.display(),
                         workdir.display()
@@ -639,7 +629,7 @@ fn check_read_only(workdir: &Path, paths: &[PathBuf]) -> Result<(), Error> {
             };
             let last = at + 1 == parts.len();
             if !last && kind.is_symlink() {
-                return Err(refused(format!(
+                return Err(Error::refused(format!(
                     "placement.read_only: {} goes through the link {}, which the put keeps as \
                      a link, so nothing arrives at {}",
                     path.display(),
@@ -648,7 +638,7 @@ fn check_read_only(workdir: &Path, paths: &[PathBuf]) -> Result<(), Error> {
                 )));
             }
             if last && !(kind.is_file() || kind.is_dir() || kind.is_symlink()) {
-                return Err(refused(format!(
+                return Err(Error::refused(format!(
                     "placement.read_only: {} isn't a regular file, a folder, or a link, so the \
                      put doesn't carry it",
                     path.display()
@@ -674,23 +664,20 @@ fn check_session(spec: &RunSpec, placement: &ProviderPlacement) -> Result<(), Er
         return Ok(());
     };
     if let Agent::Cursor { .. } = spec.agent {
-        return Err(refused(
+        return Err(Error::refused(
             "cursor can't carry a session on a provider: run_once runs it only at level none, \
-             which keeps no chat, and eevee doesn't know where its agent keeps chats there"
-                .into(),
+             which keeps no chat, and eevee doesn't know where its agent keeps chats there",
         ));
     }
     if !spec.profile.keep_session {
-        return Err(refused(
-            "session carry saves the CLI's session, so the run must keep it: keep_session: true"
-                .into(),
+        return Err(Error::refused(
+            "session carry saves the CLI's session, so the run must keep it: keep_session: true",
         ));
     }
     if spec.resume.is_some() && session.restore.is_none() {
-        return Err(refused(
+        return Err(Error::refused(
             "resume on a provider needs a session archive to restore (session.restore): a new \
-             environment holds no session"
-                .into(),
+             environment holds no session",
         ));
     }
     Ok(())
@@ -711,20 +698,20 @@ fn check_start(spec: &RunSpec, placement: &ProviderPlacement) -> Result<(), Erro
     let snapshot = Path::new(SNAPSHOT_FOLDER);
     if let Some(start) = &placement.start_in {
         if !plain_absolute(start) {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "placement.start_in: {:?} must be a plain absolute path, without `..`",
                 start.display().to_string()
             )));
         }
         if !start.starts_with(snapshot) {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "placement.start_in: {} must be {SNAPSHOT_FOLDER} or a folder in it, where the \
                  snapshot is",
                 start.display()
             )));
         }
         if placement.from_snapshot.is_none() {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "placement.start_in: {} is in the snapshot's folder, but from_snapshot names no \
                  snapshot",
                 start.display()
@@ -736,7 +723,7 @@ fn check_start(spec: &RunSpec, placement: &ProviderPlacement) -> Result<(), Erro
             _ => None,
         };
         if let Some(cli) = empty {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "{cli} can't start in placement.start_in at level {}: it needs an empty folder \
                  to start in, as it can't turn its reading tools off",
                 spec.profile.level.name()
@@ -745,7 +732,7 @@ fn check_start(spec: &RunSpec, placement: &ProviderPlacement) -> Result<(), Erro
     }
     for folder in &spec.profile.folders {
         if !plain_absolute(folder) {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "profile.folders: {:?} must be a plain absolute path, without `..`, on a provider",
                 folder.display().to_string()
             )));
@@ -753,7 +740,7 @@ fn check_start(spec: &RunSpec, placement: &ProviderPlacement) -> Result<(), Erro
         let in_snapshot = placement.from_snapshot.is_some() && folder.starts_with(snapshot);
         let on_mount = (placement.mounts.iter()).any(|mount| folder.starts_with(&mount.at));
         if !in_snapshot && !on_mount {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "profile.folders: {} must be in the snapshot ({SNAPSHOT_FOLDER}, with \
                  from_snapshot) or on a mount: nothing else of this machine is put in the \
                  environment",
@@ -825,7 +812,7 @@ fn check_sockets(spec: &RunSpec, placement: &ProviderPlacement) -> Result<(), Er
         .chain(answer.iter().map(|answer| ("Devin's answer file", answer)));
     let reads_back: Vec<_> = reads_back.collect();
     if sockets.len() > crate::provider::bridge::MAX_BRIDGES {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "additions.sockets: {} bridges, over the {} one relay serves",
             sockets.len(),
             crate::provider::bridge::MAX_BRIDGES
@@ -836,21 +823,21 @@ fn check_sockets(spec: &RunSpec, placement: &ProviderPlacement) -> Result<(), Er
         let plainly =
             env_path.components().collect::<PathBuf>().as_os_str() == env_path.as_os_str();
         if !plain_absolute(env_path) || !plainly || socket.env_path.chars().any(char::is_control) {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "additions.sockets: {:?} must be a plain absolute path, without `..`, `//`, \
                  `/./`, a `/` at its end, or control characters",
                 socket.env_path
             )));
         }
         if socket.env_path.len() > crate::provider::bridge::MAX_ENV_PATH {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "additions.sockets: {} is too long for a socket's path: over {} bytes",
                 socket.env_path,
                 crate::provider::bridge::MAX_ENV_PATH
             )));
         }
         if holds_or_in_run_folder(env_path) {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "additions.sockets: {} is, holds, or is in the run's folder ({}…), whose files \
                  are eevee's own",
                 socket.env_path,
@@ -861,7 +848,7 @@ fn check_sockets(spec: &RunSpec, placement: &ProviderPlacement) -> Result<(), Er
             .iter()
             .any(|other| other.env_path == socket.env_path)
         {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "additions.sockets: {} is given twice",
                 socket.env_path
             )));
@@ -870,14 +857,14 @@ fn check_sockets(spec: &RunSpec, placement: &ProviderPlacement) -> Result<(), Er
             let other = Path::new(&other.env_path);
             other.starts_with(env_path) || env_path.starts_with(other)
         }) {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "additions.sockets: {} is above or under the bridge at {}, where one socket \
                  would stand in place of the other's folder",
                 socket.env_path, other.env_path
             )));
         }
         if !socket.local_path.is_absolute() {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "additions.sockets: the local path {} must be absolute",
                 socket.local_path.display()
             )));
@@ -885,7 +872,7 @@ fn check_sockets(spec: &RunSpec, placement: &ProviderPlacement) -> Result<(), Er
         if let Some((what, path)) = (reads_back.iter())
             .find(|(_, path)| path.starts_with(env_path) || env_path.starts_with(path))
         {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "additions.sockets: {} is at, above, or under the {what} {}, which the run \
                  reads back after its CLI, where the relay's socket would stand",
                 socket.env_path,
@@ -896,7 +883,7 @@ fn check_sockets(spec: &RunSpec, placement: &ProviderPlacement) -> Result<(), Er
             .find(|mount| mount.at.starts_with(env_path))
             .or_else(|| mount_putting(placement, env_path));
         if let Some(mount) = mount {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "additions.sockets: {} is at or above the mount at {}, or at something it \
                  puts, where the relay can't listen",
                 socket.env_path,
@@ -914,13 +901,13 @@ fn check_mounts(placement: &ProviderPlacement) -> Result<(), Error> {
     for (index, mount) in placement.mounts.iter().enumerate() {
         let at = &mount.at;
         if !plain_absolute(at) {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "placement.mounts: {:?} must be a plain absolute path, without `..`",
                 at.display().to_string()
             )));
         }
         if holds_or_in_run_folder(at) {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "placement.mounts: {} is, holds, or is in the run's folder ({}…), where eevee \
                  puts the run's own files",
                 at.display(),
@@ -931,7 +918,7 @@ fn check_mounts(placement: &ProviderPlacement) -> Result<(), Error> {
             .iter()
             .find(|other| at.starts_with(&other.at) || other.at.starts_with(at))
         {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "placement.mounts: {} and {} overlap: one is at or under the other",
                 at.display(),
                 other.at.display()
@@ -940,13 +927,13 @@ fn check_mounts(placement: &ProviderPlacement) -> Result<(), Error> {
         match std::fs::metadata(&mount.local) {
             Ok(metadata) if metadata.is_file() || metadata.is_dir() => {}
             Ok(_) => {
-                return Err(refused(format!(
+                return Err(Error::refused(format!(
                     "placement.mounts: {} isn't a file or a folder, so the put doesn't carry it",
                     mount.local.display()
                 )));
             }
             Err(e) => {
-                return Err(refused(format!(
+                return Err(Error::refused(format!(
                     "placement.mounts: {} is missing or can't be read: {e}",
                     mount.local.display()
                 )));
@@ -955,13 +942,13 @@ fn check_mounts(placement: &ProviderPlacement) -> Result<(), Error> {
     }
     for output in &placement.outputs {
         if !plain_absolute(output) {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "placement.outputs: {:?} must be a plain absolute path, without `..`",
                 output.display().to_string()
             )));
         }
         if holds_or_in_run_folder(output) {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "placement.outputs: {} is, holds, or is in the run's folder ({}…), whose files \
                  are eevee's own",
                 output.display(),
@@ -973,7 +960,7 @@ fn check_mounts(placement: &ProviderPlacement) -> Result<(), Error> {
             .iter()
             .find(|mount| mount.at.starts_with(output) && mount.at != *output)
         {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "placement.outputs: {} is a folder above the mount at {}, so it can't be a \
                  file the CLI writes",
                 output.display(),
@@ -981,7 +968,7 @@ fn check_mounts(placement: &ProviderPlacement) -> Result<(), Error> {
             )));
         }
         if let Some(mount) = mount_putting(placement, output) {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "placement.outputs: {} is put by the mount at {}, so what it put could become \
                  the run's output",
                 output.display(),
@@ -1022,7 +1009,7 @@ fn check_isolated_env(spec: &RunSpec) -> Result<(), Error> {
         .iter()
         .find(|key| spec.additions.env.contains_key(**key))
     {
-        Some(key) => Err(refused(format!(
+        Some(key) => Err(Error::refused(format!(
             "{cli}: additions.env sets {key}, but settings: none runs {cli} in an isolated \
              home, which {key} would point back at the user's files"
         ))),
@@ -1034,7 +1021,7 @@ fn check_isolated_env(spec: &RunSpec) -> Result<(), Error> {
 /// settings: it runs only when they ask for nothing it would have to turn off.
 fn check_acp(profile: &Profile) -> Result<(), Error> {
     let cant = |setting: &str| {
-        Err(refused(format!(
+        Err(Error::refused(format!(
             "an ACP agent can't enforce {setting}: eevee doesn't know its settings, so it runs \
              only with settings: user, network: true, web: true, no folders, no effort, and \
              keep_session: true"
@@ -1085,7 +1072,7 @@ fn claude_tool_names(tools: &[String]) -> Result<Vec<String>, Error> {
     if joined.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let unreadable = |why: &str| refused(format!("claude: options.tools {joined:?} {why}"));
+    let unreadable = |why: &str| Error::refused(format!("claude: options.tools {joined:?} {why}"));
     // The comma-separated parts, then each one's space-separated words, outside parentheses.
     let mut parts: Vec<Vec<String>> = vec![Vec::new()];
     let mut word = String::new();
@@ -1154,25 +1141,24 @@ fn check_claude(profile: &Profile, options: &ClaudeOptions, provider: bool) -> R
             .collect()
     };
     if profile.level == Level::None && tools.is_some() {
-        return Err(refused(
-            "claude: level none has no tools, but options.tools names some".into(),
+        return Err(Error::refused(
+            "claude: level none has no tools, but options.tools names some",
         ));
     }
     if profile.effort == Some(Effort::Minimal) {
-        return Err(refused(
-            "claude takes no effort minimal; its lowest is low".into(),
+        return Err(Error::refused(
+            "claude takes no effort minimal; its lowest is low",
         ));
     }
     if profile.effort == Some(Effort::Ultra) {
-        return Err(refused(
-            "claude takes no effort ultra; its highest is max".into(),
+        return Err(Error::refused(
+            "claude takes no effort ultra; its highest is max",
         ));
     }
     if profile.level == Level::ReadOnly && profile.settings == Settings::User {
-        return Err(refused(
+        return Err(Error::refused(
             "claude can't keep read_only with settings: user: the user's allow rules would \
-             approve more than reads"
-                .into(),
+             approve more than reads",
         ));
     }
     // Auto mode with settings off has no source here, and `--setting-sources project` without
@@ -1180,10 +1166,9 @@ fn check_claude(profile: &Profile, options: &ClaudeOptions, provider: bool) -> R
     // provider the environment's fresh home holds none of the user's, and the run loads no MCP
     // server at all (`--strict-mcp-config`, as at `read_only`).
     if profile.level == Level::Auto && profile.settings == Settings::None && !provider {
-        return Err(refused(
+        return Err(Error::refused(
             "claude can't keep auto with settings: none: the user's and the workdir's MCP \
-             servers would still load"
-                .into(),
+             servers would still load",
         ));
     }
     // A workdir's own project settings matter only to the forms that load them, run_once's
@@ -1192,14 +1177,14 @@ fn check_claude(profile: &Profile, options: &ClaudeOptions, provider: bool) -> R
     if let Some(tokens) = options.context_budget
         && !CONTEXT_BUDGETS.contains(&tokens)
     {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "claude: context_budget must be 200000, 300000, 400000, or 500000 tokens, not {tokens}"
         )));
     }
     if let Some(budget) = options.budget_usd
         && !(budget.is_finite() && budget >= 0.0)
     {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "claude: budget_usd must be a finite amount of at least 0, not {budget}"
         )));
     }
@@ -1213,7 +1198,7 @@ fn check_claude(profile: &Profile, options: &ClaudeOptions, provider: bool) -> R
         }
     };
     if commands && !profile.network {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "claude can't enforce network: false at level {}: its commands can reach the \
              network",
             profile.level.name()
@@ -1225,7 +1210,7 @@ fn check_claude(profile: &Profile, options: &ClaudeOptions, provider: bool) -> R
         && profile.settings == Settings::User
         && matches!(profile.level, Level::Ask | Level::Auto | Level::Full)
     {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "claude can't enforce network: false at level {} with settings: user: the user's \
              MCP servers would load, and their tools can reach the network",
             profile.level.name()
@@ -1233,7 +1218,7 @@ fn check_claude(profile: &Profile, options: &ClaudeOptions, provider: bool) -> R
     }
     let web = names(&CLAUDE_WEB_TOOLS);
     if !profile.web && !web.is_empty() {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "claude: web: false, but options.tools names {}",
             web.join(", ")
         )));
@@ -1258,36 +1243,34 @@ fn check_codex(spec: &RunSpec, options: &CodexOptions) -> Result<(), Error> {
             .iter()
             .find_map(|folder| project_config(folder, CODEX_PROJECT_CONFIG))
         {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "codex can't keep settings: none under a project's own config: {found}"
             )));
         }
     }
     // MCP tools run outside Codex's sandbox, and the user's config would load the user's.
     if settings_user && matches!(profile.level, Level::None | Level::ReadOnly) {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "codex can't keep {} with settings: user: the user's MCP servers would load, and \
              their tools run outside its sandbox",
             profile.level.name()
         )));
     }
     if profile.level == Level::ReadOnly && profile.network {
-        return Err(refused(
-            "codex can't give network: true at read_only: its read-only sandbox has no network"
-                .into(),
+        return Err(Error::refused(
+            "codex can't give network: true at read_only: its read-only sandbox has no network",
         ));
     }
     if profile.level == Level::Full && !profile.network {
-        return Err(refused(
+        return Err(Error::refused(
             "codex can't enforce network: false at level full: without its sandbox its commands \
-             can reach the network"
-                .into(),
+             can reach the network",
         ));
     }
     // The user's config loads the user's MCP servers, whose tools run outside Codex's sandbox
     // and can reach the network; `disabled_mcp_servers` turns off only those it names.
     if !profile.network && settings_user {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "codex can't enforce network: false at level {} with settings: user: the user's MCP \
              servers would load, and their tools run outside its sandbox and can reach the network",
             profile.level.name()
@@ -1297,27 +1280,26 @@ fn check_codex(spec: &RunSpec, options: &CodexOptions) -> Result<(), Error> {
     // the run carries its session.
     let carried = carries_session(spec);
     if !settings_user && profile.keep_session && !carried {
-        return Err(refused(
+        return Err(Error::refused(
             "codex can't keep_session with settings: none: its isolated home, where it keeps \
-             sessions, is removed when the run ends"
-                .into(),
+             sessions, is removed when the run ends",
         ));
     }
     if !settings_user && resume && !carried {
-        return Err(refused(
-            "codex can't resume with settings: none: its isolated home holds no session".into(),
+        return Err(Error::refused(
+            "codex can't resume with settings: none: its isolated home holds no session",
         ));
     }
     if !options.disabled_mcp_servers.is_empty() && !settings_user {
-        return Err(refused(
-            "codex: disabled_mcp_servers names servers, but settings: none loads none".into(),
+        return Err(Error::refused(
+            "codex: disabled_mcp_servers names servers, but settings: none loads none",
         ));
     }
     // Only the spec's own servers' tables in the thread's config can take the approval mode.
     if let Some(name) = (options.approved_mcp_servers.iter())
         .find(|name| !spec.additions.mcp_servers.iter().any(|s| &s.name == *name))
     {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "codex: options.approved_mcp_servers names {name:?}, which isn't one of \
              additions.mcp_servers"
         )));
@@ -1330,7 +1312,7 @@ fn check_codex(spec: &RunSpec, options: &CodexOptions) -> Result<(), Error> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     }) {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "codex can't turn off the MCP server {name:?}: only names of letters, digits, - and _ \
              can be turned off"
         )));
@@ -1338,7 +1320,7 @@ fn check_codex(spec: &RunSpec, options: &CodexOptions) -> Result<(), Error> {
     if let Some(tokens) = options.context_budget
         && !CONTEXT_BUDGETS.contains(&tokens)
     {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "codex: context_budget must be 200000, 300000, 400000, or 500000 tokens, not {tokens}"
         )));
     }
@@ -1384,10 +1366,9 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
         // Devin can't turn its tools off; with the user's settings, the user's hooks would
         // still run and the user's plugins and MCP servers load.
         (Level::None, Settings::User) => {
-            return Err(refused(
+            return Err(Error::refused(
                 "devin can't keep none with settings: user: the user's hooks, plugins, and MCP \
-                 servers would load"
-                    .into(),
+                 servers would load",
             ));
         }
         // A provider's environment is fresh: it holds none of the user's files, only the
@@ -1397,7 +1378,7 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
         (Level::ReadOnly | Level::Ask | Level::Auto | Level::Full, Settings::None)
             if matches!(spec.placement, Placement::Provider(_)) => {}
         (Level::ReadOnly | Level::Auto | Level::Ask | Level::Full, Settings::None) => {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "devin runs settings: none only at level none, not at {level}: no run needs it \
                  yet, and a workdir's own config and the account's team plugins would still load"
             )));
@@ -1406,15 +1387,14 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
     }
     if profile.level == Level::None {
         if !options.allow.is_empty() {
-            return Err(refused(
-                "devin: level none has no tools, but options.allow names some".into(),
+            return Err(Error::refused(
+                "devin: level none has no tools, but options.allow names some",
             ));
         }
         if options.answer_file.is_some() {
-            return Err(refused(
+            return Err(Error::refused(
                 "devin: level none has no tools to write options.answer_file with; what it \
-                 prints is the answer"
-                    .into(),
+                 prints is the answer",
             ));
         }
     }
@@ -1427,7 +1407,7 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
         && profile.level != Level::Full
         && let Some(found) = project_config(&spec.workdir, DEVIN_PROJECT_CONFIG)
     {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "devin can't keep settings: none in a workdir with a config of its own: {found}, \
              with its allow rules and hooks"
         )));
@@ -1440,7 +1420,7 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
                 .iter()
                 .find_map(|file| project_config(&folder, file))
             {
-                return Err(refused(format!(
+                return Err(Error::refused(format!(
                     "devin can't keep settings: none under a project's own config: {found}, \
                      with its allow rules, hooks, or MCP servers"
                 )));
@@ -1452,7 +1432,7 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
     // workdir holds nothing.
     if matches!(profile.level, Level::None | Level::ReadOnly) {
         let mut entries = std::fs::read_dir(&spec.workdir).map_err(|e| {
-            refused(format!(
+            Error::refused(format!(
                 "devin's level {level} needs an empty workdir, and {} can't be read: {e}",
                 spec.workdir.display()
             ))
@@ -1461,7 +1441,7 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
             let name = entry
                 .map(|e| e.file_name().to_string_lossy().into_owned())
                 .unwrap_or_default();
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "devin's level {level} needs an empty workdir, since Devin can't turn its \
                  reading tools off{}: {} holds {name}",
                 if profile.level == Level::ReadOnly {
@@ -1475,7 +1455,7 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
     }
     // The prompt file goes in the run's folder, outside the workdir.
     if transcripts_inside_workdir(spec) {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "devin's prompt file goes in the run's transcript folder, which would sit inside \
              the workdir {}",
             spec.workdir.display()
@@ -1501,7 +1481,7 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
             Level::ReadOnly => {
                 let named = rules(&["exec", "mcp__"]);
                 if !named.is_empty() {
-                    return Err(refused(format!(
+                    return Err(Error::refused(format!(
                         "devin can't enforce network: false at level read_only: options.allow \
                          names {}, which can reach the network",
                         named.join(", ")
@@ -1509,7 +1489,7 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
                 }
             }
             Level::Ask | Level::Auto | Level::Full => {
-                return Err(refused(format!(
+                return Err(Error::refused(format!(
                     "devin can't enforce network: false at level {level}: its commands can \
                      reach the network"
                 )));
@@ -1518,20 +1498,20 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
     }
     let fetches = rules(&["fetch", "webfetch", "web_search"]);
     if !profile.web && profile.level == Level::ReadOnly && !fetches.is_empty() {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "devin: web: false, but options.allow names {}",
             fetches.join(", ")
         )));
     }
     if !profile.web && matches!(profile.level, Level::Ask | Level::Auto | Level::Full) {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "devin can't keep web: false at level {level}: it fetches and searches the web as \
              it does any other call"
         )));
     }
     if !profile.folders.is_empty() {
-        return Err(refused(
-            "devin can't give folders besides its workdir: it has no flag for them".into(),
+        return Err(Error::refused(
+            "devin can't give folders besides its workdir: it has no flag for them",
         ));
     }
     // An answer file from an earlier run would become this run's answer. On a provider an
@@ -1544,7 +1524,7 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
             .components()
             .any(|part| part == std::path::Component::ParentDir)
         {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "devin's answer file {} must not hold `..`",
                 file.display()
             )));
@@ -1562,7 +1542,7 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
         if let (Placement::Provider(placement), Some(there)) = (&spec.placement, &there)
             && let Some(mount) = mount_putting(placement, there)
         {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "devin's answer file {} is put by the mount at {}: what it put could become \
                  this run's answer",
                 file.display(),
@@ -1571,7 +1551,7 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
         }
         if let (Placement::Provider(placement), true) = (&spec.placement, file.is_absolute()) {
             if !plain_absolute(file) || holds_or_in_run_folder(file) {
-                return Err(refused(format!(
+                return Err(Error::refused(format!(
                     "devin's answer file {} must be a plain absolute path outside the run's \
                      folder ({}…)",
                     file.display(),
@@ -1579,7 +1559,7 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
                 )));
             }
             if let Some(mount) = mount_putting(placement, file) {
-                return Err(refused(format!(
+                return Err(Error::refused(format!(
                     "devin's answer file {} is put by the mount at {}: what it put could \
                      become this run's answer",
                     file.display(),
@@ -1587,7 +1567,7 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
                 )));
             }
         } else if path.symlink_metadata().is_ok() {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "devin's answer file {} already exists: an earlier run's answer could become \
                  this run's",
                 path.display()
@@ -1595,31 +1575,28 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
         }
     }
     if profile.effort.is_some() {
-        return Err(refused(
-            "devin takes no effort; its model's name carries it, such as a model ending -high"
-                .into(),
+        return Err(Error::refused(
+            "devin takes no effort; its model's name carries it, such as a model ending -high",
         ));
     }
     // An isolated home, where Devin keeps its sessions, is removed when the run ends, unless
     // the run carries its session.
     let carried = carries_session(spec);
     if settings_none && profile.keep_session && !carried {
-        return Err(refused(
+        return Err(Error::refused(
             "devin can't keep_session with settings: none: its isolated home, where it keeps \
-             sessions, is removed when the run ends"
-                .into(),
+             sessions, is removed when the run ends",
         ));
     }
     if settings_none && spec.resume.is_some() && !carried {
-        return Err(refused(
-            "devin can't resume with settings: none: its isolated home holds no session".into(),
+        return Err(Error::refused(
+            "devin can't resume with settings: none: its isolated home holds no session",
         ));
     }
     if settings_none && options.sessions_dir.is_some() {
-        return Err(refused(
+        return Err(Error::refused(
             "devin: sessions_dir with settings: none: the run's isolated home keeps its session, \
-             and eevee deletes the sessions it finds there"
-                .into(),
+             and eevee deletes the sessions it finds there",
         ));
     }
     Ok(())
@@ -1672,19 +1649,18 @@ fn check_cursor(spec: &RunSpec) -> Result<(), Error> {
         Level::None if profile.settings == Settings::None => {}
         Level::Ask if profile.settings == Settings::User => return check_cursor_ask(profile),
         Level::Auto => {
-            return Err(refused(
+            return Err(Error::refused(
                 "cursor has no mode for auto: its modes (agent, plan, ask) ask before what its \
-                 permissions don't allow, or don't act; use ask"
-                    .into(),
+                 permissions don't allow, or don't act; use ask",
             ));
         }
         Level::Full => {
-            return Err(refused(
-                "cursor has no mode for full: none of its modes allows everything".into(),
+            return Err(Error::refused(
+                "cursor has no mode for full: none of its modes allows everything",
             ));
         }
         level => {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "cursor runs level none with settings: none and level ask with settings: user, \
                  not {} with settings: {settings}: no run needs it yet",
                 level.name()
@@ -1693,38 +1669,37 @@ fn check_cursor(spec: &RunSpec) -> Result<(), Error> {
     }
     // An isolated home, where Cursor keeps its chat, is removed when the run ends.
     if profile.keep_session {
-        return Err(refused(
+        return Err(Error::refused(
             "cursor can't keep_session with settings: none: its isolated home, where it keeps \
-             its chat, is removed when the run ends"
-                .into(),
+             its chat, is removed when the run ends",
         ));
     }
     if spec.resume.is_some() {
-        return Err(refused(
-            "cursor can't resume with settings: none: its isolated home holds no chat".into(),
+        return Err(Error::refused(
+            "cursor can't resume with settings: none: its isolated home holds no chat",
         ));
     }
     if !profile.folders.is_empty() {
-        return Err(refused(
-            "cursor at level none has no tools to use folders besides its workdir with".into(),
+        return Err(Error::refused(
+            "cursor at level none has no tools to use folders besides its workdir with",
         ));
     }
     if profile.effort.is_some() {
-        return Err(refused(
-            "cursor takes no effort; its model's name carries it".into(),
+        return Err(Error::refused(
+            "cursor takes no effort; its model's name carries it",
         ));
     }
     for folder in project_folders(spec, &[".git"], false) {
         for file in CURSOR_PROJECT_FILES {
             if let Some(found) = project_config(&folder, file) {
-                return Err(refused(format!(
+                return Err(Error::refused(format!(
                     "cursor can't keep settings: none under a project's own config: {found}"
                 )));
             }
         }
     }
     let mut entries = std::fs::read_dir(&spec.workdir).map_err(|e| {
-        refused(format!(
+        Error::refused(format!(
             "cursor's level none needs an empty workdir, and {} can't be read: {e}",
             spec.workdir.display()
         ))
@@ -1733,14 +1708,14 @@ fn check_cursor(spec: &RunSpec) -> Result<(), Error> {
         let name = entry
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .unwrap_or_default();
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "cursor's level none needs an empty workdir, since only its settings turn its \
              reading tools off: {} holds {name}",
             spec.workdir.display()
         )));
     }
     if transcripts_inside_workdir(spec) {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "cursor's transcript would sit inside the workdir {}, which it reads",
             spec.workdir.display()
         )));
@@ -1752,41 +1727,34 @@ fn check_cursor(spec: &RunSpec) -> Result<(), Error> {
 /// enforce there.
 fn check_cursor_ask(profile: &Profile) -> Result<(), Error> {
     if !profile.network {
-        return Err(refused(
-            "cursor can't enforce network: false at level ask: its commands can reach the network"
-                .into(),
+        return Err(Error::refused(
+            "cursor can't enforce network: false at level ask: its commands can reach the network",
         ));
     }
     if !profile.web {
-        return Err(refused(
+        return Err(Error::refused(
             "cursor can't keep web: false at level ask: it searches and fetches the web as it \
-             does any other call"
-                .into(),
+             does any other call",
         ));
     }
     if !profile.folders.is_empty() {
-        return Err(refused(
-            "cursor can't give folders besides its workdir: it has no flag for them".into(),
+        return Err(Error::refused(
+            "cursor can't give folders besides its workdir: it has no flag for them",
         ));
     }
     if profile.effort.is_some() {
-        return Err(refused(
-            "cursor takes no effort; its model's name carries it".into(),
+        return Err(Error::refused(
+            "cursor takes no effort; its model's name carries it",
         ));
     }
     // With the user's settings its chat stays in the user's home, which eevee never cleans.
     if !profile.keep_session {
-        return Err(refused(
+        return Err(Error::refused(
             "cursor can't keep_session: false at level ask: it keeps its chat in the user's \
-             home, and eevee doesn't delete it"
-                .into(),
+             home, and eevee doesn't delete it",
         ));
     }
     Ok(())
-}
-
-fn refused(message: String) -> Error {
-    Error::new(Kind::Refused, message)
 }
 
 /// The folders a CLI started in `spec`'s workdir loads project config from: the workdir and
@@ -2296,7 +2264,7 @@ pub struct ProviderPlacement {
     ///
     /// The snapshot's files are on the provider, where eevee's checks of the local workdir
     /// can't see them, so eevee checks the start folder in the environment, just before the
-    /// CLI's command, after the before commands and the services: it refuses the run ([`Kind::Refused`]) when
+    /// CLI's command, after the before commands and the services: it refuses the run ([`Kind::Refused`](crate::error::Kind::Refused)) when
     /// the start folder is missing or isn't a plain folder, when any folder from it up to
     /// [`SNAPSHOT_FOLDER`] is a link, when project config the CLI loads at the run's level and
     /// that would loosen the run is in any of them (Claude's `.claude/settings.json` and
@@ -2369,7 +2337,7 @@ pub const DEFAULT_IDLE: Duration = Duration::from_secs(15 * 60);
 /// (`.local/share/devin/cli/sessions.db` and its `-wal`, and `summaries`). Never the login:
 /// none of them holds the login's file, a restore refuses an archive holding anything else
 /// (the login's file, a link, a path with `..`), and a session holding the login's value, or a
-/// value of it the redaction would replace, fails the run ([`Kind::Unreadable`]) with no
+/// value of it the redaction would replace, fails the run ([`Kind::Unreadable`](crate::error::Kind::Unreadable)) with no
 /// archive, as the session can't be redacted without breaking it. A session the next run
 /// couldn't restore fails the run too, saying so: one over 256 MiB as a tar. The next run puts
 /// the restored session in parts of its own, after its other files, so one put's 64 MiB doesn't
@@ -2544,7 +2512,7 @@ pub struct Additions {
 /// [`ProviderPlacement::outputs`] or Devin's answer file ([`DevinOptions::answer_file`]), at
 /// or above a mount's `at`, or at something a folder mount puts.
 ///
-/// A relay that can't listen fails the run before the CLI starts ([`Kind::Failed`]), naming
+/// A relay that can't listen fails the run before the CLI starts ([`Kind::Failed`](crate::error::Kind::Failed)), naming
 /// the `env_path` and the relay's exit code; exit 127 is an image without `perl`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SocketBridge {

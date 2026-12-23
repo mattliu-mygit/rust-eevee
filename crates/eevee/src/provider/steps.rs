@@ -29,7 +29,7 @@ use super::scripts::{self, StartCheck};
 use super::session::{self, SessionFile};
 use super::staged::{self, Failed, Steps};
 use super::user;
-use super::{path_text, random_hex, refused, relative, whole_seconds};
+use super::{path_text, random_hex, relative, whole_seconds};
 use crate::error::{Error, Kind, tail};
 use crate::once::{CommandLine, Ended};
 use crate::registry::{Cli, SessionPath};
@@ -427,19 +427,16 @@ impl<'c> Ops<'_, 'c> {
                 // A provider that timed the command out before its timeout, which is what is
                 // left of the time, broke the contract: not the run's timeout.
                 Ok(Command::TimedOut) => {
-                    return Err(Failure::Final(Error::new(
-                        Kind::Failed,
-                        format!(
-                            "{name} command {} of {total} timed out on the provider before its \
+                    return Err(Failure::Final(Error::failed(format!(
+                        "{name} command {} of {total} timed out on the provider before its \
                              timeout of {}s, what was left of the {}'s time",
-                            index + 1,
-                            request.timeout_seconds,
-                            match which {
-                                Commands::Before => "setup",
-                                Commands::After => "run",
-                            }
-                        ),
-                    ))
+                        index + 1,
+                        request.timeout_seconds,
+                        match which {
+                            Commands::Before => "setup",
+                            Commands::After => "run",
+                        }
+                    )))
                     .into());
                 }
                 Ok(Command::Cancelled) => return Err(Stop::Ended(Ended::Cancelled)),
@@ -474,10 +471,9 @@ impl<'c> Ops<'_, 'c> {
                         provider_message(self.cli, &doing, &error)
                     }
                 };
-                return Failure::Final(Error::new(
-                    Kind::Failed,
-                    format!("{exited}; its output couldn't be read back: {why}"),
-                ))
+                return Failure::Final(Error::failed(format!(
+                    "{exited}; its output couldn't be read back: {why}"
+                )))
                 .into();
             }
         };
@@ -487,13 +483,10 @@ impl<'c> Ops<'_, 'c> {
             start += 1;
         }
         let output = String::from_utf8_lossy(&output[start..]);
-        Failure::Final(Error::new(
-            Kind::Failed,
-            format!(
-                "{exited}; the end of the {what}' output, redacted:\n{}",
-                output.trim_end()
-            ),
-        ))
+        Failure::Final(Error::failed(format!(
+            "{exited}; the end of the {what}' output, redacted:\n{}",
+            output.trim_end()
+        )))
         .into()
     }
 
@@ -756,14 +749,11 @@ impl<'c> Setup<'_, 'c> {
         // A relay that ended during the setup ended every bridge: the CLI never starts without
         // them.
         if let Some(why) = bridges.as_ref().and_then(Bridges::ended) {
-            return Err(Failure::Final(Error::new(
-                Kind::Failed,
-                format!(
-                    "{}'s socket bridges ended before {} started: {why}",
-                    ops.cli.binary(),
-                    ops.cli.binary()
-                ),
-            ))
+            return Err(Failure::Final(Error::failed(format!(
+                "{}'s socket bridges ended before {} started: {why}",
+                ops.cli.binary(),
+                ops.cli.binary()
+            )))
             .into());
         }
         // The services run on: the start folder is checked again just before the CLI starts.
@@ -808,13 +798,10 @@ impl<'c> Setup<'_, 'c> {
         let leftover = (outputs.iter().take(outputs.len() - mount_count))
             .find(|output| there.contains(output) && !in_snapshot(output));
         if let Some(leftover) = leftover {
-            return Err(Failure::Final(Error::new(
-                Kind::Refused,
-                format!(
-                    "output /{leftover} is already in the product's environment, outside the \
+            return Err(Failure::Final(Error::refused(format!(
+                "output /{leftover} is already in the product's environment, outside the \
                      snapshot's folder: an earlier run's, whose removal failed"
-                ),
-            ))
+            )))
             .into());
         }
         // A mount over what the environment has, a file or a folder, whose mode the put would
@@ -822,13 +809,10 @@ impl<'c> Setup<'_, 'c> {
         let over =
             (outputs.iter().skip(outputs.len() - mount_count)).find(|path| there.contains(path));
         if let Some(over) = over {
-            return Err(Failure::Final(Error::new(
-                Kind::Refused,
-                format!(
-                    "a mount would put /{over} over what the product's environment has there, \
+            return Err(Failure::Final(Error::refused(format!(
+                "a mount would put /{over} over what the product's environment has there, \
                      which would then stay changed for the next run"
-                ),
-            ))
+            )))
             .into());
         }
         let mut kept = vec![relative(&ops.layout.root)];
@@ -913,13 +897,10 @@ impl<'c> Setup<'_, 'c> {
             Err(error) => return Err(Failure::setup(format!("put {what}"), error).into()),
         }
         let failed = |why: String| {
-            Error::new(
-                Kind::Failed,
-                format!(
-                    "{what} couldn't be unpacked in {}'s environment: {why}",
-                    ops.cli.binary()
-                ),
-            )
+            Error::failed(format!(
+                "{what} couldn't be unpacked in {}'s environment: {why}",
+                ops.cli.binary()
+            ))
         };
         let unpack = Script::new(
             "unpack",
@@ -958,13 +939,10 @@ impl<'c> Setup<'_, 'c> {
             &|| ops.cancelled(),
         );
         let failed = |why: String| -> Step<Option<Bridges>> {
-            Err(Failure::Final(Error::new(
-                Kind::Failed,
-                format!(
-                    "{}'s socket bridges couldn't start: {why}",
-                    ops.cli.binary()
-                ),
-            ))
+            Err(Failure::Final(Error::failed(format!(
+                "{}'s socket bridges couldn't start: {why}",
+                ops.cli.binary()
+            )))
             .into())
         };
         match started {
@@ -1141,12 +1119,10 @@ impl<'c> Setup<'_, 'c> {
         let start = ops.start.display();
         let top = top.unwrap_or_default();
         let top = top.display();
-        let refuse = |message: String| -> Step<()> { Err(Failure::Final(refused(message)).into()) };
+        let refuse =
+            |message: String| -> Step<()> { Err(Failure::Final(Error::refused(message)).into()) };
         let failed = |why: String| {
-            Error::new(
-                Kind::Failed,
-                format!("{name}'s start folder couldn't be checked: {why}"),
-            )
+            Error::failed(format!("{name}'s start folder couldn't be checked: {why}"))
         };
         // Its output is dropped unread: only its exit code says what it found.
         let code = ops.script_step(
@@ -1229,17 +1205,13 @@ impl<'c> Setup<'_, 'c> {
         };
         let name = ops.cli.binary();
         let failed = |why: String| -> Step<()> {
-            Err(Failure::Final(Error::new(
-                Kind::Failed,
-                format!("{name}'s agent user {why}"),
-            ))
-            .into())
+            Err(Failure::Final(Error::failed(format!("{name}'s agent user {why}"))).into())
         };
         // Its output is dropped unread: only its exit code says what it found.
         match ops.command(id, &step, Vec::new(), Some(until), &mut None, |_, _| {}) {
             Ok(Command::Exited(code)) => match user::setup_result(code) {
                 Ok(()) => Ok(()),
-                Err(user::Unready::Refused(why)) => Err(Failure::Final(refused(format!(
+                Err(user::Unready::Refused(why)) => Err(Failure::Final(Error::refused(format!(
                     "{name}'s session on a provider runs its agent as a user of its own (uid {}), \
                      so it can't reach the redactor that its output passes: {why}",
                     user::AGENT_ID
@@ -1283,12 +1255,9 @@ impl<'c> Setup<'_, 'c> {
             return Ok(Vec::new());
         }
         let failed = |why: String| {
-            Error::new(
-                Kind::Failed,
-                format!(
-                    "couldn't list the run's outputs already in the product's environment: {why}"
-                ),
-            )
+            Error::failed(format!(
+                "couldn't list the run's outputs already in the product's environment: {why}"
+            ))
         };
         let listed = Arc::new(Mutex::new(Vec::new()));
         let list = Script::new("existing-outputs", scripts::existing_outputs(paths));
@@ -1337,14 +1306,11 @@ impl<'c> Setup<'_, 'c> {
     }
 
     fn login_failed(&self, why: &str) -> Error {
-        Error::new(
-            Kind::Failed,
-            format!(
-                "{}'s login couldn't be written from the provider's secret {}: {why}",
-                self.ops.cli.binary(),
-                self.ops.cli.secret()
-            ),
-        )
+        Error::failed(format!(
+            "{}'s login couldn't be written from the provider's secret {}: {why}",
+            self.ops.cli.binary(),
+            self.ops.cli.secret()
+        ))
     }
 
     /// Creates the run's environment on a thread of its own, holding the provider, and waits

@@ -107,7 +107,7 @@ use serde_json::{Map, Value, json};
 use super::remote::Remote;
 use super::{
     Answer, Conn, Done, Link, Pending as Waiting, Reader as AnyReader, Session, State, TurnOptions,
-    Wire, check_options, failed, refused, text_block, transcript_in,
+    Wire, check_options, text_block, transcript_in,
 };
 use crate::env::{parent_of, run_env_from};
 use crate::error::{Error, Kind};
@@ -170,14 +170,14 @@ pub(super) fn open(
     };
     let id = match (resume, chosen) {
         (Some(_), Some(_)) => {
-            return Err(refused(
-                "claude: session_id names a new session's id; it can't go with resume".into(),
+            return Err(Error::refused(
+                "claude: session_id names a new session's id; it can't go with resume",
             ));
         }
         (Some(id), None) => id.to_string(),
         (None, Some(id)) if is_session_id(id) => id.to_string(),
         (None, Some(id)) => {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "claude: session_id must be a lowercase UUID, not {id:?}"
             )));
         }
@@ -191,7 +191,7 @@ pub(super) fn open(
             let transcript = transcript_in(&folder);
             for path in [&transcript.raw, &transcript.events, &transcript.stderr] {
                 File::create(path)
-                    .map_err(|e| failed(format!("can't write {}: {e}", path.display())))?;
+                    .map_err(|e| Error::failed(format!("can't write {}: {e}", path.display())))?;
             }
             (folder, transcript)
         }
@@ -310,7 +310,7 @@ impl Host {
         {
             let mut host = self.lock();
             if host.stopped {
-                return Err(refused("the session has stopped".into()));
+                return Err(Error::refused("the session has stopped"));
             }
             // The old process's turn is read before `steering`: a steer sets `steering` while it
             // holds that process's lock, after clearing its turn, so a check that waited for the
@@ -320,8 +320,8 @@ impl Host {
                 || host.conn.as_ref().is_some_and(|c| c.lock().turn.is_some())
                 || self.steering.load(Ordering::SeqCst);
             if running {
-                return Err(refused(
-                    "a turn is running; interrupt or steer it, or wait for it to end".into(),
+                return Err(Error::refused(
+                    "a turn is running; interrupt or steer it, or wait for it to end",
                 ));
             }
             host.starting = true;
@@ -423,7 +423,7 @@ impl Host {
         };
         // A session stopped while the last turn's Claude stopped starts no Claude.
         if self.lock().stopped {
-            return Err(refused("the session has stopped".into()));
+            return Err(Error::refused("the session has stopped"));
         }
         let id = self.session_id.clone();
         let opening = if carry.dispatched {
@@ -437,11 +437,11 @@ impl Host {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if self.spec.placement != Placement::Local && remote.is_none() {
-            return Err(refused("the session has stopped".into()));
+            return Err(Error::refused("the session has stopped"));
         }
         // Fail closed: a turn never starts beside what the last one left running.
         if let Some(why) = remote.as_ref().and_then(|remote| remote.broken()) {
-            return Err(failed(format!(
+            return Err(Error::failed(format!(
                 "claude can't start the next turn there: {why}; stop the session"
             )));
         }
@@ -467,7 +467,7 @@ impl Host {
             if host.stopped {
                 drop(host);
                 conn.shutdown();
-                return Err(refused("the session has stopped".into()));
+                return Err(Error::refused("the session has stopped"));
             }
             host.conn = Some(Arc::clone(&conn));
         }
@@ -499,7 +499,7 @@ impl Host {
                 let why = state.closed.clone();
                 drop(state);
                 conn.shutdown();
-                return Err(failed(
+                return Err(Error::failed(
                     why.unwrap_or_else(|| "the session has stopped".into()),
                 ));
             }
@@ -638,7 +638,7 @@ fn settings(conn: &Conn) -> Result<Value, Error> {
         let state = conn.lock();
         match error.kind {
             Kind::Failed if state.closed.is_none() && !state.stopped => {
-                Error::new(Kind::Refused, error.message)
+                Error::refused(error.message)
             }
             _ => error,
         }
@@ -671,7 +671,7 @@ fn check_applied(
         }
         match answer {
             Ok(answer) if !budget_applied(answer, tokens) => {
-                return Err(refused(format!(
+                return Err(Error::refused(format!(
                     "claude's settings don't apply the context budget of {tokens} tokens"
                 )));
             }
@@ -685,10 +685,10 @@ fn check_applied(
         return Err(error);
     }
     match applied {
-        Err(why) => Err(refused(format!(
+        Err(why) => Err(Error::refused(format!(
             "claude: can't tell whether it applies effort {effort}: {why}"
         ))),
-        Ok(applied) if applied.effort.as_deref() != Some(effort) => Err(refused(format!(
+        Ok(applied) if applied.effort.as_deref() != Some(effort) => Err(Error::refused(format!(
             "claude applies effort {} to {}, which supports {}, not the effort {effort} asked",
             applied.effort.as_deref().unwrap_or("none"),
             applied.model,
@@ -840,13 +840,10 @@ pub(super) fn command_line(
             "--allow-dangerously-skip-permissions",
         ],
         Level::None | Level::ReadOnly => {
-            return Err(Error::new(
-                Kind::Refused,
-                format!(
-                    "claude: a session has no level {} yet",
-                    profile.level.name()
-                ),
-            ));
+            return Err(Error::refused(format!(
+                "claude: a session has no level {} yet",
+                profile.level.name()
+            )));
         }
     };
     args.extend(mode.iter().map(|a| a.to_string()));
@@ -972,7 +969,7 @@ fn new_session_id() -> Result<String, Error> {
     let mut bytes = [0u8; 16];
     File::open("/dev/urandom")
         .and_then(|mut random| random.read_exact(&mut bytes))
-        .map_err(|e| failed(format!("can't make a session id: {e}")))?;
+        .map_err(|e| Error::failed(format!("can't make a session id: {e}")))?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();

@@ -28,7 +28,7 @@ use std::fs::File;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::error::{Error, Kind};
+use crate::error::Error;
 
 /// `duration` in whole seconds, rounded up.
 fn whole_seconds(duration: Duration) -> u64 {
@@ -57,12 +57,8 @@ pub(crate) fn random_hex() -> Result<String, Error> {
     let mut bytes = [0u8; 8];
     File::open("/dev/urandom")
         .and_then(|mut random| random.read_exact(&mut bytes))
-        .map_err(|e| Error::new(Kind::Failed, format!("can't read /dev/urandom: {e}")))?;
+        .map_err(|e| Error::failed(format!("can't read /dev/urandom: {e}")))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-fn refused(message: String) -> Error {
-    Error::new(Kind::Refused, message)
 }
 
 #[cfg(test)]

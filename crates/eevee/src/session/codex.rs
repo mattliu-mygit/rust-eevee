@@ -165,7 +165,7 @@ use serde_json::{Map, Value, json};
 use super::codex_server::{CodexServer, ModelInfo};
 use super::{
     Answer, Conn, Done, Link, Pending as Waiting, Reader as AnyReader, SETUP_TIMEOUT, Session,
-    State, TurnOptions, Wire, check_options, failed, protocol, refused,
+    State, TurnOptions, Wire, check_options, protocol,
 };
 use crate::error::{Error, Kind};
 use crate::events::{
@@ -264,29 +264,29 @@ pub(super) fn refuse(spec: &RunSpec) -> Result<(), Error> {
         if server.name.is_empty()
             || !(server.name.bytes()).all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "codex: a session starts only MCP servers named with letters, digits, - and _, \
                  not {:?}",
                 server.name
             )));
         }
         if disabled.contains(&server.name) {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "codex: the MCP server {} is both in additions.mcp_servers and \
                  options.disabled_mcp_servers",
                 server.name
             )));
         }
         if server.command.is_empty() {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "codex: the MCP server {} has no command",
                 server.name
             )));
         }
     }
     if spec.resume.is_some() && !profile.keep_session {
-        return Err(refused(
-            "codex can't resume a thread with keep_session: false: a resumed thread is kept".into(),
+        return Err(Error::refused(
+            "codex can't resume a thread with keep_session: false: a resumed thread is kept",
         ));
     }
     Ok(())
@@ -467,7 +467,7 @@ fn open_thread(
             .as_deref()
             .is_some_and(|version| crate::version::within(Cli::Codex, version, BUDGET_FROM, tested))
     {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "codex: context_budget is set only on Codex {BUDGET_FROM} through {tested}, the \
              versions known to take it; \
              this is {}",
@@ -588,7 +588,7 @@ pub(super) fn turn(
                     EndReason::Failed,
                     Some(why.clone()),
                     None,
-                    Err(failed(why)),
+                    Err(Error::failed(why)),
                 );
             }
         }
@@ -617,25 +617,25 @@ pub(super) fn turn(
 /// turn sends: its own, else the spec's.
 fn admit(state: &mut State, options: &TurnOptions) -> Result<Option<&'static str>, Error> {
     if state.stopped {
-        return Err(refused("the session has stopped".into()));
+        return Err(Error::refused("the session has stopped"));
     }
     if let Some(why) = &state.closed {
-        return Err(failed(why.clone()));
+        return Err(Error::failed(why.clone()));
     }
     if state.turn.is_some() {
-        return Err(refused(
-            "a turn is running; interrupt or steer it, or wait for it to end".into(),
+        return Err(Error::refused(
+            "a turn is running; interrupt or steer it, or wait for it to end",
         ));
     }
     let thread = reader(state);
     if let Some(tokens) = options.context_budget
         && thread.budget != Some(tokens)
     {
-        return Err(refused(other_budget(thread.budget)));
+        return Err(Error::refused(other_budget(thread.budget)));
     }
     let effort = options.effort.map(effort_value).or(thread.effort);
     if effort.is_none() && thread.sent_effort {
-        return Err(refused(KEPT_EFFORT.into()));
+        return Err(Error::refused(KEPT_EFFORT));
     }
     Ok(effort)
 }
@@ -686,14 +686,14 @@ pub(crate) fn check_listed(
     let mut listed = models.iter().filter(|info| info.id == model);
     match (listed.next(), listed.next()) {
         (Some(info), None) if info.supported_efforts.iter().any(|known| known == effort) => Ok(()),
-        (Some(info), None) => Err(refused(format!(
+        (Some(info), None) => Err(Error::refused(format!(
             "codex: the model {model} takes the efforts {}, not {effort}",
             match info.supported_efforts.join(", ") {
                 none if none.is_empty() => "none listed".to_string(),
                 listed => listed,
             }
         ))),
-        (None, _) => Err(refused(format!(
+        (None, _) => Err(Error::refused(format!(
             "codex: model/list doesn't list {whose} model {model}, so the effort {effort} can't \
              be checked; {without}"
         ))),
@@ -2594,27 +2594,26 @@ impl Conn {
         let (thread, turn) = {
             let mut state = self.lock();
             let Some(active) = state.turn.as_ref().filter(|a| Arc::ptr_eq(&a.done, done)) else {
-                return Err(refused(
-                    "the turn has ended; start the next one with Session::turn".into(),
+                return Err(Error::refused(
+                    "the turn has ended; start the next one with Session::turn",
                 ));
             };
             if active.timed_out {
-                return Err(refused(format!(
+                return Err(Error::refused(format!(
                     "the turn timed out after {}s and is ending; start the next one with \
                      Session::turn once it has",
                     self.timeout.as_secs_f64()
                 )));
             }
             if active.cancelled_at.is_some() {
-                return Err(refused(
+                return Err(Error::refused(
                     "the turn is being interrupted; start the next one with Session::turn once \
-                     it has ended"
-                        .into(),
+                     it has ended",
                 ));
             }
             let reader = reader(&mut state);
             let Some(turn) = reader.turn_id.clone() else {
-                return Err(refused("codex hasn't named the turn yet".into()));
+                return Err(Error::refused("codex hasn't named the turn yet"));
             };
             (reader.thread.clone(), turn)
         };

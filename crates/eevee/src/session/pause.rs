@@ -42,7 +42,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use super::remote::Remote;
-use super::{Done, Link, Session, TurnOptions, failed, refused};
+use super::{Done, Link, Session, TurnOptions};
 use crate::error::{Error, Kind};
 use crate::events::Event;
 use crate::once::Transcript;
@@ -117,7 +117,7 @@ pub(super) fn open(spec: &RunSpec) -> Result<Session, Error> {
     // Every pause saves there: a folder that isn't there would lose the session at the first.
     if !(carry.save.parent()).is_some_and(|folder| folder.as_os_str().is_empty() || folder.is_dir())
     {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "the session's archive {} can't be saved: its folder isn't there",
             carry.save.display()
         )));
@@ -304,14 +304,16 @@ impl Pausable {
             && self.spec.profile.effort.is_none()
             && self.sent_effort.load(Ordering::SeqCst)
         {
-            return Err(refused(super::codex::KEPT_EFFORT.into()));
+            return Err(Error::refused(super::codex::KEPT_EFFORT));
         }
         // And its thread's own context budget only, before a resume for a turn it refuses.
         if let (Some(tokens), crate::spec::Agent::Codex { options: codex, .. }) =
             (options.context_budget, &self.spec.agent)
             && codex.context_budget != Some(tokens)
         {
-            return Err(refused(super::codex::other_budget(codex.context_budget)));
+            return Err(Error::refused(super::codex::other_budget(
+                codex.context_budget,
+            )));
         }
         let _gate = self.gate();
         let mut said = Vec::new();
@@ -359,8 +361,8 @@ impl Pausable {
     /// next turn's events.
     pub(super) fn codex_models(&self) -> Result<Vec<super::ModelInfo>, Error> {
         if super::wire_of(&self.spec).0 != super::Wire::Codex {
-            return Err(refused(
-                "model/list is Codex's: this session runs another agent".into(),
+            return Err(Error::refused(
+                "model/list is Codex's: this session runs another agent",
             ));
         }
         let _gate = self.gate();
@@ -380,7 +382,7 @@ impl Pausable {
         act: impl Fn(&Link) -> Result<T, Error>,
     ) -> Result<(Link, T), Error> {
         if self.stopped.load(Ordering::SeqCst) {
-            return Err(refused("the session has stopped".into()));
+            return Err(Error::refused("the session has stopped"));
         }
         // An environment the provider ended takes no turn, nor one whose agent has exited, once
         // the archive holds every turn that ended in it with the agent still running.
@@ -482,10 +484,9 @@ impl Pausable {
     /// in the same files.
     fn resume(&self) -> Result<Link, Error> {
         let Some(archive) = self.lock().archive.clone() else {
-            return Err(failed(
+            return Err(Error::failed(
                 "the session's environment was lost before its first checkpoint, so it can't \
-                 resume; start a new session"
-                    .into(),
+                 resume; start a new session",
             ));
         };
         let mut spec = self.spec.clone();

@@ -168,7 +168,7 @@ use super::retry::{GaveUp, Retries};
 use super::scripts;
 use super::session::{self, SessionFile};
 use super::steps::{Commands, Failure, Ops, Setup, Stop};
-use super::{now_seconds, path_text, refused, relative, whole_seconds};
+use super::{now_seconds, path_text, relative, whole_seconds};
 use crate::error::{Error, Kind, Stage};
 use crate::events::{EndReason, Event};
 use crate::once::{
@@ -230,7 +230,7 @@ fn run_staged(
         .as_ref()
         .is_some_and(|s| s.outputs.is_some())
     {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "{}: SessionCarry::outputs is a session's: a run's outputs come back in \
              Outcome::outputs",
             cli.binary()
@@ -325,10 +325,7 @@ fn run_staged(
                 let (stdin, stream) = stream(spec, cli, prompt, &folder, &line);
                 lock(&shared).restart(stream, &transcript)?;
                 let stderr_file = File::create(&transcript.stderr).map_err(|e| {
-                    Error::new(
-                        Kind::Failed,
-                        format!("can't write {}: {e}", transcript.stderr.display()),
-                    )
+                    Error::failed(format!("can't write {}: {e}", transcript.stderr.display()))
                 })?;
                 (stdin, stderr_file)
             }
@@ -752,10 +749,10 @@ impl Run<'_> {
                 continue;
             };
             std::fs::write(&here, contents).map_err(|e| {
-                Failure::Final(Error::new(
-                    Kind::Failed,
-                    format!("can't write {}: {e}", here.display()),
-                ))
+                Failure::Final(Error::failed(format!(
+                    "can't write {}: {e}",
+                    here.display()
+                )))
             })?;
         }
         Ok(())

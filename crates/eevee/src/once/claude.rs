@@ -34,7 +34,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::CommandLine;
-use crate::error::{Error, Kind};
+use crate::error::Error;
 use crate::spec::{
     CLAUDE_WEB_TOOLS, ClaudeOptions, Effort, Level, Placement, RunSpec, Settings, project_config,
 };
@@ -47,18 +47,18 @@ pub(crate) fn command_line(
     let profile = &spec.profile;
     let on_provider = matches!(spec.placement, Placement::Provider(_));
     if options.context_budget.is_some() {
-        return Err(refused(
+        return Err(Error::refused(
             "claude: run_once takes no context_budget; a session's auto-compaction window \
              needs a session",
         ));
     }
     if options.session_id.is_some() {
-        return Err(refused(
+        return Err(Error::refused(
             "claude: run_once takes no session_id; only a session opens one under its id",
         ));
     }
     if options.report_settings {
-        return Err(refused(
+        return Err(Error::refused(
             "claude: run_once takes no report_settings; only a session's turns read Claude's \
              settings",
         ));
@@ -112,7 +112,7 @@ pub(crate) fn command_line(
         }
         Level::Auto | Level::Full => {
             if profile.level == Level::Full && !on_provider {
-                return Err(refused(
+                return Err(Error::refused(
                     "claude: run_once runs level full only on a provider, even with \
                      allow_full_locally",
                 ));
@@ -134,7 +134,7 @@ pub(crate) fn command_line(
             }
         }
         Level::Ask => {
-            return Err(refused(
+            return Err(Error::refused(
                 "claude: level ask needs someone to answer approvals, which run_once hasn't; \
                  use a session",
             ));
@@ -175,12 +175,8 @@ pub(crate) fn command_line(
         args.push("--no-session-persistence".into());
     }
     if let Some(schema) = &spec.answer_schema {
-        let compact = serde_json::to_string(schema).map_err(|e| {
-            Error::new(
-                Kind::Refused,
-                format!("answer_schema can't be written as JSON: {e}"),
-            )
-        })?;
+        let compact = serde_json::to_string(schema)
+            .map_err(|e| Error::refused(format!("answer_schema can't be written as JSON: {e}")))?;
         args.extend(["--json-schema".into(), compact]);
     }
     // An empty system prompt leaves Claude's own.
@@ -211,13 +207,10 @@ const PROJECT_SETTINGS: [&str; 2] = ["settings.json", "settings.local.json"];
 fn refuse_project_settings(workdir: &Path) -> Result<(), Error> {
     for file in PROJECT_SETTINGS {
         if let Some(found) = project_config(workdir, &format!(".claude/{file}")) {
-            return Err(Error::new(
-                Kind::Refused,
-                format!(
-                    "claude can't keep settings: none in a workdir with settings of its own: \
+            return Err(Error::refused(format!(
+                "claude can't keep settings: none in a workdir with settings of its own: \
                      {found}, with its allow rules and hooks"
-                ),
-            ));
+            )));
         }
     }
     Ok(())
@@ -228,7 +221,9 @@ fn refuse_project_settings(workdir: &Path) -> Result<(), Error> {
 pub(crate) fn effort_value(effort: Effort) -> Result<&'static str, Error> {
     Ok(match effort {
         Effort::Minimal => {
-            return Err(refused("claude takes no effort minimal; its lowest is low"));
+            return Err(Error::refused(
+                "claude takes no effort minimal; its lowest is low",
+            ));
         }
         Effort::Low => "low",
         Effort::Medium => "medium",
@@ -236,11 +231,9 @@ pub(crate) fn effort_value(effort: Effort) -> Result<&'static str, Error> {
         Effort::XHigh => "xhigh",
         Effort::Max => "max",
         Effort::Ultra => {
-            return Err(refused("claude takes no effort ultra; its highest is max"));
+            return Err(Error::refused(
+                "claude takes no effort ultra; its highest is max",
+            ));
         }
     })
-}
-
-fn refused(message: &str) -> Error {
-    Error::new(Kind::Refused, message.into())
 }

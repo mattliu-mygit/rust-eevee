@@ -62,7 +62,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::{CommandLine, NO_TOOLS};
-use crate::error::{Error, Kind};
+use crate::error::Error;
 use crate::spec::{DevinOptions, Level, RunSpec, Settings};
 use eevee_os::process::{self, Limits};
 
@@ -119,7 +119,7 @@ pub(crate) fn tools_home_file(
 ) -> Result<(PathBuf, String), Error> {
     let path = home.join(NONE_CONFIG);
     let config = with_rules(tools_config(), spec, options, &path, &|why| {
-        failed(format!("can't write Devin's config: {why}"))
+        Error::failed(format!("can't write Devin's config: {why}"))
     })?;
     Ok((path, json_text(&config)?))
 }
@@ -152,10 +152,9 @@ fn tools_config() -> Value {
 /// Refuses what a one-shot Devin run can't do, before anything is written.
 pub(crate) fn refuse(spec: &RunSpec) -> Result<(), Error> {
     match spec.profile.level {
-        Level::Ask => Err(refused(
+        Level::Ask => Err(Error::refused(
             "devin: level ask needs someone to answer approvals, which run_once hasn't; use a \
-             session"
-                .into(),
+             session",
         )),
         // Whether full may run here is RunSpec::check's to say.
         Level::None | Level::ReadOnly | Level::Auto | Level::Full => Ok(()),
@@ -186,7 +185,7 @@ pub(crate) fn command_line(
             let path = folder.join(CONFIG_FILE);
             let config = user_config(&user_home.join(USER_CONFIG), &path, spec, options)?;
             let mut text = serde_json::to_string_pretty(&config)
-                .map_err(|e| failed(format!("can't write Devin's config: {e}")))?;
+                .map_err(|e| Error::failed(format!("can't write Devin's config: {e}")))?;
             text.push('\n');
             (path, text)
         }
@@ -267,7 +266,7 @@ pub(crate) fn user_config(
     options: &DevinOptions,
 ) -> Result<Value, Error> {
     let unusable = |why: String| {
-        refused(format!(
+        Error::refused(format!(
             "devin can't keep the user's settings: {} {why}, so eevee can't add the run's rules \
              to it",
             path.display()
@@ -469,15 +468,8 @@ pub(crate) fn quietly(
 
 /// The compact JSON of `value`, in its own key order.
 fn json_text(value: &Value) -> Result<String, Error> {
-    serde_json::to_string(value).map_err(|e| failed(format!("can't write Devin's config: {e}")))
-}
-
-fn refused(message: String) -> Error {
-    Error::new(Kind::Refused, message)
-}
-
-fn failed(message: String) -> Error {
-    Error::new(Kind::Failed, message)
+    serde_json::to_string(value)
+        .map_err(|e| Error::failed(format!("can't write Devin's config: {e}")))
 }
 
 #[cfg(test)]

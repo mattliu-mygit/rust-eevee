@@ -84,6 +84,17 @@ impl Error {
         }
     }
 
+    /// A [`Kind::Refused`] error saying `message`: the spec, or a call, asks for what eevee
+    /// won't do.
+    pub(crate) fn refused(message: impl Into<String>) -> Error {
+        Error::new(Kind::Refused, message.into())
+    }
+
+    /// A [`Kind::Failed`] error saying `message`.
+    pub(crate) fn failed(message: impl Into<String>) -> Error {
+        Error::new(Kind::Failed, message.into())
+    }
+
     /// This error with the signal `signal` that ended the CLI.
     pub fn with_signal(mut self, signal: Option<i32>) -> Error {
         self.signal = signal;

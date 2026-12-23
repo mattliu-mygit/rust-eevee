@@ -11,7 +11,7 @@
 use std::io::ErrorKind;
 use std::path::Path;
 
-use crate::error::{Error, Kind};
+use crate::error::Error;
 
 /// The provider secret holding each CLI's login.
 pub(crate) const CLAUDE_SECRET: &str = "CLAUDE_CODE_OAUTH_TOKEN";
@@ -68,13 +68,10 @@ pub(crate) fn devin_hosts(home: &Path) -> Result<Vec<String>, Error> {
         Ok(login) => login,
         Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
         Err(e) => {
-            return Err(Error::new(
-                Kind::Failed,
-                format!(
-                    "Devin's login could not be read from {}: {e}",
-                    path.display()
-                ),
-            ));
+            return Err(Error::failed(format!(
+                "Devin's login could not be read from {}: {e}",
+                path.display()
+            )));
         }
     };
     Ok(allowed_hosts(&DEVIN_HOSTS, &login))

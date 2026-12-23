@@ -10,9 +10,9 @@ use eevee_sandbox::types::{CreateRequest, EnvironmentDefinition, Network, Resour
 
 use super::full;
 use super::session::{self, SessionFile};
-use super::{now_seconds, path_text, random_hex, refused, whole_seconds};
+use super::{now_seconds, path_text, random_hex, whole_seconds};
 use crate::env::parent_of;
-use crate::error::{Error, Kind};
+use crate::error::Error;
 use crate::home::user_home_in;
 use crate::once::CommandLine;
 use crate::registry::Cli;
@@ -109,7 +109,7 @@ pub(super) fn check_saved_outputs(
             return Ok(());
         }
         if !placement.outputs.is_empty() || !spec.after.is_empty() {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "{name}: a session on a provider runs its after commands and reads back its \
                  outputs at each save of its session, so they need session carry \
                  (ProviderPlacement::session), or the product's own environment \
@@ -122,13 +122,13 @@ pub(super) fn check_saved_outputs(
         return Ok(());
     }
     let Some(folder) = &carry.outputs else {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "{name}: a session's outputs come back at each save into SessionCarry::outputs, \
              which names no folder"
         )));
     };
     if !folder.is_dir() {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "{name}: the session's outputs can't come back into {}: it isn't a folder",
             folder.display()
         )));
@@ -138,7 +138,7 @@ pub(super) fn check_saved_outputs(
     let mut names = std::collections::BTreeMap::new();
     for output in &placement.outputs {
         let Some(file) = output.file_name() else {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "{name}: the session's output {} has no file name to come back under",
                 output.display()
             )));
@@ -153,7 +153,7 @@ pub(super) fn check_saved_outputs(
                      folder that ignores case holds as one"
                 )
             };
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "{name}: two of the session's outputs are named {named}"
             )));
         }
@@ -166,32 +166,32 @@ pub(super) fn refuse(spec: &RunSpec, placement: &ProviderPlacement, cli: Cli) ->
     let provider = &placement.provider;
     let name = cli.binary();
     if spec.profile.settings == Settings::User {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "{name} can't keep settings: user on a provider: the user's settings, rules, MCP \
              servers, and plugins exist only on this machine; use settings: none"
         )));
     }
     let carried = placement.session.is_some();
     if spec.profile.keep_session && !carried {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "{name} can't keep_session on a provider without session carry \
              (ProviderPlacement::session): its environment, and the session in it, is deleted \
              when the run ends"
         )));
     }
     if spec.resume.is_some() && !carried {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "{name} can't resume on a provider without session carry \
              (ProviderPlacement::session): a new environment holds no session"
         )));
     }
     if carried && cli.session_paths().is_none() {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "{name} can't carry a session on a provider: eevee doesn't know its session store"
         )));
     }
     if spec.additions.env.contains_key(cli.secret()) {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "additions.env sets {}, which the provider sets from {name}'s login secret",
             cli.secret()
         )));
@@ -199,13 +199,13 @@ pub(super) fn refuse(spec: &RunSpec, placement: &ProviderPlacement, cli: Cli) ->
     refuse_secrets(spec, placement, cli)?;
     let capabilities = provider.capabilities();
     if !capabilities.network_allowlist {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "the provider has no network allowlist, so it can't keep {name} to its hosts"
         )));
     }
     let lifetime = lifetime_seconds(spec, placement.setup_timeout);
     if lifetime > capabilities.max_lifetime_seconds {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "{name}'s environment would live {lifetime} seconds (its setup_timeout of {} \
              seconds and the run's timeout of {} seconds, plus {LIFETIME_GRACE_SECONDS}), over \
              the provider's longest lifetime of {} seconds",
@@ -215,19 +215,18 @@ pub(super) fn refuse(spec: &RunSpec, placement: &ProviderPlacement, cli: Cli) ->
         )));
     }
     if reads_stdin(cli) && !capabilities.stdin {
-        return Err(refused(format!(
+        return Err(Error::refused(format!(
             "the provider can't give a command stdin, where {name} reads its prompt"
         )));
     }
     if !spec.additions.sockets.is_empty() && !capabilities.stdin {
-        return Err(refused(
-            "the provider can't give a command stdin, which a socket bridge's relay reads".into(),
+        return Err(Error::refused(
+            "the provider can't give a command stdin, which a socket bridge's relay reads",
         ));
     }
     if placement.from_snapshot.is_some() && !capabilities.snapshots {
-        return Err(refused(
-            "the provider has no snapshots, so it can't create the run's environment from one"
-                .into(),
+        return Err(Error::refused(
+            "the provider has no snapshots, so it can't create the run's environment from one",
         ));
     }
     Ok(())
@@ -242,22 +241,24 @@ fn refuse_secrets(spec: &RunSpec, placement: &ProviderPlacement, cli: Cli) -> Re
     let mut seen = std::collections::BTreeSet::new();
     for secret in &placement.secrets {
         if !variable_name(secret) {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "placement.secrets: {secret:?} isn't a variable name (letters, digits, and `_`, \
                  not starting with a digit), which the provider gives it as"
             )));
         }
         if secret == cli.secret() {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "placement.secrets names {secret}, {name}'s login secret, which the run names \
                  already"
             )));
         }
         if !seen.insert(secret.as_str()) {
-            return Err(refused(format!("placement.secrets names {secret} twice")));
+            return Err(Error::refused(format!(
+                "placement.secrets names {secret} twice"
+            )));
         }
         if spec.additions.env.contains_key(secret) {
-            return Err(refused(format!(
+            return Err(Error::refused(format!(
                 "additions.env sets {secret}, which the provider sets from the secret \
                  placement.secrets names"
             )));
@@ -279,7 +280,7 @@ fn secrets_clash(
         .iter()
         .find(|secret| env.contains_key(*secret))
     {
-        Some(secret) => Err(refused(format!(
+        Some(secret) => Err(Error::refused(format!(
             "placement.secrets names {secret}, a variable eevee sets for {}'s commands there",
             cli.binary()
         ))),
@@ -508,7 +509,7 @@ impl Layout {
         line: &CommandLine,
     ) -> Result<Vec<u8>, Error> {
         let too_large = |size: u64| {
-            refused(format!(
+            Error::refused(format!(
                 "the run's files are at least {size} bytes as a tar, over the contract's limit \
                  of 64 MiB ({PUT_LIMIT} bytes) for one put: the workdir {} is too large to put",
                 spec.workdir.display()
@@ -516,13 +517,10 @@ impl Layout {
         };
         let failed = |e: std::io::Error| match full::too_large(&e) {
             Some(over) => too_large(over.size),
-            None => Error::new(
-                Kind::Failed,
-                format!(
-                    "can't pack the workdir {} for the provider: {e}",
-                    spec.workdir.display()
-                ),
-            ),
+            None => Error::failed(format!(
+                "can't pack the workdir {} for the provider: {e}",
+                spec.workdir.display()
+            )),
         };
         let mut builder = tar::Builder::new(Vec::new());
         builder.follow_symlinks(false);
@@ -532,14 +530,11 @@ impl Layout {
         let mut files = Vec::new();
         for (path, contents) in &line.files {
             let relative = path.strip_prefix(&self.root).map_err(|_| {
-                Error::new(
-                    Kind::Failed,
-                    format!(
-                        "{} isn't in the run's folder {}",
-                        path.display(),
-                        self.root.display()
-                    ),
-                )
+                Error::failed(format!(
+                    "{} isn't in the run's folder {}",
+                    path.display(),
+                    self.root.display()
+                ))
             })?;
             for ancestor in path.ancestors().skip(1) {
                 if ancestor == self.root {
@@ -599,10 +594,9 @@ impl Layout {
         let home = self.home_root();
         let home = home.strip_prefix(&self.root).expect("under the root");
         let tar = session::put_tar(restored, home, now_seconds()).map_err(|e| {
-            Error::new(
-                Kind::Failed,
-                format!("can't pack the restored session for the provider: {e}"),
-            )
+            Error::failed(format!(
+                "can't pack the restored session for the provider: {e}"
+            ))
         })?;
         Ok(Some(tar))
     }
@@ -615,7 +609,7 @@ fn pack_mounts(placement: &ProviderPlacement) -> Result<Option<Vec<u8>>, Error> 
         return Ok(None);
     }
     let too_large = |size: u64| {
-        refused(format!(
+        Error::refused(format!(
             "the run's mounts are at least {size} bytes as a tar, over the {MOUNT_LIMIT} bytes \
              (256 MiB) eevee puts of them"
         ))
@@ -632,22 +626,16 @@ fn pack_mounts(placement: &ProviderPlacement) -> Result<Option<Vec<u8>>, Error> 
         )
         .map_err(|e| match full::too_large(&e) {
             Some(over) => too_large(over.size),
-            None => Error::new(
-                Kind::Failed,
-                format!(
-                    "can't pack the mount of {} at {} for the provider: {e}",
-                    mount.local.display(),
-                    mount.at.display()
-                ),
-            ),
+            None => Error::failed(format!(
+                "can't pack the mount of {} at {} for the provider: {e}",
+                mount.local.display(),
+                mount.at.display()
+            )),
         })?;
     }
-    let tar = builder.into_inner().map_err(|e| {
-        Error::new(
-            Kind::Failed,
-            format!("can't pack the mounts for the provider: {e}"),
-        )
-    })?;
+    let tar = builder
+        .into_inner()
+        .map_err(|e| Error::failed(format!("can't pack the mounts for the provider: {e}")))?;
     if tar.len() > MOUNT_LIMIT {
         return Err(too_large(tar.len() as u64));
     }
