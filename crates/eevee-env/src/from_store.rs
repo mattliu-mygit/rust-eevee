@@ -593,10 +593,12 @@ pub fn open_from(
         runner::Open {
             request,
             puts,
-            checkout: Some((checkout, "the checkout from the dependency store".into())),
-            checkout_limit: runner::START_LIMIT,
-            start: true,
-            hold: true,
+            checkout: Some(runner::Checkout {
+                command: checkout,
+                doing: "the checkout from the dependency store".into(),
+                limit: runner::START_LIMIT,
+            }),
+            start: runner::Start::Hold,
             unset,
             deadline,
             what: what.into(),

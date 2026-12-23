@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eevee_env::runner::{
-    Checkout, Command, Failure, Hooks, Labels, Open, Prepare, Prepared, Put, Role, Runner, Work,
+    Checkout, Command, Failure, Hooks, Labels, Open, Prepare, Prepared, Put, Role, Runner, Start,
+    Work,
 };
 use eevee_env::{EnvironmentFile, Format, Minted, SecretValue};
 use eevee_os::spawn::Spawn;
@@ -387,13 +388,12 @@ fn open(runner: &Runner, from: SnapshotId, checkout: &str) -> Open {
             bytes: b"the pack".to_vec(),
             doing: "put the pack".into(),
         }],
-        checkout: Some((
-            Command::sh(checkout, Vec::<String>::new()),
-            "the checkout".into(),
-        )),
-        checkout_limit: Duration::from_secs(300),
-        start: true,
-        hold: true,
+        checkout: Some(Checkout {
+            command: Command::sh(checkout, Vec::<String>::new()),
+            doing: "the checkout".into(),
+            limit: Duration::from_secs(300),
+        }),
+        start: Start::Hold,
         unset: vec![],
         deadline: Instant::now() + Duration::from_secs(300),
         what: "the sandbox".into(),

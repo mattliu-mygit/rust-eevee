@@ -332,20 +332,28 @@ pub struct Work {
     pub key: String,
 }
 
-/// How [`Runner::open`] readies a sandbox, besides the `start` command.
+/// Whether [`Runner::open`] runs the file's `start` command, and how.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    /// It doesn't run.
+    None,
+    /// It runs to its end ([`Env::run_start`]).
+    Run,
+    /// It is held running ([`Env::start_held`]) where the provider keeps a command's input open,
+    /// so what it leaves running lasts as long as the sandbox; elsewhere it runs to its end.
+    Hold,
+}
+
+/// How [`Runner::open`] readies a sandbox.
 pub struct Open {
     pub request: CreateRequest,
     /// What goes in before the checkout runs.
     pub puts: Vec<Put>,
-    /// The checkout command, and what it is in a failure's words, such as `the checkout`.
-    pub checkout: Option<(Command, String)>,
-    /// How long the checkout may take.
-    pub checkout_limit: Duration,
-    /// Whether to run the file's `start` command.
-    pub start: bool,
-    /// Whether to hold the start command running ([`Env::start_held`]), where the provider keeps
-    /// a command's input open, rather than run it to its end.
-    pub hold: bool,
+    /// The checkout command, what it is in a failure's words, such as `the checkout`, and its
+    /// limit.
+    pub checkout: Option<Checkout>,
+    /// The file's `start` command, run beside the checkout.
+    pub start: Start,
     /// The variables the checkout, the start command, and the teardown go without.
     pub unset: Vec<String>,
     /// When to stop creating it.
@@ -928,23 +936,26 @@ impl Runner {
             .map_err(|e| format!("provider {} couldn't create {}: {e}", self.name, open.what))?;
         let lifetime = Duration::from_secs(open.request.definition.lifetime_seconds);
         let env = self.env(&id, &open.what);
-        // The start command stays running while the sandbox does, where the provider can keep a
-        // command's stdin open, so what it leaves running, such as a database, ends with it as
+        // A held start command stays running while the sandbox does, where the provider can keep
+        // a command's stdin open, so what it leaves running, such as a database, ends with it as
         // with the sandbox; else it runs to its end.
-        let start = self.file.start.as_deref().filter(|_| open.start);
-        let hold = open.hold && self.provider.capabilities().stdin;
+        let hold = self.provider.capabilities().stdin;
         let readied = std::thread::scope(|scope| {
-            let started = scope.spawn(|| match start {
-                Some(start) if hold => env.start_held(start, &open.unset, lifetime).map(Some),
-                Some(start) => env.run_start(start, &open.unset).map(|()| None),
-                None => Ok(None),
+            let started = scope.spawn(|| match (self.file.start.as_deref(), open.start) {
+                (Some(start), Start::Hold) if hold => {
+                    env.start_held(start, &open.unset, lifetime).map(Some)
+                }
+                (Some(start), Start::Hold | Start::Run) => {
+                    env.run_start(start, &open.unset).map(|()| None)
+                }
+                (None, _) | (_, Start::None) => Ok(None),
             });
             let checked = match &open.checkout {
-                Some((command, what)) => env.ready(
+                Some(checkout) => env.ready(
                     &open.puts,
-                    command,
-                    what,
-                    Instant::now() + open.checkout_limit,
+                    &checkout.command,
+                    &checkout.doing,
+                    Instant::now() + checkout.limit,
                 ),
                 None => Ok(()),
             };
