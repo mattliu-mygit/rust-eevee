@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use eevee_env::from_store::{FromStore, Mount, Report, SessionPlacement, TopUp, session_from};
 use eevee_env::runner::{Failure, Hooks, Labels, Role, Runner};
-use eevee_env::shared::{FromStore, Mount, Report, SessionPlacement, Stores, TopUp, session_from};
-use eevee_env::stores::{BuildFailed, Git, Kept, Lookup, PACK_MOST, ROOT, Store, Target};
+use eevee_env::shared::{BuildFailed, Stores};
+use eevee_env::stores::{Git, Kept, Lookup, PACK_MOST, ROOT, Store, Target};
 use eevee_env::{EnvironmentFile, Format, Minter};
 use eevee_os::spawn::Spawn;
 use eevee_sandbox::client::Provider;

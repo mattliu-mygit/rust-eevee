@@ -492,7 +492,8 @@ fn a_sandbox_asked_for_and_discarded_is_deleted_once_created() {
 #[test]
 fn a_store_builds_from_a_commit_with_its_setup_and_archives_and_goes_in_the_index() {
     use eevee_env::prepare::Layout;
-    use eevee_env::stores::{Branch, Build, Git, Index, build};
+    use eevee_env::shared::{Build, build};
+    use eevee_env::stores::{Branch, Git, Index};
     let world = World::new("store");
     let clone = world.0.join("clone");
     std::fs::create_dir_all(&clone).unwrap();

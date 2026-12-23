@@ -4,7 +4,7 @@
 //! A store is built from the default branch's newest commit, X, never from a change's code (a
 //! change's setup could poison what other work starts from): a setup environment of the
 //! environment file's image gets X checked out, runs the store's setup ([`EnvironmentFile::store_setup`]),
-//! and is snapshotted ([`build`], through a [`crate::runner::Runner`]). This module says when one
+//! and is snapshotted ([`crate::shared::build`], through a [`crate::runner::Runner`]). This module says when one
 //! is due ([`Index::due`], [`Index::sync`]), records it ([`Index::change`]), and later finds it;
 //! [`crate::shared`] decides when and in which process a build runs.
 //!
@@ -40,7 +40,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use regex::Regex;
 use serde_json::{Value, json};
@@ -52,9 +52,9 @@ use eevee_os::process::{self, Limits, RunError};
 use eevee_os::spawn::Spawn;
 
 /// The most bytes of objects a hit's checkout pack may take by default. The pack goes into every
-/// environment started from the store, in parts ([`crate::shared::checkout_from`]), and a session
+/// environment started from the store, in parts ([`crate::from_store::checkout_from`]), and a session
 /// sends it again each time it resumes, among mounts eevee takes up to 256 MiB together
-/// ([`crate::shared::session_from`]). A change further from the store is a near miss, which tops
+/// ([`crate::from_store::session_from`]). A change further from the store is a near miss, which tops
 /// the store up once instead. A busy monorepo's pack measured 29 MiB against a store 30 days
 /// older than its head; raise this when near misses name the pack's size as their reason.
 pub const PACK_MOST: usize = 48 * 1024 * 1024;
@@ -1163,165 +1163,6 @@ impl Index {
             None => Due::Build(why),
         }
     }
-}
-
-/// What a store's build is given ([`build`]).
-pub struct Build<'a> {
-    /// Where the work's change files are checked out and its archives kept.
-    pub layout: &'a crate::prepare::Layout,
-    /// The folder, a plain name under the root, the repository's tar goes in, in parts.
-    pub parts: &'a str,
-    /// A folder on the product's machine for the shallow repository.
-    pub scratch: &'a Path,
-    /// The setup environment's idempotency key, lifetime, and deadline.
-    pub key: String,
-    pub lifetime: Duration,
-    pub deadline: Instant,
-    /// How long the checkout may take.
-    pub checkout_limit: Duration,
-    /// The file the setup's steps write the settings later steps need to
-    /// ([`crate::Context::settings_file`]).
-    pub settings_file: Option<&'a str>,
-    pub mint: &'a dyn Fn() -> crate::Minted,
-    pub noted: &'a dyn Fn(&str),
-    pub logged: &'a dyn Fn(&str),
-}
-
-/// Why a store's build, or a top-up of one ([`crate::shared::top_up`]), failed.
-#[derive(Debug)]
-pub enum BuildFailed {
-    /// The environment file names no store, or no setup for it, git failed, or the store's
-    /// layout or the runner's root doesn't fit.
-    Before(String),
-    /// The setup environment failed.
-    Run(crate::runner::Failure),
-    /// The index couldn't record the store.
-    Index(std::io::Error),
-}
-
-impl std::fmt::Display for BuildFailed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            BuildFailed::Before(why) => write!(f, "{why}"),
-            BuildFailed::Run(failure) => write!(f, "{failure}"),
-            BuildFailed::Index(e) => write!(f, "couldn't record the store in the index: {e}"),
-        }
-    }
-}
-
-/// Builds a store of repo, from the runner's environment file, at the default branch's state
-/// branch, which git, a clone of repo, holds, and records it in index: a setup environment from
-/// the image gets the branch's head checked out at the layout's checkout, from a shallow
-/// repository put in parts, runs the store's setup ([`EnvironmentFile::store_setup`]) with every
-/// project (as [`crate::Changes::Everything`]) and [`VARIABLE`] set to 1, with the recipe's own
-/// `variable` if it names one, prunes and archives the
-/// recipe's folders, and is measured and snapshotted (the runner's
-/// [`crate::runner::Runner::prepare`]). The store's setup output is what the setup printed,
-/// empty for nothing.
-pub fn build(
-    runner: &crate::runner::Runner,
-    index: &Index,
-    repo: &str,
-    git: &Git,
-    branch: &Branch,
-    build: Build,
-) -> Result<Store, BuildFailed> {
-    use crate::runner::{Checkout, Command as Run, Prepare, Put};
-    let file = runner.file();
-    let (Some(recipe), Some(key)) = (file.store.as_ref(), recipe_key(file)) else {
-        return Err(BuildFailed::Before(
-            "its environment file names no store".into(),
-        ));
-    };
-    let Some(setup) = file.store_setup() else {
-        return Err(BuildFailed::Before(
-            "its environment file's store names no setup, and the file none either".into(),
-        ));
-    };
-    git.fetch_contents(&branch.head)
-        .map_err(BuildFailed::Before)?;
-    let checkout = build.layout.checkout_name();
-    let tar = git
-        .shallow(&[&branch.head], build.scratch, checkout)
-        .map_err(BuildFailed::Before)?;
-    let command = build
-        .layout
-        .first_checkout(build.parts)
-        .map_err(|e| BuildFailed::Before(e.to_string()))?;
-    let mut context = crate::Context::new(checkout, runner.root())
-        .map_err(|e| BuildFailed::Before(e.to_string()))?;
-    if let Some(settings) = build.settings_file {
-        context = context
-            .settings_file(settings)
-            .map_err(|e| BuildFailed::Before(e.to_string()))?;
-    }
-    let context = context
-        .changes(crate::Changes::Everything)
-        .secrets(file.secret_names());
-    let mut script = setup.script(&context);
-    for variable in recipe.variable.iter().map(String::as_str).chain([VARIABLE]) {
-        script = format!("{variable}=1; export {variable}\n{script}");
-    }
-    let mut after = Vec::new();
-    if !recipe.archive.is_empty() {
-        if recipe.prune {
-            after.push((
-                Run::sh(crate::prepare::PRUNE, recipe.archive.clone()),
-                "prune the store's folders".to_string(),
-                false,
-            ));
-        }
-        after.push((
-            Run::sh(&build.layout.archive(), recipe.archive.clone()),
-            "archive the store's folders".to_string(),
-            true,
-        ));
-    }
-    let made = runner
-        .prepare(Prepare {
-            from: None,
-            key: build.key,
-            lifetime: build.lifetime,
-            deadline: build.deadline,
-            puts: vec![Put {
-                at: format!("{}/{}", runner.root().trim_end_matches('/'), build.parts),
-                bytes: tar,
-                doing: "put the repository".into(),
-            }],
-            checkout: Some(Checkout {
-                command: Run::sh(&command, [branch.head.as_str(), ""]),
-                doing: "check out the store's commit".into(),
-                limit: build.checkout_limit,
-            }),
-            setup: Some((script, build.mint)),
-            after,
-            measure: true,
-            noted: build.noted,
-            logged: build.logged,
-        })
-        .map_err(BuildFailed::Run)?;
-    let now = now();
-    let store = Store {
-        repo: repo.to_string(),
-        provider: runner.name().to_string(),
-        recipe: key,
-        commit: branch.head.clone(),
-        lockfiles: branch.lockfiles.clone(),
-        invalidated: branch.invalidated.clone(),
-        snapshot: made.snapshot.0,
-        path: made.path,
-        image: file.image.clone(),
-        size_bytes: made.bytes.unwrap_or_default(),
-        built_at: now,
-        last_used_at: now,
-        setup_output: made.shown,
-        archives: Some(build.layout.archives().to_string()),
-        settings_file: build.settings_file.map(str::to_string),
-    };
-    index
-        .change(|stores| stores.push(store.clone()))
-        .map_err(BuildFailed::Index)?;
-    Ok(store)
 }
 
 /// A snapshot a product keeps besides its stores, which shares the provider's room with them,

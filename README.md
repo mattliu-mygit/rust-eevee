@@ -1914,7 +1914,7 @@ a container with the real tools and then builds each project with no network.
 
 A **store** is a provider snapshot of a repository's default branch with its dependencies
 installed, which work on the repository starts from instead of running its own setup.
-`stores::build(runner, index, repo, git, branch, build)` builds one through the product's
+`shared::build(runner, index, repo, git, branch, build)` builds one through the product's
 [runner](#running-environments): a setup environment of the file's image gets the default branch's
 newest commit checked out from a shallow repository (`Git::shallow`, `Layout::first_checkout`),
 runs `store.setup` (the file's `setup` when left out, with `Changes::Everything`, so `changed`
@@ -2025,18 +2025,18 @@ used in the last 10 minutes, a repository's last good store, or the stores of a 
 file can't be read now; a repository with no file or no `store` loses its stores. While still over
 budget, it asks the products to delete the snapshots they keep, least recently used first.
 
-**A product** uses these calls, with a product name of lowercase letters, digits, and `-`:
+**A product** uses these calls (`eevee_env::from_store`), with a product name of lowercase letters, digits, and `-`:
 
 - `Stores::environment(repo, format)` reads the repository's file. Every key is common to all
   products; what a product needs besides, such as another work network or where it puts a second
   checkout, stays in the product.
 - `Stores::find(product, target, git, head, base, pack_most)` gives a hit, a near miss, or a miss
   for its work, from its own clone, and records the store as used by it.
-- `shared::open_from(runner, FromStore { store, pack, head, second }, work, deadline, what)` opens
+- `from_store::open_from(runner, FromStore { store, pack, head, second }, work, deadline, what)` opens
   a work sandbox from a hit with the runner: the head checked out at `/workspace/head`, where the
   store's dependencies are, and, with `second`, a commit checked out as a worktree in a folder the
   product names. `checkout_from` gives the same puts and checkout for a product's own `Open`.
-- `shared::session_from(FromStore { .. }, folder, part)` places an eevee session on a store, for a
+- `from_store::session_from(FromStore { .. }, folder, part)` places an eevee session on a store, for a
   product whose work is a session, which pauses, so it can't run in an environment the runner
   opened. It gives a `SessionPlacement { snapshot, mounts, before }` for the session's
   `ProviderPlacement::from_snapshot`, `mounts`, and `RunSpec::before`: it writes the pack in
@@ -2064,7 +2064,7 @@ budget, it asks the products to delete the snapshots they keep, least recently u
   written: the setup environment is a copy, and its snapshot is never recorded as a store. The
   snapshot (`Topped`) is the product's: work opens from it with `Topped::checkout`, which only
   unpacks the archives, a session with `Topped::session`; the product reports it as kept
-  (`Topped::kept`) and deletes it when done, or when eviction asks. `shared::top_up` does the same
+  (`Topped::kept`) and deletes it when done, or when eviction asks. `from_store::top_up` does the same
   without the hold.
 - `Stores::hold(product, snapshot)` and `release` keep a store from eviction while this process
   uses it; a hold ends with the process.

@@ -30,22 +30,23 @@
 //! repository at a time (a `flock` on `build.lock`; a build that finds it held waits for that
 //! build and says what it did); a build that failed waits [`RETRY_AFTER`]
 //! before the same state builds again. Then it evicts ([`Stores::evict`]). A build is
-//! [`crate::stores::build`] in eevee's layout ([`crate::stores::CHECKOUT`],
+//! [`build`] in eevee's layout ([`crate::stores::CHECKOUT`],
 //! [`crate::stores::ARCHIVES`], [`crate::stores::SETTINGS_FILE`]), with
 //! [`crate::stores::VARIABLE`] set, its environments labelled `product=eevee-env`, `job=store`,
 //! the repository, and the run; it first deletes any environment an earlier build of the
 //! repository left (`Runner::sweep`).
 //!
-//! **Products** don't build or evict. A product finds a store for its work ([`Stores::find`]:
-//! hit, near miss, or miss), which records the store as used by it; opens work from a hit
-//! ([`open_from`], [`FromStore`]), or places an eevee session on it ([`session_from`]); tops up a
-//! near miss in a setup environment of its own, whose snapshot it keeps ([`Stores::prepare`],
-//! [`Topped`]); holds a store while its work runs ([`Stores::hold`],
-//! [`Stores::release`]); reports what it uses and the snapshots of its own it keeps
-//! ([`Stores::report`]), which eviction counts against the budget; and deletes those eviction asks
-//! it to ([`Stores::requests`]), since only it knows whether its work still needs one. A product
-//! that has no room for a snapshot frees some at once with [`Stores::make_room`].
-//! [`Stores::init_environment`] (`eevee-env env init`) writes a repository's starter environment
+//! **Products** don't build or evict: they call what [`crate::from_store`] holds. A product finds
+//! a store for its work ([`Stores::find`]: hit, near miss, or miss), which records the store as
+//! used by it; opens work from a hit ([`crate::from_store::open_from`],
+//! [`crate::from_store::FromStore`]), or places an eevee session on it
+//! ([`crate::from_store::session_from`]); tops up a near miss in a setup environment of its own,
+//! whose snapshot it keeps ([`Stores::prepare`], [`crate::from_store::Topped`]); holds a store
+//! while its work runs ([`Stores::hold`], [`Stores::release`]); reports what it uses and the
+//! snapshots of its own it keeps ([`Stores::report`]), which eviction counts against the budget;
+//! and deletes those eviction asks it to ([`Stores::requests`]), since only it knows whether its
+//! work still needs one. A product that has no room for a snapshot frees some at once with
+//! [`Stores::make_room`]. [`Stores::init_environment`] (`eevee-env env init`) writes a repository's starter environment
 //! file ([`crate::starter`]) where they all read it.
 //!
 //! **Permissions.** Only the user who owns `<state>/stores` writes the index, builds, and evicts:
@@ -78,11 +79,12 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::file::{EnvironmentFile, Format};
+use crate::from_store::Report;
 use crate::prepare::Layout;
-use crate::runner::{self, Command as Run, Failure, Hooks, Labels, Opening, Put, Role, Runner};
+use crate::runner::{Checkout, Command as Run, Failure, Hooks, Labels, Prepare, Put, Role, Runner};
 use crate::stores::{
-    self, ARCHIVES, Build, BuildFailed, CHECKOUT, Doomed, Due, Git, Index, Kept, LastBuild, Lookup,
-    PARTS, Policy, ROOT, SETTINGS_FILE, Spared, Store, Target, digest, recipe_key,
+    self, ARCHIVES, Branch, CHECKOUT, Doomed, Due, Git, Index, Kept, LastBuild, PARTS, Policy,
+    ROOT, SETTINGS_FILE, Spared, Store, Target, VARIABLE, digest, recipe_key,
 };
 use eevee_os::fs::write_atomic;
 use eevee_os::signals::stopping;
@@ -108,18 +110,14 @@ pub const BUILD_WAIT: Duration = Duration::from_secs(BUILD_LIMIT.as_secs() + 10 
 /// How often a build waiting for another tries the lock.
 const WAIT_STEP: Duration = Duration::from_millis(250);
 /// How long a build's checkout may take.
-const CHECKOUT_LIMIT: Duration = Duration::from_secs(10 * 60);
+pub(crate) const CHECKOUT_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// How long a product's report of what it uses counts: one older is a product that stopped
 /// reporting, whose `in_use` no longer spares a store.
 pub const FRESH: i64 = 3600;
 /// The most of a usage file the owner reads.
 const USAGE_MOST: u64 = 1 << 20;
-/// How long a product's record of using a store is kept.
-const USED_KEPT: i64 = 30 * 86400;
 /// What names the folders in memory a checkout from a store makes ([`Layout`]'s tag).
-const TAG: &str = "eevee";
-/// Where under the root [`checkout_from`] puts the pack, in parts.
-const PACK_PARTS: &str = ".eevee-store-pack";
+pub(crate) const TAG: &str = "eevee";
 
 /// The machine's state folder: `$EEVEE_STATE`, else `$XDG_STATE_HOME/eevee`, else
 /// `~/.local/state/eevee` ([`eevee_os::dirs::state_dir`]).
@@ -156,24 +154,15 @@ pub fn read_environment(path: &Path, format: &Format) -> Result<Environment, Str
     })
 }
 
-/// What a product uses and keeps ([`Stores::report`]).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Report {
-    /// The snapshots of stores its work uses now.
-    pub in_use: Vec<String>,
-    /// The snapshots of its own it keeps on providers, which share their room with the stores.
-    pub kept: Vec<Kept>,
-}
-
 /// What every product's usage file says, together.
 #[derive(Default)]
-struct Usage {
+pub(crate) struct Usage {
     /// When each store was last used, by snapshot.
-    used: BTreeMap<String, i64>,
+    pub(crate) used: BTreeMap<String, i64>,
     /// The stores' snapshots work uses now: fresh reports' and live holds'.
-    in_use: BTreeSet<String>,
+    pub(crate) in_use: BTreeSet<String>,
     /// The snapshots each product keeps, with the product's name.
-    kept: Vec<(String, Kept)>,
+    pub(crate) kept: Vec<(String, Kept)>,
 }
 
 /// The dependency stores of this machine.
@@ -182,7 +171,8 @@ pub struct Stores {
     folder: PathBuf,
     environments: PathBuf,
     config: Config,
-    recent: i64,
+    /// How recently a store was used for eviction to spare it ([`Stores::recent_use`]).
+    pub(crate) recent: i64,
     build_wait: Duration,
     git_limit: Duration,
 }
@@ -262,7 +252,7 @@ impl Stores {
     }
 
     /// Makes the stores' folders, as their owner: refuses anyone else.
-    fn ready(&self) -> Result<(), String> {
+    pub(crate) fn ready(&self) -> Result<(), String> {
         if !self.owner() {
             return Err(format!(
                 "{} belongs to another user, who alone builds and evicts its stores",
@@ -392,149 +382,8 @@ impl Stores {
         stores
     }
 
-    /// Where work by product on target's repository at head, branched from base, starts
-    /// ([`Index::lookup`]), from git, the product's clone of it: a store it records as used by
-    /// product, or why none; None when the file names no store.
-    pub fn find(
-        &self,
-        product: &str,
-        target: Target,
-        git: &Git,
-        head: &str,
-        base: &str,
-        pack_most: usize,
-    ) -> Option<Lookup> {
-        let found = self.index().lookup(target, git, head, base, pack_most);
-        if let Some(Lookup::Hit(store, _) | Lookup::Near(store, _, _)) = &found {
-            let _ = self.mark_used(product, &store.snapshot);
-        }
-        found
-    }
-
-    /// Tops up a near miss for product's work ([`top_up`]) with runner, the product's: its
-    /// provider, the repository's environment file, the root [`ROOT`], and its hooks, which label
-    /// and record the setup environment, stop it, and hear its lines. The store is held
-    /// ([`Stores::hold`]) while the setup environment is made from it. The snapshot it returns is
-    /// the product's to keep ([`Topped`]).
-    pub fn prepare(
-        &self,
-        product: &str,
-        runner: &Runner,
-        top: TopUp,
-    ) -> Result<Topped, BuildFailed> {
-        check_product(product).map_err(BuildFailed::Before)?;
-        let store = top.from.store.snapshot.clone();
-        if let Err(why) = self.hold(product, &store) {
-            runner.hooks().say(&format!(
-                "couldn't hold the store {store} while topping it up, so eviction could delete it meanwhile: {why}"
-            ));
-        }
-        let topped = top_up(runner, top);
-        let _ = self.release(product, &store);
-        topped
-    }
-
-    /// Records that product used the store whose snapshot is snapshot now.
-    pub fn mark_used(&self, product: &str, snapshot: &str) -> Result<(), String> {
-        let now = stores::now();
-        self.change_usage(product, |v| {
-            let used = object(v, "used");
-            used.retain(|_, t| t.as_i64().is_some_and(|t| now - t < USED_KEPT));
-            used.insert(snapshot.to_string(), json!(now));
-        })
-    }
-
-    /// Records that this process uses the store whose snapshot is snapshot, for product, until
-    /// [`Stores::release`] or the process ends: eviction leaves it meanwhile.
-    pub fn hold(&self, product: &str, snapshot: &str) -> Result<(), String> {
-        let (pid, now) = (std::process::id(), stores::now());
-        self.change_usage(product, |v| {
-            let held = array(v, "held");
-            held.retain(|h| h["pid"].as_i64().is_some_and(alive));
-            held.push(json!({"snapshot": snapshot, "pid": pid, "at": now}));
-            object(v, "used").insert(snapshot.to_string(), json!(now));
-        })
-    }
-
-    /// Ends this process's hold of the store whose snapshot is snapshot ([`Stores::hold`]).
-    pub fn release(&self, product: &str, snapshot: &str) -> Result<(), String> {
-        let pid = std::process::id();
-        self.change_usage(product, |v| {
-            array(v, "held").retain(|h| {
-                h["pid"].as_i64().is_some_and(alive)
-                    && !(h["pid"] == pid && h["snapshot"] == snapshot)
-            });
-        })
-    }
-
-    /// Records what product uses and keeps now, replacing what it reported last. Its `in_use`
-    /// counts for [`FRESH`] seconds.
-    pub fn report(&self, product: &str, report: &Report) -> Result<(), String> {
-        let now = stores::now();
-        self.change_usage(product, |v| {
-            v["reported_at"] = json!(now);
-            v["in_use"] = json!(report.in_use);
-            v["kept"] = Value::Array(report.kept.iter().map(Kept::to_json).collect());
-        })
-    }
-
-    /// The snapshots of its own eviction asked product to delete when it last ran.
-    pub fn requests(&self, product: &str) -> Vec<Kept> {
-        if check_product(product).is_err() {
-            return Vec::new();
-        }
-        let path = self.folder.join("requests").join(format!("{product}.json"));
-        read_json(&path)
-            .and_then(|v| v["snapshots"].as_array().cloned())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(Kept::from_json)
-            .collect()
-    }
-
-    /// Changes product's usage file with change, under its flock, writing it whole.
-    fn change_usage(&self, product: &str, change: impl FnOnce(&mut Value)) -> Result<(), String> {
-        check_product(product)?;
-        // Only the stores' owner makes their folders, so a product that runs first, as another
-        // user, can't become their owner: the owner's product may once the stores' folder is
-        // there, as after a product moved its stores in, else its first sync or build does.
-        let dir = self.folder.join("usage");
-        if !dir.is_dir() {
-            if !(self.folder.is_dir() && self.owner()) {
-                return Err(format!(
-                    "{} isn't there yet: the stores' owner makes it with its first sync",
-                    dir.display()
-                ));
-            }
-            self.ready()?;
-        }
-        let failed = |e: std::io::Error| {
-            format!(
-                "couldn't record {product}'s use of stores in {}: {e}",
-                dir.display()
-            )
-        };
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(dir.join(format!(".{product}.lock")))
-            .map_err(failed)?;
-        // Held until lock drops at the end.
-        lock.lock().map_err(failed)?;
-        let path = dir.join(format!("{product}.json"));
-        let mut value = read_json(&path)
-            .filter(|v| v["format"] == 1)
-            .unwrap_or_else(|| json!({"format": 1, "product": product}));
-        change(&mut value);
-        value["written_at"] = json!(stores::now());
-        write_atomic(&path, (pretty(&value) + "\n").as_bytes()).map_err(failed)
-    }
-
     /// What every product's usage file says.
-    fn usage(&self) -> Usage {
+    pub(crate) fn usage(&self) -> Usage {
         let now = stores::now();
         let mut usage = Usage::default();
         for path in entries(&self.folder.join("usage")) {
@@ -1035,7 +884,7 @@ impl Stores {
         };
         let lifetime = (BUILD_LIMIT + LIFETIME_MARGIN)
             .min(Duration::from_secs(capabilities.max_lifetime_seconds));
-        let built = stores::build(
+        let built = build(
             &runner,
             &self.index(),
             repo,
@@ -1142,54 +991,6 @@ impl Stores {
         });
         write_atomic(&path, (pretty(&value) + "\n").as_bytes())
             .map_err(|e| format!("couldn't write {}: {e}", path.display()))
-    }
-
-    /// Makes room for a snapshot of about needed bytes on provider, which answered that it has
-    /// no room ([`stores::make_room`]), for a product, which reports what it uses and keeps now:
-    /// deletes stores there past their repository's newest that nothing uses, when this user owns
-    /// them, then has delete_kept delete product's kept snapshots, by index in report's `kept`,
-    /// saying whether it did. A line for each deleted or not.
-    pub fn make_room(
-        &self,
-        provider: &str,
-        needed: Option<u64>,
-        report: &Report,
-        delete_kept: &mut dyn FnMut(usize) -> bool,
-    ) -> Vec<String> {
-        let stores = self.read();
-        let mut usage = self.usage();
-        usage.in_use.extend(report.in_use.iter().cloned());
-        let spared = Spared {
-            in_use: usage.in_use,
-            unknown: BTreeSet::new(),
-            recent: self.recent,
-        };
-        let owner = self.owner();
-        let now = stores::now();
-        let mut providers = Providers::default();
-        let mut lines = vec![];
-        let index = self.index();
-        stores::make_room(
-            &stores,
-            &report.kept,
-            provider,
-            needed,
-            &spared,
-            now,
-            &mut |doomed| match doomed {
-                Doomed::Store(i) if owner => {
-                    let s = &stores[i];
-                    lines.push(providers.delete_store(self, s, now));
-                    !index.exists(&s.snapshot)
-                }
-                Doomed::Store(_) => false,
-                Doomed::Kept(i) => delete_kept(i),
-            },
-        );
-        if lines.is_empty() && !owner {
-            lines.push("left the stores to their owner, who alone deletes them".into());
-        }
-        lines
     }
 
     /// Writes repo's starter environment file ([`crate::starter`]) where products read it
@@ -1334,380 +1135,162 @@ impl Stores {
     }
 }
 
-/// Work to open from a store: the store, the pack of the objects the commits hold that its
-/// commit lacks ([`Git::pack`], from the product's clone), the head to check out at
-/// `<root>/head`, the store's checkout, where its setup installed the dependencies, which stay,
-/// and maybe a second commit with the plain folder name under the root it goes in, as a worktree.
-pub struct FromStore<'a> {
-    pub store: &'a Store,
-    pub pack: Vec<u8>,
-    pub head: &'a str,
-    pub second: Option<(&'a str, &'a str)>,
-}
-
-/// The store's layout, its second commit's folder `base` unless second names one; refused for a
-/// store recorded before eevee built stores, which holds a product's layout only that product
-/// knows.
-fn layout_of(store: &Store, second: Option<&str>) -> Result<Layout, String> {
-    let Some(archives) = store.archives.as_deref() else {
-        return Err(format!(
-            "the store of {} was recorded before eevee built stores, so only the product that built it knows its layout",
-            store.short_commit()
-        ));
-    };
-    Layout::new(archives, CHECKOUT, second.unwrap_or("base"), TAG).map_err(|e| e.message)
-}
-
-/// The store's checkout ([`Layout::checkout`]) of from's head over the store's own, with its
-/// second commit beside it, run in the root, from the pack in parts in [`PACK_PARTS`] under it;
-/// with memory, the second commit's worktree goes in memory when there is room, which only an
-/// environment never snapshotted may take.
-fn store_checkout(from: &FromStore, memory: bool) -> Result<Run, String> {
-    let layout = layout_of(from.store, from.second.map(|(_, folder)| folder))?;
-    let commit = from.second.map_or("", |(commit, _)| commit);
-    let memory = if memory { "memory" } else { "" };
-    Ok(Run::sh(
-        &layout.checkout(),
-        [PACK_PARTS, from.head, commit, memory].map(str::to_string),
-    )
-    .cwd(ROOT))
-}
-
-/// command as one shell line that runs it in its folder, for a command that runs from any
-/// folder, such as an eevee session's before command, which runs where the agent starts.
-fn shell_line(command: &Run) -> String {
-    let argv: Vec<String> = command
-        .argv
-        .iter()
-        .map(|a| crate::steps::quote(a))
-        .collect();
-    let cwd = command.cwd.as_deref().unwrap_or(ROOT);
-    format!("cd {} && {}", crate::steps::quote(cwd), argv.join(" "))
-}
-
-/// What work opened from a store first puts in and runs, as [`runner::Open`]'s `puts` and
-/// `checkout`, in the root: the pack in parts, and the store's checkout ([`Layout::checkout`]) of
-/// the head over the store's own, with the second commit beside it. A store recorded before eevee
-/// built stores holds a product's layout, which only that product knows.
-pub fn checkout_from(from: FromStore) -> Result<(Vec<Put>, Run), String> {
-    let command = store_checkout(&from, true)?;
-    let puts = vec![Put {
-        at: format!("{ROOT}/{PACK_PARTS}"),
-        bytes: from.pack,
-        doing: "put the store checkout's pack".into(),
-    }];
-    Ok((puts, command))
-}
-
-/// A file or folder of this machine that a session's environment gets at an absolute path,
-/// writable, as eevee's `ProviderPlacement::mounts` takes it (`eevee::spec::Mount` with
-/// `read_only: false`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Mount {
-    pub local: PathBuf,
-    pub at: PathBuf,
-}
-
-/// Where an eevee session on a provider starts from a store, for a product whose work is a
-/// session (it pauses, so it can't run in an environment [`Runner::open`] made): its
-/// `ProviderPlacement::from_snapshot`, its `mounts`, and its `RunSpec::before` commands, which
-/// eevee runs in each environment the session starts or resumes in, as root, before the agent
-/// starts. A session takes files of this machine only as mounts.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SessionPlacement {
-    pub snapshot: String,
-    pub mounts: Vec<Mount>,
-    pub before: Vec<String>,
-}
-
-/// Places an eevee session on a store ([`SessionPlacement`]), as [`checkout_from`] does work the
-/// runner opens: from the store's snapshot, with the head checked out at `<root>/head` over the
-/// store's own checkout, where its setup installed the dependencies, and with `from.second` a
-/// commit beside it as a worktree. The pack goes in folder, a folder of the product's own that
-/// holds nothing else, as files `part-0000`, `part-0001`, … of at most part bytes each (products
-/// pass [`runner::PUT_PART`]; a test, less), which replace any parts an earlier placement left
-/// there; the session mounts folder at `<root>/.eevee-store-pack`, and its before command joins
-/// the parts in order and checks the commits out, then unpacks the store's archives, in memory
-/// when there is room. An empty pack mounts nothing.
-///
-/// The product keeps folder as it is until the session ends: eevee gives each environment the
-/// session resumes in its mounts again from this machine and reruns the before command there.
-/// Each such environment starts from the store's snapshot, so the rerun checks the same commits
-/// out over the same files, as the start did; the agent's work since, which that environment
-/// lacks, is the product's to carry (README's "Pausing and resuming").
-///
-/// eevee puts a session's mounts in parts, up to 256 MiB together, so a hit's pack, which a
-/// lookup's `pack_most` bounds, reaches a session this way when `pack_most` is up to that; a
-/// larger mount is refused when the session starts. A near miss is topped up
-/// ([`Stores::prepare`]), whose setup environment takes any pack in parts, and the session
-/// starts from [`Topped::session`].
-pub fn session_from(
-    from: FromStore,
-    folder: &Path,
-    part: usize,
-) -> Result<SessionPlacement, String> {
-    let command = store_checkout(&from, true)?;
-    write_parts(folder, &from.pack, part).map_err(|e| {
-        format!(
-            "couldn't write the store checkout's pack in {}: {e}",
-            folder.display()
-        )
-    })?;
-    let mounts = match from.pack.is_empty() {
-        true => vec![],
-        false => vec![Mount {
-            local: folder.to_path_buf(),
-            at: Path::new(ROOT).join(PACK_PARTS),
-        }],
-    };
-    Ok(SessionPlacement {
-        snapshot: from.store.snapshot.clone(),
-        mounts,
-        before: vec![shell_line(&command)],
-    })
-}
-
-/// Writes bytes in folder as files `part-0000`, … of at most part bytes, which sort in order,
-/// first removing the `part-` files there, so an earlier, larger pack's last parts don't follow.
-fn write_parts(folder: &Path, bytes: &[u8], part: usize) -> std::io::Result<()> {
-    fs::create_dir_all(folder)?;
-    for entry in fs::read_dir(folder)? {
-        let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with("part-") {
-            fs::remove_file(entry.path())?;
-        }
-    }
-    for (n, chunk) in bytes.chunks(part.clamp(1, runner::PUT_PART)).enumerate() {
-        fs::write(folder.join(eevee_sandbox::parts::part_name(n)), chunk)?;
-    }
-    Ok(())
-}
-
-/// The variable a top-up's setup ([`top_up`]) sees set to the store's commit, so it can tell
-/// what changed since, such as which migrations the store's databases lack.
-pub const STORE_COMMIT: &str = "EEVEE_STORE_COMMIT";
-
-/// A near miss to top up ([`Stores::prepare`], [`top_up`]).
-pub struct TopUp<'a> {
-    /// The near miss's store ([`Lookup::Near`]), the pack of the objects the head and the second
-    /// commit hold that its commit lacks, the head, and maybe the second commit and its folder,
-    /// as for work opened from a store.
-    pub from: FromStore<'a>,
-    /// The commit the change branched from: the files that differ from it to the head are the
-    /// change's, whose projects the setup's `changed` steps install.
-    pub base: &'a str,
-    /// The product's clone, which lists those files.
-    pub git: &'a Git,
-    /// The setup environment's idempotency key, how long it may live, and when its snapshot
-    /// must be made.
+/// What a store's build is given ([`build`]).
+pub struct Build<'a> {
+    /// Where the work's change files are checked out and its archives kept.
+    pub layout: &'a crate::prepare::Layout,
+    /// The folder, a plain name under the root, the repository's tar goes in, in parts.
+    pub parts: &'a str,
+    /// A folder on the product's machine for the shallow repository.
+    pub scratch: &'a Path,
+    /// The setup environment's idempotency key, lifetime, and deadline.
     pub key: String,
     pub lifetime: Duration,
     pub deadline: Instant,
-    /// Makes the setup's secrets on this machine, just before the setup runs, as a store's
-    /// build does.
+    /// How long the checkout may take.
+    pub checkout_limit: Duration,
+    /// The file the setup's steps write the settings later steps need to
+    /// ([`crate::Context::settings_file`]).
+    pub settings_file: Option<&'a str>,
     pub mint: &'a dyn Fn() -> crate::Minted,
-    /// Takes the setup's newest line about every second, and its log once it ends, each
-    /// secret's value replaced.
     pub noted: &'a dyn Fn(&str),
     pub logged: &'a dyn Fn(&str),
 }
 
-/// A snapshot a top-up made ([`Stores::prepare`]): the change's checkouts over a store's, with
-/// the change's dependency difference installed and the store's folders kept as archives again.
-/// It is the product's: it reports it as kept ([`Report::kept`], [`Topped::kept`]) and deletes
-/// it when it no longer needs it, or when eviction asks ([`Stores::requests`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Topped {
-    /// The snapshot, on the provider the runner speaks to, named provider in eevee's config.
-    pub snapshot: String,
-    pub provider: String,
-    /// The snapshot of the store it was made from.
-    pub store: String,
-    /// The image's `PATH`, as the setup environment had it.
-    pub path: String,
-    /// Its root's size in bytes.
-    pub bytes: Option<u64>,
-    /// The start of what the setup printed on its standard output, and how long it took.
-    pub shown: String,
-    pub setup_took: Option<Duration>,
-    /// The store's archives' folder and the second commit's folder (`base` without one).
-    archives: String,
-    worktree: String,
+/// Why a store's build, or a top-up of one ([`crate::from_store::top_up`]), failed.
+#[derive(Debug)]
+pub enum BuildFailed {
+    /// The environment file names no store, or no setup for it, git failed, or the store's
+    /// layout or the runner's root doesn't fit.
+    Before(String),
+    /// The setup environment failed.
+    Run(crate::runner::Failure),
+    /// The index couldn't record the store.
+    Index(std::io::Error),
 }
 
-impl Topped {
-    /// What work opened from it runs first, as [`runner::Open`]'s `checkout`, with no puts: it
-    /// holds the checkouts, so this only unpacks the store's archives, in memory when there is
-    /// room, and points the worktree and the repository at each other.
-    pub fn checkout(&self) -> Run {
-        let layout = Layout::new(&self.archives, CHECKOUT, &self.worktree, TAG)
-            .expect("a top-up's layout was checked when it was made");
-        Run::sh(
-            &layout.checkout(),
-            ["", "", "", "memory"].map(str::to_string),
-        )
-        .cwd(ROOT)
-    }
-
-    /// Places an eevee session on it ([`SessionPlacement`]): no mounts, and [`Topped::checkout`]
-    /// as its before command, which each environment the session resumes in runs again from the
-    /// same snapshot.
-    pub fn session(&self) -> SessionPlacement {
-        SessionPlacement {
-            snapshot: self.snapshot.clone(),
-            mounts: vec![],
-            before: vec![shell_line(&self.checkout())],
-        }
-    }
-
-    /// It as a snapshot the product keeps ([`Report::kept`]), last used at used (Unix seconds),
-    /// in use by its work now or not.
-    pub fn kept(&self, used: i64, in_use: bool) -> Kept {
-        Kept {
-            provider: self.provider.clone(),
-            snapshot: self.snapshot.clone(),
-            bytes: self.bytes,
-            used,
-            in_use,
-            counts: true,
+impl std::fmt::Display for BuildFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BuildFailed::Before(why) => write!(f, "{why}"),
+            BuildFailed::Run(failure) => write!(f, "{failure}"),
+            BuildFailed::Index(e) => write!(f, "couldn't record the store in the index: {e}"),
         }
     }
 }
 
-/// Tops up a near miss's store with runner, the product's, whose file is the repository's
-/// environment file and whose root is [`ROOT`], as Whooper's reviews do: a setup environment
-/// from the store's snapshot (a copy; the store itself is never written) gets the pack in parts
-/// and checks the head, and the second commit, out over the store's checkout, without memory, as
-/// it is snapshotted after; unpacks the store's archives; runs the file's `setup` (not the
-/// store's) with the setup's secrets, minted just before, its `changed` steps installing the
-/// projects of the files that differ from `top.base` to the head, its settings in the store's
-/// settings file, and [`STORE_COMMIT`] set to the store's commit; keeps the store's folders as
-/// archives again ([`Layout::rearchive`]); then, as [`Runner::prepare`] does every setup, fails
-/// when a file holds a setup secret's value, and measures and snapshots it. With no `setup`, it
-/// only checks out. The snapshot is never recorded as a store: it holds what a change's own
-/// setup installed, which no other work may start from.
-pub fn top_up(runner: &Runner, top: TopUp) -> Result<Topped, BuildFailed> {
-    let TopUp {
-        from,
-        base,
-        git,
-        key,
-        lifetime,
-        deadline,
-        mint,
-        noted,
-        logged,
-    } = top;
-    if runner.root() != ROOT {
-        return Err(BuildFailed::Before(format!(
-            "a top-up's runner must keep {ROOT}, where the store's snapshot is, not {}",
-            runner.root()
-        )));
-    }
-    let store = from.store;
-    let worktree = from.second.map_or("base", |(_, folder)| folder);
-    let layout = layout_of(store, Some(worktree)).map_err(BuildFailed::Before)?;
-    let checkout = store_checkout(&from, false).map_err(BuildFailed::Before)?;
+/// Builds a store of repo, from the runner's environment file, at the default branch's state
+/// branch, which git, a clone of repo, holds, and records it in index: a setup environment from
+/// the image gets the branch's head checked out at the layout's checkout, from a shallow
+/// repository put in parts, runs the store's setup ([`EnvironmentFile::store_setup`]) with every
+/// project (as [`crate::Changes::Everything`]) and [`VARIABLE`] set to 1, with the recipe's own
+/// `variable` if it names one, prunes and archives the
+/// recipe's folders, and is measured and snapshotted (the runner's
+/// [`crate::runner::Runner::prepare`]). The store's setup output is what the setup printed,
+/// empty for nothing.
+pub fn build(
+    runner: &crate::runner::Runner,
+    index: &Index,
+    repo: &str,
+    git: &Git,
+    branch: &Branch,
+    build: Build,
+) -> Result<Store, BuildFailed> {
     let file = runner.file();
-    let script = match &file.setup {
-        Some(setup) => {
-            let changes = match git.changed_between(base, from.head) {
-                Ok(files) => crate::Changes::Files(files),
-                Err(why) => {
-                    runner.hooks().say(&format!(
-                        "couldn't list the change's files ({why}), so the setup's steps install every project"
-                    ));
-                    crate::Changes::Everything
-                }
-            };
-            let mut context = crate::Context::new(CHECKOUT, ROOT)
-                .map_err(|e| BuildFailed::Before(e.to_string()))?;
-            if let Some(settings) = &store.settings_file {
-                context = context
-                    .settings_file(settings)
-                    .map_err(|e| BuildFailed::Before(e.to_string()))?;
-            }
-            let context = context.changes(changes).secrets(file.secret_names());
-            Some(format!(
-                "{STORE_COMMIT}={}; export {STORE_COMMIT}\n{}",
-                crate::steps::quote(&store.commit),
-                setup.script(&context)
-            ))
-        }
-        None => None,
+    let (Some(recipe), Some(key)) = (file.store.as_ref(), recipe_key(file)) else {
+        return Err(BuildFailed::Before(
+            "its environment file names no store".into(),
+        ));
     };
+    let Some(setup) = file.store_setup() else {
+        return Err(BuildFailed::Before(
+            "its environment file's store names no setup, and the file none either".into(),
+        ));
+    };
+    git.fetch_contents(&branch.head)
+        .map_err(BuildFailed::Before)?;
+    let checkout = build.layout.checkout_name();
+    let tar = git
+        .shallow(&[&branch.head], build.scratch, checkout)
+        .map_err(BuildFailed::Before)?;
+    let command = build
+        .layout
+        .first_checkout(build.parts)
+        .map_err(|e| BuildFailed::Before(e.to_string()))?;
+    let mut context = crate::Context::new(checkout, runner.root())
+        .map_err(|e| BuildFailed::Before(e.to_string()))?;
+    if let Some(settings) = build.settings_file {
+        context = context
+            .settings_file(settings)
+            .map_err(|e| BuildFailed::Before(e.to_string()))?;
+    }
+    let context = context
+        .changes(crate::Changes::Everything)
+        .secrets(file.secret_names());
+    let mut script = setup.script(&context);
+    for variable in recipe.variable.iter().map(String::as_str).chain([VARIABLE]) {
+        script = format!("{variable}=1; export {variable}\n{script}");
+    }
+    let mut after = Vec::new();
+    if !recipe.archive.is_empty() {
+        if recipe.prune {
+            after.push((
+                Run::sh(crate::prepare::PRUNE, recipe.archive.clone()),
+                "prune the store's folders".to_string(),
+                false,
+            ));
+        }
+        after.push((
+            Run::sh(&build.layout.archive(), recipe.archive.clone()),
+            "archive the store's folders".to_string(),
+            true,
+        ));
+    }
     let made = runner
-        .prepare(runner::Prepare {
-            from: Some(SnapshotId(store.snapshot.clone())),
-            key,
-            lifetime,
-            deadline,
+        .prepare(Prepare {
+            from: None,
+            key: build.key,
+            lifetime: build.lifetime,
+            deadline: build.deadline,
             puts: vec![Put {
-                at: format!("{ROOT}/{PACK_PARTS}"),
-                bytes: from.pack,
-                doing: "put the store checkout's pack".into(),
+                at: format!("{}/{}", runner.root().trim_end_matches('/'), build.parts),
+                bytes: tar,
+                doing: "put the repository".into(),
             }],
-            checkout: Some(runner::Checkout {
-                command: checkout,
-                doing: "check out the change over the store".into(),
-                limit: CHECKOUT_LIMIT,
+            checkout: Some(Checkout {
+                command: Run::sh(&command, [branch.head.as_str(), ""]),
+                doing: "check out the store's commit".into(),
+                limit: build.checkout_limit,
             }),
-            setup: script.map(|script| (script, mint)),
-            after: vec![(
-                Run::sh(&layout.rearchive(), Vec::<String>::new()),
-                "archive the topped-up folders again".into(),
-                true,
-            )],
+            setup: Some((script, build.mint)),
+            after,
             measure: true,
-            noted,
-            logged,
+            noted: build.noted,
+            logged: build.logged,
         })
         .map_err(BuildFailed::Run)?;
-    Ok(Topped {
-        snapshot: made.snapshot.0,
+    let now = stores::now();
+    let store = Store {
+        repo: repo.to_string(),
         provider: runner.name().to_string(),
-        store: store.snapshot.clone(),
+        recipe: key,
+        commit: branch.head.clone(),
+        lockfiles: branch.lockfiles.clone(),
+        invalidated: branch.invalidated.clone(),
+        snapshot: made.snapshot.0,
         path: made.path,
-        bytes: made.bytes,
-        shown: made.shown,
-        setup_took: made.setup_took,
-        archives: layout.archives().to_string(),
-        worktree: worktree.to_string(),
-    })
-}
-
-/// Opens a work sandbox from a store with runner ([`Runner::open`]): work's request from the
-/// store's snapshot, the checkout [`checkout_from`] gives, and the file's `start` command held
-/// running; its checkout and start go without work's secrets. what names it in a failure, such as
-/// `the task's sandbox`.
-pub fn open_from(
-    runner: &Arc<Runner>,
-    from: FromStore,
-    work: runner::Work,
-    deadline: Instant,
-    what: &str,
-) -> Result<Opening, String> {
-    let snapshot = SnapshotId(from.store.snapshot.clone());
-    let (puts, checkout) = checkout_from(from)?;
-    let unset = work.secrets.clone();
-    let request = runner.work_request(runner::Work {
-        from: Some(snapshot),
-        ..work
-    });
-    Ok(runner.open(
-        runner::Open {
-            request,
-            puts,
-            checkout: Some((checkout, "the checkout from the dependency store".into())),
-            checkout_limit: runner::START_LIMIT,
-            start: true,
-            hold: true,
-            unset,
-            deadline,
-            what: what.into(),
-        },
-        None,
-    ))
+        image: file.image.clone(),
+        size_bytes: made.bytes.unwrap_or_default(),
+        built_at: now,
+        last_used_at: now,
+        setup_output: made.shown,
+        archives: Some(build.layout.archives().to_string()),
+        settings_file: build.settings_file.map(str::to_string),
+    };
+    index
+        .change(|stores| stores.push(store.clone()))
+        .map_err(BuildFailed::Index)?;
+    Ok(store)
 }
 
 /// The hooks of a store's build: its labels, the stop, and its log on standard error.
@@ -1783,7 +1366,7 @@ impl Hooks for BuildHooks {
 
 /// The providers eviction deletes from, each started once.
 #[derive(Default)]
-struct Providers(BTreeMap<String, Result<Provider, String>>);
+pub(crate) struct Providers(BTreeMap<String, Result<Provider, String>>);
 
 impl Providers {
     fn get(&mut self, config: &Config, name: &str) -> Result<&Provider, String> {
@@ -1800,7 +1383,7 @@ impl Providers {
     }
 
     /// Deletes store s from its provider and then from the index; says what it did.
-    fn delete_store(&mut self, stores: &Stores, s: &Store, now: i64) -> String {
+    pub(crate) fn delete_store(&mut self, stores: &Stores, s: &Store, now: i64) -> String {
         let provider = match self.get(&stores.config, &s.provider) {
             Ok(provider) => provider,
             Err(why) => {
@@ -1864,7 +1447,7 @@ fn repo_name(repo: &str) -> Result<(&str, &str), String> {
 }
 
 /// Refuses a product name that isn't lowercase letters, digits, and `-`.
-fn check_product(product: &str) -> Result<(), String> {
+pub(crate) fn check_product(product: &str) -> Result<(), String> {
     let ok = !product.is_empty()
         && product.len() <= 40
         && product
@@ -1903,7 +1486,7 @@ fn label_value(repo: &str) -> String {
 }
 
 /// Whether the process pid is alive, as another user's is too.
-fn alive(pid: i64) -> bool {
+pub(crate) fn alive(pid: i64) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
     };
@@ -1915,25 +1498,9 @@ fn alive(pid: i64) -> bool {
     killed == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-/// The object at key of v, made when missing.
-fn object<'a>(v: &'a mut Value, key: &str) -> &'a mut serde_json::Map<String, Value> {
-    if !v[key].is_object() {
-        v[key] = json!({});
-    }
-    v[key].as_object_mut().expect("an object")
-}
-
-/// The array at key of v, made when missing.
-fn array<'a>(v: &'a mut Value, key: &str) -> &'a mut Vec<Value> {
-    if !v[key].is_array() {
-        v[key] = json!([]);
-    }
-    v[key].as_array_mut().expect("an array")
-}
-
 /// The JSON of the file at path, a plain file, read without following a link or waiting on what
 /// isn't a file, such as a FIFO another user put in `usage/`, at most [`USAGE_MOST`] bytes.
-fn read_json(path: &Path) -> Option<Value> {
+pub(crate) fn read_json(path: &Path) -> Option<Value> {
     if !fs::symlink_metadata(path).ok()?.is_file() {
         return None;
     }
@@ -1950,7 +1517,7 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn pretty(v: &Value) -> String {
+pub(crate) fn pretty(v: &Value) -> String {
     serde_json::to_string_pretty(v).expect("JSON values encode")
 }
 

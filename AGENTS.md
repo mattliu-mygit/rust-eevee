@@ -11,7 +11,7 @@ turns their built-in setup steps into a script, keeps the index of dependency st
 whether work starts from one, holds the scripts that prepare an environment, runs a
 repository's setup environments and sandboxes on a provider for any product (`runner`), and owns
 the machine's dependency stores, which every product shares: their index and environment files in
-eevee's folders, their builds and eviction, run by the `eevee-env` command (`shared`, `cli`); the provider contract (`docs/contract.md`,
+eevee's folders, their builds and eviction, run by the `eevee-env` command (`shared`, `cli`), and the calls products make to use them (`from_store`); the provider contract (`docs/contract.md`,
 validated by `schema/contract-v1.json`); the conformance suite every provider must pass
 (`crates/conformance`); and the providers themselves. A provider is a program the products start
 as `<provider> serve` and speak JSON-RPC 2.0 to over its stdin and stdout, so a job can run in a

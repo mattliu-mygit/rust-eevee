@@ -15,8 +15,10 @@
 //!   makes a snapshot, and the sandbox work runs in, with the product's labels, records, stop,
 //!   and room for snapshots through [`runner::Hooks`].
 //! - [`shared`]: [`shared::Stores`], the stores of one machine, which every product on it shares:
-//!   the index and environment files in eevee's folders, the builds and eviction that
-//!   `eevee-env store sync` runs, and the calls a product makes to find, hold, and report stores.
+//!   the index and environment files in eevee's folders, and the builds and eviction that
+//!   `eevee-env store sync` runs, which only the stores' owner does.
+//! - [`from_store`]: the calls a product makes to find, hold, and report stores, make room on its
+//!   provider, and start work from a store: a sandbox, an eevee session, or a near miss topped up.
 //! - [`starter`]: a repository's starter environment file, from the lockfiles on its default
 //!   branch, which a product writes for a repository that has none.
 //! - [`cli`]: the `eevee-env` command (`eevee-env store status|sync|build|rebuild|evict`, and
@@ -49,6 +51,7 @@
 
 pub mod cli;
 pub mod file;
+pub mod from_store;
 pub mod prepare;
 pub mod runner;
 pub mod secrets;
