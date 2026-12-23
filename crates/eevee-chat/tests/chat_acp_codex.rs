@@ -110,7 +110,7 @@ fn turn(chat: &Chat, n: usize) -> Vec<(&'static str, String, String)> {
 fn devin_answers_continues_its_session_and_calls_the_products_tools() {
     let world = World::new("chat-devin");
     let config = world.devin();
-    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
     world.with_host(&config, || {
         actions::send(&world.store, &chat, "Hello?").unwrap();
         let read = world.ended(&chat, 1);
@@ -190,7 +190,7 @@ fn devin_answers_continues_its_session_and_calls_the_products_tools() {
 fn devin_stop_holds_the_queue_and_a_steer_stops_the_turn_and_runs_next() {
     let world = World::new("chat-devin-queue");
     let config = world.devin();
-    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
     world.with_host(&config, || {
         // "slow" holds its turn until cancelled.
         world.running(&chat, "slow", |_| world.logged("prompt").len() == 1);
@@ -233,7 +233,7 @@ fn devin_stop_holds_the_queue_and_a_steer_stops_the_turn_and_runs_next() {
 fn devin_approval_waits_for_the_answer_the_user_confirmed() {
     let world = World::new("chat-devin-approve");
     let config = world.devin();
-    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
     world.with_host(&config, || {
         actions::send(&world.store, &chat, "approve").unwrap();
         let (approval, title) = needs_you(&world, &chat);
@@ -268,7 +268,7 @@ fn devin_approval_waits_for_the_answer_the_user_confirmed() {
 fn devin_approval_offers_no_option_that_allows_more_than_the_call() {
     let world = World::new("chat-devin-always");
     let config = world.devin();
-    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
     world.with_host(&config, || {
         // Devin offers to allow the call this session, always in the project, or to switch to
         // bypass mode, too; the chat offers only to allow it once or reject it.
@@ -319,7 +319,7 @@ fn devin_approval_offers_no_option_that_allows_more_than_the_call() {
 fn cursor_asks_a_question_then_its_plan_and_calls_the_products_tools() {
     let world = World::new("chat-cursor");
     let config = world.cursor();
-    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
     world.with_host(&config, || {
         // Each of Cursor's prompts asks a question, then for its plan's approval.
         actions::send(&world.store, &chat, "Which one?").unwrap();
@@ -378,7 +378,7 @@ fn cursor_asks_a_question_then_its_plan_and_calls_the_products_tools() {
 fn codex_answers_continues_its_thread_and_calls_the_products_tools() {
     let world = World::new("chat-codex");
     let config = world.codex();
-    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
     world.with_host(&config, || {
         actions::send(&world.store, &chat, "Hello?").unwrap();
         let read = world.ended(&chat, 1);
@@ -429,7 +429,7 @@ fn codex_answers_continues_its_thread_and_calls_the_products_tools() {
 fn codex_takes_a_steer_into_its_running_turn() {
     let world = World::new("chat-codex-steer");
     let config = world.codex();
-    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
     world.with_host(&config, || {
         // "slow" streams "Work", then holds its turn until steered or interrupted.
         let working = |read: &Chat| said(read).iter().any(|said| said.1 == "Work");
@@ -495,7 +495,7 @@ fn codex_takes_a_steer_into_its_running_turn() {
 fn codex_stop_holds_the_queue_and_requests_wait_for_confirmed_answers() {
     let world = World::new("chat-codex-requests");
     let config = world.codex();
-    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
     world.with_host(&config, || {
         let working = |read: &Chat| said(read).iter().any(|said| said.1 == "Work");
         world.running(&chat, "slow", working);

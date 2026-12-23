@@ -9,7 +9,9 @@
 //! text again from its own copy and sends the answer only when the fingerprints match; otherwise
 //! the request still waits and a note says the answer answered nothing. So an answer the user
 //! didn't confirm, one to a request changed in the store since, or with other guidance than the
-//! user saw, answers nothing.
+//! user saw, answers nothing. The text also names what the chat is for, its context
+//! ([`new_chat`]), which [`answer_text`] and the host both read from the store, so an answer
+//! confirmed over another context, or none, answers nothing too.
 
 use eevee::events::ApprovalKind;
 use sha2::{Digest, Sha256};
@@ -19,9 +21,18 @@ use crate::store::{Change, Given, Reply, Steer, Store};
 use crate::{ChatId, Error, Result};
 
 /// Makes an idle chat holding the product's `settings`, which [`crate::ChatConfig::spec`] turns
-/// into its session's spec, and returns its id.
-pub fn new_chat(store: &dyn Store, settings: serde_json::Value) -> Result<ChatId> {
-    store.create(settings)
+/// into its session's spec, and `context`, a line saying what the chat is for, such as "Rotom
+/// request: book a table for two", which the text the user confirms an answer with names
+/// ([`answer_text`]); returns its id. Refused for a context that is only white space, longer
+/// than [`crate::store::CONTEXT_MAX`] characters, or more than one line ([`Head::new`]).
+///
+/// [`Head::new`]: crate::store::Head::new
+pub fn new_chat(
+    store: &dyn Store,
+    settings: serde_json::Value,
+    context: Option<&str>,
+) -> Result<ChatId> {
+    store.create(settings, context.map(str::to_string))
 }
 
 /// Sends the user's `text` to the chat: an idle chat waits for a host to run it; otherwise it
@@ -67,7 +78,8 @@ pub fn queue_resume(store: &dyn Store, chat: &ChatId) -> Result<()> {
 }
 
 /// The text the user confirms to answer the approval or question `request` (its item's id)
-/// with `reply`: what the agent asks and the answer, guidance included. Refused when the chat's
+/// with `reply`: the chat's context, when it has one, what the agent asks, and the answer,
+/// guidance included. Refused when the chat's
 /// turn doesn't wait on `request`, or `reply` doesn't fit it: an option it doesn't offer,
 /// guidance that is empty or goes with an option that doesn't reject the call once, or answers
 /// to a question that are empty or more than its questions.
@@ -88,7 +100,7 @@ pub fn answer_text(
         .find(|item| item.id() == request)
         .filter(|_| waits)
         .ok_or_else(|| Error::refused(format!("nothing answered: no request {request} waits")))?;
-    shown(chat, item, reply)
+    shown(chat, stored.head.context.as_deref(), item, reply)
 }
 
 /// Records the user's answer to `request` with `fingerprint`, the [`fingerprint`] of the
@@ -120,9 +132,15 @@ pub fn fingerprint(text: &str) -> String {
     format!("{:x}", Sha256::digest(text))
 }
 
-/// The text confirming `reply` to the approval or question `item` of `chat`, as JSON, which the
-/// host makes again from the item it holds to check an answer.
-pub(crate) fn shown(chat: &ChatId, item: &Item, reply: &Reply) -> Result<String> {
+/// The text confirming `reply` to the approval or question `item` of `chat`, whose context is
+/// `context`, as JSON, which the host makes again from the item it holds and the context the
+/// store holds to check an answer. Its keys come in a fixed order, `chat` and `context` first.
+pub(crate) fn shown(
+    chat: &ChatId,
+    context: Option<&str>,
+    item: &Item,
+    reply: &Reply,
+) -> Result<String> {
     let refused = |why: String| Err(Error::refused(format!("nothing answered: {why}")));
     let shown = match (item, reply) {
         (
@@ -140,7 +158,6 @@ pub(crate) fn shown(chat: &ChatId, item: &Item, reply: &Reply) -> Result<String>
                 return refused(format!("{option} isn't one of {}", ids.join(", ")));
             };
             let mut shown = serde_json::json!({
-                "chat": chat,
                 "request": id,
                 "agent_asks": title,
                 "detail": detail,
@@ -177,7 +194,7 @@ pub(crate) fn shown(chat: &ChatId, item: &Item, reply: &Reply) -> Result<String>
                     serde_json::json!({"question": question.question, "answer": answer})
                 })
                 .collect();
-            serde_json::json!({"chat": chat, "request": id, "agent_asks": answered})
+            serde_json::json!({"request": id, "agent_asks": answered})
         }
         (Item::Approval { .. }, Reply::Answers(_)) => {
             return refused("an approval is answered with one of its options".into());
@@ -187,7 +204,16 @@ pub(crate) fn shown(chat: &ChatId, item: &Item, reply: &Reply) -> Result<String>
         }
         _ => return refused(format!("{} isn't an approval or a question", item.id())),
     };
-    Ok(serde_json::to_string_pretty(&shown).expect("JSON encodes") + "\n")
+    let serde_json::Value::Object(asked) = shown else {
+        unreachable!("both arms make an object");
+    };
+    let mut text = serde_json::Map::new();
+    text.insert("chat".into(), chat.as_str().into());
+    if let Some(context) = context {
+        text.insert("context".into(), context.into());
+    }
+    text.extend(asked);
+    Ok(serde_json::to_string_pretty(&text).expect("JSON encodes") + "\n")
 }
 
 /// The chat in format 1, as the product's page renders it; `NotFound` for an unknown chat.

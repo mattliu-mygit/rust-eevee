@@ -307,7 +307,7 @@ mod tests {
         let temp =
             Temp(std::env::temp_dir().join(format!("eevee-chat-tools-{}", random_hex(8).unwrap())));
         let store = FileStore::new(&temp.0).unwrap();
-        let chat = store.create(json!({})).unwrap();
+        let chat = store.create(json!({}), None).unwrap();
         if running {
             let host = HostId::new().unwrap();
             store

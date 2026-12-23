@@ -4,7 +4,9 @@
 //! Three parts run in the product's own processes:
 //!
 //! - The product's actions call [`actions`]: [`actions::new_chat`] makes a chat holding the
-//!   product's own settings (a JSON value, such as which CLI and model it runs),
+//!   product's own settings (a JSON value, such as which CLI and model it runs) and, if the
+//!   product gives one, its context, a line saying what the chat is for, which the text
+//!   confirming each answer names,
 //!   [`actions::send`] adds the user's message, or queues it while a turn runs,
 //!   [`actions::steer`], [`actions::stop`], and the `queue_*` actions change the running turn
 //!   and the queue, [`actions::answer_text`] and [`actions::answer_apply`] answer the agent's

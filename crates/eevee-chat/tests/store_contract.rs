@@ -6,7 +6,7 @@ mod support;
 
 use eevee::events::EndReason;
 use eevee_chat::format::{Asked, Item, Status};
-use eevee_chat::store::{Change, FileStore, Given, Reply, Steer, Step, Store};
+use eevee_chat::store::{CONTEXT_MAX, Change, FileStore, Given, Reply, Steer, Step, Store};
 use eevee_chat::{ChatId, HostId, Kind};
 use serde_json::json;
 use support::Folder;
@@ -22,16 +22,36 @@ fn suite(store: &dyn Store) {
         last = now;
     };
 
-    // A new chat is idle, unclaimed, with no session and no items, and keeps its settings.
+    // A new chat is idle, unclaimed, with no session and no items, and keeps its settings and
+    // context.
     let settings = json!({"agent": "claude", "nested": {"list": [1, 2]}});
-    let chat = store.create(settings.clone()).unwrap();
+    let context = "Rotom request: book a table for two";
+    let chat = store
+        .create(settings.clone(), Some(context.into()))
+        .unwrap();
     moved("create");
     let stored = store.read(&chat).unwrap();
     assert_eq!(stored.head.settings, settings);
+    assert_eq!(stored.head.context.as_deref(), Some(context));
     assert_eq!(stored.head.status, Status::Idle);
     assert_eq!(stored.head.claim, None);
     assert_eq!(stored.head.session_id, None);
     assert!(stored.items.is_empty());
+    assert!(store.active().unwrap().is_empty());
+
+    // A context is one line of 1 to CONTEXT_MAX characters, characters rather than bytes; any
+    // other is refused, writing nothing.
+    let longest = "é".repeat(CONTEXT_MAX);
+    let made = store.create(json!({}), Some(longest.clone())).unwrap();
+    moved("create");
+    assert_eq!(store.read(&made).unwrap().head.context, Some(longest));
+    let too_long = "x".repeat(CONTEXT_MAX + 1);
+    let before = store.changes().unwrap();
+    for bad in ["", "  ", &too_long, "two\nlines", "two\rlines", "a\ttab"] {
+        let error = store.create(json!({}), Some(bad.into())).unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{bad:?}: {error}");
+    }
+    assert_eq!(store.changes().unwrap(), before, "a refused create wrote");
     assert!(store.active().unwrap().is_empty());
 
     // An unknown chat is NotFound, for reads and writes.
@@ -163,8 +183,9 @@ fn suite(store: &dyn Store) {
     assert!(store.claim(&chat, &two).unwrap());
 
     // Each chat keeps its own head and items.
-    let second = store.create(json!(null)).unwrap();
+    let second = store.create(json!(null), None).unwrap();
     assert_ne!(second, chat);
+    assert_eq!(store.read(&second).unwrap().head.context, None);
     store.update(&second, send("Second")).unwrap();
     assert!(store.read(&second).unwrap().items.len() == 1);
     let mut expected = vec![
@@ -209,7 +230,7 @@ fn end(reason: EndReason, error: Option<&str>) -> Step {
 
 /// A new chat whose turn for "First" runs, held by a new host.
 fn running(store: &dyn Store) -> (ChatId, HostId) {
-    let chat = store.create(json!({})).unwrap();
+    let chat = store.create(json!({}), None).unwrap();
     let host = HostId::new().unwrap();
     store.update(&chat, send("First")).unwrap();
     assert!(store.claim(&chat, &host).unwrap());
@@ -564,7 +585,7 @@ fn recovery_rules(store: &dyn Store) {
     store.update(&left_running, send("Queued")).unwrap();
     let (left_stopping, _) = running(store);
     store.update(&left_stopping, Change::Stop).unwrap();
-    let left_waiting = store.create(json!({})).unwrap();
+    let left_waiting = store.create(json!({}), None).unwrap();
     store.update(&left_waiting, send("Waiting")).unwrap();
     assert!(store.claim(&left_waiting, &HostId::new().unwrap()).unwrap());
 

@@ -1,7 +1,7 @@
 //! Where chats live: the [`Store`] trait, the rules every change follows ([`Change::apply`]),
 //! and [`FileStore`], which keeps chats as files in the product's state folder.
 //!
-//! A store keeps each chat as its [`Head`] (its settings, status, claim, session id, and queue) and its
+//! A store keeps each chat as its [`Head`] (its settings, context, status, claim, session id, and queue) and its
 //! items, which only grow: an item that changes, such as an answer the agent is still writing,
 //! is added again with the same id and replaces the earlier one where it stood. Each
 //! [`Store::update`] is one step of the chat's rules, made atomically: the store reads the head,
@@ -22,8 +22,9 @@ use crate::{ChatId, Error, HostId, Result, now_ms, random_hex};
 /// Storage for chats, shared by the product's actions and its host, which may run in different
 /// processes. Every write is atomic, and every write moves [`Store::changes`].
 pub trait Store: Send + Sync {
-    /// A new idle chat holding the product's `settings`.
-    fn create(&self, settings: serde_json::Value) -> Result<ChatId>;
+    /// A new idle chat holding the product's `settings` and `context`, its head made by
+    /// [`Head::new`], whose refusal it returns unchanged, with nothing written.
+    fn create(&self, settings: serde_json::Value, context: Option<String>) -> Result<ChatId>;
     /// The chat's head and its items, each item at its latest; `NotFound` for an unknown chat.
     fn read(&self, chat: &ChatId) -> Result<Stored>;
     /// Makes `change` to the chat: reads its head, runs [`Change::apply`], adds the items it
@@ -44,6 +45,10 @@ pub trait Store: Send + Sync {
 pub struct Head {
     /// The product's own settings, as [`Store::create`] got them.
     pub settings: serde_json::Value,
+    /// A line saying what the chat is for, such as the user's request it works on, which the
+    /// text the user confirms an answer with names ([`crate::actions::answer_text`]). Set once,
+    /// as [`Store::create`] got it.
+    pub context: Option<String>,
     pub status: Status,
     /// The host run that holds the chat, if one does.
     pub claim: Option<HostId>,
@@ -95,11 +100,27 @@ pub enum Reply {
     Answers(Vec<String>),
 }
 
+/// The most characters a chat's context has ([`Head::new`]): a short line, which a
+/// confirmation dialog shows whole.
+pub const CONTEXT_MAX: usize = 200;
+
 impl Head {
-    /// A new chat's head: idle, unclaimed, no session yet, nothing queued.
-    pub fn new(settings: serde_json::Value) -> Head {
-        Head {
+    /// A new chat's head: idle, unclaimed, no session yet, nothing queued. Refused when
+    /// `context` is only white space, longer than [`CONTEXT_MAX`] characters, or holds a control
+    /// character, such as a line break.
+    pub fn new(settings: serde_json::Value, context: Option<String>) -> Result<Head> {
+        if let Some(text) = &context
+            && (text.trim().is_empty()
+                || text.chars().count() > CONTEXT_MAX
+                || text.chars().any(char::is_control))
+        {
+            return Err(Error::refused(format!(
+                "a chat's context is one line of 1 to {CONTEXT_MAX} characters, and {text:?} isn't"
+            )));
+        }
+        Ok(Head {
             settings,
+            context,
             status: Status::Idle,
             claim: None,
             session_id: None,
@@ -107,7 +128,7 @@ impl Head {
             queue_held: false,
             waiting: Vec::new(),
             steering: false,
-        }
+        })
     }
 
     /// Makes `message` the user's item of the turn the chat then waits to run.
@@ -615,12 +636,13 @@ impl FileStore {
 }
 
 impl Store for FileStore {
-    fn create(&self, settings: serde_json::Value) -> Result<ChatId> {
+    fn create(&self, settings: serde_json::Value, context: Option<String>) -> Result<ChatId> {
+        let head = Head::new(settings, context)?;
         let _lock = self.lock()?;
         let chat = ChatId::new()?;
         let folder = self.folder(&chat);
         fs::create_dir(&folder).map_err(|e| failed("create", &folder, e))?;
-        self.save(&chat, &Head::new(settings))?;
+        self.save(&chat, &head)?;
         self.bump()?;
         Ok(chat)
     }

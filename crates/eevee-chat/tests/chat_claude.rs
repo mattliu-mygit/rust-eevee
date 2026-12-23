@@ -96,7 +96,7 @@ fn trickled() -> [(&'static str, String, String); 3] {
 fn a_message_gets_the_agents_answer_and_the_next_continues_its_session() {
     let world = World::new("chat-claude-answer");
     let config = world.claude(1);
-    let chat = actions::new_chat(&world.store, json!({"model": "sonnet"})).unwrap();
+    let chat = actions::new_chat(&world.store, json!({"model": "sonnet"}), None).unwrap();
     assert_eq!(
         actions::read(&world.store, &chat).unwrap().status,
         Status::Idle
@@ -152,7 +152,7 @@ fn a_message_gets_the_agents_answer_and_the_next_continues_its_session() {
 fn stopping_the_host_interrupts_a_running_turn() {
     let world = World::new("chat-claude-stop");
     let config = world.claude(1);
-    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
     world.with_host(&config, || {
         // "trickle" streams "Work" and "ing", then holds its turn until interrupted; the text so
         // far reaches the store while it runs.
@@ -184,7 +184,7 @@ fn stopping_the_host_interrupts_a_running_turn() {
 fn an_approval_waits_for_the_answer_the_user_confirmed() {
     let world = World::new("chat-claude-approve");
     let config = world.claude(1);
-    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
     world.with_host(&config, || {
         // "approve" asks before a Write.
         actions::send(&world.store, &chat, "approve").unwrap();
@@ -304,10 +304,78 @@ fn an_approval_waits_for_the_answer_the_user_confirmed() {
 }
 
 #[test]
+fn the_text_the_user_confirms_names_the_chats_context() {
+    let world = World::new("chat-claude-context");
+    let config = world.claude(1);
+    let context = "Rotom request: book a table for two";
+    let chat = actions::new_chat(&world.store, json!({}), Some(context)).unwrap();
+    world.with_host(&config, || {
+        actions::send(&world.store, &chat, "approve").unwrap();
+        let (approval, _) = needs_you(&world, &chat);
+
+        // The context comes second, after the chat's id, in the text the user confirms.
+        let allow = option("allow", None);
+        let text = actions::answer_text(&world.store, &chat, &approval, &allow).unwrap();
+        let shown: serde_json::Map<String, Value> = serde_json::from_str(&text).unwrap();
+        let keys: Vec<&str> = shown.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "chat",
+                "context",
+                "request",
+                "agent_asks",
+                "detail",
+                "answer",
+                "option_id",
+                "kind"
+            ]
+        );
+        assert_eq!(shown["context"], context);
+        let pretty = |text: &serde_json::Map<String, Value>| {
+            serde_json::to_string_pretty(text).unwrap() + "\n"
+        };
+        assert_eq!(pretty(&shown), text);
+
+        // An answer confirmed over the text without the context, or with another, answers
+        // nothing: the request still waits.
+        let mut without = shown.clone();
+        without.shift_remove("context");
+        let mut another = shown.clone();
+        another["context"] = "Rotom request: book a table for six".into();
+        for (n, confirmed) in [without, another].iter().enumerate() {
+            let fingerprint = actions::fingerprint(&pretty(confirmed));
+            actions::answer_apply(&world.store, &chat, &approval, allow.clone(), &fingerprint)
+                .unwrap();
+            let read = world.wait(&chat, |read| notes(read) == n + 1);
+            assert_eq!(read.status, Status::NeedsYou);
+            let waiting = world.store.read(&chat).unwrap().head.waiting;
+            assert_eq!((waiting.len(), waiting[0].answer.is_none()), (1, true));
+        }
+        assert!(world.behaviors().is_empty(), "{:?}", world.behaviors());
+
+        // The answer confirmed over the text with it allows the call.
+        let fingerprint = actions::fingerprint(&text);
+        actions::answer_apply(&world.store, &chat, &approval, allow, &fingerprint).unwrap();
+        let read = world.ended(&chat, 1);
+        assert_eq!(
+            said(&read)[2..],
+            [
+                item("note", NOT_CONFIRMED, ""),
+                item("note", NOT_CONFIRMED, ""),
+                item("assistant", "Wrote it.", "streaming false"),
+                item("ended", "Completed", ""),
+            ]
+        );
+    });
+    assert_eq!(world.behaviors(), ["allow"]);
+}
+
+#[test]
 fn a_guided_answer_denies_the_call_and_the_guidance_runs_next() {
     let world = World::new("chat-claude-guide");
     let config = world.claude(1);
-    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
     world.with_host(&config, || {
         actions::send(&world.store, &chat, "approve").unwrap();
         let (approval, title) = needs_you(&world, &chat);
@@ -336,7 +404,7 @@ fn a_guided_answer_denies_the_call_and_the_guidance_runs_next() {
 fn stopping_while_an_approval_waits_denies_it() {
     let world = World::new("chat-claude-approve-stop");
     let config = world.claude(1);
-    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
     world.with_host(&config, || {
         actions::send(&world.store, &chat, "approve").unwrap();
         actions::send(&world.store, &chat, "Later").unwrap();
@@ -367,7 +435,7 @@ fn stopping_while_an_approval_waits_denies_it() {
 fn a_turn_that_ends_while_an_approval_waits_denies_it() {
     let world = World::new("chat-claude-approve-ended");
     let config = world.claude(1);
-    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
     world.with_host(&config, || {
         // "withdraw" asks, then withdraws the request, which fails the turn.
         actions::send(&world.store, &chat, "withdraw").unwrap();
@@ -389,7 +457,7 @@ fn a_turn_that_ends_while_an_approval_waits_denies_it() {
 fn a_question_waits_for_the_answers_the_user_confirmed() {
     let world = World::new("chat-claude-question");
     let config = world.claude(1);
-    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
     world.with_host(&config, || {
         // "question" asks one question with the options BLUE and GREEN.
         actions::send(&world.store, &chat, "question").unwrap();
@@ -431,7 +499,7 @@ fn a_question_waits_for_the_answers_the_user_confirmed() {
 fn a_chat_whose_settings_make_no_spec_ends_its_turn_failed() {
     let world = World::new("chat-claude-refuse");
     let config = world.claude(1);
-    let chat = actions::new_chat(&world.store, json!({"refuse": "no such agent"})).unwrap();
+    let chat = actions::new_chat(&world.store, json!({"refuse": "no such agent"}), None).unwrap();
     world.with_host(&config, || {
         actions::send(&world.store, &chat, "Hello?").unwrap();
         let read = world.ended(&chat, 1);
@@ -455,7 +523,7 @@ fn a_host_running_one_chat_at_a_time_answers_each_in_turn() {
     let world = World::new("chat-claude-one-at-a-time");
     let config = world.claude(1);
     let chats: Vec<ChatId> = (0..3)
-        .map(|_| actions::new_chat(&world.store, json!({})).unwrap())
+        .map(|_| actions::new_chat(&world.store, json!({}), None).unwrap())
         .collect();
     world.with_host(&config, || {
         for chat in &chats {
@@ -484,7 +552,7 @@ fn a_host_running_one_chat_at_a_time_answers_each_in_turn() {
 fn queued_messages_run_in_order_and_only_queued_ones_change() {
     let world = World::new("chat-claude-queue");
     let config = world.claude(1);
-    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
     // With no host running, the first message waits and the rest queue behind it.
     for text in ["First", "One", "Two", "Three"] {
         actions::send(&world.store, &chat, text).unwrap();
@@ -522,7 +590,7 @@ fn queued_messages_run_in_order_and_only_queued_ones_change() {
 fn steering_a_queued_message_interrupts_the_turn_and_runs_it_next() {
     let world = World::new("chat-claude-steer-queued");
     let config = world.claude(1);
-    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
     world.with_host(&config, || {
         world.trickle(&chat);
         actions::send(&world.store, &chat, "One").unwrap();
@@ -542,7 +610,7 @@ fn steering_a_queued_message_interrupts_the_turn_and_runs_it_next() {
 fn steering_new_text_interrupts_the_turn_and_runs_it_before_the_queue() {
     let world = World::new("chat-claude-steer-text");
     let config = world.claude(1);
-    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
     world.with_host(&config, || {
         world.trickle(&chat);
         actions::send(&world.store, &chat, "Queued").unwrap();
@@ -559,7 +627,7 @@ fn steering_new_text_interrupts_the_turn_and_runs_it_before_the_queue() {
 fn a_stop_holds_the_queue_until_resumed_or_steered() {
     let world = World::new("chat-claude-stop-holds");
     let config = world.claude(1);
-    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
     world.with_host(&config, || {
         world.trickle(&chat);
         actions::send(&world.store, &chat, "Later").unwrap();
@@ -612,7 +680,7 @@ fn a_host_killed_mid_turn_leaves_the_turn_for_the_next_to_end() {
         }
     }
     let world = World::new("chat-claude-crash");
-    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
     let mut host = Killed(
         Command::new(std::env::current_exe().unwrap())
             .args([
@@ -683,7 +751,7 @@ fn the_agent_calls_the_products_tools_without_asking_and_proposes() {
         plugin_state: state.clone(),
         writable: Vec::new(),
     });
-    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
     world.with_host(&config, || {
         // The stand-in asks before a tool call no --allowedTools rule allows, so a turn that
         // ends without waiting on the user called it without asking.

@@ -17,7 +17,8 @@
 //! on this machine, and Codex, whose session keeps its thread only with them, with the user's
 //! own config. `REAL_CHAT_LEVEL=auto` runs it at `auto` instead (Codex's `on-request`, where
 //! `ask` is its `untrusted`). Each line typed is a message; it prints each item as it settles,
-//! and asks for the answer to each approval. An empty line or end of input stops it.
+//! and asks for the answer to each approval, printing the text it confirms the answer with, which
+//! names the chat's context. An empty line or end of input stops it.
 
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -124,7 +125,12 @@ fn main() {
         writable: Vec::new(),
     });
 
-    let chat = actions::new_chat(&store, serde_json::json!({})).unwrap();
+    let chat = actions::new_chat(
+        &store,
+        serde_json::json!({}),
+        Some("A hand check of the chat layer"),
+    )
+    .unwrap();
     println!(
         "chat: {chat}\ntranscript: {}",
         store.folder(&chat).join("transcript").display()
@@ -192,6 +198,7 @@ fn talk(store: &FileStore, chat: &ChatId) {
                 };
                 match actions::answer_text(store, chat, &id, &reply) {
                     Ok(text) => {
+                        print!("confirmed:\n{text}");
                         let fingerprint = actions::fingerprint(&text);
                         actions::answer_apply(store, chat, &id, reply, &fingerprint).unwrap();
                         answered.push(id);

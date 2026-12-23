@@ -29,10 +29,11 @@
 //! When the agent asks to approve a call or asks the user a question, the chat's thread adds it
 //! to the chat ([`Step::Ask`]), which then waits on the user, and keeps the request as the agent
 //! asked it in memory, less an approval's options that would allow such calls from then on
-//! (`allow_always`), which a chat doesn't offer. The user's answer comes through the store ([`Change::Answer`]): the
-//! polling loop tells the thread, which sends the answer to the agent only when its fingerprint
-//! is that of the text it makes from the request it holds ([`crate::actions`] says why), and
-//! otherwise drops it with a note, the request still waiting. A guided answer rejects the call
+//! (`allow_always`), which a chat doesn't offer. The user's answer comes through the store
+//! ([`Change::Answer`]): the polling loop tells the thread, which sends the answer to the agent
+//! only when its fingerprint is that of the text it makes from the request it holds and the
+//! chat's context in the store ([`crate::actions`] says why), and otherwise drops it with a
+//! note, the request still waiting. A guided answer rejects the call
 //! once, then steers the turn with the user's guidance. A request nobody answered is denied:
 //! when the user stops the turn, or the host does, the interrupt answers it cancelled, and so
 //! does the turn's end.
@@ -424,17 +425,24 @@ impl Chat<'_> {
     }
 
     /// Sends the agent each answer the store holds to a request in `asked` whose fingerprint is
-    /// that of the text made from the request as the agent asked it, and drops every other
-    /// answer with a note. A guided answer then steers the turn with the user's guidance.
+    /// that of the text made from the request as the agent asked it and the chat's context as
+    /// the store holds it, and drops every other answer with a note. A guided answer then
+    /// steers the turn with the user's guidance.
     fn answer(&self, turn: &Turn, asked: &mut Vec<Request>, signals: &Signals) -> Result<()> {
-        for waiting in self.store.read(self.id)?.head.waiting {
+        let head = self.store.read(self.id)?.head;
+        for waiting in head.waiting {
             let Some(given) = waiting.answer else {
                 continue;
             };
             let held = (asked.iter()).position(|request| request.item.id() == waiting.id);
             let confirmed = held.filter(|&at| {
-                actions::shown(self.id, &asked[at].item, &given.reply)
-                    .is_ok_and(|text| actions::fingerprint(&text) == given.fingerprint)
+                actions::shown(
+                    self.id,
+                    head.context.as_deref(),
+                    &asked[at].item,
+                    &given.reply,
+                )
+                .is_ok_and(|text| actions::fingerprint(&text) == given.fingerprint)
             });
             let Some(at) = confirmed else {
                 let why = if held.is_some() {
