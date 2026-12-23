@@ -626,6 +626,49 @@ fn a_relay_that_breaks_the_protocol_ends_the_bridges() {
     });
 }
 
+/// Bridges that broke while the CLI ran stay in the outcome through what runs after the CLI's
+/// command, its after commands and the read back of its output; a run that fails there has no
+/// outcome, and its error says only why it failed.
+#[test]
+fn bridges_that_broke_are_reported_after_the_after_commands() {
+    let cases = [("after-ok", "true", true), ("after-fails", "exit 3", false)];
+    let worlds: Vec<World> = (cases.iter())
+        .map(|(name, ..)| {
+            let world = World::new(&format!("bridge-after-{name}"));
+            forging_relay(
+                &world,
+                "tmp/forged.sock",
+                &frame(0, OPEN, &0u32.to_be_bytes()),
+            );
+            claude_waiting(&world, RELAY_ENDED);
+            world
+        })
+        .collect();
+    support::side_by_side(cases.len(), |case| {
+        let (name, after, succeeds) = cases[case];
+        let world = &worlds[case];
+        let provider = world.provider();
+        let mut spec = world.spec(claude(), Level::None, &provider);
+        spec.additions.sockets = vec![bridge("/tmp/forged.sock", world.socket("s.sock"))];
+        spec.after = vec![after.into()];
+        let (outcome, events) = run(&spec, "Go.");
+        assert_eq!(bridge_statuses(&events).len(), 1, "{name}: {events:?}");
+        match (outcome, succeeds) {
+            (Ok(outcome), true) => {
+                assert_eq!(outcome.bridges_failed, ["/tmp/forged.sock"], "{name}")
+            }
+            (Err(error), false) => {
+                assert!(
+                    error.message.contains("after command 1 of 1 exited 3"),
+                    "{name}: {error}"
+                )
+            }
+            (outcome, _) => panic!("{name}: {outcome:?}"),
+        }
+        assert!(world.environments().is_empty(), "{name}");
+    });
+}
+
 /// The relay opens one connection more than 32 at once: this machine answers it with an abort
 /// and carries on, the bridges unbroken.
 #[test]
