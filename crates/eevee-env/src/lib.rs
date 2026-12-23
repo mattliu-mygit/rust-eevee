@@ -65,3 +65,88 @@ pub use secrets::{Minted, Minter, Minting, SecretSource, SecretValue, SetupSecre
 pub use steps::{
     Changes, Context, Install, Setup, Step, Tool, Where, in_skipped_folder, skipped_folder,
 };
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::process::Command;
+    use std::time::Duration;
+
+    use eevee_os::process::{Limits, RunError, run};
+
+    /// What shellcheck isn't asked about, as the scripts mean it: a variable a script reads that
+    /// its caller, an `eval`, or a trap's string sets (SC2154); a `cd` without `|| exit` under
+    /// `set -e` (SC2164); and `local x=`, an empty value on purpose (SC1007).
+    const SHELLCHECK_OFF: &str = "SC2154,SC2164,SC1007";
+
+    /// Each script in `scripts/` parses: shell scripts (`*.sh`, run as `sh -c`) through `bash -n`
+    /// and `shellcheck -s sh`, the setup's bash (`*.bash`) through `bash -n` and
+    /// `shellcheck -s bash`, and Perl (`*.pl`) through `perl -c`; a tool that isn't installed is
+    /// skipped.
+    #[test]
+    fn every_script_parses() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/scripts");
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let checks: &[&[&str]] = match path.extension().and_then(|kind| kind.to_str()) {
+                Some("sh") => &[
+                    &["bash", "-n"],
+                    &[
+                        "shellcheck",
+                        "-s",
+                        "sh",
+                        "-S",
+                        "warning",
+                        "-e",
+                        SHELLCHECK_OFF,
+                        "-",
+                    ],
+                ],
+                Some("bash") => &[
+                    &["bash", "-n"],
+                    &[
+                        "shellcheck",
+                        "-s",
+                        "bash",
+                        "-S",
+                        "warning",
+                        "-e",
+                        SHELLCHECK_OFF,
+                        "-",
+                    ],
+                ],
+                Some("pl") => &[&["perl", "-c", "-"]],
+                _ => panic!("{name} is neither a shell script (.sh, .bash) nor Perl (.pl)"),
+            };
+            for check in checks {
+                parses(&name, &text, check);
+            }
+        }
+    }
+
+    /// Runs `check` with the script `text` on its stdin, failing the test unless it exits 0; a
+    /// check whose program isn't installed is skipped, saying so.
+    fn parses(name: &str, text: &str, check: &[&str]) {
+        let limits = Limits {
+            limit: Some(Duration::from_secs(60)),
+            stop: None,
+        };
+        let mut command = Command::new(check[0]);
+        command.args(&check[1..]);
+        match run(&mut command, Some(text.as_bytes()), 64 * 1024, limits) {
+            Ok(ran) => assert!(
+                ran.status.success(),
+                "{} on {name}: {}{}",
+                check[0],
+                String::from_utf8_lossy(&ran.stdout),
+                String::from_utf8_lossy(&ran.stderr)
+            ),
+            Err(RunError::Spawn(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("{} isn't installed: {name} not checked with it", check[0]);
+            }
+            Err(e) => panic!("{} on {name}: {e:?}", check[0]),
+        }
+    }
+}

@@ -1,0 +1,1 @@
+unset "$1" && exec 3>&1 >>"$2" 2>&1 </dev/null && cd "$3" && sh -c "$4" 3>&- && printf ready >&3 && exec 3>&- && while :; do sleep 3600; done

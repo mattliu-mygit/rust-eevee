@@ -44,6 +44,11 @@ npx tsc --noEmit
 `docs/contract.md` decodes into its Rust type, encodes back unchanged, and fits the schema. Change
 the document, the schema, and the types together.
 
+The shell and Perl scripts eevee and eevee-env run in an environment are files, read with
+`include_str!`: `crates/eevee/src/provider/scripts/` and `crates/eevee-env/src/scripts/`. Each
+crate's `every_script_parses` test checks them with `bash -n`, `shellcheck`, and `perl -c`,
+skipping a tool that isn't installed; install `shellcheck` before changing a script.
+
 ## Constraints
 
 - The contract version is `1`. A provider lists the versions it speaks in `initialize`; the client

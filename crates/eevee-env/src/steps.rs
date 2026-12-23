@@ -807,136 +807,14 @@ fn parent(path: &str) -> &str {
 /// PROJECTS NONE installs each project of the newline-separated list, saying NONE when there is
 /// none; ee_install installs one; ee_nearest and ee_all list projects; ee_run runs a run step.
 /// Written for bash 3.2 and later.
-const PRELUDE: &str = r#"ee_note() { printf 'setup: %s\n' "$*"; }
-ee_limit() {
-  local ee_seconds=$1
-  shift
-  if command -v timeout >/dev/null 2>&1; then timeout -k 10 "$ee_seconds" "$@"; else "$@"; fi
-}
-ee_nearest() {
-  local ee_files=$1 ee_out= ee_d ee_f
-  shift
-  for ee_d in "$@"; do
-    while :; do
-      for ee_f in $ee_files; do
-        if [ -f "$ee_checkout/$ee_d/$ee_f" ]; then
-          case $'\n'"$ee_out" in
-            *$'\n'"$ee_d"$'\n'*) ;;
-            *) ee_out="$ee_out$ee_d"$'\n' ;;
-          esac
-          break 2
-        fi
-      done
-      [ "$ee_d" = . ] && break
-      case $ee_d in
-        */*) ee_d=${ee_d%/*} ;;
-        *) ee_d=. ;;
-      esac
-    done
-  done
-  printf '%s' "$ee_out"
-}
-ee_all() {
-  local ee_names=() ee_f ee_p
-  for ee_f in $1; do ee_names+=(-o -name "$ee_f"); done
-  find "$ee_checkout" -mindepth 1 \( @SKIPPED@ \) -prune \
-    -o -type f \( "${ee_names[@]:1}" \) -print 2>/dev/null |
-    while IFS= read -r ee_p; do
-      ee_p=${ee_p#"$ee_checkout"}
-      ee_p=${ee_p#/}
-      dirname "$ee_p"
-    done | LC_ALL=C sort -u
-}
-ee_install() {
-  local ee_tool=$1 ee_dir=$2 ee_seconds=$3 ee_token=$4 ee_program=$5 ee_where ee_f ee_found= ee_status ee_started
-  if [ "$ee_dir" = . ]; then ee_where="at the checkout's root"; else ee_where="in $ee_dir"; fi
-  for ee_f in $6; do
-    if [ -f "$ee_checkout/$ee_dir/$ee_f" ]; then ee_found=1; fi
-  done
-  if [ -z "$ee_found" ]; then
-    ee_note "$ee_tool $ee_where: skipped, the folder holds no ${6// / or }"
-    return 0
-  fi
-  if ! command -v "$ee_program" >/dev/null 2>&1; then
-    ee_note "$ee_tool $ee_where: skipped, the image has no $ee_program"
-    return 0
-  fi
-  if [ -n "$ee_token" ] && [ -z "${!ee_token:-}" ]; then
-    ee_note "$ee_tool $ee_where: skipped, setup secret $ee_token is missing"
-    return 0
-  fi
-  ee_started=$SECONDS
-  (
-    cd "$ee_checkout/$ee_dir" || exit 1
-    for ee_s in ${ee_secrets[@]+"${ee_secrets[@]}"}; do
-      if [ "$ee_s" != "$ee_token" ]; then unset "$ee_s" 2>/dev/null; fi
-    done
-    "ee_$ee_tool" "$ee_seconds" "$ee_token"
-  ) </dev/null >&2
-  ee_status=$?
-  case $ee_status in
-    0) ee_note "$ee_tool $ee_where: installed in $((SECONDS - ee_started)) s" ;;
-    124 | 137) ee_note "$ee_tool $ee_where: stopped after $ee_seconds s, so its dependencies may be missing" ;;
-    *) ee_note "$ee_tool $ee_where: failed, exiting $ee_status (its output is on standard error), so its dependencies may be missing" ;;
-  esac
-  return 0
-}
-ee_each() {
-  local ee_dir ee_any=
-  while IFS= read -r ee_dir; do
-    [ -n "$ee_dir" ] || continue
-    ee_any=1
-    ee_install "$1" "$ee_dir" "$2" "$3" "$4" "$5"
-  done <<EE_PROJECTS
-$6
-EE_PROJECTS
-  if [ -z "$ee_any" ]; then ee_note "$1: $7"; fi
-}
-ee_run() {
-  local ee_status
-  if [ -n "$2" ]; then ee_limit "$2" bash -c "$3" </dev/null; else bash -c "$3" </dev/null; fi
-  ee_status=$?
-  if [ "$ee_status" -ne 0 ]; then
-    if [ -n "$2" ] && { [ "$ee_status" = 124 ] || [ "$ee_status" = 137 ]; }; then
-      ee_note "step $1 (run): stopped after $2 s; the setup stops here"
-    else
-      ee_note "step $1 (run): failed, exiting $ee_status; the setup stops here"
-    fi
-    exit "$ee_status"
-  fi
-}
-"#;
+const PRELUDE: &str = include_str!("scripts/prelude.bash");
 
 /// ee_npmrc TOKEN, run in a project's folder in the install's subshell: when TOKEN names a
 /// variable, points npm, pnpm, Yarn 1, and bun at a user config outside the checkout that keeps
 /// the user's own and adds `//<registry>/:_authToken=${TOKEN}` for each registry the project's
 /// `.npmrc` names, or the default registry when it names none. The config holds the variable's
 /// name, never its value, and goes when the subshell ends.
-const NPMRC: &str = r#"ee_npmrc() {
-  [ -n "$1" ] || return 0
-  local ee_rc ee_own ee_registries ee_r
-  # Not local: the trap runs as the install's subshell ends, after this function returned.
-  ee_npmrc_dir=$(mktemp -d "${TMPDIR:-/tmp}/eevee-env.XXXXXX") || return
-  trap 'rm -rf "$ee_npmrc_dir"' EXIT
-  ee_rc="$ee_npmrc_dir/npmrc"
-  ee_own=${NPM_CONFIG_USERCONFIG:-${npm_config_userconfig:-$HOME/.npmrc}}
-  if [ -f "$ee_own" ]; then cat "$ee_own" > "$ee_rc"; else : > "$ee_rc"; fi
-  ee_registries=$(sed -n -E 's/^[[:space:]]*(@[^:=[:space:]]+:)?registry[[:space:]]*=[[:space:]]*([^[:space:];#]+).*/\2/p' .npmrc 2>/dev/null)
-  if [ -z "$ee_registries" ]; then
-    ee_registries=${npm_config_registry:-${NPM_CONFIG_REGISTRY:-https://registry.npmjs.org/}}
-  fi
-  while IFS= read -r ee_r; do
-    [ -n "$ee_r" ] || continue
-    ee_r=${ee_r#*:}
-    ee_r=${ee_r%/}
-    printf '%s/:_authToken=${%s}\n' "$ee_r" "$1" >> "$ee_rc"
-  done <<EE_REGISTRIES
-$ee_registries
-EE_REGISTRIES
-  unset npm_config_userconfig
-  export NPM_CONFIG_USERCONFIG="$ee_rc"
-}
-"#;
+const NPMRC: &str = include_str!("scripts/npmrc.bash");
 
 #[cfg(test)]
 mod tests {

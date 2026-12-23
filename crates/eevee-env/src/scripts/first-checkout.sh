@@ -1,0 +1,1 @@
+cat @PARTS@/part-* | tar -x -p -o -f - && rm -rf @PARTS@ && git -C @CHECKOUT@ checkout -q -f --detach "$1" && { [ -z "$2" ] || { git clone -q --no-checkout @CHECKOUT@ @WORKTREE@ && git -C @WORKTREE@ checkout -q --detach "$2"; }; }

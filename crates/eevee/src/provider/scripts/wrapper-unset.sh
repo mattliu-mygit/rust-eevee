@@ -1,0 +1,1 @@
+unset "$4" && exec >"$1" 2>"$2" && cd "$3" && shift 4 && exec "$@"

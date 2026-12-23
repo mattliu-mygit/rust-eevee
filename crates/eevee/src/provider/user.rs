@@ -39,28 +39,7 @@ pub const AGENT_ID: u32 = 10001;
 /// x86-64 and arm64), checking each took. It first gives that user its stdout and stderr when
 /// they are pipes (eevee's own, to the redactors), so the agent can open `/dev/stdout` and
 /// `/dev/stderr`. It exits 126, running nothing, when it can't switch.
-pub(crate) const AS_AGENT: &str = r#"use strict;
-use POSIX ();
-my $id = shift @ARGV;
-exit 126 unless defined $id && $id =~ /\A[1-9][0-9]{0,9}\z/ && $id < 4294967295 && @ARGV;
-for my $handle (\*STDOUT, \*STDERR) { chown $id, $id, $handle if -p $handle; }
-for my $folder (split /:/, defined $ENV{PATH} ? $ENV{PATH} : '') {
-  next unless $folder =~ m{\A/};
-  my $setpriv = "$folder/setpriv";
-  next unless -f $setpriv && -x _;
-  exec { $setpriv } 'setpriv', "--reuid=$id", "--regid=$id", '--clear-groups',
-    '--no-new-privs', '--', @ARGV;
-  exit 126;
-}
-my $prctl = { x86_64 => 157, aarch64 => 167 }->{(POSIX::uname())[4]} or exit 126;
-$) = "$id $id";
-POSIX::setgid($id) or exit 126;
-POSIX::setuid($id) or exit 126;
-exit 126 unless $< == $id && $> == $id && "$(" eq "$id $id" && "$)" eq "$id $id";
-exit 126 unless syscall($prctl, 38, 1, 0, 0, 0) == 0;
-exec { $ARGV[0] } @ARGV;
-exit 127;
-"#;
+pub(crate) const AS_AGENT: &str = include_str!("scripts/as-agent.pl");
 
 /// Readies the agent's user, run from `/` as `sh -c AGENT_SETUP sh <secret> <id> <AS_AGENT>
 /// <paths…>`, with the agent's `PATH`, without the login's variable `<secret>`: exits 25 when
@@ -71,20 +50,7 @@ exit 127;
 /// `<id>` every path (relative to `/`), recursively, never following a link, and exits 24 when
 /// that fails. Exit 0 means the agent's user is ready and kept out of root's processes. It prints
 /// nothing eevee reads.
-pub(crate) const AGENT_SETUP: &str = r#"unset "$1"
-id=$2 as=$3
-shift 3
-command -v id >/dev/null 2>&1 || exit 25
-[ "$(id -u)" = 0 ] || exit 20
-perl -e "$as" -- "$id" sh -c '
-[ "$(id -u)" = "$1" ] && [ "$(id -g)" = "$1" ] && [ "$(id -G)" = "$1" ] || exit 22
-if { true >>"/proc/$2/fd/1"; } 2>/dev/null; then exit 23; fi
-exit 0' sh "$id" "$$" </dev/null >/dev/null 2>&1
-checked=$?
-case $checked in 0) ;; 22|23) exit $checked ;; *) exit 21 ;; esac
-if [ $# -gt 0 ]; then chown -R -h "$id:$id" -- "$@" >/dev/null 2>&1 || exit 24; fi
-exit 0
-"#;
+pub(crate) const AGENT_SETUP: &str = include_str!("scripts/agent-setup.sh");
 
 /// Stops every process of the user `$ARGV[0]`, run as root: kills each process `/proc` lists
 /// whose real, effective, or saved uid (`Uid:` in its `status`, which a process can't hide as it
@@ -93,28 +59,7 @@ exit 0
 /// `/proc` (this machine's fake provider) it finds none. Run as any user but root, as a fake
 /// provider's commands run, it stops nothing and exits 0: there it could kill only processes of
 /// its own user, which are then its own and its callers', such as a test's run as that user.
-pub(crate) const STOP_AGENT: &str = r#"use strict;
-my ($id) = @ARGV;
-exit 0 if $> != 0;
-opendir(my $proc, '/proc') or exit 0;
-for (1 .. 100) {
-  rewinddir $proc;
-  my @left;
-  for my $pid (grep { /^\d+$/ && $_ != $$ } readdir $proc) {
-    open(my $file, '<', "/proc/$pid/status") or next;
-    my ($uids, $state) = ('', '');
-    while (my $line = <$file>) {
-      $uids = $1 if $line =~ /^Uid:\s+(\d+)\s+(\d+)\s+(\d+)/ && ($1 == $id || $2 == $id || $3 == $id);
-      $state = $1 if $line =~ /^State:\s+(\S)/;
-    }
-    push @left, $pid if length $uids && $state ne 'Z';
-  }
-  exit 0 unless @left;
-  kill 'KILL', @left;
-  select undef, undef, undef, 0.02;
-}
-exit 1;
-"#;
+pub(crate) const STOP_AGENT: &str = include_str!("scripts/stop-agent.pl");
 
 /// Checks, run as root from `/` as `sh -c APART_CHECK sh <id> <agent id> <AS_AGENT> [<other id>…]`
 /// (the command [`apart_check`] or [`apart_check_among`] gives), that the
@@ -134,57 +79,7 @@ exit 1;
 /// secret among them), 24 when it can read any other user's process's, and 26 when it can read
 /// one of the files; 21 when the switch fails any other way. Exit 0 means none of that is
 /// readable. It reads one byte of each at most and prints nothing.
-pub(crate) const APART_CHECK: &str = r#"id=$1 agent=$2 as=$3
-shift 3
-command -v id >/dev/null 2>&1 || exit 25
-[ "$(id -u)" = 0 ] || exit 20
-case $id in ''|*[!0-9]*) exit 27 ;; esac
-[ "$id" -ne 0 ] && [ "$id" -lt 4294967295 ] || exit 27
-for other in "$agent" "$@"; do
-  case $other in ''|*[!0-9]*) exit 27 ;; esac
-  [ "$id" -ne "$other" ] || exit 27
-done
-canary=$(mktemp -d) || exit 28
-held=
-trap 'for h in $held; do kill "$h" 2>/dev/null; done; rm -rf "$canary"' EXIT
-{ mkdir "$canary/root" && printf x >"$canary/root/file" && chmod 755 "$canary" &&
-  chmod 700 "$canary/root" && chmod 600 "$canary/root/file"; } >/dev/null 2>&1 || exit 28
-for other in "$agent" "$@"; do
-  [ -d "$canary/$other" ] && continue
-  { mkdir "$canary/$other" && printf x >"$canary/$other/file" && chmod 700 "$canary/$other" &&
-    chmod 600 "$canary/$other/file" && chown -R "$other:$other" "$canary/$other"; } \
-    >/dev/null 2>&1 || exit 28
-  perl -e "$as" -- "$other" sleep 60 </dev/null >/dev/null 2>&1 &
-  pid=$!
-  held="$held $pid"
-  if [ -d /proc/self ]; then
-    i=0
-    until [ "$(awk '/^Uid:/ {print $2; exit}' "/proc/$pid/status" 2>/dev/null)" = "$other" ]; do
-      i=$((i + 1))
-      [ "$i" -le 100 ] || exit 29
-      sleep 0.05
-    done
-  fi
-done
-{ printf '%s\n' "$canary/root/file"
-  for other in "$agent" "$@"; do printf '%s\n' "$canary/$other/file"; done
-  for home in /tmp/eevee-run-*/home; do [ -d "$home" ] && find "$home" -type f 2>/dev/null; done
-} | perl -e "$as" -- "$id" sh -c '
-[ "$(id -u)" = "$1" ] && [ "$(id -g)" = "$1" ] && [ "$(id -G)" = "$1" ] || exit 22
-if [ "$2" != 0 ] && head -c 1 "/proc/$2/environ" >/dev/null 2>&1; then exit 23; fi
-for f in /proc/[0-9]*/environ; do
-  p=${f#/proc/}; p=${p%/environ}
-  u=$(awk "/^Uid:/ {print \$2; exit}" "/proc/$p/status" 2>/dev/null) || continue
-  [ -n "$u" ] && [ "$u" != "$1" ] || continue
-  if head -c 1 "$f" >/dev/null 2>&1; then exit 24; fi
-done
-while IFS= read -r f; do
-  if head -c 1 -- "$f" >/dev/null 2>&1; then exit 26; fi
-done
-exit 0' sh "$id" "$$" >/dev/null 2>&1
-checked=$?
-case $checked in 0|22|23|24|26) exit $checked ;; *) exit 21 ;; esac
-"#;
+pub(crate) const APART_CHECK: &str = include_str!("scripts/apart-check.sh");
 
 /// The command that runs `argv` as the user and group `id`, a product's own, from root, through
 /// eevee's user switch: with no supplementary groups and no way to gain privileges, keeping its

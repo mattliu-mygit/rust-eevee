@@ -1,0 +1,1 @@
+[ -f "$1/part-0000" ] && cat "$1"/part-* | tar -x -p -o -f - -C "$2" && rm -rf "$1"

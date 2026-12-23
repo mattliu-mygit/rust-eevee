@@ -1,0 +1,1 @@
+n=$1 u=$2 l=$3 c=$4 d=$5 s=$6 a=$7 w=$8; shift 8; { ( if [ "$u" = 1 ]; then unset "${n%%,*}" || exit 125; fi; p=$(command -v perl) || exit 125; case $p in /*) ;; *) exit 125 ;; esac; cd "$d" && exec "$p" -e "$w" -- "$a" "$@" ) 2>&1 1>&3 3>&- | perl -e "$s" -- "$c" "$n" "$l" >&2 3>&-; } 3>&1 | perl -e "$s" -- "$c" "$n" "$l"

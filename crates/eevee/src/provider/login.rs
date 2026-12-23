@@ -42,22 +42,13 @@ pub(crate) const CURSOR_HOSTS: [&str; 2] = ["api2.cursor.sh", "api2direct.cursor
 /// the refresh token out of the file the agent reads. `perl` reads the login on stdin, never in
 /// its argv; the redaction runs `perl` too. An API-key login has no refresh token and is written
 /// as is.
-pub(crate) const CODEX_LOGIN_SCRIPT: &str = concat!(
-    "set -e; umask 077; : \"${CODEX_AUTH_JSON:?}\"; mkdir -p \"$CODEX_HOME\"; ",
-    "trap 'rm -f \"$CODEX_HOME/auth.json\"' EXIT; ",
-    "printf %s \"$CODEX_AUTH_JSON\" | perl -0777 -pe '",
-    r#"s/"refresh_token"\s*:\s*"(?:[^"\\]|\\.)*"/"refresh_token": ""/g; "#,
-    r#"/refresh_token(?!": "")/ and exit 3"#,
-    "' > \"$CODEX_HOME/auth.json\"; trap - EXIT",
-);
+pub(crate) const CODEX_LOGIN_SCRIPT: &str = include_str!("scripts/codex-login-script.sh");
 
 /// The Codex login step's exit code when the secret's refresh token couldn't be emptied.
 pub(crate) const CODEX_LOGIN_KEPT_REFRESH: i32 = 3;
 
 /// Writes Devin's `credentials.toml` in `$HOME/.local/share/devin` from `DEVIN_CREDS`.
-pub(crate) const DEVIN_LOGIN_SCRIPT: &str = "set -e; umask 077; : \"${DEVIN_CREDS:?}\"; \
-mkdir -p \"$HOME/.local/share/devin\"; \
-printf %s \"$DEVIN_CREDS\" > \"$HOME/.local/share/devin/credentials.toml\"";
+pub(crate) const DEVIN_LOGIN_SCRIPT: &str = include_str!("scripts/devin-login-script.sh");
 
 /// Devin's stored login, under a home.
 pub(crate) const DEVIN_LOGIN: &str = ".local/share/devin/credentials.toml";

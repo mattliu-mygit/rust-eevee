@@ -1,0 +1,1 @@
+set -e; umask 077; : "${CODEX_AUTH_JSON:?}"; mkdir -p "$CODEX_HOME"; trap 'rm -f "$CODEX_HOME/auth.json"' EXIT; printf %s "$CODEX_AUTH_JSON" | perl -0777 -pe 's/"refresh_token"\s*:\s*"(?:[^"\\]|\\.)*"/"refresh_token": ""/g; /refresh_token(?!": "")/ and exit 3' > "$CODEX_HOME/auth.json"; trap - EXIT

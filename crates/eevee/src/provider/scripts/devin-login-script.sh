@@ -1,0 +1,1 @@
+set -e; umask 077; : "${DEVIN_CREDS:?}"; mkdir -p "$HOME/.local/share/devin"; printf %s "$DEVIN_CREDS" > "$HOME/.local/share/devin/credentials.toml"

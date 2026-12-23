@@ -45,23 +45,11 @@ pub(crate) const CHUNK: u64 = 16 * 1024 * 1024;
 /// folder, when the file holds at most `$2` bytes, else `staged <size> <sha256>`, leaving the
 /// file for [`CHUNK_SCRIPT`]. It exits 125, printing nothing, when the image lacks a tool it
 /// uses or the folder can't be made, as when something else holds its path.
-pub(crate) const STAGE: &str = r#"d=$1 c=$2; shift 2
-for t in gzip tee sha256sum base64 wc cut cat rm mkdir; do command -v "$t" >/dev/null || exit 125; done
-mkdir -p tmp && rm -rf "$d" && mkdir -m 700 "$d" || exit 125
-{ "$@"; echo $? >"$d/code"; } | gzip -1 | tee "$d/staged" | sha256sum >"$d/sum"
-r=$(cat "$d/code") || r=125
-if [ "$r" != 0 ]; then gzip -dc <"$d/staged"; rm -rf "$d"; exit "$r"; fi
-s=$(wc -c <"$d/staged") && h=$(cut -c1-64 "$d/sum") || { rm -rf "$d"; exit 125; }
-s=$((s))
-if [ "$s" -le "$c" ]; then echo "inline $s $h"; base64 <"$d/staged"; rm -rf "$d"; else echo "staged $s $h"; fi"#;
+pub(crate) const STAGE: &str = include_str!("scripts/stage.sh");
 
 /// Prints the SHA-256 of bytes `[$2, $2 + $3)` of the file `$1` (relative to `/`) on a line, then
 /// those bytes in base64; exits 125 when the file isn't there.
-pub(crate) const CHUNK_SCRIPT: &str = r#"f=$1 o=$2 n=$3
-[ -f "$f" ] || exit 125
-h=$(tail -c +$((o + 1)) "$f" | head -c "$n" | sha256sum) || exit 125
-echo "${h%% *}"
-tail -c +$((o + 1)) "$f" | head -c "$n" | base64"#;
+pub(crate) const CHUNK_SCRIPT: &str = include_str!("scripts/chunk-script.sh");
 
 /// How a step ended and what it printed on stdout, or the provider's error at the step it
 /// failed at (`start`, `run`, ...).

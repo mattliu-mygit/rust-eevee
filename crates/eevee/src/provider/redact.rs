@@ -427,12 +427,7 @@ exit 0;
 /// `$3` is the login file relative to `/` (empty for none), and `$4` the line cap. The agent
 /// reads the command's stdin; the redactors have the variables and stay this command's user,
 /// root, which the agent's user can't reach; the agent's subshell has no login variable.
-pub(crate) const STREAM: &str = "n=$1 u=$2 l=$3 c=$4 d=$5 s=$6 a=$7 w=$8; shift 8; \
-     { ( if [ \"$u\" = 1 ]; then unset \"${n%%,*}\" || exit 125; fi; \
-     p=$(command -v perl) || exit 125; case $p in /*) ;; *) exit 125 ;; esac; \
-     cd \"$d\" && exec \"$p\" -e \"$w\" -- \"$a\" \"$@\" ) \
-     2>&1 1>&3 3>&- | perl -e \"$s\" -- \"$c\" \"$n\" \"$l\" >&2 3>&-; } 3>&1 | \
-     perl -e \"$s\" -- \"$c\" \"$n\" \"$l\"";
+pub(crate) const STREAM: &str = include_str!("scripts/stream.sh");
 
 /// The command that runs `agent` in the folder `start` with its output through
 /// [`REDACT_STREAM`] ([`STREAM`]), for the login in the secret `secret` (then the run's other

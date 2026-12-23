@@ -238,14 +238,13 @@ const MAX_RETRY_WAIT: Duration = Duration::from_secs(10 * 60);
 
 /// Runs the CLI wrapper's command (`$4` on) in the folder `$3`, with its stdout in the file `$1`
 /// and its stderr in `$2`, all relative to `/`, where it starts.
-const WRAPPER: &str = "exec >\"$1\" 2>\"$2\" && cd \"$3\" && shift 3 && exec \"$@\"";
+const WRAPPER: &str = include_str!("scripts/wrapper.sh");
 /// [`WRAPPER`] for a CLI whose login is a file: it also unsets the variable `$4`, the login's
 /// secret, and runs the command from `$5` on.
-const WRAPPER_UNSET: &str =
-    "unset \"$4\" && exec >\"$1\" 2>\"$2\" && cd \"$3\" && shift 4 && exec \"$@\"";
+const WRAPPER_UNSET: &str = include_str!("scripts/wrapper-unset.sh");
 /// Runs the command `$2` on with the variable `$1`, the login's secret, unset: a CLI whose login
 /// is a file, at level `none`.
-pub(crate) const UNSET: &str = "unset \"$1\" && shift && exec \"$@\"";
+pub(crate) const UNSET: &str = include_str!("scripts/unset.sh");
 
 /// The most one `put`'s tar may hold, as the contract says: 64 MiB.
 const PUT_LIMIT: usize = 64 * 1024 * 1024;
@@ -261,8 +260,7 @@ const MOUNT_LIMIT: usize = 256 * 1024 * 1024;
 /// stdout and stderr added to the file `$2`, all relative to `/`, where it starts, through
 /// [`BEFORE_SCRIPT`] (`$5`), which stops every process it left once it ends, and says so on
 /// the step's own stdout, the only thing it prints there.
-const BEFORE: &str = "unset \"$1\" && exec 3>&1 >>\"$2\" 2>&1 && cd \"$3\" && \
-                      exec perl -e \"$5\" -- \"$4\"";
+const BEFORE: &str = include_str!("scripts/before.sh");
 /// Runs the command `$ARGV[0]` as `sh -c` in a session of its own, waits for it, then stops
 /// every process still in that session, such as one it left in the background, and exits as
 /// the command did (`128 + n` at signal `n`), so nothing a before command started can change
@@ -274,72 +272,14 @@ const BEFORE: &str = "unset \"$1\" && exec 3>&1 >>\"$2\" 2>&1 && cd \"$3\" && \
 /// stops what is left the same way when the provider kills this process first, at a timeout
 /// or a cancel, since the session is out of the process group a provider kills. A process that
 /// leaves the session (`setsid`, such as a daemon detaching) isn't stopped.
-const BEFORE_SCRIPT: &str = r#"use strict;
-use POSIX qw(setsid setpgid _exit);
-my ($command) = @ARGV;
-sub stop {
-  my ($session, $skip) = @_;
-  my $stopped = 0;
-  for (1 .. 100) {
-    my @left;
-    if (opendir(my $proc, '/proc')) {
-      for my $pid (grep { /^\d+$/ && $_ != $$ && $_ != $skip } readdir $proc) {
-        open(my $stat, '<', "/proc/$pid/stat") or next;
-        my $line = <$stat>;
-        next unless defined $line && $line =~ /^.*\) (\S+) \S+ \S+ (\d+)/;
-        push @left, $pid if $2 == $session && $1 ne 'Z';
-      }
-      kill 'KILL', @left if @left;
-    } else {
-      @left = (1) if kill 'KILL', -$session;
-    }
-    return $stopped unless @left;
-    $stopped = 1;
-    select undef, undef, undef, 0.02;
-  }
-  return $stopped;
-}
-pipe(my $ended, my $alive) or exit 125;
-pipe(my $told, my $tell) or exit 125;
-my $child = fork;
-exit 125 unless defined $child;
-if (!$child) {
-  POSIX::close(3);
-  setsid();
-  my $session = $$;
-  my $watcher = fork;
-  if (defined $watcher && !$watcher) {
-    close $alive; close $tell;
-    setpgid(0, 0);
-    my $byte;
-    sysread($ended, $byte, 1);
-    stop($session, 0);
-    _exit(0);
-  }
-  syswrite($tell, ($watcher || 0) . "\n");
-  close $ended; close $alive; close $tell;
-  exec 'sh', '-c', $command;
-  _exit(127);
-}
-close $ended; close $tell;
-my $watcher = <$told>;
-$watcher = (defined $watcher && $watcher =~ /^(\d+)$/) ? $1 : 0;
-waitpid($child, 0);
-my $status = $?;
-if (stop($child, $watcher) && open(my $out, '>&=', 3)) {
-  syswrite($out, 'stopped');
-}
-exit(($status & 127) ? 128 + ($status & 127) : $status >> 8);
-"#;
+const BEFORE_SCRIPT: &str = include_str!("scripts/before-script.pl");
 /// [`BEFORE`] for a session's after commands, which read what its agent left: it switches to the
 /// agent's user `$6` through [`user::AS_AGENT`] (`$7`) first, and only then opens the log `$2`,
 /// goes to the folder `$3`, and runs the command `$4` through [`BEFORE_SCRIPT`] (`$5`), so nothing
 /// the agent wrote, such as a repository's config, a program it put on the way, or a link it left
 /// in place of the log in the run's folder, which is the agent's, is followed or run as root, where
 /// it could reach the redactors. The switch exits 126 when it can't be made, running nothing.
-const AFTER_AS_AGENT: &str = "unset \"$1\" && exec perl -e \"$7\" -- \"$6\" sh -c \
-                              'exec 3>&1 >>\"$1\" 2>&1 && cd \"$2\" && exec perl -e \"$3\" -- \"$4\"' \
-                              sh \"$2\" \"$3\" \"$5\" \"$4\"";
+const AFTER_AS_AGENT: &str = include_str!("scripts/after-as-agent.sh");
 /// How much of the before commands' output a failing one's error quotes.
 const BEFORE_TAIL: usize = 4 * 1024;
 /// The file the before commands' output goes to, in the run's folder.
@@ -378,9 +318,7 @@ impl Commands {
 /// stays, so the provider keeps the service's command, and what it left running in its process
 /// group, until eevee cancels it or the environment is deleted. A command that fails ends the
 /// step with its exit code, before `ready`.
-const SERVICE: &str = "unset \"$1\" && exec 3>&1 >>\"$2\" 2>&1 </dev/null && cd \"$3\" && \
-                       sh -c \"$4\" 3>&- && printf ready >&3 && exec 3>&- && \
-                       while :; do sleep 3600; done";
+const SERVICE: &str = include_str!("scripts/service.sh");
 /// The file the services' output goes to, in the run's folder.
 const SERVICES_FILE: &str = "services.log";
 
@@ -393,44 +331,7 @@ const SERVICES_FILE: &str = "services.log";
 /// skips that part. It prints nothing eevee reads: it exits 0 when all is well, 3 when a folder
 /// on the way isn't one, 4 at a link, 5 when the answer file is there, 6 when the start folder
 /// isn't empty, and `10 + i` at the config file `$(6 + i)`.
-const START_CHECK: &str = r#"unset "$1"
-top=$2 start=$3 answer=$4 empty=$5
-shift 5
-if [ -n "$start" ]; then
-  d=$start
-  while :; do
-    if [ "$d" != "$top" ] && [ -L "$d" ]; then exit 4; fi
-    [ -d "$d" ] || exit 3
-    i=10
-    for n in "$@"; do
-      p=$d rest=$n
-      while :; do
-        part=${rest%%/*}
-        p=$p/$part
-        if [ "$part" = "$rest" ]; then
-          if [ -e "$p" ] || [ -L "$p" ]; then exit $i; fi
-          break
-        fi
-        rest=${rest#*/}
-        if [ -L "$p" ]; then exit $i; fi
-        [ -e "$p" ] || break
-        [ -d "$p" ] || exit $i
-      done
-      i=$((i+1))
-    done
-    [ "$d" = "$top" ] && break
-    d=${d%/*}
-  done
-  if [ "$empty" = 1 ]; then
-    for f in "$start"/* "$start"/.*; do
-      case ${f##*/} in .|..) continue ;; esac
-      if [ -e "$f" ] || [ -L "$f" ]; then exit 6; fi
-    done
-  fi
-fi
-if [ -n "$answer" ] && { [ -e "$answer" ] || [ -L "$answer" ]; }; then exit 5; fi
-exit 0
-"#;
+const START_CHECK: &str = include_str!("scripts/start-check.sh");
 
 /// The project config a CLI at `level` would load from the folder it starts in or a folder
 /// above it, and that would loosen a run with `settings: none`, as the local checks name it:
@@ -1670,8 +1571,7 @@ const SESSION_ROOT: &str = "session";
 /// The tars are eevee's own ([`Job::put_in_parts`]): the placement's mounts ([`pack_mounts`]),
 /// and a restored session's files, which [`session::restore`] checked here: only folders and
 /// plain files under the CLI's session paths.
-const UNPACK_PARTS: &str =
-    r#"[ -f "$1/part-0000" ] && cat "$1"/part-* | tar -x -p -o -f - -C "$2" && rm -rf "$1""#;
+const UNPACK_PARTS: &str = include_str!("scripts/unpack-parts.sh");
 
 /// The workdir of a run that carries its session ([`SESSION_ROOT`]'s `work/`), the same in every
 /// run: where its CLI starts unless the placement's `start_in` names a folder of the snapshot
