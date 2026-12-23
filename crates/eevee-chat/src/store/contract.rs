@@ -24,7 +24,7 @@ pub fn suite(store: &dyn Store) {
     // A new chat is idle, unclaimed, with no session and no items, and keeps its settings and
     // context.
     let settings = json!({"agent": "claude", "nested": {"list": [1, 2]}});
-    let context = "Rotom request: book a table for two";
+    let context = "Example request: book a table for two";
     let chat = store
         .create(settings.clone(), Some(context.into()))
         .unwrap();

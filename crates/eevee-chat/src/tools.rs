@@ -2,7 +2,7 @@
 //!
 //! A product declares its tools ([`Tool`]: a name, a description, a JSON schema of the input,
 //! and the function that runs it) and gives the host the command line that serves them
-//! ([`ToolServer`], such as `["/path/to/trubbish", "mcp"]`). The host adds that server to each
+//! ([`ToolServer`], such as `["/path/to/product", "mcp"]`). The host adds that server to each
 //! chat's session, with the chat's id in [`CHAT_VAR`], and lets the agent call its tools without
 //! asking ([`crate::ChatConfig::session_spec`] says how, per CLI). The agent's CLI starts the
 //! command, whose `main` opens the product's store and calls [`serve`]:

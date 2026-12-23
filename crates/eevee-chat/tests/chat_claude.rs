@@ -357,7 +357,7 @@ fn an_approval_waits_for_the_answer_the_user_confirmed() {
 fn the_text_the_user_confirms_names_the_chats_context() {
     let world = World::new("chat-claude-context");
     let config = world.claude(1);
-    let context = "Rotom request: book a table for two";
+    let context = "Example request: book a table for two";
     let chat = actions::new_chat(&world.store, json!({}), Some(context)).unwrap();
     world.with_host(&config, || {
         actions::send(&world.store, &chat, "approve").unwrap();
@@ -392,7 +392,7 @@ fn the_text_the_user_confirms_names_the_chats_context() {
         let mut without = shown.clone();
         without.shift_remove("context");
         let mut another = shown.clone();
-        another["context"] = "Rotom request: book a table for six".into();
+        another["context"] = "Example request: book a table for six".into();
         for (n, confirmed) in [without, another].iter().enumerate() {
             let fingerprint = actions::fingerprint(&pretty(confirmed));
             actions::answer_apply(&world.store, &chat, &approval, allow.clone(), &fingerprint)
