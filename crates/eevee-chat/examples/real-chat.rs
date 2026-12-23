@@ -87,6 +87,9 @@ fn main() {
     };
     // Devin can't turn its web tools off.
     let web = cli == "devin";
+    // Codex at auto with the user's settings runs their MCP servers outside its sandbox, so eevee-chat
+    // refuses it the deny list (`session_spec`); that check runs without one.
+    let deny = !(cli == "codex" && level == Level::Auto);
     let mut config = ChatConfig::new(move |chat: &ChatId, _: &serde_json::Value| {
         Ok(RunSpec {
             agent: agent.clone(),
@@ -120,7 +123,7 @@ fn main() {
         command: vec![tools.display().to_string(), state.display().to_string()],
     });
     config.reads = true;
-    config.deny = Some(Places {
+    config.deny = deny.then(|| Places {
         plugin_state: state.clone(),
         writable: Vec::new(),
     });
