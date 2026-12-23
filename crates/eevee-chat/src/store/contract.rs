@@ -89,6 +89,23 @@ pub fn suite(store: &dyn Store) {
     assert_eq!(store.changes().unwrap(), refused, "a refused change wrote");
     assert_eq!(active(store), [(chat.clone(), Status::Waiting, None)]);
 
+    // The list holds every chat with its head, whose summary has the user's message as the
+    // title, and the other chat's none yet.
+    let mut listed = store.list().unwrap();
+    listed.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut expected = vec![
+        (chat.clone(), store.head(&chat).unwrap()),
+        (made.clone(), store.head(&made).unwrap()),
+    ];
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(listed, expected);
+    let summary = |chat: &ChatId| store.head(chat).unwrap().summary.unwrap();
+    let (sent, idle) = (summary(&chat), summary(&made));
+    assert_eq!((sent.title.as_deref(), sent.messages), (Some("Hello?"), 1));
+    assert_eq!((idle.title, idle.messages), (None, 0));
+    assert!(sent.started_at <= sent.last_at);
+    assert_eq!(idle.started_at, idle.last_at);
+
     // Of two hosts claiming the chat, one wins; a host that doesn't hold it writes nothing.
     let (one, two) = (HostId::new().unwrap(), HostId::new().unwrap());
     assert!(store.claim(&chat, &one).unwrap());

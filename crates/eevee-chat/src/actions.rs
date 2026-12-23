@@ -19,8 +19,8 @@ use std::path::Path;
 use crate::approvals::{Asker, shown};
 use crate::choice::Choice;
 use crate::choices::{self, Ai, Choices};
-use crate::format::{Asked, Chat, FORMAT, Item, Status};
-use crate::store::{Change, Fingerprint, Given, Reply, Steer, Store};
+use crate::format::{Asked, Chat, ChatList, ChatSummary, FORMAT, Item, Status};
+use crate::store::{Change, Fingerprint, Given, Head, Reply, Steer, Store};
 use crate::{ChatId, Error, Result};
 
 /// Makes an idle chat holding the product's `settings`, which [`crate::Product::open`] turns
@@ -196,12 +196,288 @@ pub fn read(store: &dyn Store, chat: &ChatId) -> Result<Chat> {
     })
 }
 
+/// The most chats one page of [`list`] holds.
+pub const LIST_MAX: usize = 200;
+
+/// A page of the product's chats, newest activity first ([`ChatList`]): at most `limit` of them
+/// (1 to [`LIST_MAX`]; a larger limit reads as [`LIST_MAX`]), those after the cursor `before`,
+/// a page's [`ChatList::next`], and with `query`, only those whose title holds it, ignoring case.
+/// Refused for a limit of 0 or a cursor that isn't one. It reads every chat's head
+/// ([`Store::list`]) and no items, so it costs one small read per chat the store keeps, whatever
+/// the page's size. A chat active between two pages can move to the first page, so a cursor
+/// shows each chat at most once but may miss one that moved.
+pub fn list(
+    store: &dyn Store,
+    limit: usize,
+    before: Option<&str>,
+    query: Option<&str>,
+) -> Result<ChatList> {
+    if limit == 0 {
+        return Err(Error::refused("a list of chats holds at least 1".into()));
+    }
+    let before = before.map(Cursor::parse).transpose()?;
+    let query = query.map(str::to_lowercase);
+    let mut chats: Vec<ChatSummary> = (store.list()?.into_iter())
+        .map(|(id, head)| summary(id, head))
+        .filter(|chat| match &query {
+            Some(query) => {
+                (chat.title.as_deref()).is_some_and(|title| title.to_lowercase().contains(query))
+            }
+            None => true,
+        })
+        .filter(|chat| before.as_ref().is_none_or(|cursor| cursor.after(chat)))
+        .collect();
+    chats.sort_by(|one, two| Cursor::of(two).cmp(&Cursor::of(one)));
+    let next = (chats.len() > limit.min(LIST_MAX))
+        .then(|| Cursor::of(&chats[limit.min(LIST_MAX) - 1]).to_string());
+    chats.truncate(limit.min(LIST_MAX));
+    Ok(ChatList { chats, next })
+}
+
+/// The chat as a list shows it.
+fn summary(id: ChatId, head: Head) -> ChatSummary {
+    let summary = head.summary.unwrap_or_default();
+    let setting = |key: &str| {
+        (head.settings.get(key))
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+    };
+    ChatSummary {
+        title: summary.title.or(head.context),
+        started_at: summary.started_at,
+        last_at: summary.last_at,
+        ai: setting("ai"),
+        model: setting("model"),
+        status: head.status,
+        messages: summary.messages,
+        id,
+    }
+}
+
+/// Where a chat stands in a list, which orders by it from the greatest down: its last activity,
+/// then its id. As text, `<last_at>-<id>`.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Cursor {
+    last_at: u64,
+    id: ChatId,
+}
+
+impl Cursor {
+    fn of(chat: &ChatSummary) -> Cursor {
+        Cursor {
+            last_at: chat.last_at,
+            id: chat.id.clone(),
+        }
+    }
+
+    fn parse(text: &str) -> Result<Cursor> {
+        let parsed = text.split_once('-').and_then(|(last_at, id)| {
+            Some(Cursor {
+                last_at: last_at.parse().ok()?,
+                id: id.parse().ok()?,
+            })
+        });
+        parsed.ok_or_else(|| Error::refused(format!("{text:?} isn't a cursor of a list of chats")))
+    }
+
+    /// Whether `chat` comes after this cursor in a list.
+    fn after(&self, chat: &ChatSummary) -> bool {
+        Cursor::of(chat) < *self
+    }
+}
+
+impl std::fmt::Display for Cursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}-{}", self.last_at, self.id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{FileStore, Step};
+    use crate::store::{FileStore, Step, Stored, Summary, TITLE_MAX};
     use crate::{HostId, Temp};
     use eevee::events::{StepStatus, ToolKind};
+    use serde_json::json;
+
+    /// A store that only lists the heads it holds.
+    struct Heads(Vec<(ChatId, Head)>);
+
+    impl Store for Heads {
+        fn create(&self, _: serde_json::Value, _: Option<String>) -> Result<ChatId> {
+            unreachable!()
+        }
+        fn read(&self, _: &ChatId) -> Result<Stored> {
+            unreachable!()
+        }
+        fn head(&self, _: &ChatId) -> Result<Head> {
+            unreachable!()
+        }
+        fn update(&self, _: &ChatId, _: Change) -> Result<()> {
+            unreachable!()
+        }
+        fn active(&self) -> Result<Vec<(ChatId, Head)>> {
+            unreachable!()
+        }
+        fn list(&self) -> Result<Vec<(ChatId, Head)>> {
+            Ok(self.0.clone())
+        }
+        fn claim(&self, _: &ChatId, _: &HostId) -> Result<bool> {
+            unreachable!()
+        }
+        fn changes(&self) -> Result<u64> {
+            unreachable!()
+        }
+    }
+
+    /// A chat titled `title`, last active at `last_at`, with the id `n` repeated.
+    fn chat(n: char, title: &str, last_at: u64) -> (ChatId, Head) {
+        let mut head = Head::new(json!({"ai": "codex", "model": "m"}), None).unwrap();
+        head.summary = Some(Summary {
+            started_at: 1,
+            last_at,
+            title: Some(title.into()),
+            messages: 1,
+        });
+        (n.to_string().repeat(32).parse().unwrap(), head)
+    }
+
+    fn titles(list: &ChatList) -> Vec<&str> {
+        (list.chats.iter())
+            .map(|chat| chat.title.as_deref().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_list_shows_the_newest_activity_first_a_page_at_a_time() {
+        let store = Heads(vec![
+            chat('1', "Old", 10),
+            chat('2', "Newest", 30),
+            chat('3', "Tied low id", 20),
+            chat('4', "Tied high id", 20),
+        ]);
+        let all = list(&store, 10, None, None).unwrap();
+        assert_eq!(
+            titles(&all),
+            ["Newest", "Tied high id", "Tied low id", "Old"]
+        );
+        assert_eq!(all.next, None);
+        let first = &all.chats[0];
+        assert_eq!(
+            (first.ai.as_deref(), first.model.as_deref()),
+            (Some("codex"), Some("m"))
+        );
+        assert_eq!((first.started_at, first.last_at), (1, 30));
+
+        // Pages of 2 meet the whole list, each chat once; the cursor splits the tie.
+        let one = list(&store, 2, None, None).unwrap();
+        assert_eq!(titles(&one), ["Newest", "Tied high id"]);
+        let two = list(&store, 2, one.next.as_deref(), None).unwrap();
+        assert_eq!(titles(&two), ["Tied low id", "Old"]);
+        assert_eq!(two.next, None);
+
+        // A query matches the title, ignoring case, and pages the same way.
+        let tied = list(&store, 1, None, Some("TIED")).unwrap();
+        assert_eq!(titles(&tied), ["Tied high id"]);
+        let rest = list(&store, 1, tied.next.as_deref(), Some("tied")).unwrap();
+        assert_eq!(titles(&rest), ["Tied low id"]);
+        assert_eq!(rest.next, None);
+        assert!(
+            list(&store, 5, None, Some("nothing"))
+                .unwrap()
+                .chats
+                .is_empty()
+        );
+
+        for bad in [
+            "",
+            "30",
+            "x-11111111111111111111111111111111",
+            "30-../chats",
+        ] {
+            let error = list(&store, 2, Some(bad), None).unwrap_err();
+            assert_eq!(error.kind, crate::Kind::Refused, "{bad}");
+        }
+        assert_eq!(
+            list(&store, 0, None, None).unwrap_err().kind,
+            crate::Kind::Refused
+        );
+    }
+
+    #[test]
+    fn a_chat_is_titled_by_the_first_line_of_its_first_message_else_its_context() {
+        let temp = Temp::new("list");
+        let store = FileStore::new(&temp.0).unwrap();
+        let chat = new_chat(&store, json!({}), Some("Example request")).unwrap();
+        let summary = |store: &FileStore| list(store, 1, None, None).unwrap().chats.remove(0);
+        let fresh = summary(&store);
+        assert_eq!(fresh.title.as_deref(), Some("Example request"));
+        assert_eq!(
+            (fresh.messages, fresh.ai, fresh.status),
+            (0, None, Status::Idle)
+        );
+
+        let long = "x".repeat(TITLE_MAX + 5);
+        send(&store, &chat, &format!("\n  {long}  \nmore")).unwrap();
+        // A second message, queued and then sent, counts but doesn't retitle.
+        send(&store, &chat, "Then this").unwrap();
+        let host = HostId::new().unwrap();
+        assert!(store.claim(&chat, &host).unwrap());
+        for step in [
+            Step::Start,
+            Step::End {
+                reason: eevee::events::EndReason::Completed,
+                error: None,
+            },
+        ] {
+            store
+                .update(
+                    &chat,
+                    Change::Host {
+                        host: host.clone(),
+                        step,
+                    },
+                )
+                .unwrap();
+        }
+        let sent = summary(&store);
+        let cut = format!("{}…", "x".repeat(TITLE_MAX));
+        assert_eq!(sent.title.as_deref(), Some(cut.as_str()));
+        assert_eq!(sent.messages, 2);
+        assert!(sent.last_at >= fresh.last_at && sent.started_at == fresh.started_at);
+    }
+
+    #[test]
+    fn a_chat_saved_before_summaries_lists_from_its_items_and_keeps_one_once_updated() {
+        let temp = Temp::new("list-old");
+        let store = FileStore::new(&temp.0).unwrap();
+        let chat = new_chat(&store, json!({}), Some("Example request")).unwrap();
+        send(&store, &chat, "First\nsecond line").unwrap();
+        let stored = store.read(&chat).unwrap();
+        let Item::User { at, .. } = stored.items[0] else {
+            panic!("{:?}", stored.items);
+        };
+        // The head as eevee-chat wrote it before heads kept a summary.
+        let path = store.folder(&chat).join("chat.json");
+        let mut old: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("summary");
+        std::fs::write(&path, old.to_string()).unwrap();
+        assert_eq!(store.head(&chat).unwrap().summary, None);
+
+        let listed = list(&store, 1, None, None).unwrap().chats.remove(0);
+        assert_eq!(listed.title.as_deref(), Some("First"));
+        assert_eq!((listed.messages, listed.started_at), (1, at));
+        assert!(listed.last_at >= at);
+
+        // Its next update saves the summary, and the list reads it from the head.
+        stop(&store, &chat).unwrap();
+        let kept = store.head(&chat).unwrap().summary.unwrap();
+        assert_eq!(
+            (kept.title.as_deref(), kept.messages, kept.started_at),
+            (Some("First"), 1, at)
+        );
+    }
 
     #[test]
     fn a_turn_a_crash_left_reads_with_nothing_streaming_and_its_steps_as_last_reported() {

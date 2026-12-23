@@ -10,9 +10,10 @@
 //!   [`actions::send`] adds the user's message, or queues it while a turn runs,
 //!   [`actions::steer`], [`actions::stop`], and the `queue_*` actions change the running turn
 //!   and the queue, [`actions::answer_text`] and [`actions::answer_apply`] answer the agent's
-//!   approvals and questions once the user has confirmed the answer, and [`actions::read`]
+//!   approvals and questions once the user has confirmed the answer, [`actions::read`]
 //!   returns the chat in the format its page renders ([`format::Chat`],
-//!   `bindings/chat-format.ts`).
+//!   `bindings/chat-format.ts`), and [`actions::list`] returns a page of the product's chats,
+//!   newest activity first ([`format::ChatList`]).
 //! - A [`store::Store`] keeps every chat. [`store::FileStore`] keeps them as files in the
 //!   product's state folder; a product with its own database implements the trait over its
 //!   tables. The store is the only place a chat lives: actions and the host share nothing else.

@@ -17,6 +17,41 @@ queue: Array<QueueItem>,
  */
 queue_held: boolean, };
 
+export type ChatList = { chats: Array<ChatSummary>, 
+/**
+ * The cursor to pass as `before` for the next page; `null` on the last page.
+ */
+next: string | null, };
+
+export type ChatSummary = { id: string, 
+/**
+ * The first line of the user's first message that isn't blank, cut to
+ * [`crate::store::TITLE_MAX`] characters with `…` after a cut; before a message is sent,
+ * the chat's context; else `null`.
+ */
+title: string | null, 
+/**
+ * When the chat was made, in milliseconds since the Unix epoch.
+ */
+started_at: number, 
+/**
+ * When the chat last got an item, else when it was made, in milliseconds since the Unix
+ * epoch.
+ */
+last_at: number, 
+/**
+ * The AI its settings name (`ai`), such as `claude`; `null` when they name none.
+ */
+ai: string | null, 
+/**
+ * The model its settings name (`model`); `null` for the CLI's or the product's default.
+ */
+model: string | null, status: Status, 
+/**
+ * How many messages the user has sent in it; queued ones count once sent.
+ */
+messages: number, };
+
 export type Status = "idle" | "waiting" | "running" | "needs_you" | "stopping";
 
 export type QueueItem = { id: string, text: string, };

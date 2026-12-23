@@ -2,7 +2,7 @@
 //! and [`FileStore`], which keeps chats as files in the product's state folder.
 //!
 //! A store keeps each chat as its [`Head`] (its settings, context, status, claim, session id and
-//! workdir, and queue) and its
+//! workdir, queue, and the [`Summary`] a list of chats shows) and its
 //! items, which only grow: an item that changes, such as an answer the agent is still writing,
 //! is added again with the same id and replaces the earlier one where it stood. Each
 //! [`Store::update`] is one step of the chat's rules, made atomically: the store reads the head,
@@ -49,6 +49,11 @@ pub trait Store: Send + Sync {
     /// The chats a host has to look at, each with its head: those claimed, and those whose
     /// status isn't [`Status::Idle`].
     fn active(&self) -> Result<Vec<(ChatId, Head)>>;
+    /// Every chat, each with its head, in no particular order, for a list of chats
+    /// ([`crate::actions::list`]); a head saved before heads kept a [`Summary`] comes with one
+    /// made from its items. A chat whose head can't be read is left out rather than failing
+    /// the list.
+    fn list(&self) -> Result<Vec<(ChatId, Head)>>;
     /// Claims the chat for `host` if no host holds it, and says whether it did.
     fn claim(&self, chat: &ChatId, host: &HostId) -> Result<bool>;
     /// A number that changes on every write to any chat, which the host polls.
@@ -84,6 +89,69 @@ pub struct Head {
     /// queue's front is the steered message, which an agent that takes a message into its running
     /// turn takes instead of stopping ([`Step::Steered`]).
     pub steering: bool,
+    /// What a list of chats shows of it, kept as items are added ([`Change::apply`]). `None`
+    /// only in a head saved before heads kept one: [`FileStore`] makes it from the chat's items
+    /// at the chat's next update, and [`Store::list`] makes one meanwhile.
+    #[serde(default)]
+    pub summary: Option<Summary>,
+}
+
+/// What a list of chats shows of one ([`crate::format::ChatSummary`]), kept on its head so a
+/// list reads heads alone, never items.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Summary {
+    /// When the chat was made, in milliseconds since the Unix epoch.
+    pub started_at: u64,
+    /// When the chat last got an item, such as a message or a step of the agent's, else when
+    /// it was made, in milliseconds since the Unix epoch.
+    pub last_at: u64,
+    /// The first line of the user's first message that isn't blank ([`title`]), once one is
+    /// sent.
+    pub title: Option<String>,
+    /// How many messages the user has sent: a queued message counts once it is sent.
+    pub messages: u32,
+}
+
+/// The most characters of a message a chat's title keeps ([`title`]).
+pub const TITLE_MAX: usize = 80;
+
+impl Summary {
+    /// A new chat's, made at `at`.
+    fn new(at: u64) -> Summary {
+        Summary {
+            started_at: at,
+            last_at: at,
+            title: None,
+            messages: 0,
+        }
+    }
+
+    /// Notes `items`, added at `at`: the chat's latest activity, and the user's messages.
+    fn add(&mut self, items: &[Item], at: u64) {
+        if items.is_empty() {
+            return;
+        }
+        self.last_at = at;
+        for item in items {
+            if let Item::User { text, .. } = item {
+                self.messages += 1;
+                if self.title.is_none() {
+                    self.title = title(text);
+                }
+            }
+        }
+    }
+}
+
+/// A chat's title from the user's message `text`: its first line that isn't blank, trimmed, cut
+/// to [`TITLE_MAX`] characters with `…` after a cut; `None` for a blank message.
+pub fn title(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    if line.chars().count() <= TITLE_MAX {
+        return Some(line.to_string());
+    }
+    let cut: String = line.chars().take(TITLE_MAX).collect();
+    Some(format!("{}…", cut.trim_end()))
 }
 
 /// An approval or a question the running turn waits on ([`Step::Ask`]).
@@ -191,6 +259,7 @@ impl Head {
             queue_held: false,
             waiting: Vec::new(),
             steering: false,
+            summary: Some(Summary::new(now_ms())),
         })
     }
 
@@ -384,9 +453,18 @@ pub enum Step {
 }
 
 impl Change {
-    /// Makes the change to `head` and returns the items to add, in order; refused when the
-    /// chat's rules don't allow it now, with `head` unchanged.
+    /// Makes the change to `head` and returns the items to add, in order, noting them in its
+    /// [`Summary`]; refused when the chat's rules don't allow it now, with `head` unchanged.
     pub fn apply(self, head: &mut Head) -> Result<Vec<Item>> {
+        let items = self.rules(head)?;
+        if let Some(summary) = &mut head.summary {
+            summary.add(&items, now_ms());
+        }
+        Ok(items)
+    }
+
+    /// [`Change::apply`] but for the summary.
+    fn rules(self, head: &mut Head) -> Result<Vec<Item>> {
         match self {
             Change::Send { text } => {
                 let message = QueueItem {
@@ -775,6 +853,30 @@ impl FileStore {
         Ok(items)
     }
 
+    /// The summary of a chat whose head was saved before heads kept one, made from its items
+    /// and files: its title and messages from the user's items, made when its first message
+    /// was sent (else when its head was last saved), last active when its items were last
+    /// written (else when its head was). Fails when its items can't be read.
+    fn old_summary(&self, chat: &ChatId) -> Result<Summary> {
+        let folder = self.folder(chat);
+        let modified = |name: &str| {
+            let at = fs::metadata(folder.join(name))
+                .and_then(|meta| meta.modified())
+                .ok()?;
+            let since = at.duration_since(std::time::UNIX_EPOCH).ok()?;
+            Some(since.as_millis() as u64)
+        };
+        let saved = modified("chat.json").unwrap_or(0);
+        let items = self.items(chat)?;
+        let first = items.iter().find_map(|item| match item {
+            Item::User { at, .. } => Some(*at),
+            _ => None,
+        });
+        let mut summary = Summary::new(first.unwrap_or(saved));
+        summary.add(&items, modified("items.jsonl").unwrap_or(saved));
+        Ok(summary)
+    }
+
     /// Moves the change counter on, under the lock.
     fn bump(&self) -> Result<()> {
         let next = self.changes()? + 1;
@@ -810,6 +912,10 @@ impl Store for FileStore {
     fn update(&self, chat: &ChatId, change: Change) -> Result<()> {
         let _lock = self.lock()?;
         let mut head = self.read_head(chat)?;
+        if head.summary.is_none() {
+            // Items that can't be read leave it for a later update, rather than failing this one.
+            head.summary = self.old_summary(chat).ok();
+        }
         let items = change.apply(&mut head)?;
         // Items first: a crash before the head is saved leaves an item the head doesn't know
         // of yet, rather than a head that names a message no item holds.
@@ -832,6 +938,29 @@ impl Store for FileStore {
         }
         active.sort_by(|(one, _), (two, _)| one.cmp(two));
         Ok(active)
+    }
+
+    /// Reads every chat's head, each a small file, under the lock: a list of N chats delays the
+    /// host's next write by N such reads. Only a head saved before heads kept a summary has its
+    /// items read too, once per list until the chat's next update saves one.
+    fn list(&self) -> Result<Vec<(ChatId, Head)>> {
+        let _lock = self.lock()?;
+        let mut chats = Vec::new();
+        for chat in ids(&self.chats)? {
+            // A folder whose head is missing (a crash during create) or can't be read is left
+            // out, as is an old chat whose items can't be read, which no page could open.
+            let Ok(mut head) = self.read_head(&chat) else {
+                continue;
+            };
+            if head.summary.is_none() {
+                let Ok(summary) = self.old_summary(&chat) else {
+                    continue;
+                };
+                head.summary = Some(summary);
+            }
+            chats.push((chat, head));
+        }
+        Ok(chats)
     }
 
     fn claim(&self, chat: &ChatId, host: &HostId) -> Result<bool> {

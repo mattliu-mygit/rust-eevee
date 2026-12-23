@@ -1130,6 +1130,10 @@ impl Store for Forgetting {
         Ok(active)
     }
 
+    fn list(&self) -> eevee_chat::Result<Vec<(ChatId, Head)>> {
+        self.store.list()
+    }
+
     fn claim(&self, chat: &ChatId, host: &HostId) -> eevee_chat::Result<bool> {
         self.store.claim(chat, host)
     }

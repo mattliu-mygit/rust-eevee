@@ -1,4 +1,5 @@
-//! Format 1: the chat as [`crate::actions::read`] returns it and the product's page renders it.
+//! Format 1: the chat as [`crate::actions::read`] returns it and the product's page renders it,
+//! and the list of chats [`crate::actions::list`] returns ([`ChatList`]).
 //! `bindings/chat-format.ts` holds its TypeScript types, with those of the model lists
 //! ([`crate::choices::Choices`]), a chat's choice ([`crate::choice::Choice`]), and a job's
 //! request ([`crate::approvals::Pending`]), generated with
@@ -135,6 +136,39 @@ pub enum Item {
     },
 }
 
+/// A page of the product's chats, newest activity first ([`crate::actions::list`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+pub struct ChatList {
+    pub chats: Vec<ChatSummary>,
+    /// The cursor to pass as `before` for the next page; `null` on the last page.
+    pub next: Option<String>,
+}
+
+/// One chat in a [`ChatList`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+pub struct ChatSummary {
+    #[ts(type = "string")]
+    pub id: ChatId,
+    /// The first line of the user's first message that isn't blank, cut to
+    /// [`crate::store::TITLE_MAX`] characters with `…` after a cut; before a message is sent,
+    /// the chat's context; else `null`.
+    pub title: Option<String>,
+    /// When the chat was made, in milliseconds since the Unix epoch.
+    #[ts(type = "number")]
+    pub started_at: u64,
+    /// When the chat last got an item, else when it was made, in milliseconds since the Unix
+    /// epoch.
+    #[ts(type = "number")]
+    pub last_at: u64,
+    /// The AI its settings name (`ai`), such as `claude`; `null` when they name none.
+    pub ai: Option<String>,
+    /// The model its settings name (`model`); `null` for the CLI's or the product's default.
+    pub model: Option<String>,
+    pub status: Status,
+    /// How many messages the user has sent in it; queued ones count once sent.
+    pub messages: u32,
+}
+
 /// Where an approval or a question is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -179,6 +213,8 @@ mod tests {
         let mut fresh = HEADER.to_string();
         for declaration in [
             Chat::decl(&config),
+            ChatList::decl(&config),
+            ChatSummary::decl(&config),
             Status::decl(&config),
             QueueItem::decl(&config),
             Item::decl(&config),
