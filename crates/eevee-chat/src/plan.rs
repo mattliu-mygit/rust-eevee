@@ -522,6 +522,7 @@ mod tests {
             "/home/user/.local/state/product",
             "/home/user/.local/state/product/",
             "/home/user/.local/state/product/chats",
+            "/home/user/.local/state/product/approvals/20261223T101500Z-4242",
             "/home/user/.local/state/product/locks/x",
             "/",
         ] {

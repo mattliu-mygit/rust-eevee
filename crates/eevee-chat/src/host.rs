@@ -65,7 +65,7 @@
 //! (`allow_always`), which a chat doesn't offer. The user's answer comes through the store
 //! ([`Change::Answer`]): the polling loop tells the thread, which sends the answer to the agent
 //! only when its fingerprint is that of the text it makes from the request it holds and the
-//! chat's context in the store ([`crate::actions`] says why), and otherwise drops it with a
+//! chat's context in the store ([`crate::approvals`] says why), and otherwise drops it with a
 //! note, the request still waiting. A guided answer rejects the call
 //! once, then steers the turn with the user's guidance. A request nobody answered is denied:
 //! when the user stops the turn, or the host does, the interrupt answers it cancelled, and so
@@ -88,17 +88,18 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread::{Scope, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
-use eevee::events::{ApprovalKind, EndReason, Event};
-use eevee::session::{Answer, Session, Turn};
+use eevee::events::{EndReason, Event};
+use eevee::session::{Session, Turn};
 use eevee::spec::{Agent, RunSpec};
 
+use crate::approvals::{Answered, Asker, Requests};
 use crate::choice::Choice;
 use crate::choices;
-use crate::format::{Asked, Item, QueueItem, Status};
-use crate::store::{Change, Fingerprint, Head, Reply, STOPPED, Steer, Step, Store, note};
+use crate::format::{Item, QueueItem, Status};
+use crate::store::{Change, Head, STOPPED, Steer, Step, Store, note};
 use crate::{
-    ChatId, Closed, Error, Host, HostId, Keep, Kind, Opening, Plan, Product, Result, actions,
-    now_ms, random_hex,
+    ChatId, Closed, Error, Host, HostId, Keep, Kind, Opening, Plan, Product, Result, now_ms,
+    random_hex,
 };
 
 /// Runs the store's chats as [`crate::host`] describes, each session as `product` plans it,
@@ -557,7 +558,7 @@ impl Chat<'_> {
         signals: &Signals,
     ) -> Result<(EndReason, Option<String>, bool)> {
         let mut pieces = Pieces::default();
-        let mut asked: Vec<Request> = Vec::new();
+        let mut asked = Requests::default();
         let (mut interrupted, mut halted) = (false, false);
         let mut written = Instant::now();
         let (reason, error) = loop {
@@ -637,43 +638,12 @@ impl Chat<'_> {
                             (tool, title, detail, status);
                     }
                 }
-                Ok(Event::ApprovalRequested {
-                    request_id,
-                    title,
-                    detail,
-                    mut options,
-                    ..
-                }) => {
-                    // A chat offers no option that widens what the agent may do past the level
-                    // the product chose, such as Devin's "always allow `rm` in this project" or
-                    // "switch to bypass mode": only the call at hand is allowed or rejected. The
-                    // item the host holds has the same options, so an answer naming a hidden one
-                    // is refused like any other option the request doesn't offer. Should no
-                    // allow option be left, the user can only reject.
-                    options.retain(|option| option.kind != ApprovalKind::AllowAlways);
-                    let item = Item::Approval {
-                        id: random_hex(16)?,
-                        title,
-                        detail,
-                        options,
-                        status: Asked::Waiting,
-                        answer: None,
-                    };
-                    self.step(Step::Ask(item.clone()))?;
-                    asked.push(Request { request_id, item });
-                }
-                Ok(Event::QuestionAsked {
-                    request_id,
-                    questions,
-                }) => {
-                    let item = Item::Question {
-                        id: random_hex(16)?,
-                        questions,
-                        status: Asked::Waiting,
-                        answers: Vec::new(),
-                    };
-                    self.step(Step::Ask(item.clone()))?;
-                    asked.push(Request { request_id, item });
+                // A chat offers no option that widens what the agent may do past the level the
+                // product chose ([`crate::approvals`]).
+                Ok(event @ (Event::ApprovalRequested { .. } | Event::QuestionAsked { .. })) => {
+                    if let Some(item) = asked.ask(&event)? {
+                        self.step(Step::Ask(item))?;
+                    }
                 }
                 Ok(_) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
@@ -700,72 +670,42 @@ impl Chat<'_> {
 
     /// Sends the agent each answer the store holds to a request in `asked` whose fingerprint is
     /// that of the text made from the request as the agent asked it and the chat's context as
-    /// the store holds it, and drops every other answer with a note. A guided answer then
-    /// steers the turn with the user's guidance.
-    fn answer(&self, turn: &Turn, asked: &mut Vec<Request>, signals: &Signals) -> Result<()> {
+    /// the store holds it, and drops every other answer with a note ([`Requests::answer`]). A
+    /// guided answer then steers the turn with the user's guidance.
+    fn answer(&self, turn: &Turn, asked: &mut Requests, signals: &Signals) -> Result<()> {
         let head = self.shared.store.head(self.id)?;
+        let context = head.context.as_deref();
         for waiting in head.waiting {
             let Some(given) = waiting.answer else {
                 continue;
             };
-            let held = (asked.iter()).position(|request| request.item.id() == waiting.id);
-            let confirmed = held.filter(|&at| {
-                actions::shown(
-                    self.id,
-                    head.context.as_deref(),
-                    &asked[at].item,
-                    &given.reply,
-                )
-                .is_ok_and(|text| Fingerprint::of(&text) == given.fingerprint)
-            });
-            let Some(at) = confirmed else {
-                let why = if held.is_some() {
-                    NOT_CONFIRMED
-                } else {
-                    NOT_ASKED
-                };
-                let (request, why) = (waiting.id, why.to_string());
-                self.step(Step::Discard {
-                    request,
-                    given,
-                    why,
-                })?;
-                continue;
+            let why = match asked.answer(turn, &waiting.id, &given, Asker::Chat(self.id), context) {
+                Answered::Sent { item, guidance } => {
+                    self.step(Step::Settle(item))?;
+                    // The guidance is the user's message steering the turn: the turn stops, and
+                    // the guidance runs next.
+                    if let Some(text) = guidance {
+                        self.shared
+                            .store
+                            .update(self.id, Change::Steer(Steer::Text(text)))?;
+                        signals.stop.store(true, Ordering::SeqCst);
+                    }
+                    continue;
+                }
+                Answered::NotTaken { item, why } => {
+                    self.step(Step::Settle(item))?;
+                    self.step(Step::Item(note(&why)?))?;
+                    continue;
+                }
+                Answered::NotConfirmed { .. } => NOT_CONFIRMED,
+                Answered::NotAsked { .. } => NOT_ASKED,
             };
-            let Request { request_id, item } = asked.remove(at);
-            let answer = match &given.reply {
-                Reply::Option { option, .. } => Answer::Option(option.clone()),
-                Reply::Answers(answers) => Answer::Text(answers.clone()),
-            };
-            if let Err(error) = turn.respond(&request_id, answer) {
-                // So the agent doesn't wait on it still, when it does.
-                let _ = turn.respond(&request_id, Answer::Cancel);
-                self.step(Step::Settle(settled(item, None)))?;
-                let why = format!("The agent took no answer: {}", error.message);
-                self.step(Step::Item(note(&why)?))?;
-                continue;
-            }
-            let guided = match (&item, &given.reply) {
-                (
-                    Item::Approval { title, .. },
-                    Reply::Option {
-                        guidance: Some(guidance),
-                        ..
-                    },
-                ) => Some(format!(
-                    "I rejected the call you asked to make ({title}). My guidance: {guidance}"
-                )),
-                _ => None,
-            };
-            self.step(Step::Settle(settled(item, Some(&given.reply))))?;
-            // The guidance is the user's message steering the turn: the turn stops, and the
-            // guidance runs next.
-            if let Some(text) = guided {
-                self.shared
-                    .store
-                    .update(self.id, Change::Steer(Steer::Text(text)))?;
-                signals.stop.store(true, Ordering::SeqCst);
-            }
+            let (request, why) = (waiting.id, why.to_string());
+            self.step(Step::Discard {
+                request,
+                given,
+                why,
+            })?;
         }
         Ok(())
     }
@@ -907,35 +847,6 @@ const NOT_CONFIRMED: &str =
 /// store.
 const NOT_ASKED: &str =
     "An answer came for a request the agent didn't ask, so it answered nothing.";
-
-/// An approval or a question the turn waits on: eevee's id for it, and its item as the agent
-/// asked it, which answers are checked against.
-struct Request {
-    request_id: String,
-    item: Item,
-}
-
-/// The approval or question `item` answered with `reply`, or cancelled when there is none.
-fn settled(mut item: Item, reply: Option<&Reply>) -> Item {
-    match (&mut item, reply) {
-        (Item::Approval { status, answer, .. }, Some(Reply::Option { option, .. })) => {
-            (*status, *answer) = (Asked::Answered, Some(option.clone()));
-        }
-        (
-            Item::Question {
-                status, answers, ..
-            },
-            Some(Reply::Answers(given)),
-        ) => {
-            (*status, *answers) = (Asked::Answered, given.clone());
-        }
-        (Item::Approval { status, .. } | Item::Question { status, .. }, _) => {
-            *status = Asked::Cancelled;
-        }
-        _ => {}
-    }
-    item
-}
 
 /// The turn's items that come in pieces, the agent's messages and its tool steps, in the order
 /// they started, as they are since the store last had them.

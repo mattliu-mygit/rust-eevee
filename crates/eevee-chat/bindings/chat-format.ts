@@ -1,5 +1,5 @@
-// Generated from crates/eevee-chat/src/format.rs, choices.rs, and choice.rs by ts-rs; don't
-// edit. Regenerate with `EEVEE_WRITE_CHAT_TYPES=1 cargo test -p eevee-chat --lib`.
+// Generated from crates/eevee-chat/src/format.rs, choices.rs, choice.rs, and approvals.rs by
+// ts-rs; don't edit. Regenerate with `EEVEE_WRITE_CHAT_TYPES=1 cargo test -p eevee-chat --lib`.
 
 export type Chat = { 
 /**
@@ -94,3 +94,17 @@ model?: string,
  * none: its model's id carries it.
  */
 effort?: string, };
+
+export type Pending = { 
+/**
+ * The request, waiting, as a chat shows it ([`Item::Approval`] or [`Item::Question`]).
+ */
+item: Item, 
+/**
+ * What the job is, as the text the user confirms names it ([`Job::new`]).
+ */
+context: string | null, 
+/**
+ * When the agent asked it, in milliseconds since the Unix epoch.
+ */
+asked_at: number, };

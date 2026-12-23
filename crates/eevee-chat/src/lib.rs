@@ -36,9 +36,16 @@
 //!   [`actions::choose`] changes a chat's model and effort, which its next message runs with.
 //!   The product's [`Product::open`] makes the spec run the choice with [`choice::apply`].
 //!
+//! - An agent job that isn't a chat, such as a review's or a fix's agent, which the product runs
+//!   on its own session, has its approvals and questions wait for the user's confirmed answer
+//!   the same way ([`approvals`]): [`approvals::Job`] writes each to a folder of the product's
+//!   state and holds it, and the product's status and answer action read and answer it there
+//!   ([`approvals::Folder`]). The chat's host uses the same code for its own.
+//!
 //! Like the rest of eevee, it is blocking and runs no async runtime.
 
 pub mod actions;
+pub mod approvals;
 pub mod choice;
 pub mod choices;
 pub mod deny;

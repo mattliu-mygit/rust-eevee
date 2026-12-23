@@ -1,6 +1,7 @@
 //! Format 1: the chat as [`crate::actions::read`] returns it and the product's page renders it.
 //! `bindings/chat-format.ts` holds its TypeScript types, with those of the model lists
-//! ([`crate::choices::Choices`]) and a chat's choice ([`crate::choice::Choice`]), generated with
+//! ([`crate::choices::Choices`]), a chat's choice ([`crate::choice::Choice`]), and a job's
+//! request ([`crate::approvals::Pending`]), generated with
 //! ts-rs; a unit test fails when they drift. A page refuses a `format` it doesn't know rather than misread it, so a change
 //! that an older page would misread raises [`FORMAT`]; adding an item kind or a status doesn't.
 
@@ -165,11 +166,12 @@ impl Item {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::approvals::Pending;
     use crate::choice::Choice;
     use crate::choices::{Ai, Choices, ModelFamily, ModelOption};
     use eevee::events::{ApprovalKind, QuestionOption};
 
-    const HEADER: &str = "// Generated from crates/eevee-chat/src/format.rs, choices.rs, and choice.rs by ts-rs; don't\n// edit. Regenerate with `EEVEE_WRITE_CHAT_TYPES=1 cargo test -p eevee-chat --lib`.\n";
+    const HEADER: &str = "// Generated from crates/eevee-chat/src/format.rs, choices.rs, choice.rs, and approvals.rs by\n// ts-rs; don't edit. Regenerate with `EEVEE_WRITE_CHAT_TYPES=1 cargo test -p eevee-chat --lib`.\n";
 
     #[test]
     fn the_chat_format_types_are_current() {
@@ -193,6 +195,7 @@ mod tests {
             ModelFamily::decl(&config),
             ModelOption::decl(&config),
             Choice::decl(&config),
+            Pending::decl(&config),
         ] {
             fresh.push_str("\nexport ");
             fresh.push_str(&declaration);

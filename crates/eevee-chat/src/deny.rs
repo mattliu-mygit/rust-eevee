@@ -5,8 +5,9 @@
 //! the agent may write ([`Places`]).
 //!
 //! The base lists, [`COMMANDS`] and [`HOME`], are public, so a product that runs agents outside
-//! a chat, such as a review's, refuses them the same; the rules about a chat's own places (the
-//! product's state and `chats` in it, and the workdir's agent config) come with [`Places`].
+//! a chat, such as a review's, refuses them the same; the rules about the product's own places
+//! (its state, with `chats` and `approvals` in it, where answers wait, and the workdir's agent
+//! config) come with [`Places`], which [`devin`] and [`claude`] take for any agent.
 //!
 //! The rules are of two kinds. A command is refused by the words it starts with, as each CLI's
 //! rules match a command (Devin's `Exec(git push)`, Claude Code's `Bash(git push *)`). A file or
@@ -32,8 +33,8 @@
 //!
 //! On every CLI, the folders the agent may use besides its workdir (`profile.folders`: Claude
 //! Code's `--add-dir`, the writable roots of Codex's sandbox) keep clear of the product's state
-//! folder, as one that held, was, or lay in it would let Codex write `chats` and answer its own
-//! approvals there. So does the workdir, Codex's main writable root and the folder Claude Code
+//! folder, as one that held, was, or lay in it would let Codex write `chats` or `approvals` and
+//! answer its own approvals there. So does the workdir, Codex's main writable root and the folder Claude Code
 //! and Devin start in, but that it may lie in one of the state's writable entries, such as
 //! Golem's `<state>/chat-work/<id>`.
 
@@ -146,10 +147,11 @@ pub const HOME: &[&str] = &[
     ".profile",
 ];
 
-/// The state's entry where [`crate::store::FileStore`] keeps chats and the answers waiting for
-/// the host: an agent that could write there could approve its own calls, so it is denied even
-/// before it exists, and [`Places::writable`] can't name it.
-const CHATS: &str = "chats";
+/// The state's entries where answers wait: `chats`, where [`crate::store::FileStore`] keeps chats
+/// and the answers waiting for the host, and `approvals`, where the approvals of jobs that aren't
+/// chats wait ([`crate::approvals`]). An agent that could write there could approve its own
+/// calls, so each is denied even before it exists, and [`Places::writable`] can't name it.
+const ANSWERS: [&str; 2] = ["chats", crate::approvals::FOLDER];
 
 /// The workdir's own agent config, which loads in the chat's next session: Claude Code's
 /// `.claude` (with the user's settings), and Devin's `.devin`, whose allow rules would let an
@@ -157,7 +159,8 @@ const CHATS: &str = "chats";
 const WORKDIR: [&str; 2] = [".claude", ".devin"];
 
 /// Where the product's rules point: its state folder, and the names of the entries in it the
-/// agent may write, such as Golem's `experiments`; every other entry is denied, `chats` always.
+/// agent may write, such as Golem's `experiments`; every other entry is denied, `chats` and
+/// `approvals` always.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Places {
     pub plugin_state: PathBuf,
@@ -202,8 +205,8 @@ impl Places {
     }
 
     /// Refused when the session's `workdir` holds or is the state folder, lies in it outside
-    /// the writable entries (in `chats` always), or isn't an absolute path without `..`, which
-    /// can't be checked. Compared as [`Places::check_folders`] compares, so a workdir linked
+    /// the writable entries (in `chats` and `approvals` always), or isn't an absolute path
+    /// without `..`, which can't be checked. Compared as [`Places::check_folders`] compares, so a workdir linked
     /// into the state folder is refused too.
     pub(crate) fn check_workdir(&self, workdir: &Path) -> Result<(), String> {
         if !checkable(workdir) {
@@ -215,7 +218,7 @@ impl Places {
         }
         let state = [self.plugin_state.clone(), resolved(&self.plugin_state)];
         let writable = |name: &std::ffi::OsStr| {
-            name != CHATS && self.writable.iter().any(|w| name == w.as_str())
+            !ANSWERS.iter().any(|a| name == *a) && self.writable.iter().any(|w| name == w.as_str())
         };
         let clear = [workdir.to_path_buf(), resolved(workdir)].iter().all(|workdir| {
             state.iter().all(|state| match workdir.strip_prefix(state) {
@@ -235,16 +238,20 @@ impl Places {
         Ok(())
     }
 
-    /// HOME's paths; each of the state's entries but the writable ones, and `chats` even before
-    /// it exists; and `workdir`'s agent config. Refused when a writable entry isn't a plain name
-    /// in the state folder, or is `chats`.
+    /// HOME's paths; each of the state's entries but the writable ones, and `chats` and
+    /// `approvals` even before they exist; and `workdir`'s agent config. Refused when a writable
+    /// entry isn't a plain name in the state folder, or is `chats` or `approvals`.
     fn paths(&self, workdir: &Path) -> Result<Vec<Denied>, String> {
         if let Some(name) = self.writable.iter().find(|name| {
-            name.is_empty() || name.contains('/') || [".", "..", CHATS].contains(&name.as_str())
+            name.is_empty()
+                || name.contains('/')
+                || [".", ".."].contains(&name.as_str())
+                || ANSWERS.contains(&name.as_str())
         }) {
             return Err(format!(
                 "the deny list's writable entry {name:?} isn't a plain name in the state folder \
-                 other than {CHATS}, where answers wait"
+                 other than {}, where answers wait",
+                ANSWERS.join(" and ")
             ));
         }
         let absolute = |path: PathBuf, folder| Denied {
@@ -258,8 +265,10 @@ impl Places {
             })
             .collect();
         let mut entries = entries(&self.plugin_state);
-        if !entries.iter().any(|(name, _)| name == CHATS) {
-            entries.push((CHATS.into(), true));
+        for answers in ANSWERS {
+            if !entries.iter().any(|(name, _)| name == answers) {
+                entries.push((answers.into(), true));
+            }
         }
         entries.sort();
         paths.extend(
@@ -406,7 +415,8 @@ mod tests {
             "Write(~/.codex/**)".into(),
             "Write(~/.zshrc)".into(),
             "Write(~/.gitconfig)".into(),
-            // The chats before they exist, and each other entry of the state.
+            // The chats and the approvals before they exist, and each other entry of the state.
+            format!("Write({s}/approvals/**)"),
             format!("Write({s}/chats/**)"),
             format!("Write({s}/locks/**)"),
             format!("Write({s}/settings.json)"),
@@ -437,6 +447,7 @@ mod tests {
             "Bash(rm -rf / *)".into(),
             "Edit(~/.ssh/**)".into(),
             "Edit(~/.zshrc)".into(),
+            format!("Edit(/{s}/approvals/**)"),
             format!("Edit(/{s}/chats/**)"),
             format!("Edit(/{s}/settings.json)"),
             format!("Edit(/{s}/work/c1/.claude/**)"),
@@ -446,9 +457,9 @@ mod tests {
     }
 
     #[test]
-    fn the_chats_and_anything_but_a_plain_name_are_never_writable() {
+    fn the_chats_the_approvals_and_anything_but_a_plain_name_are_never_writable() {
         let (_temp, mut places, workdir) = places();
-        for name in ["chats", "", "..", "work/c1"] {
+        for name in ["chats", "approvals", "", "..", "work/c1"] {
             places.writable = vec![name.into()];
             let refused = claude(&places, &workdir).unwrap_err();
             assert!(refused.contains("isn't a plain name"), "{refused}");

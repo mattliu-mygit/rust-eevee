@@ -179,15 +179,7 @@ impl Head {
     /// `context` is only white space, longer than [`CONTEXT_MAX`] characters, or holds a control
     /// character, such as a line break.
     pub fn new(settings: serde_json::Value, context: Option<String>) -> Result<Head> {
-        if let Some(text) = &context
-            && (text.trim().is_empty()
-                || text.chars().count() > CONTEXT_MAX
-                || text.chars().any(char::is_control))
-        {
-            return Err(Error::refused(format!(
-                "a chat's context is one line of 1 to {CONTEXT_MAX} characters, and {text:?} isn't"
-            )));
-        }
+        check_context(context.as_deref())?;
         Ok(Head {
             settings,
             context,
@@ -252,6 +244,21 @@ impl Head {
             Error::refused(format!("no message {id} is queued; it was sent or removed"))
         })
     }
+}
+
+/// Refused when `context`, a chat's or a job's ([`crate::approvals::Job`]), is only white space,
+/// longer than [`CONTEXT_MAX`] characters, or holds a control character, such as a line break.
+pub(crate) fn check_context(context: Option<&str>) -> Result<()> {
+    if let Some(text) = context
+        && (text.trim().is_empty()
+            || text.chars().count() > CONTEXT_MAX
+            || text.chars().any(char::is_control))
+    {
+        return Err(Error::refused(format!(
+            "a context is one line of 1 to {CONTEXT_MAX} characters, and {text:?} isn't"
+        )));
+    }
+    Ok(())
 }
 
 /// The note of a turn that ended because its host stopped, cleanly or by a crash.

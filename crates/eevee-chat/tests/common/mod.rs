@@ -112,6 +112,12 @@ impl World {
         })
     }
 
+    /// The spec a test's agent starts from outside a chat, as a product's job's would, keeping
+    /// its transcripts in the world's `transcript/`.
+    pub fn base(&self) -> Base {
+        Base::new(&self.root, self.root.join("transcript"))
+    }
+
     /// What the stand-ins logged, in order.
     pub fn log(&self) -> Vec<Value> {
         std::fs::read_to_string(self.root.join("work/agent-log.jsonl"))

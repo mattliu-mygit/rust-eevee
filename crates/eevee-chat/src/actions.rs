@@ -11,12 +11,12 @@
 //! didn't confirm, one to a request changed in the store since, or with other guidance than the
 //! user saw, answers nothing. The text also names what the chat is for, its context
 //! ([`new_chat`]), which [`answer_text`] and the host both read from the store, so an answer
-//! confirmed over another context, or none, answers nothing too.
-
-use eevee::events::ApprovalKind;
+//! confirmed over another context, or none, answers nothing too. [`crate::approvals`] holds the
+//! text and the check, which a job that isn't a chat shares.
 
 use std::path::Path;
 
+use crate::approvals::{Asker, shown};
 use crate::choice::Choice;
 use crate::choices::{self, Ai, Choices};
 use crate::format::{Asked, Chat, FORMAT, Item, Status};
@@ -124,7 +124,12 @@ pub fn answer_text(
         .find(|item| item.id() == request)
         .filter(|_| waits)
         .ok_or_else(|| Error::refused(format!("nothing answered: no request {request} waits")))?;
-    shown(chat, stored.head.context.as_deref(), item, reply)
+    shown(
+        Asker::Chat(chat),
+        stored.head.context.as_deref(),
+        item,
+        reply,
+    )
 }
 
 /// Records the user's answer to `request` with `fingerprint`, the [`fingerprint`] of the
@@ -154,90 +159,6 @@ pub fn answer_apply(
 /// actions make of the text the user confirmed.
 pub fn fingerprint(text: &str) -> String {
     Fingerprint::of(text).into()
-}
-
-/// The text confirming `reply` to the approval or question `item` of `chat`, whose context is
-/// `context`, as JSON, which the host makes again from the item it holds and the context the
-/// store holds to check an answer. Its keys come in a fixed order, `chat` and `context` first.
-pub(crate) fn shown(
-    chat: &ChatId,
-    context: Option<&str>,
-    item: &Item,
-    reply: &Reply,
-) -> Result<String> {
-    let refused = |why: String| Err(Error::refused(format!("nothing answered: {why}")));
-    let shown = match (item, reply) {
-        (
-            Item::Approval {
-                id,
-                title,
-                detail,
-                options,
-                ..
-            },
-            Reply::Option { option, guidance },
-        ) => {
-            let Some(chosen) = options.iter().find(|offered| offered.option_id == *option) else {
-                let ids: Vec<&str> = options.iter().map(|o| o.option_id.as_str()).collect();
-                return refused(format!("{option} isn't one of {}", ids.join(", ")));
-            };
-            let mut shown = serde_json::json!({
-                "request": id,
-                "agent_asks": title,
-                "detail": detail,
-                "answer": chosen.label,
-                "option_id": option,
-                "kind": chosen.kind,
-            });
-            if let Some(guidance) = guidance {
-                if guidance.trim().is_empty() {
-                    return refused("guidance needs the text the agent gets".into());
-                }
-                if chosen.kind != ApprovalKind::RejectOnce {
-                    return refused(format!(
-                        "guidance goes with the option that rejects the call once, and {option} doesn't"
-                    ));
-                }
-                shown["guidance"] = guidance.as_str().into();
-            }
-            shown
-        }
-        (Item::Question { id, questions, .. }, Reply::Answers(answers)) => {
-            if answers.is_empty() || answers.len() > questions.len() {
-                return refused(format!(
-                    "the agent asks {} questions, and the reply answers {}",
-                    questions.len(),
-                    answers.len()
-                ));
-            }
-            if answers.iter().any(|answer| answer.trim().is_empty()) {
-                return refused("an answer can't be empty".into());
-            }
-            let answered: Vec<_> = (questions.iter().zip(answers))
-                .map(|(question, answer)| {
-                    serde_json::json!({"question": question.question, "answer": answer})
-                })
-                .collect();
-            serde_json::json!({"request": id, "agent_asks": answered})
-        }
-        (Item::Approval { .. }, Reply::Answers(_)) => {
-            return refused("an approval is answered with one of its options".into());
-        }
-        (Item::Question { .. }, Reply::Option { .. }) => {
-            return refused("a question is answered with text, one per question".into());
-        }
-        _ => return refused(format!("{} isn't an approval or a question", item.id())),
-    };
-    let serde_json::Value::Object(asked) = shown else {
-        unreachable!("both arms make an object");
-    };
-    let mut text = serde_json::Map::new();
-    text.insert("chat".into(), chat.as_str().into());
-    if let Some(context) = context {
-        text.insert("context".into(), context.into());
-    }
-    text.extend(asked);
-    Ok(serde_json::to_string_pretty(&text).expect("JSON encodes") + "\n")
 }
 
 /// The chat in format 1, as the product's page renders it; `NotFound` for an unknown chat.
