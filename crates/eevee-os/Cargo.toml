@@ -1,6 +1,6 @@
 [package]
 name = "eevee-os"
-description = "The operating-system plumbing eevee's crates and the products share: the spawn lock, a time-limited runner, signals, the run lock, whole-file writes, settings files, and state folders"
+description = "The operating-system plumbing eevee's crates and the products share: the spawn lock, a time-limited runner, signals, the run lock, whole-file writes, settings files, state folders, and the mark of an agent's environment"
 edition.workspace = true
 version.workspace = true
 publish.workspace = true

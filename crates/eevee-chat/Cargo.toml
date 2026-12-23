@@ -11,7 +11,7 @@ contract = []
 
 [dependencies]
 eevee = { path = "../eevee" }
-# The spawn lock, and the store's whole-file writes.
+# The spawn lock, the store's whole-file writes, and the mark of an agent's environment.
 eevee-os = { path = "../eevee-os" }
 # Each tool call's input is checked against its tool's schema (`tools::serve`).
 jsonschema = { version = "0.65.0", default-features = false }

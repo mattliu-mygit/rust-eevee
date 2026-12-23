@@ -2,7 +2,7 @@
 //! `chat-tools <state folder>` serves the tool `greet` and the built-in `propose` for the chat
 //! its environment names, in the file store in that folder. The agent's CLI starts it, as it
 //! starts the agent's commands, so `greet` says whether the chat's agent started it
-//! ([`eevee_chat::started_by_agent`]), as a product's confirmed action checks.
+//! ([`eevee_os::agent::started_by_agent`]), as a product's confirmed action checks.
 
 use eevee_chat::store::FileStore;
 use eevee_chat::tools::{self, Tool};
@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 fn greet(input: &Value) -> Result<Value, String> {
     let name = input["name"].as_str().unwrap_or_default();
-    let by = match eevee_chat::started_by_agent() {
+    let by = match eevee_os::agent::started_by_agent() {
         true => "the chat's agent",
         false => "someone else",
     };

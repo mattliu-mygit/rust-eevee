@@ -27,8 +27,9 @@
 //!   over MCP from the product's binary, with a built-in `propose` that points the user at one
 //!   of the page's buttons. A read-only command preset ([`reads`]) and a base deny list
 //!   ([`deny`]) set what else runs without asking and what never runs, around the chat's level.
-//!   Every session's environment marks the chat's agent ([`AGENT_VAR`]), so a product's
-//!   confirmed action can refuse a run the agent started ([`started_by_agent`]).
+//!   Every session's environment marks the chat's agent ([`eevee_os::agent::AGENT_VAR`]), so a
+//!   product's confirmed action can refuse a run the agent started
+//!   ([`eevee_os::agent::started_by_agent`]).
 //!
 //! - The user chooses each chat's AI, model, and effort on the page ([`choice`]), from the lists
 //!   [`choices`] reads from each CLI and keeps; [`actions::choices`] returns a list and
@@ -56,28 +57,8 @@ use std::time::Duration;
 use std::collections::BTreeMap;
 
 use eevee::spec::{Agent, Level, McpServer, RunSpec};
+use eevee_os::agent::AGENT_VAR;
 use serde::{Deserialize, Serialize};
-
-/// The variable the host sets to the chat's id in every chat session's environment
-/// ([`Plan::session_spec`]), which the agent's CLI passes on to the commands the agent
-/// runs, so a product's command can tell it was started by a chat's agent
-/// ([`started_by_agent`]).
-pub const AGENT_VAR: &str = "EEVEE_CHAT_AGENT";
-
-/// Whether a chat's agent started this process, directly or through its commands: whether
-/// [`AGENT_VAR`] is set. A product's confirmed action (`--print`, then `--expect <fingerprint>`)
-/// refuses `--expect` when it is, since the user confirms such an action on the page, and an
-/// agent whose shell commands run without asking, such as one at `full`, could otherwise run it
-/// from its shell, confirming it itself.
-///
-/// It stops an agent that runs the command by mistake or because a prompt-injected text told it
-/// to, as most would. It isn't a boundary: an agent can unset the variable first, and Codex leaves
-/// it out of its commands when the user's Codex config narrows `shell_environment_policy`
-/// (`inherit = "core"` or `"none"`, or an `include_only` without it). At `full` the boundary is
-/// the deny list ([`Plan::deny`]).
-pub fn started_by_agent() -> bool {
-    std::env::var_os(AGENT_VAR).is_some()
-}
 
 /// A chat's id: 128 random bits as 32 lowercase hex digits. It names the chat's folder in a
 /// [`store::FileStore`], so [`ChatId::from_str`] takes nothing else, such as a path.
