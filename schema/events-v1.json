@@ -37,6 +37,9 @@
       "$ref": "#/$defs/usage"
     },
     {
+      "$ref": "#/$defs/context_size"
+    },
+    {
       "$ref": "#/$defs/compacted"
     },
     {
@@ -401,6 +404,33 @@
             "number",
             "null"
           ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "context_size": {
+      "description": "How many tokens the conversation's context holds now, and the model's context window when the CLI says it; the latest event wins. A compacted event after it means the context shrank, to a size the next one says.",
+      "type": "object",
+      "required": [
+        "type",
+        "used_tokens",
+        "window_tokens"
+      ],
+      "properties": {
+        "type": {
+          "const": "context_size"
+        },
+        "used_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "window_tokens": {
+          "description": "The model's context window in tokens; null when the CLI doesn't say.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
         }
       },
       "additionalProperties": false

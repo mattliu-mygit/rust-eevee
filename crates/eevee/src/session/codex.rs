@@ -91,7 +91,8 @@
 //! item is a status, then [`Event::Compacted`], naming its thread and keyed as the source keys
 //! it (`[turnId, itemId]` as JSON); commands, file changes, MCP and dynamic tool
 //! calls, web searches, and other items are tool steps, titled as the source titles them;
-//! `thread/tokenUsage/updated`'s per-call counts add up to the turn's [`Event::Usage`]; an
+//! `thread/tokenUsage/updated`'s per-call counts add up to the turn's [`Event::Usage`], and each
+//! one's last call (`last.totalTokens`, with `modelContextWindow`) is an [`Event::ContextSize`]; an
 //! `error` notification is a status. Deltas their items repeat (reasoning, command output,
 //! file-change output), the turn's own echoed prompt, `thread/status/changed`, and the
 //! deprecated `thread/compacted` are left out, as the source leaves them out; anything else is
@@ -1581,6 +1582,13 @@ impl Conn {
                 let usage = reader(state).usage.get_or_insert([0; 4]);
                 for (total, more) in usage.iter_mut().zip(add) {
                     *total = total.saturating_add(more);
+                }
+                // The last call's input and output are what the thread's context holds now.
+                if let Some(used) = last["totalTokens"].as_u64() {
+                    state.emit(Event::ContextSize {
+                        used_tokens: used,
+                        window_tokens: params["tokenUsage"]["modelContextWindow"].as_u64(),
+                    });
                 }
             }
             "error" => {

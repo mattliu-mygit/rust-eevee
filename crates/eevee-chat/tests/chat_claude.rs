@@ -1203,6 +1203,7 @@ fn a_chosen_model_and_effort_run_from_the_next_message_resuming_the_session() {
             ai: Ai::Claude,
             model: Some("opus".into()),
             effort: Some("high".into()),
+            context_budget: None,
         };
         actions::choose(&world.store, &chat, choice, &lists).unwrap();
         actions::send(&world.store, &chat, "Again?").unwrap();

@@ -664,6 +664,7 @@ impl Conn {
     fn end_prompt(&self, state: &mut State, outcome: Result<Value, Value>) {
         let (reason, error, usage) = match &outcome {
             Ok(result) => {
+                state.reader.acp().prompt_usage(result);
                 let (reason, error) = acp::stop_reason(result);
                 (reason, error, acp::usage(result))
             }

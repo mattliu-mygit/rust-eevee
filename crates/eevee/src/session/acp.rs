@@ -525,6 +525,12 @@ pub(crate) struct Updates {
     /// Thought chunks not yet sent.
     thought: Option<String>,
     tools: HashMap<String, Tool>,
+    /// Whether the turn had a `usage_update`, which says the context's size better than the
+    /// prompt's `usage` can.
+    sized: bool,
+    /// The context's size the prompt's `usage` says, sent as the turn ends unless the turn had
+    /// a `usage_update` ([`Updates::prompt_usage`]).
+    unsized_end: Option<u64>,
 }
 
 impl Updates {
@@ -538,8 +544,10 @@ impl Updates {
     /// - `tool_call` and `tool_call_update`: the call's [`Event::ToolStep`] as told so far, its
     ///   `call` from `rawInput` and `rawOutput` (the output's text from the call's content).
     /// - `plan`: an [`Event::Status`] listing the plan's entries.
-    /// - Anything else, such as the user's message replayed, mode and command updates, or
-    ///   `usage_update` (the context window's size): an [`Event::Raw`].
+    /// - `usage_update` with a whole `used`: an [`Event::ContextSize`] of `used` tokens in a
+    ///   window of `size`.
+    /// - Anything else, such as the user's message replayed, or mode and command updates: an
+    ///   [`Event::Raw`].
     pub(crate) fn update(&mut self, params: &Value) -> Vec<Event> {
         let update = &params["update"];
         let kind = update["sessionUpdate"].as_str().unwrap_or_default();
@@ -587,6 +595,13 @@ impl Updates {
                     text: format!("Plan:\n{}", entries.join("\n")),
                 });
             }
+            ("usage_update", _) if update["used"].is_u64() => {
+                self.sized = true;
+                events.push(Event::ContextSize {
+                    used_tokens: update["used"].as_u64().unwrap_or_default(),
+                    window_tokens: update["size"].as_u64(),
+                });
+            }
             _ => events.push(raw(update.clone())),
         }
         events
@@ -630,11 +645,27 @@ impl Updates {
         events
     }
 
-    /// The events the turn's end closes: the thought and the message being written. Tool calls
-    /// are forgotten.
+    /// The events the turn's end closes: the thought and the message being written, then the
+    /// context's size the prompt's `usage` said ([`Updates::prompt_usage`]). Tool calls are
+    /// forgotten.
     pub(crate) fn finish(&mut self) -> Vec<Event> {
         self.tools.clear();
-        self.interrupted()
+        self.sized = false;
+        let mut events = self.interrupted();
+        events.extend(self.unsized_end.take().map(|used| Event::ContextSize {
+            used_tokens: used,
+            window_tokens: None,
+        }));
+        events
+    }
+
+    /// Notes the prompt's `result`, which ends the turn: when no `usage_update` said the
+    /// context's size, its `usage`'s input, cache reads included, is the size [`Updates::finish`]
+    /// sends, with no window. It counts every model call of the turn, so a turn of several
+    /// calls reads larger than its context.
+    pub(crate) fn prompt_usage(&mut self, result: &Value) {
+        let input = result["usage"]["inputTokens"].as_u64();
+        self.unsized_end = input.filter(|_| !self.sized);
     }
 
     fn thought(&mut self) -> Vec<Event> {
@@ -982,6 +1013,55 @@ mod tests {
             )
         );
         assert_eq!(usage(&json!({"stopReason": "end_turn"})), None);
+    }
+
+    #[test]
+    fn a_usage_update_says_the_contexts_size_else_the_prompts_usage_does() {
+        let params = |update: Value| json!({"sessionId": "s", "update": update});
+        let result = json!({"stopReason": "end_turn", "usage": {
+            "totalTokens": 9_500, "inputTokens": 9_000, "outputTokens": 500,
+            "cachedReadTokens": 8_000}});
+        let mut updates = Updates::default();
+        let events = updates.update(&params(json!({
+            "sessionUpdate": "usage_update", "used": 53_000, "size": 1_000_000,
+            "cost": {"amount": 0.04, "currency": "USD"}})));
+        let sized = Event::ContextSize {
+            used_tokens: 53_000,
+            window_tokens: Some(1_000_000),
+        };
+        assert_eq!(events, [sized]);
+        updates.prompt_usage(&result);
+        assert_eq!(updates.finish(), []);
+
+        // The next turn has no usage_update: its prompt's input, cache reads included, with no
+        // window, once the turn's message has closed.
+        updates.update(&params(json!({"sessionUpdate": "agent_message_chunk",
+                                      "content": {"type": "text", "text": "Hi."}})));
+        updates.prompt_usage(&result);
+        assert_eq!(
+            updates.finish(),
+            [
+                Event::Message {
+                    message_id: "message-1".into(),
+                    text: "Hi.".into(),
+                },
+                Event::ContextSize {
+                    used_tokens: 9_000,
+                    window_tokens: None,
+                },
+            ]
+        );
+        // A prompt with no usage says nothing; neither does a usage_update without `used`.
+        updates.prompt_usage(&json!({"stopReason": "end_turn"}));
+        assert_eq!(updates.finish(), []);
+        let odd = json!({"sessionUpdate": "usage_update", "size": 10});
+        assert_eq!(
+            updates.update(&params(odd.clone())),
+            [Event::Raw {
+                source: "acp".into(),
+                value: odd,
+            }]
+        );
     }
 
     #[test]

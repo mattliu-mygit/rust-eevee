@@ -6,7 +6,7 @@
 use eevee::events::EndReason;
 use serde_json::json;
 
-use crate::format::{Asked, Item, Status};
+use crate::format::{Asked, ContextTokens, Item, Status};
 use crate::store::{CONTEXT_MAX, Change, Fingerprint, Given, Reply, Steer, Step, Store};
 use crate::{ChatId, HostId, Kind};
 
@@ -144,6 +144,17 @@ pub fn suite(store: &dyn Store) {
         .unwrap();
     moved("workdir");
     assert_eq!(store.read(&chat).unwrap().head.workdir, Some(workdir));
+    assert_eq!(store.read(&chat).unwrap().head.context_tokens, None);
+    let tokens = ContextTokens {
+        used: 53_000,
+        window: Some(1_000_000),
+        compacts_at: Some(500_000),
+    };
+    store
+        .update(&chat, by(&one, Step::Context(tokens)))
+        .unwrap();
+    moved("context");
+    assert_eq!(store.head(&chat).unwrap().context_tokens, Some(tokens));
 
     // An item written again with its id replaces it where it stood.
     let answer = |text: &str, streaming| Item::Assistant {

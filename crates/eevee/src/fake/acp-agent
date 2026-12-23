@@ -38,8 +38,8 @@ prompt does depends on its last block's text:
   holds its turn, reading nothing more; the agent ignores SIGTERM and its stdin closing, so only
   SIGKILL stops it.
 - anything else: a thought, two text chunks, a tool call and its completed update, a request for
-  fs/read_text_file (which the client must refuse), a plan, an update kind nobody knows, and the
-  end of the turn, with its usage.
+  fs/read_text_file (which the client must refuse), a plan, an update kind nobody knows, a
+  usage_update (the context's size), and the end of the turn, with its usage.
 
 With --cursor it acts as Cursor's `agent acp` is documented to: initialize lists the
 cursor_login auth method, session/new fails with "Authentication required" until the client
@@ -407,6 +407,8 @@ for line in sys.stdin:
             {"content": "Answer", "priority": "medium", "status": "in_progress"}]})
         update({"sessionUpdate": "mystery_update", "detail": 7})
         chunk("Done.")
+        update({"sessionUpdate": "usage_update", "used": 53000, "size": 200000,
+                "cost": {"amount": 0.04, "currency": "USD"}})
         send({"id": prompt_id, "result": {"stopReason": "end_turn", "usage": {
             "totalTokens": 180, "inputTokens": 120, "outputTokens": 60,
             "cachedReadTokens": 20, "cachedWriteTokens": 10}}})

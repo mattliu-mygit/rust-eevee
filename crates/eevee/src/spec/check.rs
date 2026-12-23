@@ -1342,6 +1342,10 @@ const CLAUDE_PROJECT_SETTINGS: [&str; 2] = [".claude/settings.json", ".claude/se
 /// The context windows, in tokens, a session's auto-compaction can keep it within.
 const CONTEXT_BUDGETS: [u32; 4] = [200_000, 300_000, 400_000, 500_000];
 
+/// The compaction thresholds, in tokens, eevee gives Devin ([`DevinOptions::context_budget`]).
+/// Devin documents no range; its largest models' windows are about 1 000 000 tokens.
+const DEVIN_CONTEXT_BUDGETS: std::ops::RangeInclusive<u32> = 50_000..=1_000_000;
+
 /// A context budget, `field`, is one of [`CONTEXT_BUDGETS`], or none.
 pub(crate) fn check_context_budget(field: &str, tokens: Option<u32>) -> Result<(), Error> {
     match tokens {
@@ -1551,10 +1555,23 @@ fn check_devin(spec: &RunSpec, options: &DevinOptions) -> Result<(), Error> {
         }
         _ => {}
     }
+    if let Some(tokens) = options.context_budget
+        && !DEVIN_CONTEXT_BUDGETS.contains(&tokens)
+    {
+        return Err(Error::refused(format!(
+            "devin: context_budget must be 50000 to 1000000 tokens, not {tokens}"
+        )));
+    }
     if profile.level == Level::None {
         if !options.allow.is_empty() {
             return Err(Error::refused(
                 "devin: level none has no tools, but options.allow names some",
+            ));
+        }
+        if options.context_budget.is_some() {
+            return Err(Error::refused(
+                "devin: level none takes no context_budget: its config holds no compaction \
+                 setting, and one answer with no tools has nothing to compact",
             ));
         }
         if options.answer_file.is_some() {

@@ -48,8 +48,9 @@ pub fn choices(lists: &Path, ai: Ai, refresh: bool) -> Result<Choices> {
     }
 }
 
-/// Chooses the chat's model and effort ([`Change::Choose`]), which its next message runs with.
-/// Refused when the chat runs another AI, for an effort on Devin, and, when `lists` keeps the
+/// Chooses the chat's model, effort, and context budget ([`Change::Choose`]), which its next
+/// message runs with. Refused when the chat runs another AI, for an effort on Devin, for a
+/// budget the AI doesn't take ([`crate::choice::check_budget`]), and, when `lists` keeps the
 /// AI's list ([`choices::cached`]), for a model or effort it doesn't offer
 /// ([`Choice::unoffered`]).
 pub fn choose(store: &dyn Store, chat: &ChatId, choice: Choice, lists: &Path) -> Result<()> {
@@ -193,6 +194,7 @@ pub fn read(store: &dyn Store, chat: &ChatId) -> Result<Chat> {
         items,
         queue: stored.head.queue,
         queue_held: stored.head.queue_held,
+        context: stored.head.context_tokens,
     })
 }
 

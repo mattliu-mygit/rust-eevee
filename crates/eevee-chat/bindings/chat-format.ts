@@ -15,7 +15,13 @@ queue: Array<QueueItem>,
  * Whether the queue waits for the user: after a stop, or a turn that ended any way but
  * completed or steered, until the user resumes it or steers.
  */
-queue_held: boolean, };
+queue_held: boolean, 
+/**
+ * How full the session's context is, as its agent last said ([`ContextTokens`]); `null`
+ * until a turn's agent has said. A page shows it as how far the chat is from its next
+ * compaction.
+ */
+context: ContextTokens | null, };
 
 export type ChatList = { chats: Array<ChatSummary>, 
 /**
@@ -55,6 +61,24 @@ messages: number, };
 export type Status = "idle" | "waiting" | "running" | "needs_you" | "stopping";
 
 export type QueueItem = { id: string, text: string, };
+
+export type ContextTokens = { 
+/**
+ * Tokens the context holds now; 0 right after the agent compacted it, until it says the
+ * new size.
+ */
+used: number, 
+/**
+ * The model's context window, when the agent has said it.
+ */
+window: number | null, 
+/**
+ * The size at which the agent compacts the context: the budget the session opened with
+ * (the chat's choice's `context_budget`, the product's, or the default for a model whose
+ * window is 1 000 000 tokens or more, [`crate::choice::default_budget`]); `null` when the
+ * session set none and the CLI compacts at its own size.
+ */
+compacts_at: number | null, };
 
 export type Item = { "kind": "user", id: string, text: string, at: number, } | { "kind": "assistant", id: string, text: string, streaming: boolean, } | { "kind": "step", id: string, tool: ToolKind, title: string, detail: string | null, status: StepStatus, started_at: number, } | { "kind": "approval", id: string, title: string, detail: string | null, options: Array<ApprovalOption>, status: Asked, answer: string | null, } | { "kind": "question", id: string, questions: Array<Question>, status: Asked, answers: Array<string>, } | { "kind": "proposal", id: string, title: string, body: string, target: string, } | { "kind": "note", id: string, text: string, } | { "kind": "ended", id: string, reason: EndReason, error: string | null, };
 
@@ -116,7 +140,12 @@ effort: string | null,
 /**
  * Whether it runs at the fast speed: a Devin id ending `-fast` or `-priority`.
  */
-fast: boolean, label: string, };
+fast: boolean, label: string, 
+/**
+ * Its context window in tokens, when the CLI lists it: Devin's `max_context_tokens`.
+ * Codex's `model/list` and Claude Code list none, so theirs are `null`.
+ */
+window: number | null, };
 
 export type Choice = { ai: Ai, 
 /**
@@ -128,7 +157,12 @@ model?: string,
  * The effort, such as `high`, on Claude and Codex; none is the CLI's default. Devin takes
  * none: its model's id carries it.
  */
-effort?: string, };
+effort?: string, 
+/**
+ * The context size, in tokens, at which the agent compacts the conversation
+ * ([`check_budget`] says what each AI takes); none is the default ([`default_budget`]).
+ */
+context_budget?: number, };
 
 export type Pending = { 
 /**

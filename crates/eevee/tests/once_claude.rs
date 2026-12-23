@@ -961,6 +961,11 @@ fn the_stream_becomes_events() {
                 },
                 cost_usd: Some(0.01)
             },
+            // The context the main conversation's last call read; the sub-agent's has its own.
+            Event::ContextSize {
+                used_tokens: 200,
+                window_tokens: None,
+            },
             Event::TurnEnded {
                 reason: EndReason::Completed,
                 error: None

@@ -14,7 +14,10 @@
 //!   `Write` created the file.
 //! - `stream_event` lines, with partial messages, carry a message's text as it is written, a
 //!   blank line before each text block after the first, as the finished message has.
-//! - `result` is the run's answer, structured answer, usage, and end.
+//! - `result` is the run's answer, structured answer, usage, and end, and, after a model call of
+//!   the main conversation since the last compaction, the context that call read (its usage's
+//!   input, cache reads, and cache writes) as an [`Event::ContextSize`], with the window the
+//!   result's `modelUsage` gives that call's model ([`context_window`]).
 //!
 //! A line with a `parent_tool_use_id` belongs to the subagent that call launched: its
 //! `assistant` and `user` lines are read the same way, a `user` line's text being the task the
@@ -51,6 +54,10 @@ pub(crate) struct ClaudeStream {
     texts: HashMap<String, String>,
     /// Each tool call's step: whether it's a subagent, its kind, its title, and the call.
     calls: HashMap<String, Call>,
+    /// The context the main conversation's last model call read (its usage's input, cache
+    /// reads, and cache writes), with that message's model; `None` before one, and after a
+    /// compaction until the next.
+    context: Option<(u64, Option<String>)>,
     finished: Option<Finished>,
 }
 
@@ -89,6 +96,13 @@ impl ClaudeStream {
         let usage = message["usage"]
             .is_object()
             .then(|| tokens(&message["usage"]));
+        if let Some(usage) = usage.as_ref().filter(|_| !subagent) {
+            let used = usage
+                .input_tokens
+                .saturating_add(usage.cache_read_tokens)
+                .saturating_add(usage.cache_write_tokens);
+            self.context = Some((used, model.clone()));
+        }
         if model.is_some() || usage.is_some() {
             events.push(Event::MessageInfo {
                 message_id: id.clone(),
@@ -235,6 +249,12 @@ impl ClaudeStream {
         };
         let mut events = Vec::new();
         events.extend(usage.as_ref().map(Usage::event));
+        if let Some((used, model)) = &self.context {
+            events.push(Event::ContextSize {
+                used_tokens: *used,
+                window_tokens: context_window(&line["modelUsage"], model.as_deref()),
+            });
+        }
         events.push(Event::TurnEnded {
             reason: end,
             error: error.clone(),
@@ -292,11 +312,14 @@ impl Stream for ClaudeStream {
                     text: "compacting".into(),
                 }]
             }
-            (Some("system"), Some("compact_boundary")) => vec![Event::Compacted {
-                summary: None,
-                native_id: line["session_id"].as_str().map(str::to_string),
-                boundary_id: line["uuid"].as_str().map(str::to_string),
-            }],
+            (Some("system"), Some("compact_boundary")) => {
+                self.context = None;
+                vec![Event::Compacted {
+                    summary: None,
+                    native_id: line["session_id"].as_str().map(str::to_string),
+                    boundary_id: line["uuid"].as_str().map(str::to_string),
+                }]
+            }
             (Some("assistant"), _) => self.assistant(&line, false),
             (Some("user"), _) => self.user(&line, false),
             (Some("stream_event"), _) => self.stream_event(&line),
@@ -317,6 +340,27 @@ impl Stream for ClaudeStream {
 /// `value` kept as Claude Code wrote it.
 pub(crate) fn raw(value: Value) -> Event {
     super::raw(SOURCE, value)
+}
+
+/// The context window a result's `modelUsage` gives `model` (its `contextWindow`): that
+/// model's entry, else the one entry whose name starts with it, as `claude-opus-4-6[1m]` does
+/// `claude-opus-4-6`, else the only entry; `None` when none fits or names a window.
+fn context_window(model_usage: &Value, model: Option<&str>) -> Option<u64> {
+    let entries = model_usage.as_object()?;
+    let window = |entry: &Value| entry["contextWindow"].as_u64();
+    if let Some(model) = model {
+        if let Some(entry) = entries.get(model) {
+            return window(entry);
+        }
+        let mut started = entries.iter().filter(|(name, _)| name.starts_with(model));
+        if let (Some((_, entry)), None) = (started.next(), started.next()) {
+            return window(entry);
+        }
+    }
+    match entries.values().collect::<Vec<_>>().as_slice() {
+        [entry] => window(entry),
+        _ => None,
+    }
 }
 
 /// The token counts in a message's or a result's `usage`.
@@ -405,5 +449,117 @@ fn call(name: &str, input: &Value, message_id: &str) -> Call {
             None => name.to_string(),
         },
         call: made,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The [`Event::ContextSize`] events `lines` make, read in order.
+    fn sizes(lines: &[Value]) -> Vec<Event> {
+        let mut stream = ClaudeStream::new();
+        (lines.iter())
+            .flat_map(|line| stream.line(&line.to_string()))
+            .filter(|event| matches!(event, Event::ContextSize { .. }))
+            .collect()
+    }
+
+    fn assistant(id: &str, model: &str, usage: Value, parent: Option<&str>) -> Value {
+        json!({"type": "assistant", "parent_tool_use_id": parent, "session_id": "s-1",
+               "message": {"id": id, "model": model, "usage": usage,
+                           "content": [{"type": "text", "text": "Hi."}]}})
+    }
+
+    fn result(model_usage: Value) -> Value {
+        json!({"type": "result", "subtype": "success", "is_error": false, "result": "Hi.",
+               "session_id": "s-1", "total_cost_usd": 0.01,
+               "usage": {"input_tokens": 9, "output_tokens": 9},
+               "modelUsage": model_usage})
+    }
+
+    #[test]
+    fn a_result_says_the_context_its_last_main_model_call_read() {
+        let usage = |input: u64, read: u64, write: u64| {
+            json!({"input_tokens": input, "cache_read_input_tokens": read,
+                   "cache_creation_input_tokens": write, "output_tokens": 50})
+        };
+        let lines = [
+            assistant("m-1", "claude-opus-4-6", usage(10, 1_000, 200), None),
+            assistant("m-2", "claude-opus-4-6", usage(5, 1_200, 300), None),
+            // A sub-agent's call reads a context of its own.
+            assistant(
+                "m-3",
+                "claude-haiku-4-5",
+                usage(9, 90_000, 0),
+                Some("task-1"),
+            ),
+            result(json!({
+                "claude-opus-4-6[1m]": {"inputTokens": 15, "contextWindow": 1_000_000},
+                "claude-haiku-4-5": {"inputTokens": 9, "contextWindow": 200_000},
+            })),
+        ];
+        assert_eq!(
+            sizes(&lines),
+            [Event::ContextSize {
+                used_tokens: 1_505,
+                window_tokens: Some(1_000_000),
+            }]
+        );
+
+        // The model's own entry, else the only one; a result naming none has no window.
+        let opus = assistant("m-1", "claude-opus-4-6", usage(1, 2, 3), None);
+        for (model_usage, window) in [
+            (
+                json!({"claude-opus-4-6": {"contextWindow": 200_000},
+                       "claude-opus-4-6-x": {"contextWindow": 1}}),
+                Some(200_000),
+            ),
+            (json!({"other": {"contextWindow": 400_000}}), Some(400_000)),
+            (
+                json!({"a": {"contextWindow": 1}, "b": {"contextWindow": 2}}),
+                None,
+            ),
+            (Value::Null, None),
+        ] {
+            assert_eq!(
+                sizes(&[opus.clone(), result(model_usage.clone())]),
+                [Event::ContextSize {
+                    used_tokens: 6,
+                    window_tokens: window,
+                }],
+                "{model_usage}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_compaction_with_no_call_after_it_leaves_the_size_to_the_next_turn() {
+        let usage = json!({"input_tokens": 1, "cache_read_input_tokens": 150_000});
+        let compacted = json!({"type": "system", "subtype": "compact_boundary",
+                               "session_id": "s-1", "uuid": "b-1",
+                               "compact_metadata": {"trigger": "auto", "pre_tokens": 150_001}});
+        let lines = [
+            assistant("m-1", "claude-opus-4-6", usage.clone(), None),
+            compacted.clone(),
+            result(json!({})),
+        ];
+        assert_eq!(sizes(&lines), []);
+        // A call after it says the context's new size.
+        let after = json!({"input_tokens": 2, "cache_read_input_tokens": 8_000});
+        let lines = [
+            assistant("m-1", "claude-opus-4-6", usage, None),
+            compacted,
+            assistant("m-2", "claude-opus-4-6", after, None),
+            result(json!({})),
+        ];
+        assert_eq!(
+            sizes(&lines),
+            [Event::ContextSize {
+                used_tokens: 8_002,
+                window_tokens: None,
+            }]
+        );
     }
 }

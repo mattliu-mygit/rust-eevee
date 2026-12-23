@@ -85,7 +85,10 @@ pub struct Plan {
     pub notes: Vec<String>,
     /// The folder of the model lists ([`choices`](crate::choices)) the chat's choice ([`choice`](crate::choice)) is made from:
     /// a turn of the session that fails with an error naming the chosen model drops the AI's
-    /// list there ([`choices::forget`](crate::choices::forget)), so the page's next read lists the models again.
+    /// list there ([`choices::forget`](crate::choices::forget)), so the page's next read lists the models again. A
+    /// chosen model whose window there is 1 000 000 tokens or more compacts at the default
+    /// budget ([`choice::default_budget`](crate::choice::default_budget)) when neither the spec
+    /// nor the choice sets one.
     pub choices: Option<PathBuf>,
 }
 

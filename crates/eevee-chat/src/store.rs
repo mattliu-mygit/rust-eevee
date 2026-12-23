@@ -24,9 +24,9 @@ use eevee_os::fs::write_atomic;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::choice::{Choice, DEVIN_EFFORT};
+use crate::choice::{Choice, DEVIN_EFFORT, check_budget};
 use crate::choices::Ai;
-use crate::format::{Item, QueueItem, Status};
+use crate::format::{ContextTokens, Item, QueueItem, Status};
 use crate::{ChatId, Error, HostId, Result, now_ms, random_hex};
 
 /// Storage for chats, shared by the product's actions and its host, which may run in different
@@ -94,6 +94,10 @@ pub struct Head {
     /// at the chat's next update, and [`Store::list`] makes one meanwhile.
     #[serde(default)]
     pub summary: Option<Summary>,
+    /// How full the session's context is, as its agent last said ([`Step::Context`]); `None`
+    /// until it has said.
+    #[serde(default)]
+    pub context_tokens: Option<ContextTokens>,
 }
 
 /// What a list of chats shows of one ([`crate::format::ChatSummary`]), kept on its head so a
@@ -260,6 +264,7 @@ impl Head {
             waiting: Vec::new(),
             steering: false,
             summary: Some(Summary::new(now_ms())),
+            context_tokens: None,
         })
     }
 
@@ -385,10 +390,12 @@ pub enum Change {
         body: String,
         target: String,
     },
-    /// The user chooses the chat's model and effort ([`crate::actions::choose`]): its settings'
-    /// `model` and `effort` become the choice's, each removed when the choice names none, for
-    /// the host to run from the next turn. Refused unless the settings' `ai` is the choice's, as
-    /// a chat keeps its AI, and for an effort on Devin.
+    /// The user chooses the chat's model, effort, and context budget
+    /// ([`crate::actions::choose`]): its settings' `model`, `effort`, and `context_budget`
+    /// become the choice's, each removed when the choice names none, for the host to run from
+    /// the next turn. Refused unless the settings' `ai` is the choice's, as a chat keeps its AI,
+    /// for an effort on Devin, and for a budget the AI doesn't take
+    /// ([`crate::choice::check_budget`]).
     Choose(Choice),
     /// A host that starts takes the chat from the host that held it, which has stopped: the
     /// claim is released, and a turn left running, waiting on the user, or stopping ends with a
@@ -418,6 +425,8 @@ pub enum Step {
     Session(String),
     /// Records the working folder the chat's session runs its turn in ([`Head::workdir`]).
     Workdir(PathBuf),
+    /// Records how full the session's context is ([`Head::context_tokens`]).
+    Context(ContextTokens),
     /// Adds an item, or replaces the one with its id.
     Item(Item),
     /// The running turn takes the steered message, the queue's front, whose id this is, as the
@@ -583,10 +592,20 @@ impl Change {
                 if choice.ai == Ai::Devin && choice.effort.is_some() {
                     return Err(Error::refused(DEVIN_EFFORT.into()));
                 }
+                if let Some(why) =
+                    (choice.context_budget).and_then(|tokens| check_budget(choice.ai, tokens))
+                {
+                    return Err(Error::refused(why));
+                }
                 let settings = head.settings.as_object_mut().expect("settings with an ai");
-                for (key, value) in [("model", choice.model), ("effort", choice.effort)] {
+                let budget = choice.context_budget.map(serde_json::Value::from);
+                for (key, value) in [
+                    ("model", choice.model.map(serde_json::Value::from)),
+                    ("effort", choice.effort.map(serde_json::Value::from)),
+                    ("context_budget", budget),
+                ] {
                     match value {
-                        Some(value) => settings.insert(key.into(), value.into()),
+                        Some(value) => settings.insert(key.into(), value),
                         None => settings.remove(key),
                     };
                 }
@@ -619,6 +638,10 @@ impl Change {
                     }
                     Step::Workdir(folder) => {
                         head.workdir = Some(folder);
+                        Ok(Vec::new())
+                    }
+                    Step::Context(tokens) => {
+                        head.context_tokens = Some(tokens);
                         Ok(Vec::new())
                     }
                     Step::Item(item) => Ok(vec![item]),

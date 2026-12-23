@@ -3,7 +3,8 @@
 //!
 //! - Devin: `devin models list --format json` ([`eevee::models::devin`]), each family's variants
 //!   as its options; a variant's id carries its effort and speed ([`DevinModel`]), as in
-//!   `claude-opus-5-5-medium-fast`, so its option's `model` is the whole id.
+//!   `claude-opus-5-5-medium-fast`, so its option's `model` is the whole id. Devin lists each
+//!   variant's context window, which its option keeps ([`ModelOption::window`]).
 //! - Codex: its app-server's `model/list` ([`CodexServer::models`]), a family for each model
 //!   Codex doesn't hide, an option for each effort it supports, or one without an effort when it
 //!   lists none.
@@ -122,6 +123,11 @@ pub struct ModelOption {
     /// Whether it runs at the fast speed: a Devin id ending `-fast` or `-priority`.
     pub fast: bool,
     pub label: String,
+    /// Its context window in tokens, when the CLI lists it: Devin's `max_context_tokens`.
+    /// Codex's `model/list` and Claude Code list none, so theirs are `null`.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub window: Option<u64>,
 }
 
 /// What `<ai>.json` in the folder holds.
@@ -287,6 +293,7 @@ pub(crate) fn devin(families: Vec<eevee::models::DevinFamily>) -> Vec<ModelFamil
                         effort,
                         fast,
                         label: variant.label,
+                        window: variant.window,
                     }
                 })
                 .collect(),
@@ -359,6 +366,7 @@ pub(crate) fn codex(models: &[ModelInfo]) -> Vec<ModelFamily> {
                     Some(effort) => format!("{label} {}", effort_label(effort)),
                     None => label.clone(),
                 },
+                window: None,
             };
             let options = match model.supported_efforts.as_slice() {
                 [] => vec![option(None)],
@@ -396,6 +404,7 @@ fn claude() -> Choices {
                     effort: Some(effort.to_string()),
                     fast: false,
                     label: format!("{label} {}", effort_label(effort)),
+                    window: None,
                 })
                 .collect(),
         })
@@ -465,6 +474,7 @@ mod tests {
         let variant = |id: &str, label: &str| DevinVariant {
             id: id.into(),
             label: label.into(),
+            window: id.starts_with("claude").then_some(1_000_000),
         };
         let families = devin(vec![DevinFamily {
             id: "claude-opus-5.5".into(),
@@ -481,12 +491,13 @@ mod tests {
             json,
             serde_json::json!([{"id": "claude-opus-5.5", "label": "Claude Opus 5.5", "options": [
                 {"model": "claude-opus-5-5-medium", "effort": "medium", "fast": false,
-                 "label": "Claude Opus 5.5 Medium"},
+                 "label": "Claude Opus 5.5 Medium", "window": 1_000_000},
                 {"model": "claude-opus-5-5-medium-fast", "effort": "medium", "fast": true,
-                 "label": "Claude Opus 5.5 Medium Fast"},
+                 "label": "Claude Opus 5.5 Medium Fast", "window": 1_000_000},
                 {"model": "gpt-6-sol-none-priority", "effort": "none", "fast": true,
-                 "label": "GPT-6 Sol No Thinking Fast"},
-                {"model": "swe-1-6", "effort": null, "fast": false, "label": "SWE-1.6"},
+                 "label": "GPT-6 Sol No Thinking Fast", "window": null},
+                {"model": "swe-1-6", "effort": null, "fast": false, "label": "SWE-1.6",
+                 "window": null},
             ]}])
         );
     }

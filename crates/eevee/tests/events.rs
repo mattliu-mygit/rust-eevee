@@ -199,6 +199,14 @@ fn examples() -> Vec<Event> {
             },
             cost_usd: None,
         },
+        Event::ContextSize {
+            used_tokens: 152_300,
+            window_tokens: Some(1_000_000),
+        },
+        Event::ContextSize {
+            used_tokens: 0,
+            window_tokens: None,
+        },
         Event::Compacted {
             summary: Some("Earlier turns edited src/lib.rs.".into()),
             native_id: Some("thread-1".into()),
@@ -289,6 +297,7 @@ fn every_event_round_trips_and_fits_the_schema() {
         "question_asked",
         "status",
         "usage",
+        "context_size",
         "compacted",
         "sub_agent",
         "sub_agent_event",
@@ -367,6 +376,7 @@ fn the_schema_rejects_what_is_not_an_event() {
         json!({"type": "usage", "input_tokens": -1, "output_tokens": 0,
                "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": null}),
         json!({"turn_id": "turn-1"}),
+        json!({"type": "context_size", "used_tokens": 10}),
         json!({"type": "tool_step", "step_id": "s", "kind": "read", "title": "t",
                "status": "running", "detail": null, "files_changed": [],
                "call": {"message_id": null, "input": {}, "output": null, "outcome": null}}),

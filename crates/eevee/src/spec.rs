@@ -413,6 +413,12 @@ pub struct DevinOptions {
     /// home's own store. Only with `settings: user`. A run that doesn't keep its session deletes
     /// it from there when its export names it; one stopped before exporting leaves it.
     pub sessions_dir: Option<PathBuf>,
+    /// The context size, in tokens, at which Devin compacts its conversation, 50 000 to
+    /// 1 000 000: `agent.compaction_threshold_tokens` in the config eevee gives Devin
+    /// (`--config`), replacing the user's own with `settings: user`. `None` keeps the user's
+    /// value, or Devin's default, which follows the model's context window. Level `none`, a
+    /// single answer with no tools, refuses it.
+    pub context_budget: Option<u32>,
     /// Appended to the command line as given, for a flag eevee doesn't support yet. On a
     /// provider, a run with any never streams its output back, even at level `none`, where
     /// streaming assumes eevee's own flags are the only ones given: since these could turn the

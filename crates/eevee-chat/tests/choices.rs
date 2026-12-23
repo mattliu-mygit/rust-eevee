@@ -68,10 +68,17 @@ fn in_world(name: &str, body: impl FnOnce(&Path)) {
     );
 }
 
-/// Makes the stand-in `devin` list one family, `family`, with the variants `ids`.
+/// Makes the stand-in `devin` list one family, `family`, with the variants `ids`, the first
+/// with a window of 1 000 000 tokens and the rest with none.
 fn lists(root: &Path, family: &str, ids: &[&str]) {
-    let variants: Vec<Value> = (ids.iter())
-        .map(|id| json!({"model_uid": id, "label": id.to_uppercase(), "is_new": false}))
+    let variants: Vec<Value> = (ids.iter().enumerate())
+        .map(|(at, id)| {
+            let mut variant = json!({"model_uid": id, "label": id.to_uppercase(), "is_new": false});
+            if at == 0 {
+                variant["max_context_tokens"] = json!(1_000_000);
+            }
+            variant
+        })
         .collect();
     let listed = json!({"families": [{"family_label": family.to_uppercase(), "slug": family,
                                       "aliases": [], "variants": variants}]});
@@ -115,9 +122,10 @@ fn devins_list_is_kept_while_fresh_and_read_again_once_stale_or_on_another_versi
             assert_eq!(
                 json["families"],
                 json!([{"id": "m-1", "label": "M-1", "options": [
-                    {"model": "m-1-low", "effort": "low", "fast": false, "label": "M-1-LOW"},
+                    {"model": "m-1-low", "effort": "low", "fast": false, "label": "M-1-LOW",
+                     "window": 1_000_000},
                     {"model": "m-1-high-fast", "effort": "high", "fast": true,
-                     "label": "M-1-HIGH-FAST"}]}])
+                     "label": "M-1-HIGH-FAST", "window": null}]}])
             );
             assert_eq!(
                 (json["ai"].clone(), json["stale"].clone()),
@@ -244,6 +252,7 @@ fn choice(ai: Ai, model: Option<&str>, effort: Option<&str>) -> Choice {
         ai,
         model: model.map(str::to_string),
         effort: effort.map(str::to_string),
+        context_budget: None,
     }
 }
 
@@ -268,6 +277,17 @@ fn a_choice_changes_the_chats_model_and_effort_as_the_list_offers_and_keeps_its_
         settings(&store, &chat),
         json!({"ai": "codex", "model": "m-2", "effort": "high", "mine": true})
     );
+    // A context budget goes in the settings too, and a choice without one removes it.
+    let budget = Choice {
+        context_budget: Some(300_000),
+        ..choice(Ai::Codex, Some("m-2"), Some("high"))
+    };
+    actions::choose(&store, &chat, budget, &dir).unwrap();
+    assert_eq!(
+        settings(&store, &chat),
+        json!({"ai": "codex", "model": "m-2", "effort": "high", "context_budget": 300_000,
+               "mine": true})
+    );
     // A choice without an effort leaves it to the CLI.
     actions::choose(&store, &chat, choice(Ai::Codex, Some("m-1"), None), &dir).unwrap();
     assert_eq!(
@@ -287,6 +307,13 @@ fn a_choice_changes_the_chats_model_and_effort_as_the_list_offers_and_keeps_its_
         (
             choice(Ai::Claude, Some("opus"), None),
             "this chat runs codex; start a new chat to run claude",
+        ),
+        (
+            Choice {
+                context_budget: Some(250_000),
+                ..choice(Ai::Codex, Some("m-1"), None)
+            },
+            "codex's context_budget is 200000, 300000, 400000, or 500000 tokens, not 250000",
         ),
     ] {
         let error = actions::choose(&store, &chat, refused, &dir).unwrap_err();

@@ -194,9 +194,12 @@ pub(super) fn local_start(
     let mut cleanup = None;
     match &spec.agent {
         Agent::Devin { model, options } => {
-            // The run's rules go in a copy of the user's config, which Devin may rewrite.
-            let rules =
-                !options.allow.is_empty() || !options.deny.is_empty() || !options.reject.is_empty();
+            // The run's rules and compaction threshold go in a copy of the user's config, which
+            // Devin may rewrite.
+            let rules = !options.allow.is_empty()
+                || !options.deny.is_empty()
+                || !options.reject.is_empty()
+                || options.context_budget.is_some();
             let config = if rules {
                 let user_home = PathBuf::from(env.get("HOME").cloned().unwrap_or_default());
                 let (file, text) = devin::user_config_file(&user_home, &folder, spec, options)?;

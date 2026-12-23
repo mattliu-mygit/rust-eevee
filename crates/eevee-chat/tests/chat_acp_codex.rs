@@ -21,7 +21,7 @@ use eevee::spec::{Agent, CodexOptions, CursorOptions, DevinOptions, Level, Setti
 use eevee_chat::choice::Choice;
 use eevee_chat::choices::Ai;
 use eevee_chat::deny::Places;
-use eevee_chat::format::{Chat, Item, Status};
+use eevee_chat::format::{Chat, ContextTokens, Item, Status};
 use eevee_chat::store::{Reply, Steer, Store};
 use eevee_chat::tools::{CHAT_VAR, ToolServer};
 use eevee_chat::{ChatId, Closed, Keep, Kind, actions};
@@ -841,6 +841,7 @@ fn a_chosen_devin_model_runs_from_the_next_message_on_the_loaded_session() {
             ai: Ai::Devin,
             model: Some("devin-model-high-fast".into()),
             effort: None,
+            context_budget: None,
         };
         actions::choose(&world.store, &chat, choice, &lists).unwrap();
         actions::send(&world.store, &chat, "Again?").unwrap();
@@ -873,4 +874,107 @@ fn a_chosen_devin_model_runs_from_the_next_message_on_the_loaded_session() {
         ]
     );
     assert_eq!(config.closes()[0].1, Closed::Rechosen);
+}
+
+#[test]
+fn a_chat_shows_how_full_its_context_is_and_a_compaction_empties_it() {
+    let world = World::new("chat-codex-context");
+    let config = world.codex();
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
+    let context = |used, window| ContextTokens {
+        used,
+        window,
+        compacts_at: None,
+    };
+    world.with_host(&config, || {
+        // Codex says its last call's tokens, in the model's window.
+        actions::send(&world.store, &chat, "Hello?").unwrap();
+        let read = world.ended(&chat, 1);
+        assert_eq!(read.context, Some(context(120, Some(400_000))));
+        // A compaction leaves it empty, in the window known before, until Codex says more.
+        actions::send(&world.store, &chat, "compact").unwrap();
+        let read = world.ended(&chat, 2);
+        assert_eq!(read.context, Some(context(0, Some(400_000))));
+    });
+    let json = serde_json::to_value(actions::read(&world.store, &chat).unwrap()).unwrap();
+    assert_eq!(
+        json["context"],
+        json!({"used": 0, "window": 400_000, "compacts_at": null})
+    );
+}
+
+#[test]
+fn a_devin_chat_on_a_million_token_model_compacts_at_500k() {
+    let world = World::new("chat-devin-budget");
+    let lists = world.root.join("choices");
+    std::fs::create_dir_all(&lists).unwrap();
+    let option = |model: &str, window: u64| json!({"model": model, "effort": null, "fast": false, "label": model, "window": window});
+    let kept = json!({"version": "1", "fetchedMs": 0, "families": [{"id": "f", "label": "F",
+        "options": [option("devin-model", 1_000_000), option("devin-small", 262_000)]}]});
+    std::fs::write(lists.join("devin.json"), kept.to_string()).unwrap();
+    let config = world
+        .config(1, |settings, base| {
+            let agent = Agent::Devin {
+                model: None,
+                options: DevinOptions::default(),
+            };
+            let mut spec = base.spec(agent, Level::Ask, Settings::User);
+            eevee_chat::choice::apply(settings, &mut spec)?;
+            Ok(spec)
+        })
+        .planning({
+            let lists = lists.clone();
+            move |_, plan| plan.choices = Some(lists.clone())
+        });
+    let thresholds = |world: &World| -> Vec<Value> {
+        (world.argvs().iter())
+            .map(|argv| match argv.iter().position(|a| a == "--config") {
+                Some(at) => {
+                    let text = std::fs::read_to_string(&argv[at + 1]).unwrap();
+                    serde_json::from_str::<Value>(&text).unwrap()["agent"]
+                        ["compaction_threshold_tokens"]
+                        .clone()
+                }
+                None => Value::Null,
+            })
+            .collect()
+    };
+    let big = json!({"ai": "devin", "model": "devin-model"});
+    let chat = actions::new_chat(&world.store, big, None).unwrap();
+    world.with_host(&config, || {
+        actions::send(&world.store, &chat, "Hello?").unwrap();
+        let read = world.ended(&chat, 1);
+        // The agent's usage_update, and the budget the session opened with.
+        assert_eq!(
+            read.context,
+            Some(ContextTokens {
+                used: 53_000,
+                window: Some(200_000),
+                compacts_at: Some(500_000),
+            })
+        );
+        // A budget the user chose replaces the default; a smaller model has none.
+        let choice = |model: &str, budget| Choice {
+            ai: Ai::Devin,
+            model: Some(model.into()),
+            effort: None,
+            context_budget: budget,
+        };
+        let chosen = choice("devin-model", Some(300_000));
+        actions::choose(&world.store, &chat, chosen, &lists).unwrap();
+        actions::send(&world.store, &chat, "Again?").unwrap();
+        let read = world.ended(&chat, 2);
+        assert_eq!(read.context.unwrap().compacts_at, Some(300_000));
+        actions::choose(&world.store, &chat, choice("devin-small", None), &lists).unwrap();
+        actions::send(&world.store, &chat, "Small?").unwrap();
+        let read = world.ended(&chat, 3);
+        assert_eq!(read.context.unwrap().compacts_at, None);
+        let refused = choice("devin-model", Some(2_000_000));
+        let error = actions::choose(&world.store, &chat, refused, &lists).unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+    });
+    assert_eq!(
+        thresholds(&world),
+        [json!(500_000), json!(300_000), Value::Null]
+    );
 }

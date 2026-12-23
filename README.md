@@ -404,7 +404,7 @@ a shared "allow" list would be enforced on some CLIs and ignored on others.
 | --- | --- |
 | Claude (`ClaudeOptions`) | `allowed_tools` and `disallowed_tools` (rules such as `Bash(gh pr view *)` or `mcp__chat__*`), `budget_usd`, `disable_auto_memory`, `disable_project_instructions` (`CLAUDE.md`), `partial_messages`, and, for sessions, `context_budget` |
 | Codex (`CodexOptions`) | `disabled_mcp_servers` (by name, with `settings: user`), `skip_git_repo_check` (`run_once`), and, for sessions, `approved_mcp_servers` (of `additions.mcp_servers`) and `context_budget` |
-| Devin (`DevinOptions`) | `allow` and `deny` permission rules (such as `Exec(gh pr view)`), `reject` rules (`Exec`, `Write`, and `Read`, below), `answer_file` (the file the prompt asks Devin to write its answer to), `sessions_dir` (where it keeps its sessions) |
+| Devin (`DevinOptions`) | `allow` and `deny` permission rules (such as `Exec(gh pr view)`), `reject` rules (`Exec`, `Write`, and `Read`, below), `answer_file` (the file the prompt asks Devin to write its answer to), `sessions_dir` (where it keeps its sessions), `context_budget` (its `agent.compaction_threshold_tokens`, 50 000 to 1 000 000; not at level `none`) |
 | Cursor (`CursorOptions`) | none yet |
 
 A call a Devin deny rule names ends the agent's whole turn with no answer, and a session's turn
@@ -1651,7 +1651,7 @@ sub-agent's task (`user_message`; the run's own prompt isn't repeated); message 
 messages; thinking; model and token information per message; tool steps (kind, title, status,
 details, files changed, and the call as the CLI made it); approval requests (with the
 operation, scope, and structured particulars the CLI gives) and questions for the user, each
-question with the id an answer by question names; status; usage and cost; compaction (with the CLI's ids for it); sub-agents (with the item that
+question with the id an answer by question names; status; usage and cost; how many tokens the context holds and the model's window, when the CLI says (`context_size`: Claude at each turn's end, Codex after each model call, ACP agents at each `usage_update`, else from the prompt's usage); compaction (with the CLI's ids for it); sub-agents (with the item that
 reported each and its status as the CLI names it) and their events; and turn ended (completed,
 interrupted, or failed, with the error). Approvals and questions are always top-level events, a
 sub-agent's included, so a page that ignores sub-agents can still answer them. Anything an adapter

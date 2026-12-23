@@ -30,6 +30,29 @@ pub struct Chat {
     /// Whether the queue waits for the user: after a stop, or a turn that ended any way but
     /// completed or steered, until the user resumes it or steers.
     pub queue_held: bool,
+    /// How full the session's context is, as its agent last said ([`ContextTokens`]); `null`
+    /// until a turn's agent has said. A page shows it as how far the chat is from its next
+    /// compaction.
+    pub context: Option<ContextTokens>,
+}
+
+/// How many tokens a chat's context holds, as its agent says after each model call or turn
+/// ([`eevee::events::Event::ContextSize`]), and where it compacts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ContextTokens {
+    /// Tokens the context holds now; 0 right after the agent compacted it, until it says the
+    /// new size.
+    #[ts(type = "number")]
+    pub used: u64,
+    /// The model's context window, when the agent has said it.
+    #[ts(type = "number | null")]
+    pub window: Option<u64>,
+    /// The size at which the agent compacts the context: the budget the session opened with
+    /// (the chat's choice's `context_budget`, the product's, or the default for a model whose
+    /// window is 1 000 000 tokens or more, [`crate::choice::default_budget`]); `null` when the
+    /// session set none and the CLI compacts at its own size.
+    #[ts(type = "number | null")]
+    pub compacts_at: Option<u64>,
 }
 
 /// Where the chat's turn is.
@@ -217,6 +240,7 @@ mod tests {
             ChatSummary::decl(&config),
             Status::decl(&config),
             QueueItem::decl(&config),
+            ContextTokens::decl(&config),
             Item::decl(&config),
             Asked::decl(&config),
             ToolKind::decl(&config),

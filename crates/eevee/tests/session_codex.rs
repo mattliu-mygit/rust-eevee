@@ -306,6 +306,15 @@ fn a_turn_streams_messages_and_tool_steps() {
                 Some(""),
                 Some(json!({"status": "completed"}))
             ),
+            // Each model call's context: its input and output, in the model's window.
+            Event::ContextSize {
+                used_tokens: 120,
+                window_tokens: Some(400_000),
+            },
+            Event::ContextSize {
+                used_tokens: 120,
+                window_tokens: Some(400_000),
+            },
             // The turn's usage, each model call's summed, its input less its cache reads.
             Event::Usage {
                 tokens: TokenCounts {

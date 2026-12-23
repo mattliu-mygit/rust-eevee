@@ -77,6 +77,13 @@
 //! "paused" comes between turns, where no turn reads it. A product whose session takes long to
 //! open says so with [`Opening::progress`].
 //!
+//! How full the session's context is goes to the chat's head as the agent says it
+//! ([`Event::ContextSize`], [`Step::Context`]), at most once a tick, with the budget the session
+//! opened with as where it compacts; a compaction ([`Event::Compacted`]) makes it 0 until the
+//! agent says the new size. A session whose spec and choice set no budget, on a model the plan's
+//! lists ([`Plan::choices`]) give a window of 1 000 000 tokens or more, opens with the default
+//! ([`choice::default_budget`]).
+//!
 //! A turn the host's stop interrupted ends with a note saying so, its queue held. A host stopped
 //! any other way, such as a crash, leaves its chats claimed, and the next host to start takes
 //! them back ([`run`]).
@@ -93,9 +100,9 @@ use eevee::session::{Session, Turn};
 use eevee::spec::{Agent, RunSpec};
 
 use crate::approvals::{Answered, Asker, Requests};
-use crate::choice::Choice;
+use crate::choice::{self, Choice};
 use crate::choices;
-use crate::format::{Item, QueueItem, Status};
+use crate::format::{ContextTokens, Item, QueueItem, Status};
 use crate::store::{Change, Head, STOPPED, Steer, Step, Store, note};
 use crate::{
     ChatId, Closed, Error, Host, HostId, Keep, Kind, Opening, Plan, Product, Result, now_ms,
@@ -428,7 +435,8 @@ impl Chat<'_> {
         if stored.head.workdir.as_ref() != Some(&open.workdir) {
             self.step(Step::Workdir(open.workdir.clone()))?;
         }
-        let (mut reason, mut error, halted) = self.drain(&turn, open.steers, signals)?;
+        let context = (open.budget, stored.head.context_tokens);
+        let (mut reason, mut error, halted) = self.drain(&turn, open.steers, context, signals)?;
         // eevee ends a turn past its spec's timeout interrupted, as a stop, which a product reads
         // as the user's; the chat ends it failed, saying so. Such a turn's end came with an
         // error, and its wait, which says it timed out, is over once its end is told.
@@ -525,7 +533,7 @@ impl Chat<'_> {
             return Ok((open, turn, None));
         };
         let plan = self.plan(life, head, true, None, &progress)?;
-        let spec = plan.session_spec(self.id)?;
+        let spec = spec_for(&plan, head, self.id)?;
         let elsewhere = head.workdir.as_ref().filter(|was| **was != spec.workdir);
         let line = elsewhere.map(|_| moved(&spec.workdir));
         let resumed = Session::resume(&spec, id)
@@ -548,16 +556,21 @@ impl Chat<'_> {
     }
 
     /// Writes the turn's messages, tool steps, approvals, and questions to the store until it
-    /// ends, sends the user's answers, interrupts it once the host halts or the store says it is
-    /// stopping, unless it `steers` a steered message into the turn, and returns how it ended and
-    /// whether the host's halt interrupted it.
+    /// ends, and how full the context is, from the session's budget and the chat's last
+    /// `context`; sends the user's answers, interrupts it once the host halts or the store says
+    /// it is stopping, unless it `steers` a steered message into the turn, and returns how it
+    /// ended and whether the host's halt interrupted it.
     fn drain(
         &self,
         turn: &Turn,
         mut steers: bool,
+        (budget, context): (Option<u64>, Option<ContextTokens>),
         signals: &Signals,
     ) -> Result<(EndReason, Option<String>, bool)> {
-        let mut pieces = Pieces::default();
+        let mut pieces = Pieces {
+            context,
+            ..Pieces::default()
+        };
         let mut asked = Requests::default();
         let (mut interrupted, mut halted) = (false, false);
         let mut written = Instant::now();
@@ -645,6 +658,13 @@ impl Chat<'_> {
                         self.step(Step::Ask(item))?;
                     }
                 }
+                // A window the agent didn't say this time is the one it said before.
+                Ok(Event::ContextSize {
+                    used_tokens,
+                    window_tokens,
+                }) => pieces.sized(used_tokens, window_tokens, budget),
+                // The context shrank to a size the agent's next report says.
+                Ok(Event::Compacted { .. }) => pieces.sized(0, None, budget),
                 Ok(_) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     break (
@@ -748,8 +768,24 @@ struct Open {
     close_on_stop: bool,
     /// The chat's settings it opened with.
     settings: serde_json::Value,
+    /// The context budget it opened with, where the agent compacts.
+    budget: Option<u64>,
     ended: Instant,
     stopped: bool,
+}
+
+/// `plan`'s spec for `chat`'s session ([`Plan::session_spec`]), compacting at the default budget
+/// ([`choice::default_budget`]) when neither the spec nor the chat's choice sets one and the
+/// chosen model's window, in the lists [`Plan::choices`] names, is 1 000 000 tokens or more.
+fn spec_for(plan: &Plan, head: &Head, chat: &ChatId) -> std::result::Result<RunSpec, String> {
+    let mut spec = plan.session_spec(chat)?;
+    if choice::budget_of(&spec.agent).is_none()
+        && let Some(lists) = &plan.choices
+        && let Some(tokens) = choice::default_for(&head.settings, lists)
+    {
+        choice::set_budget(&mut spec.agent, tokens);
+    }
+    Ok(spec)
 }
 
 /// `plan`'s new session for `chat`, with the turn of `text` started on it.
@@ -759,7 +795,7 @@ fn begin(
     chat: &ChatId,
     text: &str,
 ) -> std::result::Result<(Open, Turn), String> {
-    let spec = plan.session_spec(chat)?;
+    let spec = spec_for(plan, head, chat)?;
     Session::start(&spec)
         .and_then(|session| opened(plan, head, &spec, session, None, text))
         .map_err(|e| e.to_string())
@@ -785,6 +821,7 @@ fn opened(
         keep: plan.keep,
         close_on_stop: plan.close_on_stop,
         settings: head.settings.clone(),
+        budget: choice::budget_of(&spec.agent).map(u64::from),
         ended: Instant::now(),
         stopped: false,
     };
@@ -855,6 +892,10 @@ struct Pieces {
     all: Vec<Piece>,
     /// Whether a piece started since they were last written.
     started: bool,
+    /// How full the context is, as the chat last had it or the agent last said.
+    context: Option<ContextTokens>,
+    /// Whether the agent said it since it was last written.
+    resized: bool,
 }
 
 struct Piece {
@@ -915,11 +956,27 @@ impl Pieces {
         }
     }
 
-    /// Writes each piece that changed since it was last written.
+    /// Notes that the context holds `used` tokens, in a window of `window`, else the one known
+    /// before, compacting at `budget`.
+    fn sized(&mut self, used: u64, window: Option<u64>, budget: Option<u64>) {
+        let window = window.or(self.context.and_then(|known| known.window));
+        self.context = Some(ContextTokens {
+            used,
+            window,
+            compacts_at: budget,
+        });
+        self.resized = true;
+    }
+
+    /// Writes each piece that changed since it was last written, and the context's size.
     fn write(&mut self, chat: &Chat) -> Result<()> {
         for piece in self.all.iter_mut().filter(|piece| piece.unwritten) {
             chat.step(Step::Item(piece.item.clone()))?;
             piece.unwritten = false;
+        }
+        if let Some(context) = self.context.filter(|_| self.resized) {
+            chat.step(Step::Context(context))?;
+            self.resized = false;
         }
         self.started = false;
         Ok(())

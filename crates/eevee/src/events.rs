@@ -96,6 +96,21 @@ pub enum Event {
         tokens: TokenCounts,
         cost_usd: Option<f64>,
     },
+    /// How many tokens the conversation's context holds now, and the model's context window
+    /// when the CLI says it; the latest event wins. A session reports it as each CLI does:
+    /// Claude Code at each turn's end, from the last model call of the turn's own conversation
+    /// (its input, cache reads, and cache writes) and the result's `modelUsage` window; Codex
+    /// after each model call (`thread/tokenUsage/updated`: the last call's `totalTokens` and
+    /// `modelContextWindow`); an ACP agent at each `usage_update` (`used` and `size`), else at
+    /// the turn's end from the prompt's `usage` (its input with cache reads, which counts every
+    /// model call of the turn, so it can be more than the context holds), with no window. A
+    /// [`Event::Compacted`] after it means the context shrank, to a size the next one says.
+    ContextSize {
+        #[ts(type = "number")]
+        used_tokens: u64,
+        #[ts(type = "number | null")]
+        window_tokens: Option<u64>,
+    },
     /// The CLI compacted its context, with the summary it kept when it reports one.
     Compacted {
         summary: Option<String>,

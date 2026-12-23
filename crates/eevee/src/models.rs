@@ -6,10 +6,12 @@
 //! ```text
 //! {"families": [{"family_label": "Claude Opus 5.5", "slug": "claude-opus-5.5", ...,
 //!                "variants": [{"model_uid": "claude-opus-5-5-medium-fast",
-//!                              "label": "Claude Opus 5.5 Medium Fast", ...}]}]}
+//!                              "label": "Claude Opus 5.5 Medium Fast",
+//!                              "max_context_tokens": 1000000, ...}]}]}
 //! ```
 //!
-//! and reads only those four keys, refusing anything else as `Protocol`, never a partial list.
+//! and reads only those keys, refusing anything else as `Protocol`, never a partial list; a
+//! variant without a whole `max_context_tokens` has no known window.
 //! A variant's id carries its thought level and speed ([`DevinModel`]), which `devin acp
 //! --model` takes. Codex's list is its app-server's `model/list`
 //! ([`crate::session::CodexServer::models`]); Claude Code lists none.
@@ -40,12 +42,14 @@ pub struct DevinFamily {
     pub variants: Vec<DevinVariant>,
 }
 
-/// A variant of a Devin model family: the id `devin acp --model` takes (`model_uid`), and its
-/// name for people (`label`).
+/// A variant of a Devin model family: the id `devin acp --model` takes (`model_uid`), its
+/// name for people (`label`), and its context window in tokens (`max_context_tokens`), when
+/// Devin lists one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DevinVariant {
     pub id: String,
     pub label: String,
+    pub window: Option<u64>,
 }
 
 /// Devin's models: `binary models list --format json`, with `env` as its whole environment, from
@@ -113,7 +117,8 @@ pub fn devin_families(printed: &str) -> Result<Vec<DevinFamily>, Error> {
                             return Err(unread("a model_uid is empty"));
                         }
                         let label = text(variant, "label")?;
-                        Ok(DevinVariant { id, label })
+                        let window = variant["max_context_tokens"].as_u64();
+                        Ok(DevinVariant { id, label, window })
                     })
                     .collect::<Result<_, Error>>()?,
             })
@@ -187,16 +192,25 @@ mod tests {
     fn devins_list_reads_as_its_families_and_variants_or_not_at_all() {
         let listed = r#"{"families": [{"family_label": "SWE-2", "slug": "swe-2",
             "aliases": ["swe"], "variants": [{"model_uid": "swe-2-high", "label": "SWE-2 High",
-            "cost_tier": "High cost"}]}]}"#;
+            "max_context_tokens": 262000, "cost_tier": "High cost"},
+            {"model_uid": "swe-2-low", "label": "SWE-2 Low"}]}]}"#;
         assert_eq!(
             devin_families(listed).unwrap(),
             [DevinFamily {
                 id: "swe-2".into(),
                 label: "SWE-2".into(),
-                variants: vec![DevinVariant {
-                    id: "swe-2-high".into(),
-                    label: "SWE-2 High".into(),
-                }],
+                variants: vec![
+                    DevinVariant {
+                        id: "swe-2-high".into(),
+                        label: "SWE-2 High".into(),
+                        window: Some(262_000),
+                    },
+                    DevinVariant {
+                        id: "swe-2-low".into(),
+                        label: "SWE-2 Low".into(),
+                        window: None,
+                    },
+                ],
             }]
         );
         for broken in [

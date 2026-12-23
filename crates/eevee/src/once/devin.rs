@@ -39,7 +39,9 @@
 //! Devin rewrites the file it is given. The hook is `exec perl '<folder>/devin-reject.pl'`:
 //! the file ([`reject_file`]), beside the config wherever it goes, holds the rules and
 //! [`REJECT_SCRIPT`], so the command Devin shows when the hook rejects a call is short; a user's config that isn't a JSON object
-//! is refused rather than dropped. `settings: none` runs in an isolated home holding only
+//! is refused rather than dropped. [`DevinOptions::context_budget`] goes in the same config as
+//! `agent.compaction_threshold_tokens`, replacing the user's; without it the user's value stays.
+//! `settings: none` runs in an isolated home holding only
 //! Devin's login; above level `none` (only on a provider, whose home is fresh) its config is in
 //! that home, holding only the run's rules as `settings: user` adds them to an empty config,
 //! with Devin's first-run banner and the account's personal plugins off, and no import of the
@@ -283,7 +285,8 @@ fn user_config(
 /// [`DevinOptions::allow`] allowed (and fetches with `web`), at `auto` and `full` those added to
 /// the config's own; [`DevinOptions::deny`] and [`DevinOptions::reject`] added to its deny rules,
 /// and `reject`'s hook, which runs the [`reject_file`] beside `written`, to its `PreToolUse`
-/// hooks. `unusable` says why a config can't take them.
+/// hooks; and [`DevinOptions::context_budget`], when set, as `agent.compaction_threshold_tokens`,
+/// replacing the config's own. `unusable` says why a config can't take them.
 fn with_rules(
     mut config: Value,
     spec: &RunSpec,
@@ -321,6 +324,17 @@ fn with_rules(
     permissions["deny"] = Value::Array(deny);
     let hook = written.with_file_name(REJECT_FILE);
     add_reject(&mut config, &options.reject, &hook, unusable)?;
+    if let Some(tokens) = options.context_budget {
+        let agent = config
+            .as_object_mut()
+            .expect("an object")
+            .entry("agent")
+            .or_insert_with(|| json!({}));
+        let Some(agent) = agent.as_object_mut() else {
+            return Err(unusable("has an agent that isn't an object".into()));
+        };
+        agent.insert("compaction_threshold_tokens".into(), json!(tokens));
+    }
     Ok(config)
 }
 

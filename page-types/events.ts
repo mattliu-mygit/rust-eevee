@@ -45,7 +45,7 @@ details: unknown, } | { "type": "question_asked", request_id: string, questions:
 /**
  * Input tokens, not counting those read from the cache (`cache_read_tokens`), on every CLI.
  */
-input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_write_tokens: number, } | { "type": "compacted", summary: string | null, 
+input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_write_tokens: number, } | { "type": "context_size", used_tokens: number, window_tokens: number | null, } | { "type": "compacted", summary: string | null, 
 /**
  * The CLI's id of the session or thread that compacted.
  */

@@ -157,6 +157,11 @@ fn a_turn_streams_messages_and_tool_steps() {
                 value: json!({"sessionUpdate": "mystery_update", "detail": 7}),
             },
             delta("message-2", "Done."),
+            // The context's size, as the agent's usage_update says it.
+            Event::ContextSize {
+                used_tokens: 53_000,
+                window_tokens: Some(200_000),
+            },
             message("message-2", "Done."),
             Event::Usage {
                 tokens: TokenCounts {
@@ -1332,4 +1337,69 @@ fn devin_rejected_rules_go_in_the_config_the_session_starts_with() {
     let text = std::fs::read_to_string(&hook).unwrap();
     assert!(text.contains("\n@ARGV = ('Exec(pkill)');\n"), "{text}");
     session.stop().unwrap();
+}
+
+#[test]
+fn devins_context_budget_is_the_compaction_threshold_in_its_config() {
+    // The user's own threshold, and the rest of the user's agent settings, in their config.
+    let setup = Setup::new("session-devin-budget");
+    let home = setup.folder.path().join("home");
+    std::fs::create_dir_all(home.join(".config/devin")).unwrap();
+    std::fs::write(
+        home.join(".config/devin/config.json"),
+        r#"{"agent": {"model": "kept", "compaction_threshold_tokens": 300000}}"#,
+    )
+    .unwrap();
+    let mut spec = setup.devin();
+    spec.additions
+        .env
+        .insert("HOME".into(), home.display().to_string());
+    let budget = |spec: &mut RunSpec, tokens: Option<u32>| {
+        if let Agent::Devin { options, .. } = &mut spec.agent {
+            options.context_budget = tokens;
+        }
+    };
+
+    // A budget replaces the user's threshold in the config the session starts with.
+    budget(&mut spec, Some(500_000));
+    let session = Session::start(&spec).unwrap();
+    until(&session.turn("Hello?").unwrap(), ended);
+    let argv: Vec<String> =
+        serde_json::from_value(setup.logged("started")[0]["argv"].clone()).unwrap();
+    let at = argv.iter().position(|a| a == "--config").expect("--config");
+    let config: Value =
+        serde_json::from_str(&std::fs::read_to_string(&argv[at + 1]).unwrap()).unwrap();
+    assert_eq!(
+        config["agent"],
+        json!({"model": "kept", "compaction_threshold_tokens": 500000})
+    );
+    session.stop().unwrap();
+
+    // None keeps the user's own config, which Devin reads as it is.
+    budget(&mut spec, None);
+    let session = Session::start(&spec).unwrap();
+    until(&session.turn("Hello?").unwrap(), ended);
+    let argv: Vec<String> =
+        serde_json::from_value(setup.logged("started")[1]["argv"].clone()).unwrap();
+    assert!(!argv.iter().any(|a| a == "--config"), "{argv:?}");
+    session.stop().unwrap();
+
+    // Devin takes 50 000 to 1 000 000 tokens, and level none, with no tools, none.
+    for tokens in [49_999, 1_000_001] {
+        budget(&mut spec, Some(tokens));
+        let Err(error) = Session::start(&spec) else {
+            panic!("{tokens} tokens should be refused");
+        };
+        assert_eq!(error.kind, Kind::Refused, "{error}");
+        assert!(error.message.contains("50000 to 1000000"), "{error}");
+    }
+    budget(&mut spec, Some(1_000_000));
+    spec.check().unwrap();
+    spec.profile.level = Level::None;
+    spec.profile.settings = Settings::None;
+    let error = spec.check().unwrap_err();
+    assert!(
+        error.message.contains("level none takes no context_budget"),
+        "{error}"
+    );
 }
