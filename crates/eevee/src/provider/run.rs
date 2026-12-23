@@ -4178,6 +4178,97 @@ mod tests {
         }
     }
 
+    /// A provider stand-in that answers `initialize` and then, when `open`, reads its stdin
+    /// until the client closes it, or else exits, which closes its connection. It runs nothing:
+    /// [`retry_wait`] only asks whether the connection closed.
+    fn stand_in_provider(open: bool) -> Provider {
+        let script = r#"IFS= read -r line
+id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+printf '{"jsonrpc":"2.0","id":%s,"result":{"contract_versions":[1],"capabilities":{"snapshots":false,"network_allowlist":false,"services":false,"stdin":true,"max_lifetime_seconds":3600,"max_cpu":null,"max_memory":null}}}\n' "$id"
+[ "$0" = open ] && exec cat >/dev/null"#;
+        let command = [
+            "/bin/sh",
+            "-c",
+            script,
+            if open { "open" } else { "closed" },
+        ];
+        let command: Vec<String> = command.map(String::from).to_vec();
+        Provider::spawn(&command, &serde_json::json!({}), &[]).unwrap()
+    }
+
+    fn sandbox_error(kind: ErrorKind, retry_after_seconds: Option<u64>) -> SandboxError {
+        SandboxError {
+            kind,
+            message: "injected".into(),
+            retry_after_seconds,
+        }
+    }
+
+    #[test]
+    fn a_passing_error_is_retried_three_times_with_doubling_waits() {
+        let provider = stand_in_provider(true);
+        for kind in [ErrorKind::NoResponse, ErrorKind::Quota] {
+            let error = sandbox_error(kind, None);
+            let waits: Vec<Option<Duration>> = (0..=RETRIES)
+                .map(|attempt| retry_wait(&provider, &error, attempt))
+                .collect();
+            let seconds = |s| Some(Duration::from_secs(s));
+            assert_eq!(waits, [seconds(1), seconds(2), seconds(4), None], "{kind}");
+        }
+    }
+
+    #[test]
+    fn the_providers_retry_after_lengthens_a_wait_up_to_the_ceiling() {
+        let provider = stand_in_provider(true);
+        let wait = |after: u64, attempt: u32| {
+            retry_wait(
+                &provider,
+                &sandbox_error(ErrorKind::Quota, Some(after)),
+                attempt,
+            )
+        };
+        // Longer than the backoff, it is the wait; shorter, the backoff is.
+        assert_eq!(wait(30, 0), Some(Duration::from_secs(30)));
+        assert_eq!(wait(1, 2), Some(Duration::from_secs(4)));
+        // At the ceiling, waited; past it, the run fails instead.
+        let ceiling = MAX_RETRY_WAIT.as_secs();
+        assert_eq!(wait(ceiling, 0), Some(MAX_RETRY_WAIT));
+        assert_eq!(wait(ceiling + 1, 0), None);
+        // Past the retries, however short the wait.
+        assert_eq!(wait(1, RETRIES), None);
+    }
+
+    #[test]
+    fn an_error_that_isnt_passing_is_never_retried() {
+        let provider = stand_in_provider(true);
+        for kind in [
+            ErrorKind::CommandTimeout,
+            ErrorKind::Auth,
+            ErrorKind::NotFound,
+            ErrorKind::Unsupported,
+            ErrorKind::Invalid,
+            ErrorKind::Provider,
+        ] {
+            let error = sandbox_error(kind, Some(1));
+            assert_eq!(retry_wait(&provider, &error, 0), None, "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_provider_whose_connection_closed_is_never_retried() {
+        let provider = stand_in_provider(false);
+        let until = Instant::now() + Duration::from_secs(10);
+        while !provider.is_closed() {
+            assert!(
+                Instant::now() < until,
+                "the provider's connection never closed"
+            );
+            std::thread::sleep(POLL);
+        }
+        let error = sandbox_error(ErrorKind::NoResponse, None);
+        assert_eq!(retry_wait(&provider, &error, 0), None);
+    }
+
     #[test]
     fn an_exit_code_outside_0_to_255_isnt_success() {
         for code in [256, 512, -256, -1, 1000] {
