@@ -32,7 +32,9 @@
 //! before the same state builds again. Then it evicts ([`Stores::evict`]). [`Stores::build`]
 //! (`eevee-env store build`) holds off the same way on its own, from the build's record, which
 //! outlives every process: when the last build, from the same environment file, failed less than
-//! [`RETRY_AFTER`] ago, it builds nothing and returns [`NotBuilt::HeldOff`], unless forced. A build is
+//! [`RETRY_AFTER`] ago, it builds nothing and returns [`NotBuilt::HeldOff`], unless forced. A build
+//! a signal stopped ([`stopping`]) is no failure: its record says `stopped`, it returns
+//! [`NotBuilt::Stopped`], and it holds nothing off, in a sync or a build. A build is
 //! [`build`] in eevee's layout ([`crate::stores::CHECKOUT`],
 //! [`crate::stores::ARCHIVES`], [`crate::stores::SETTINGS_FILE`]), with
 //! [`crate::stores::VARIABLE`] set, its environments labelled `product=eevee-env`, `job=store`,
@@ -699,8 +701,9 @@ impl Stores {
     /// Why repo's next build would be held off ([`NotBuilt::HeldOff`]): its last build, from the
     /// environment file as it is now, failed less than [`RETRY_AFTER`] ago, after it read the
     /// default branch. None when it would build: the file changed since, the time is past, its
-    /// last build didn't fail or failed earlier, as when git couldn't reach the remote, or it ran
-    /// before builds recorded their file. An error when the file can't be read.
+    /// last build didn't fail or failed earlier, as when git couldn't reach the remote, a signal
+    /// stopped it, or it ran before builds recorded their file. An error when the file can't be
+    /// read.
     pub fn held(&self, repo: &str) -> Result<Option<HeldOff>, String> {
         Ok(match self.environment_digest(repo, &Format::default())? {
             Some((_, file)) => self.held_from(repo, &file, stores::now()),
@@ -713,6 +716,7 @@ impl Stores {
         let record = self.build_record(repo)?;
         let ended_at = record.ended_at?;
         let held = record.ok == Some(false)
+            && !record.stopped
             && record.file.as_deref() == Some(file)
             && record.lockfiles.is_some()
             && now - ended_at < self.retry_after;
@@ -731,12 +735,16 @@ impl Stores {
     ///
     /// When another build of repo runs, it builds nothing: it waits for that build to end, at most
     /// [`BUILD_WAIT`], and returns what it did, so the caller finds its store in the index, or its
-    /// error. When that build left no end in its record, as when it was killed, this one builds.
+    /// error. When that build left no end in its record, as when it was killed, or a signal
+    /// stopped it, this one builds.
     ///
     /// With [`AfterFailure::HoldOff`], it builds nothing when its last build, from the same
     /// environment file, failed less than [`RETRY_AFTER`] ago ([`Stores::held`]): it returns
     /// [`NotBuilt::HeldOff`], which says that failure. [`AfterFailure::Build`] builds anyway, as
     /// after fixing what the file doesn't hold, such as a secret.
+    ///
+    /// A signal ([`stopping`]) stops it, deleting what it made, with [`NotBuilt::Stopped`]; its
+    /// record says `stopped` and no `ok`, so the stop holds no build off.
     pub fn build(&self, repo: &str, after_failure: AfterFailure) -> Result<Vec<String>, NotBuilt> {
         self.ready()?;
         let dir = self.repo_folder(repo)?;
@@ -750,6 +758,10 @@ impl Stores {
         match lock.try_lock() {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => {
+                eprintln!(
+                    "eevee-env: {repo}: waits for the build of its store that runs, at most {} min",
+                    self.build_wait.as_secs() / 60
+                );
                 self.wait_for_build(repo, &lock)?;
                 if let Some(said) = self.what_it_built(repo) {
                     return said.map_err(NotBuilt::Failed);
@@ -808,6 +820,12 @@ impl Stores {
                     store.snapshot
                 ));
             }
+            // Stopped: neither built nor failed, so no `ok`, which a reader from before
+            // `stopped` takes as no failure too.
+            Err(why) if stopping() => {
+                record.stopped = true;
+                record.error = Some(why.clone());
+            }
             Err(why) => {
                 record.ok = Some(false);
                 record.error = Some(why.clone());
@@ -817,6 +835,15 @@ impl Stores {
         lines.extend(self.evict()?);
         match built {
             Ok(_) => Ok(lines),
+            Err(why) if record.stopped => {
+                lines.insert(
+                    0,
+                    format!(
+                        "{repo}: a signal stopped its build ({why}), which holds nothing off, so the next one builds at once"
+                    ),
+                );
+                Err(NotBuilt::Stopped(lines.join("\n")))
+            }
             Err(why) => {
                 lines.insert(0, format!("{repo}: {why}"));
                 Err(lines.join("\n").into())
@@ -825,39 +852,47 @@ impl Stores {
     }
 
     /// Waits for the build of repo that holds lock to end, at most `build_wait`, then takes lock.
-    fn wait_for_build(&self, repo: &str, lock: &fs::File) -> Result<(), String> {
+    /// A signal stops the wait ([`NotBuilt::Stopped`]).
+    fn wait_for_build(&self, repo: &str, lock: &fs::File) -> Result<(), NotBuilt> {
         let deadline = Instant::now() + self.build_wait;
         loop {
             match lock.try_lock() {
                 Ok(()) => return Ok(()),
                 Err(fs::TryLockError::WouldBlock) => {}
-                Err(fs::TryLockError::Error(e)) => return Err(e.to_string()),
+                Err(fs::TryLockError::Error(e)) => return Err(e.to_string().into()),
             }
             if stopping() {
-                return Err(format!(
-                    "{repo}: stopped while waiting for the build of its store that runs"
-                ));
+                return Err(NotBuilt::Stopped(format!(
+                    "{repo}: a signal stopped it while it waited for the build of its store that runs"
+                )));
             }
             if Instant::now() >= deadline {
-                return Err(format!(
+                return Err(NotBuilt::Failed(format!(
                     "{repo}: a build of its store still runs after {} min of waiting for it; eevee-env store status shows it",
                     self.build_wait.as_secs() / 60
-                ));
+                )));
             }
             std::thread::sleep(WAIT_STEP);
         }
     }
 
     /// What the last build of repo did, from its record, as [`Stores::build`] says it; None when
-    /// the record holds no end, as when that build was killed. Called once the build this waited
-    /// for let go of the lock, the record is that build's: it writes its end before it evicts, so
-    /// the record can't say when that build ended against when this began waiting. Only a build
-    /// that failed before it wrote a record, such as one with no environment file, leaves an
-    /// earlier build's record, whose age the line says.
+    /// the record holds no end, as when that build was killed, or a signal stopped that build,
+    /// whose stop is no failure to say. Called once the build this waited for let go of the lock,
+    /// the record is that build's: it writes its end before it evicts, so the record can't say
+    /// when that build ended against when this began waiting. Only a build that failed before it
+    /// wrote a record, such as one with no environment file, leaves an earlier build's record,
+    /// whose age the line says.
     fn what_it_built(&self, repo: &str) -> Option<Result<Vec<String>, String>> {
         let record = self.build_record(repo)?;
         let ended = record.ended_at?;
         let run = format!("{}, ended {}", record.run, ago(stores::now() - ended));
+        if record.stopped {
+            eprintln!(
+                "eevee-env: {repo}: a signal stopped the build of its store it waited for ({run}), so it builds one itself"
+            );
+            return None;
+        }
         if record.ok != Some(true) {
             let error = record.error.as_deref().unwrap_or("it left no error");
             return Some(Err(format!(
@@ -1180,6 +1215,11 @@ impl Stores {
                         .unwrap_or_default(),
                     ago(now - last.started_at)
                 ));
+            } else if last.stopped {
+                lines.push(format!(
+                    "  last build stopped {ended}, which holds nothing off: {}",
+                    last.error.unwrap_or_default()
+                ));
             } else if last.ok == Some(false) {
                 lines.push(format!(
                     "  last build failed {ended}: {}",
@@ -1418,16 +1458,29 @@ pub enum NotBuilt {
     /// It didn't start, since the repository's last build, from the same environment file,
     /// failed less than [`RETRY_AFTER`] ago.
     HeldOff(HeldOff),
+    /// A signal ([`eevee_os::signals`]) stopped it, as it built or waited for another build; with
+    /// what happened, and a line for each store eviction deleted after it. A stop is no failure:
+    /// it holds no build off.
+    Stopped(String),
     /// It ran and failed, the build it waited for failed, or it couldn't run; with why, and a line
     /// for each store eviction deleted after it.
     Failed(String),
 }
 
+impl NotBuilt {
+    /// What [`NotBuilt::Stopped`]'s words start with, so a product can tell a stop from a failure
+    /// in what `eevee-env` says, where it follows `eevee-env: ` on standard error.
+    /// `eevee-env store build` also exits [`crate::cli::STOPPED`].
+    pub const STOPPED: &str = "stopped: ";
+}
+
 impl std::fmt::Display for NotBuilt {
-    /// [`HeldOff`]'s words, which start with [`HeldOff::PREFIX`], or the failure's.
+    /// [`HeldOff`]'s words, which start with [`HeldOff::PREFIX`]; a stop's, after
+    /// [`NotBuilt::STOPPED`]; or the failure's.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             NotBuilt::HeldOff(held) => write!(f, "{held}"),
+            NotBuilt::Stopped(what) => write!(f, "{}{what}", NotBuilt::STOPPED),
             NotBuilt::Failed(why) => write!(f, "{why}"),
         }
     }
@@ -1507,10 +1560,16 @@ struct BuildRecord {
     ended_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seconds: Option<i64>,
-    /// Whether it built a store, once it ended.
+    /// Whether it built a store, once it ended; None for one a signal stopped too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ok: Option<bool>,
-    /// The store it built, or why it failed.
+    /// Whether a signal stopped it ([`stopping`]), which is no failure: it holds no build off.
+    /// Such a record has an end and an error but no `ok`, so a reader from before this field,
+    /// which holds off only after `ok: false`, holds nothing off for it either; false in a record
+    /// from before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stopped: bool,
+    /// The store it built, or why it failed or stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     snapshot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1526,7 +1585,8 @@ impl BuildRecord {
             recipe: self.recipe,
             lockfiles: self.lockfiles.unwrap_or_default(),
             invalidated: self.invalidated.unwrap_or_default(),
-            ok: self.ok != Some(false),
+            // A stopped build is no failure.
+            ok: self.ok != Some(false) || self.stopped,
             ended_at: self.ended_at,
             error: self.error.unwrap_or_default(),
         }

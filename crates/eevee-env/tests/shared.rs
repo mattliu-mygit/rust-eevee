@@ -729,6 +729,265 @@ fn a_build_that_waited_for_one_that_failed_says_that_failure_and_builds_nothing(
     );
 }
 
+/// An `eevee-env` command running in a process group of its own, killed with it whatever
+/// happens, whose standard error comes a line at a time as it says it.
+struct Running {
+    child: std::process::Child,
+    lines: mpsc::Receiver<String>,
+    stderr: Vec<String>,
+}
+
+/// What a [`Running`] said once it ended.
+struct Ended {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Running {
+    fn start(world: &World, args: &[&str]) -> Running {
+        let mut child = world
+            .eevee_env_command(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn_locked()
+            .unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (send, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stderr)
+                .lines()
+                .map_while(Result::ok)
+            {
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Running {
+            child,
+            lines,
+            stderr: vec![],
+        }
+    }
+
+    /// Waits until it says a line holding text on standard error.
+    fn says(&mut self, text: &str) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !self.stderr.iter().any(|line| line.contains(text)) {
+            match self
+                .lines
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(line) => self.stderr.push(line),
+                Err(_) => panic!("it never said {text:?}: {:?}", self.stderr),
+            }
+        }
+    }
+
+    fn terminate(&self) {
+        // SAFETY: kill on the process this test started.
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+    }
+
+    /// Waits for it to end.
+    fn end(mut self) -> Ended {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "it didn't end: {:?}",
+                self.stderr
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // The reader ends with the pipe.
+        while let Ok(line) = self.lines.recv_timeout(Duration::from_secs(10)) {
+            self.stderr.push(line);
+        }
+        let mut stdout = String::new();
+        std::io::Read::read_to_string(&mut self.child.stdout.take().unwrap(), &mut stdout).unwrap();
+        Ended {
+            code: status.code(),
+            stdout,
+            stderr: self.stderr.join("\n"),
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // SAFETY: killpg on the group this test started.
+        unsafe { libc::killpg(self.child.id() as i32, libc::SIGKILL) };
+    }
+}
+
+/// Waits for the file at path to exist.
+fn exists(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "{} never came", path.display());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// An environment file of repo whose setup, until the file `go` in the world exists, makes the
+/// file `started` there and sleeps, so a test can stop its build in the middle.
+fn stoppable(world: &World, repo: &str) -> (PathBuf, PathBuf) {
+    let (started, go) = (world.0.join("started"), world.0.join("go"));
+    world.environment(
+        repo,
+        json!({"image": "registry.example.com/tools:1",
+               "setup": format!(
+                   "if [ ! -e '{}' ]; then touch '{}'; sleep 60; fi; cd head && cat go.sum",
+                   go.display(),
+                   started.display()
+               ),
+               "store": {"lockfiles": ["go.sum"]}}),
+    );
+    (started, go)
+}
+
+/// Starts `store build` of repo, whose file is [`stoppable`], and waits until its setup runs, for
+/// the test to stop it.
+fn stop_a_build(world: &World, repo: &str) -> Running {
+    let started = world.0.join("started");
+    let _ = std::fs::remove_file(&started);
+    let _ = std::fs::remove_file(world.0.join("go"));
+    let build = Running::start(world, &["store", "build", repo]);
+    exists(&started);
+    build
+}
+
+/// Checks that the build of repo that ended says a signal stopped it, with its own exit code, and
+/// its record says the stop, with no `ok`.
+fn ended_stopped(world: &World, repo: &str, ended: &Ended) {
+    assert_eq!(ended.code, Some(4), "{}", ended.stderr);
+    assert!(
+        ended.stderr.lines().any(|line| line.starts_with(&format!(
+            "eevee-env: stopped: {repo}: a signal stopped its build ("
+        )) && line
+            .ends_with("which holds nothing off, so the next one builds at once")),
+        "{}",
+        ended.stderr
+    );
+    let record = build_record(world, repo);
+    assert_eq!(record["stopped"], true, "{record}");
+    assert!(record.get("ok").is_none(), "{record}");
+    assert!(record["ended_at"].is_i64(), "{record}");
+    assert!(
+        record["lockfiles"].is_string(),
+        "it read the branch: {record}"
+    );
+}
+
+#[test]
+fn a_build_a_signal_stopped_holds_nothing_off_so_the_next_build_and_sync_build_at_once() {
+    let world = World::new("stopped");
+    let repo = "example-org/example-repo";
+    let head = world.commit(repo, &[("go.sum", "one\n")]);
+    let (_, go) = stoppable(&world, repo);
+
+    let build = stop_a_build(&world, repo);
+    build.terminate();
+    ended_stopped(&world, repo, &build.end());
+    let out = world.eevee_env(&["store", "status"]);
+    assert!(
+        text(&out).contains("  last build stopped ")
+            && text(&out).contains("which holds nothing off"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(world.stores().held(repo), Ok(None));
+
+    // The same file builds at once, without --force.
+    std::fs::write(&go, "").unwrap();
+    let out = world.eevee_env(&["store", "build", repo]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        text(&out).contains(&format!("built a store of {}", &head[..12])),
+        "{}",
+        text(&out)
+    );
+
+    // New lockfiles make a store due; a sync after a stop of their build starts one.
+    let head = world.commit(repo, &[("go.sum", "two\n")]);
+    let build = stop_a_build(&world, repo);
+    build.terminate();
+    ended_stopped(&world, repo, &build.end());
+    let stopped = build_record(&world, repo);
+    assert_eq!(stopped["commit"], head.as_str());
+    std::fs::write(&go, "").unwrap();
+    let out = world.eevee_env(&["store", "sync"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        text(&out).contains(&format!(
+            "{repo}: started a build of its store at {}",
+            &head[..12]
+        )) && !text(&out).contains("last build failed"),
+        "{}",
+        text(&out)
+    );
+    // The sync's build ends with a store of the new head.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while build_record(&world, repo)["ok"] != true || world.stores().building(repo) {
+        assert!(
+            Instant::now() < deadline,
+            "the sync's build didn't end: {}",
+            build_record(&world, repo)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        world
+            .stores()
+            .index()
+            .read()
+            .unwrap()
+            .iter()
+            .any(|s| s.commit == head)
+    );
+}
+
+#[test]
+fn a_build_that_waited_for_one_a_signal_stopped_builds_its_store_itself() {
+    let world = World::new("wait-stopped");
+    let repo = "example-org/example-repo";
+    let head = world.commit(repo, &[("go.sum", "one\n")]);
+    let (_, go) = stoppable(&world, repo);
+    let first = stop_a_build(&world, repo);
+    let mut second = Running::start(&world, &["store", "build", repo]);
+    second.says(&format!(
+        "eevee-env: {repo}: waits for the build of its store that runs"
+    ));
+    std::fs::write(&go, "").unwrap();
+    first.terminate();
+    ended_stopped(&world, repo, &first.end());
+    let second = second.end();
+    assert_eq!(second.code, Some(0), "{}", second.stderr);
+    assert!(
+        second.stderr.contains(&format!(
+            "eevee-env: {repo}: a signal stopped the build of its store it waited for ("
+        )) && second.stderr.contains("so it builds one itself"),
+        "{}",
+        second.stderr
+    );
+    assert!(
+        second
+            .stdout
+            .starts_with(&format!("{repo}: built a store of {}", &head[..12])),
+        "{}",
+        second.stdout
+    );
+    assert_eq!(build_record(&world, repo)["ok"], true);
+    assert_eq!(world.stores().index().read().unwrap().len(), 1);
+}
+
 fn fake_provider(world: &World) -> Arc<Provider> {
     let env = [
         (

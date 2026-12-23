@@ -9,7 +9,10 @@
 //!   repository's last build, from the same environment file, failed less than
 //!   [`crate::shared::RETRY_AFTER`] ago, it builds nothing: it says that failure, starting with
 //!   [`crate::shared::HeldOff::PREFIX`], and exits [`HELD_OFF`]. `--force` builds anyway, as after
-//!   fixing what the file doesn't hold, such as a secret.
+//!   fixing what the file doesn't hold, such as a secret. A signal (`SIGINT`, `SIGTERM`, or
+//!   `SIGHUP`) stops it, deleting what it made: it says so, starting with
+//!   [`crate::shared::NotBuilt::STOPPED`], and exits [`STOPPED`]. A stop is no failure: its record
+//!   says `stopped`, and it holds no build off.
 //! - `eevee-env store rebuild [--force] <owner/name>`: starts that build in a session of its own,
 //!   unless it is held off the same way.
 //! - `eevee-env store evict`: evicts only.
@@ -29,6 +32,9 @@ const USAGE: &str = "usage: eevee-env store [status [--json] | sync [--quiet] | 
 /// The exit code of a build held off by a recent failure ([`NotBuilt::HeldOff`]); any other
 /// failure exits 1.
 pub const HELD_OFF: i32 = 3;
+
+/// The exit code of a build a signal stopped ([`NotBuilt::Stopped`]), which holds no build off.
+pub const STOPPED: i32 = 4;
 
 /// Runs args, such as `["store", "sync"]`, on stores, where me is the command line that runs
 /// this program, such as `["/usr/local/bin/eevee-env"]`, which a sync's builds start with.
@@ -85,6 +91,7 @@ pub fn run(args: &[String], stores: &Stores, me: &[String]) -> i32 {
             eprintln!("eevee-env: {why}");
             match why {
                 NotBuilt::HeldOff(_) => HELD_OFF,
+                NotBuilt::Stopped(_) => STOPPED,
                 NotBuilt::Failed(_) => 1,
             }
         }

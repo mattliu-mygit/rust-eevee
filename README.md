@@ -1997,7 +1997,7 @@ The commands:
   repository's stores and last build. A build that finds another build of the repository
   running, such as a sync's, builds nothing: it waits for that build to end, up to 70 minutes,
   and says the store it built, which the index then holds, or why it failed, without building
-  again.
+  again; when a signal stopped that build, it builds one itself.
 - A build holds off after a failure on its own, as a sync does: when the repository's last build,
   from the same environment file, failed less than 6 hours ago, `store build` and `store rebuild`
   build nothing. They say that failure, when it was, and when the file builds again, on standard
@@ -2010,6 +2010,11 @@ The commands:
   `Err(NotBuilt::HeldOff(held))`, whose fields say the failed run, its error, when it ended, and
   `retry_at`; `AfterFailure::Build` is `--force`, and `Stores::held(repo)` says whether the next
   build would be held off. A sync's builds are forced, since the sync applied its own rule.
+- A stop is no failure. `SIGINT`, `SIGTERM`, or `SIGHUP` stops a build, as a product does when the
+  work waiting on it is stopped: it deletes what it made, says so on standard error starting with
+  `eevee-env: stopped: `, and exits 4. Its record says `"stopped": true` with no `ok`, so neither
+  a build nor a sync holds off after it, `status` shows it as stopped, and a build that waited for
+  it builds a store itself. In Rust, `Stores::build` returns `Err(NotBuilt::Stopped(what))`.
 
 A build checks the default branch out at `/workspace/head`, runs the store's setup there with
 `EEVEE_STORE=1`, its steps' settings in `/workspace/.eevee-setup-env`, and keeps `store.archive`
