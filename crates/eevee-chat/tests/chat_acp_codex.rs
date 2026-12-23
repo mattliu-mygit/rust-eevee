@@ -21,7 +21,7 @@ use eevee::spec::{Agent, CodexOptions, CursorOptions, DevinOptions, Level, Setti
 use eevee_chat::choice::Choice;
 use eevee_chat::choices::Ai;
 use eevee_chat::deny::Places;
-use eevee_chat::format::{Chat, ContextTokens, Item, Status};
+use eevee_chat::format::{Chat, ContextTokens, Item, Status, Tokens};
 use eevee_chat::store::{Reply, Steer, Store};
 use eevee_chat::tools::{CHAT_VAR, ToolServer};
 use eevee_chat::{ChatId, Closed, Keep, Kind, actions};
@@ -916,25 +916,45 @@ fn a_chat_shows_how_full_its_context_is_and_a_compaction_empties_it() {
     let world = World::new("chat-codex-context");
     let config = world.codex();
     let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
-    let context = |used, window| ContextTokens {
+    // The stand-in's two model calls of 100 input (40 of them cached) and 20 output, added up.
+    let turn = Tokens {
+        input: 120,
+        cache_read: 80,
+        cache_write: 0,
+        output: 40,
+    };
+    let context = |used, window, turns: u64| ContextTokens {
         used,
         window,
         compacts_at: None,
+        last_turn: Some(turn),
+        turns_total: Tokens {
+            input: 120 * turns,
+            cache_read: 80 * turns,
+            cache_write: 0,
+            output: 40 * turns,
+        },
     };
     world.with_host(&config, || {
-        // Codex says its last call's tokens, in the model's window.
+        // Codex says its last call's tokens, in the model's window, and the turn's usage.
         actions::send(&world.store, &chat, "Hello?").unwrap();
         let read = world.ended(&chat, 1);
-        assert_eq!(read.context, Some(context(120, Some(400_000))));
-        // A compaction leaves it empty, in the window known before, until Codex says more.
+        assert_eq!(read.context, Some(context(120, Some(400_000), 1)));
+        // A compaction leaves it empty, in the window known before, until Codex says more;
+        // its turn says no usage, which leaves the last turn's and the total.
         actions::send(&world.store, &chat, "compact").unwrap();
         let read = world.ended(&chat, 2);
-        assert_eq!(read.context, Some(context(0, Some(400_000))));
+        assert_eq!(read.context, Some(context(0, Some(400_000), 1)));
+        actions::send(&world.store, &chat, "Again?").unwrap();
+        let read = world.ended(&chat, 3);
+        assert_eq!(read.context, Some(context(120, Some(400_000), 2)));
     });
     let json = serde_json::to_value(actions::read(&world.store, &chat).unwrap()).unwrap();
+    let tokens = |input, cache_read, output| json!({"input": input, "cache_read": cache_read, "cache_write": 0, "output": output});
     assert_eq!(
         json["context"],
-        json!({"used": 0, "window": 400_000, "compacts_at": null})
+        json!({"used": 120, "window": 400_000, "compacts_at": null,
+               "last_turn": tokens(120, 80, 40), "turns_total": tokens(240, 160, 80)})
     );
 }
 
@@ -979,13 +999,22 @@ fn a_devin_chat_on_a_million_token_model_compacts_at_500k() {
     world.with_host(&config, || {
         actions::send(&world.store, &chat, "Hello?").unwrap();
         let read = world.ended(&chat, 1);
-        // The agent's usage_update, and the budget the session opened with.
+        // The agent's usage_update, the budget the session opened with, and the prompt's usage:
+        // 120 input of which 20 cached, as eevee's input leaves out cache reads.
+        let turn = Tokens {
+            input: 100,
+            cache_read: 20,
+            cache_write: 10,
+            output: 60,
+        };
         assert_eq!(
             read.context,
             Some(ContextTokens {
                 used: 53_000,
                 window: Some(200_000),
                 compacts_at: Some(500_000),
+                last_turn: Some(turn),
+                turns_total: turn,
             })
         );
         // A budget the user chose replaces the default; a smaller model has none.
@@ -1003,7 +1032,11 @@ fn a_devin_chat_on_a_million_token_model_compacts_at_500k() {
         actions::choose(&world.store, &chat, choice("devin-small", None), &lists).unwrap();
         actions::send(&world.store, &chat, "Small?").unwrap();
         let read = world.ended(&chat, 3);
-        assert_eq!(read.context.unwrap().compacts_at, None);
+        let context = read.context.unwrap();
+        assert_eq!(context.compacts_at, None);
+        // Each turn's usage adds to the total.
+        assert_eq!(context.last_turn, Some(turn));
+        assert_eq!(context.turns_total, turn.plus(turn).plus(turn));
         let refused = choice("devin-model", Some(2_000_000));
         let error = actions::choose(&world.store, &chat, refused, &lists).unwrap_err();
         assert_eq!(error.kind, Kind::Refused, "{error}");

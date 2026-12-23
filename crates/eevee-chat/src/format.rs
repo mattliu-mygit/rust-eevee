@@ -30,18 +30,18 @@ pub struct Chat {
     /// Whether the queue waits for the user: after a stop, or a turn that ended any way but
     /// completed or steered, until the user resumes it or steers.
     pub queue_held: bool,
-    /// How full the session's context is, as its agent last said ([`ContextTokens`]); `null`
-    /// until a turn's agent has said. A page shows it as how far the chat is from its next
-    /// compaction.
+    /// How full the session's context is, as its agent last said, and the tokens its turns used
+    /// ([`ContextTokens`]); `null` until a turn's agent has said either. A page shows it as how
+    /// far the chat is from its next compaction.
     pub context: Option<ContextTokens>,
 }
 
 /// How many tokens a chat's context holds, as its agent says after each model call or turn
-/// ([`eevee::events::Event::ContextSize`]), and where it compacts.
+/// ([`eevee::events::Event::ContextSize`]), where it compacts, and the tokens its turns used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ContextTokens {
-    /// Tokens the context holds now; 0 right after the agent compacted it, until it says the
-    /// new size.
+    /// Tokens the context holds now; 0 right after the agent compacted it, or when it said its
+    /// turn's usage but not yet the context's size, until it says the size.
     #[ts(type = "number")]
     pub used: u64,
     /// The model's context window, when the agent has said it.
@@ -53,6 +53,55 @@ pub struct ContextTokens {
     /// session set none and the CLI compacts at its own size.
     #[ts(type = "number | null")]
     pub compacts_at: Option<u64>,
+    /// The tokens of the last turn whose agent said its usage ([`eevee::events::Event::Usage`]):
+    /// the latest the turn said, as each says the turn's usage so far; `null` until a turn has
+    /// said. A turn that said none leaves the one before.
+    #[serde(default)]
+    pub last_turn: Option<Tokens>,
+    /// The tokens of every turn of the chat that said its usage, added up; zeros in a chat whose
+    /// head was saved before heads kept them.
+    #[serde(default)]
+    pub turns_total: Tokens,
+}
+
+/// Tokens a turn, or the chat's turns, used, as the agent says them: each is 0 when its CLI
+/// doesn't say it, as an ACP agent that reports no cache writes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct Tokens {
+    /// Input tokens not read from the cache.
+    #[ts(type = "number")]
+    pub input: u64,
+    /// Input tokens read from the cache.
+    #[ts(type = "number")]
+    pub cache_read: u64,
+    /// Input tokens written to the cache.
+    #[ts(type = "number")]
+    pub cache_write: u64,
+    #[ts(type = "number")]
+    pub output: u64,
+}
+
+impl Tokens {
+    /// Each count of `self` and `more` added, stopping at `u64::MAX`.
+    pub fn plus(self, more: Tokens) -> Tokens {
+        Tokens {
+            input: self.input.saturating_add(more.input),
+            cache_read: self.cache_read.saturating_add(more.cache_read),
+            cache_write: self.cache_write.saturating_add(more.cache_write),
+            output: self.output.saturating_add(more.output),
+        }
+    }
+}
+
+impl From<&eevee::events::TokenCounts> for Tokens {
+    fn from(counts: &eevee::events::TokenCounts) -> Tokens {
+        Tokens {
+            input: counts.input_tokens,
+            cache_read: counts.cache_read_tokens,
+            cache_write: counts.cache_write_tokens,
+            output: counts.output_tokens,
+        }
+    }
 }
 
 /// Where the chat's turn is.
@@ -241,6 +290,7 @@ mod tests {
             Status::decl(&config),
             QueueItem::decl(&config),
             ContextTokens::decl(&config),
+            Tokens::decl(&config),
             Item::decl(&config),
             Asked::decl(&config),
             ToolKind::decl(&config),

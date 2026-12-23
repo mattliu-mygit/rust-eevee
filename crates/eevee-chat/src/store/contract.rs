@@ -6,7 +6,7 @@
 use eevee::events::EndReason;
 use serde_json::json;
 
-use crate::format::{Asked, ContextTokens, Item, Status};
+use crate::format::{Asked, ContextTokens, Item, Status, Tokens};
 use crate::store::{CONTEXT_MAX, Change, Fingerprint, Given, Reply, Steer, Step, Store};
 use crate::{ChatId, HostId, Kind};
 
@@ -149,6 +149,18 @@ pub fn suite(store: &dyn Store) {
         used: 53_000,
         window: Some(1_000_000),
         compacts_at: Some(500_000),
+        last_turn: Some(Tokens {
+            input: 120,
+            cache_read: 40_000,
+            cache_write: 900,
+            output: 300,
+        }),
+        turns_total: Tokens {
+            input: 5_000,
+            cache_read: 90_000,
+            cache_write: 2_000,
+            output: 1_200,
+        },
     };
     store
         .update(&chat, by(&one, Step::Context(tokens)))

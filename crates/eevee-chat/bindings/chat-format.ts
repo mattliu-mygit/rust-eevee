@@ -17,9 +17,9 @@ queue: Array<QueueItem>,
  */
 queue_held: boolean, 
 /**
- * How full the session's context is, as its agent last said ([`ContextTokens`]); `null`
- * until a turn's agent has said. A page shows it as how far the chat is from its next
- * compaction.
+ * How full the session's context is, as its agent last said, and the tokens its turns used
+ * ([`ContextTokens`]); `null` until a turn's agent has said either. A page shows it as how
+ * far the chat is from its next compaction.
  */
 context: ContextTokens | null, };
 
@@ -64,8 +64,8 @@ export type QueueItem = { id: string, text: string, };
 
 export type ContextTokens = { 
 /**
- * Tokens the context holds now; 0 right after the agent compacted it, until it says the
- * new size.
+ * Tokens the context holds now; 0 right after the agent compacted it, or when it said its
+ * turn's usage but not yet the context's size, until it says the size.
  */
 used: number, 
 /**
@@ -78,7 +78,32 @@ window: number | null,
  * window is 1 000 000 tokens or more, [`crate::choice::default_budget`]); `null` when the
  * session set none and the CLI compacts at its own size.
  */
-compacts_at: number | null, };
+compacts_at: number | null, 
+/**
+ * The tokens of the last turn whose agent said its usage ([`eevee::events::Event::Usage`]):
+ * the latest the turn said, as each says the turn's usage so far; `null` until a turn has
+ * said. A turn that said none leaves the one before.
+ */
+last_turn: Tokens | null, 
+/**
+ * The tokens of every turn of the chat that said its usage, added up; zeros in a chat whose
+ * head was saved before heads kept them.
+ */
+turns_total: Tokens, };
+
+export type Tokens = { 
+/**
+ * Input tokens not read from the cache.
+ */
+input: number, 
+/**
+ * Input tokens read from the cache.
+ */
+cache_read: number, 
+/**
+ * Input tokens written to the cache.
+ */
+cache_write: number, output: number, };
 
 export type Item = { "kind": "user", id: string, text: string, at: number, } | { "kind": "assistant", id: string, text: string, streaming: boolean, } | { "kind": "step", id: string, tool: ToolKind, title: string, detail: string | null, status: StepStatus, started_at: number, } | { "kind": "approval", id: string, title: string, detail: string | null, options: Array<ApprovalOption>, status: Asked, answer: string | null, } | { "kind": "question", id: string, questions: Array<Question>, status: Asked, answers: Array<string>, } | { "kind": "proposal", id: string, title: string, body: string, target: string, } | { "kind": "note", id: string, text: string, } | { "kind": "ended", id: string, reason: EndReason, error: string | null, };
 

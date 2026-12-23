@@ -29,7 +29,7 @@ use eevee::spec::{Agent, ClaudeOptions, Level, RunSpec, Settings};
 use eevee_chat::choice::Choice;
 use eevee_chat::choices::Ai;
 use eevee_chat::deny::{COMMANDS, HOME, Places};
-use eevee_chat::format::{Asked, Item, Status};
+use eevee_chat::format::{Asked, ContextTokens, Item, Status, Tokens};
 use eevee_chat::store::{Change, Head, Reply, Steer, Step, Store, Stored};
 use eevee_chat::tools::{CHAT_VAR, ToolServer};
 use eevee_chat::{ChatId, Closed, HostId, Kind, Plan, actions};
@@ -167,6 +167,62 @@ fn a_message_gets_the_agents_answer_and_the_next_continues_its_session() {
     assert_eq!(stored.items.len(), 9);
     // The session's transcript is in the chat's folder, where the spec put it.
     assert!(world.store.folder(&chat).join("transcript").is_dir());
+}
+
+#[test]
+fn a_chat_keeps_its_last_turns_tokens_and_its_total_across_hosts() {
+    let world = World::new("chat-claude-usage");
+    let config = world.claude(1);
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
+    // The stand-in's result: 100 input, 20 read from the cache, 10 written to it, 5 output. It
+    // says no context size, so the chat's context holds 0 until it does.
+    let turn = Tokens {
+        input: 100,
+        cache_read: 20,
+        cache_write: 10,
+        output: 5,
+    };
+    let after = |turns: u64| ContextTokens {
+        used: 0,
+        window: None,
+        compacts_at: None,
+        last_turn: Some(turn),
+        turns_total: Tokens {
+            input: 100 * turns,
+            cache_read: 20 * turns,
+            cache_write: 10 * turns,
+            output: 5 * turns,
+        },
+    };
+    world.with_host(&config, || {
+        actions::send(&world.store, &chat, "Hello?").unwrap();
+        assert_eq!(world.ended(&chat, 1).context, Some(after(1)));
+    });
+    // Another process's store reads the total from the chat's head, and its host adds to it.
+    let again = World::at(world.root.clone());
+    again.with_host(&config, || {
+        actions::send(&again.store, &chat, "Again?").unwrap();
+        assert_eq!(again.ended(&chat, 2).context, Some(after(2)));
+    });
+
+    // A head saved before heads kept the tokens reads as none for the last turn and a total of
+    // zeros, and the next turn adds to those.
+    let path = world.store.folder(&chat).join("chat.json");
+    let mut head: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let saved = head["context_tokens"].as_object_mut().unwrap();
+    saved.remove("last_turn");
+    saved.remove("turns_total");
+    std::fs::write(&path, head.to_string()).unwrap();
+    let old = ContextTokens {
+        last_turn: None,
+        turns_total: Tokens::default(),
+        ..after(0)
+    };
+    assert_eq!(world.store.head(&chat).unwrap().context_tokens, Some(old));
+    world.with_host(&config, || {
+        actions::send(&world.store, &chat, "Still there?").unwrap();
+        assert_eq!(world.ended(&chat, 3).context, Some(after(1)));
+    });
 }
 
 #[test]

@@ -81,8 +81,10 @@
 //! How full the session's context is goes to the chat's head as the agent says it
 //! ([`Event::ContextSize`], [`Step::Context`]), at most once a tick, with the budget the session
 //! opened with as where it compacts; a compaction ([`Event::Compacted`]) makes it 0 until the
-//! agent says the new size. A session whose spec and choice set no budget, on a model the plan's
-//! lists ([`Plan::choices`]) give a window of 1 000 000 tokens or more, opens with the default
+//! agent says the new size. Each turn's usage ([`Event::Usage`]) goes there too, as the chat's
+//! last turn and added to its turns' total, with a size of 0 when the agent hasn't said one. A
+//! session whose spec and choice set no budget, on a model the plan's lists ([`Plan::choices`])
+//! give a window of 1 000 000 tokens or more, opens with the default
 //! ([`choice::default_budget`]).
 //!
 //! A turn the host's stop interrupted ends with a note saying so, its queue held. A host stopped
@@ -103,7 +105,7 @@ use eevee::spec::{Agent, RunSpec};
 use crate::approvals::{Answered, Asker, Requests};
 use crate::choice::{self, Choice};
 use crate::choices;
-use crate::format::{ContextTokens, Item, QueueItem, Status};
+use crate::format::{ContextTokens, Item, QueueItem, Status, Tokens};
 use crate::store::{Change, Head, STOPPED, Steer, Step, Store, note};
 use crate::{
     ChatId, Closed, Error, Host, HostId, Keep, Kind, Opening, Plan, Product, Result, now_ms,
@@ -570,6 +572,7 @@ impl Chat<'_> {
     ) -> Result<(EndReason, Option<String>, bool)> {
         let mut pieces = Pieces {
             context,
+            total_before: context.map(|known| known.turns_total).unwrap_or_default(),
             ..Pieces::default()
         };
         let mut asked = Requests::default();
@@ -666,6 +669,7 @@ impl Chat<'_> {
                 }) => pieces.sized(used_tokens, window_tokens, budget),
                 // The context shrank to a size the agent's next report says.
                 Ok(Event::Compacted { .. }) => pieces.sized(0, None, budget),
+                Ok(Event::Usage { tokens, .. }) => pieces.turn_used((&tokens).into(), budget),
                 Ok(_) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     break (
@@ -893,8 +897,11 @@ struct Pieces {
     all: Vec<Piece>,
     /// Whether a piece started since they were last written.
     started: bool,
-    /// How full the context is, as the chat last had it or the agent last said.
+    /// How full the context is, and the tokens the turns used, as the chat last had them or the
+    /// agent last said.
     context: Option<ContextTokens>,
+    /// The chat's turns' total before this turn.
+    total_before: Tokens,
     /// Whether the agent said it since it was last written.
     resized: bool,
 }
@@ -960,16 +967,35 @@ impl Pieces {
     /// Notes that the context holds `used` tokens, in a window of `window`, else the one known
     /// before, compacting at `budget`.
     fn sized(&mut self, used: u64, window: Option<u64>, budget: Option<u64>) {
-        let window = window.or(self.context.and_then(|known| known.window));
-        self.context = Some(ContextTokens {
-            used,
-            window,
-            compacts_at: budget,
-        });
-        self.resized = true;
+        let context = self.known(budget);
+        context.used = used;
+        context.window = window.or(context.window);
     }
 
-    /// Writes each piece that changed since it was last written, and the context's size.
+    /// Notes that the turn has used `turn` so far, compacting at `budget`.
+    fn turn_used(&mut self, turn: Tokens, budget: Option<u64>) {
+        let total = self.total_before.plus(turn);
+        let context = self.known(budget);
+        context.last_turn = Some(turn);
+        context.turns_total = total;
+    }
+
+    /// The context as known, empty when nothing is, compacting at `budget`, to be written.
+    fn known(&mut self, budget: Option<u64>) -> &mut ContextTokens {
+        self.resized = true;
+        let context = self.context.get_or_insert(ContextTokens {
+            used: 0,
+            window: None,
+            compacts_at: budget,
+            last_turn: None,
+            turns_total: Tokens::default(),
+        });
+        context.compacts_at = budget;
+        context
+    }
+
+    /// Writes each piece that changed since it was last written, and the context's size and
+    /// tokens.
     fn write(&mut self, chat: &Chat) -> Result<()> {
         for piece in self.all.iter_mut().filter(|piece| piece.unwritten) {
             chat.step(Step::Item(piece.item.clone()))?;
