@@ -452,7 +452,7 @@ contract allows:
 
 `fake-provider serve`, built with the `eevee-sandbox` crate's feature `fake`, serves this
 contract for tests, with each environment as a folder on the Mac. A product can build its own test
-binary from `eevee_sandbox::fake::serve`.
+binary whose `main` is `eevee_sandbox::fake::serve_main("<its name>")`.
 
 - Its state lives in the folder `$FAKE_PROVIDER_STATE`. Environment `<id>` is `envs/<id>/`, whose
   `root/` stands for the environment's `/`, so `/workspace/x` is `envs/<id>/root/workspace/x`.

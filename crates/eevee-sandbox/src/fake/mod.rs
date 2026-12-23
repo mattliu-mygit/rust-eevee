@@ -7,7 +7,32 @@ mod server;
 
 pub use server::serve;
 
+use std::path::Path;
+use std::process::ExitCode;
+
 use crate::error::{Error, ErrorKind};
+
+/// The `main` of a fake-provider binary named `name`: `<name> serve` serves the contract
+/// ([`serve`]) with its state in the folder `$FAKE_PROVIDER_STATE`; anything else is a usage
+/// error, exit 2.
+pub fn serve_main(name: &str) -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args != ["serve"] {
+        eprintln!("usage: {name} serve");
+        return ExitCode::from(2);
+    }
+    let Some(state) = std::env::var_os("FAKE_PROVIDER_STATE") else {
+        eprintln!("{name}: set FAKE_PROVIDER_STATE to the folder for its state");
+        return ExitCode::from(2);
+    };
+    match serve(Path::new(&state)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{name}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
 fn error(kind: ErrorKind, message: impl Into<String>) -> Error {
     Error {
