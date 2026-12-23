@@ -75,8 +75,8 @@ pub enum Item {
     /// A tool call of the agent's, such as a command it runs or a file it reads: its kind of
     /// tool, what it does and more about it when the agent says, both for people, where it is,
     /// and when the chat first saw it, in milliseconds since the Unix epoch. It is written
-    /// again, under the same id, as its status changes. A call its turn ended before finishing
-    /// is failed.
+    /// again, under the same id, as its status changes. A call its turn ended before its CLI
+    /// said it finished keeps the last status the CLI reported, such as running.
     Step {
         id: String,
         tool: ToolKind,

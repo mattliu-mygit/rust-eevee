@@ -437,8 +437,8 @@ fn a_guided_answer_denies_the_call_and_the_guidance_runs_next() {
         let fingerprint = actions::fingerprint(&text);
         actions::answer_apply(&world.store, &chat, &approval, guided, &fingerprint).unwrap();
 
-        // The call is denied, so its step failed, the turn steered, and the guidance runs next
-        // as the user's.
+        // The call is denied, so Claude reports its step failed, the turn steered, and the
+        // guidance runs next as the user's.
         let read = world.ended(&chat, 2);
         let said = said(&read);
         assert_eq!(said[1], item("step", "Write notes.txt", "Failed"));
@@ -469,8 +469,8 @@ fn stopping_while_an_approval_waits_denies_it() {
             said(&read),
             [
                 item("user", "approve", ""),
-                // The call its stop cut off failed.
-                item("step", "Write notes.txt", "Failed"),
+                // The call its stop cut off keeps the last status Claude reported.
+                item("step", "Write notes.txt", "Running"),
                 item("approval", &title, "Cancelled "),
                 item("ended", "Interrupted", ""),
             ]

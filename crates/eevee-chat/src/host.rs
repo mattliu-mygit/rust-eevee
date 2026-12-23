@@ -12,7 +12,7 @@
 //! (Devin's, Cursor's) isn't started and loaded again for each message. For each waiting
 //! message it starts the turn, writes the agent's messages and tool steps to the store as they
 //! come (each as it starts, then at most once a [`ChatConfig::tick`]), and ends the turn with
-//! how it ended, a step still running then failed. A session opens at the chat's first turn on
+//! how it ended, each step keeping the last status its CLI reported. A session opens at the chat's first turn on
 //! this thread: it resumes the session id the store keeps, else starts one and records its id.
 //! When the agent can't resume the session, or start a turn on it, such as a session its CLI no
 //! longer has, the message runs on a new session instead, with a note saying the earlier
@@ -55,7 +55,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread::{Scope, ScopedJoinHandle};
 use std::time::Instant;
 
-use eevee::events::{ApprovalKind, EndReason, Event, StepStatus};
+use eevee::events::{ApprovalKind, EndReason, Event};
 use eevee::session::{Answer, Session, Turn};
 use eevee::spec::Agent;
 
@@ -685,20 +685,17 @@ impl Pieces {
         Ok(&mut piece.item)
     }
 
-    /// Ends every piece as the turn ends: no message streams, and a tool call that hasn't
-    /// finished failed, as Codex reports a call its turn's interrupt cut off.
+    /// Ends every piece as the turn ends: no message streams. A tool step keeps the last status
+    /// its CLI reported, such as running for a call the turn's end cut off: the chat doesn't
+    /// know how the call ended.
     fn finish(&mut self) {
         for piece in &mut self.all {
-            match &mut piece.item {
-                Item::Assistant { streaming, .. } if *streaming => *streaming = false,
-                Item::Step { status, .. }
-                    if matches!(status, StepStatus::Pending | StepStatus::Running) =>
-                {
-                    *status = StepStatus::Failed;
-                }
-                _ => continue,
+            if let Item::Assistant { streaming, .. } = &mut piece.item
+                && *streaming
+            {
+                *streaming = false;
+                piece.unwritten = true;
             }
-            piece.unwritten = true;
         }
     }
 

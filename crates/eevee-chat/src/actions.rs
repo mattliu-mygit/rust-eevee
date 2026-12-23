@@ -13,7 +13,7 @@
 //! ([`new_chat`]), which [`answer_text`] and the host both read from the store, so an answer
 //! confirmed over another context, or none, answers nothing too.
 
-use eevee::events::{ApprovalKind, StepStatus};
+use eevee::events::ApprovalKind;
 use sha2::{Digest, Sha256};
 
 use crate::format::{Asked, Chat, FORMAT, Item, Status};
@@ -220,22 +220,16 @@ pub(crate) fn shown(
 pub fn read(store: &dyn Store, chat: &ChatId) -> Result<Chat> {
     let stored = store.read(chat)?;
     let mut items = stored.items;
-    // A host that crashed mid-turn left its agent's last message streaming, and maybe a tool
-    // call running; once no turn runs, nothing streams, and a call that didn't finish failed,
-    // as the host writes it when a turn ends.
+    // A host that crashed mid-turn left its agent's last message streaming; nothing streams
+    // once no turn runs. A tool step keeps the last status its CLI reported, as the host
+    // writes it when a turn ends.
     if !matches!(
         stored.head.status,
         Status::Running | Status::NeedsYou | Status::Stopping
     ) {
         for item in &mut items {
-            match item {
-                Item::Assistant { streaming, .. } => *streaming = false,
-                Item::Step { status, .. }
-                    if matches!(status, StepStatus::Pending | StepStatus::Running) =>
-                {
-                    *status = StepStatus::Failed;
-                }
-                _ => {}
+            if let Item::Assistant { streaming, .. } = item {
+                *streaming = false;
             }
         }
     }
@@ -265,10 +259,10 @@ mod tests {
     use super::*;
     use crate::store::{FileStore, Step};
     use crate::{HostId, random_hex};
-    use eevee::events::ToolKind;
+    use eevee::events::{StepStatus, ToolKind};
 
     #[test]
-    fn a_turn_a_crash_left_reads_with_nothing_streaming_or_running() {
+    fn a_turn_a_crash_left_reads_with_nothing_streaming_and_its_steps_as_last_reported() {
         let folder =
             std::env::temp_dir().join(format!("eevee-chat-read-{}", random_hex(8).unwrap()));
         let store = FileStore::new(&folder).unwrap();
@@ -311,13 +305,7 @@ mod tests {
                 ..
             }
         ));
-        assert!(matches!(
-            items[2],
-            Item::Step {
-                status: StepStatus::Failed,
-                ..
-            }
-        ));
+        assert_eq!(items[2], running[1]);
         let _ = std::fs::remove_dir_all(folder);
     }
 }

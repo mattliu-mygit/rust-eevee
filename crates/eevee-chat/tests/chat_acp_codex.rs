@@ -252,8 +252,9 @@ fn devin_approval_waits_for_the_answer_the_user_confirmed() {
             said(&read),
             [
                 item("user", "approve", ""),
-                // The stand-in never says the call finished, so the turn's end failed it.
-                item("step", "Run make build", "Failed"),
+                // The stand-in never says the call finished, so its step keeps the last status
+                // it reported.
+                item("step", "Run make build", "Pending"),
                 item("approval", "Run make build", "Answered allow"),
                 item("note", NOT_CONFIRMED, ""),
                 item("assistant", "Chose allow.", "streaming false"),
@@ -310,7 +311,7 @@ fn devin_approval_offers_no_option_that_allows_more_than_the_call() {
             said(&read),
             [
                 item("user", "approve always", ""),
-                item("step", "Run make build", "Failed"),
+                item("step", "Run make build", "Pending"),
                 item("approval", "Run make build", "Answered reject"),
                 item("note", NOT_CONFIRMED, ""),
                 item("assistant", "Chose reject.", "streaming false"),
