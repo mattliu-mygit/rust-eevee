@@ -53,9 +53,12 @@ use sha2::{Digest, Sha256};
 use crate::file::EnvironmentFile;
 use eevee_sandbox::spawn::Spawn;
 
-/// The most bytes of objects a hit's checkout pack may take by default: a product puts it in an
-/// environment with its other files, and a put carries at most 64 MiB. A change further from the
-/// store is a near miss.
+/// The most bytes of objects a hit's checkout pack may take by default. The pack goes into every
+/// environment started from the store, in parts ([`crate::shared::checkout_from`]), and a session
+/// sends it again each time it resumes, among mounts eevee takes up to 256 MiB together
+/// ([`crate::shared::session_from`]). A change further from the store is a near miss, which tops
+/// the store up once instead. A busy monorepo's pack measured 29 MiB against a store 30 days
+/// older than its head; raise this when near misses name the pack's size as their reason.
 pub const PACK_MOST: usize = 48 * 1024 * 1024;
 /// How recently a store was used for eviction to leave it by default: a product records the store
 /// in its own work's records moments after it picks it.
