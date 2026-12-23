@@ -295,8 +295,9 @@ impl Plan {
     /// session, as does a server name other than letters, digits, `-`, and `_`, or one another
     /// server already uses. Every CLI's environment gets the chat's id in [`AGENT_VAR`],
     /// replacing any the plan's spec set. With the deny list, a folder of `profile.folders`
-    /// that holds, is, or lies in the product's state folder refuses the session too ([`deny`]
-    /// says why).
+    /// that holds, is, or lies in the product's state folder refuses the session too, as does
+    /// a workdir that holds or is it, or lies in it outside the deny list's writable entries
+    /// ([`deny`] says why).
     pub fn session_spec(&self, chat: &ChatId) -> std::result::Result<RunSpec, String> {
         let mut spec = self.spec.clone();
         (spec.additions.env).insert(AGENT_VAR.to_string(), chat.to_string());
@@ -322,6 +323,7 @@ impl Plan {
         }
         if let Some(places) = &self.deny {
             places.check_folders(&spec.profile.folders)?;
+            places.check_workdir(&spec.workdir)?;
         }
         let names = self.tools.iter().map(|server| &server.name);
         let workdir = spec.workdir.clone();
@@ -689,6 +691,55 @@ mod tests {
             assert!(folders(folder).session_spec(&chat).is_ok());
         }
         let mut plan = folders("/nonexistent-state/chats");
+        plan.deny = None;
+        assert!(plan.session_spec(&chat).is_ok());
+    }
+
+    #[test]
+    fn with_the_deny_list_the_workdir_keeps_clear_of_the_state_folder_but_its_writable_entries() {
+        let chat = ChatId::new().unwrap();
+        let codex = Agent::Codex {
+            model: None,
+            options: CodexOptions::default(),
+        };
+        let workdir = |workdir: &str| {
+            let mut plan = plan(codex.clone(), Level::Auto);
+            plan.spec.profile.network = false;
+            plan.spec.workdir = PathBuf::from(workdir);
+            plan.deny = Some(deny::Places {
+                plugin_state: PathBuf::from("/home/user/.local/state/product"),
+                writable: vec!["work".into()],
+            });
+            plan
+        };
+        for refused in [
+            "/home/user",
+            "/home/user/.local/state/product",
+            "/home/user/.local/state/product/",
+            "/home/user/.local/state/product/chats",
+            "/home/user/.local/state/product/locks/x",
+            "/",
+        ] {
+            let why = workdir(refused).session_spec(&chat).unwrap_err();
+            assert!(
+                why.contains("workdir:") && why.contains("holds, is, or lies in"),
+                "{refused}: {why}"
+            );
+        }
+        let why = (workdir("/home/user/.local/state/product/work/../chats"))
+            .session_spec(&chat)
+            .unwrap_err();
+        assert!(why.contains("without `..`"), "{why}");
+        for accepted in [
+            "/home/user/.local/state/product/work/x",
+            "/home/user/.local/state/product/work",
+            "/home/user/project",
+            "/home/user/.local/state/product-2",
+        ] {
+            let made = workdir(accepted).session_spec(&chat);
+            assert!(made.is_ok(), "{accepted}: {made:?}");
+        }
+        let mut plan = workdir("/home/user");
         plan.deny = None;
         assert!(plan.session_spec(&chat).is_ok());
     }

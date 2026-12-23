@@ -33,7 +33,9 @@
 //! On every CLI, the folders the agent may use besides its workdir (`profile.folders`: Claude
 //! Code's `--add-dir`, the writable roots of Codex's sandbox) keep clear of the product's state
 //! folder, as one that held, was, or lay in it would let Codex write `chats` and answer its own
-//! approvals there.
+//! approvals there. So does the workdir, Codex's main writable root and the folder Claude Code
+//! and Devin start in, but that it may lie in one of the state's writable entries, such as
+//! Golem's `<state>/chat-work/<id>`.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -175,10 +177,9 @@ impl Places {
     /// path without `..`, which can't be checked. Each is compared as written and, when it
     /// exists, with its links resolved, so a link to the state folder is refused too.
     pub(crate) fn check_folders(&self, folders: &[PathBuf]) -> Result<(), String> {
-        let resolved = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
         let state = [self.plugin_state.clone(), resolved(&self.plugin_state)];
         for folder in folders {
-            if !folder.is_absolute() || folder.components().any(|c| c == Component::ParentDir) {
+            if !checkable(folder) {
                 return Err(format!(
                     "profile.folders: {} isn't an absolute path without `..`, so the deny list \
                      can't tell whether it holds the state folder",
@@ -196,6 +197,40 @@ impl Places {
                     self.plugin_state.display()
                 ));
             }
+        }
+        Ok(())
+    }
+
+    /// Refused when the session's `workdir` holds or is the state folder, lies in it outside
+    /// the writable entries (in `chats` always), or isn't an absolute path without `..`, which
+    /// can't be checked. Compared as [`Places::check_folders`] compares, so a workdir linked
+    /// into the state folder is refused too.
+    pub(crate) fn check_workdir(&self, workdir: &Path) -> Result<(), String> {
+        if !checkable(workdir) {
+            return Err(format!(
+                "workdir: {} isn't an absolute path without `..`, so the deny list can't tell \
+                 whether it holds the state folder",
+                workdir.display()
+            ));
+        }
+        let state = [self.plugin_state.clone(), resolved(&self.plugin_state)];
+        let writable = |name: &std::ffi::OsStr| {
+            name != CHATS && self.writable.iter().any(|w| name == w.as_str())
+        };
+        let clear = [workdir.to_path_buf(), resolved(workdir)].iter().all(|workdir| {
+            state.iter().all(|state| match workdir.strip_prefix(state) {
+                Ok(rest) => matches!(rest.components().next(), Some(Component::Normal(n)) if writable(n)),
+                Err(_) => !state.starts_with(workdir),
+            })
+        });
+        if !clear {
+            return Err(format!(
+                "workdir: {} holds, is, or lies in the state folder {} outside its writable \
+                 entries, where the agent could answer its own approvals; the deny list keeps \
+                 the agent out of it",
+                workdir.display(),
+                self.plugin_state.display()
+            ));
         }
         Ok(())
     }
@@ -235,6 +270,17 @@ impl Places {
         paths.extend(WORKDIR.map(|name| absolute(workdir.join(name), true)));
         Ok(paths)
     }
+}
+
+/// `path` with its links resolved, or as written when it doesn't exist.
+fn resolved(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.into())
+}
+
+/// Whether `path` is absolute without `..`, so comparing it with the state folder means
+/// something.
+fn checkable(path: &Path) -> bool {
+    path.is_absolute() && !path.components().any(|c| c == Component::ParentDir)
 }
 
 /// The names of `folder`'s entries, each with whether it is a folder; none when it can't be
@@ -437,6 +483,35 @@ mod tests {
             let refused = places.check_folders(&[link]).unwrap_err();
             assert!(refused.contains("holds, is, or lies in"), "{refused}");
         }
+    }
+
+    #[test]
+    fn a_workdir_linked_into_the_state_folder_is_refused_but_into_a_writable_entry() {
+        let (temp, places, workdir) = places();
+        places.check_workdir(&workdir).unwrap();
+        std::fs::create_dir(places.plugin_state.join("chats")).unwrap();
+        let link = |name: &str, to: PathBuf| {
+            let link = temp.0.join(name);
+            std::os::unix::fs::symlink(to, &link).unwrap();
+            link
+        };
+        // A link beside the state, and one in a writable entry, each leading where the agent
+        // could answer its approvals.
+        let in_work = places.plugin_state.join("work/to-chats");
+        std::os::unix::fs::symlink(places.plugin_state.join("chats"), &in_work).unwrap();
+        for link in [
+            link("to-state", places.plugin_state.clone()),
+            link("to-chats", places.plugin_state.join("chats")),
+            link("to-locks", places.plugin_state.join("locks")),
+            link("to-parent", temp.0.clone()),
+            in_work,
+        ] {
+            let refused = places.check_workdir(&link).unwrap_err();
+            assert!(refused.contains("holds, is, or lies in"), "{refused}");
+        }
+        places
+            .check_workdir(&link("to-work", workdir.clone()))
+            .unwrap();
     }
 
     #[test]
