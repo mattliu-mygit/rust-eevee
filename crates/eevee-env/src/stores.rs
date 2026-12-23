@@ -63,6 +63,10 @@ pub const PACK_MOST: usize = 48 * 1024 * 1024;
 pub const RECENT_USE: i64 = 10 * 60;
 /// How long a git command may take by default.
 pub const GIT_LIMIT: Duration = Duration::from_secs(5 * 60);
+/// How long the first clone of a repository may take by default: a large repository's, even
+/// blob-less, can take longer than [`GIT_LIMIT`] on a slow link, and a clone cut short starts over
+/// at the next sync.
+pub const CLONE_LIMIT: Duration = Duration::from_secs(60 * 60);
 
 /// The folder a store's snapshot keeps, and every environment's workdir.
 pub const ROOT: &str = "/workspace";

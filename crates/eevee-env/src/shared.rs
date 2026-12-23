@@ -176,6 +176,7 @@ pub struct Stores {
     pub(crate) recent: i64,
     build_wait: Duration,
     git_limit: Duration,
+    clone_limit: Duration,
 }
 
 impl Stores {
@@ -200,6 +201,7 @@ impl Stores {
             recent: stores::RECENT_USE,
             build_wait: BUILD_WAIT,
             git_limit: stores::GIT_LIMIT,
+            clone_limit: stores::CLONE_LIMIT,
         }
     }
 
@@ -217,9 +219,11 @@ impl Stores {
         self
     }
 
-    /// Gives each git command at most limit, less than [`stores::GIT_LIMIT`], such as a test's.
+    /// Gives each git command at most limit, less than [`stores::GIT_LIMIT`], and a repository's
+    /// first clone at most limit, less than [`stores::CLONE_LIMIT`], such as a test's.
     pub fn git_limit(mut self, limit: Duration) -> Stores {
         self.git_limit = limit.min(stores::GIT_LIMIT);
+        self.clone_limit = limit.min(stores::CLONE_LIMIT);
         self
     }
 
@@ -459,8 +463,8 @@ impl Stores {
     }
 
     /// eevee's clone of repo ([`Stores::clone_path`]), made from `[stores] remote` when there is
-    /// none: blob-less, as lockfiles are compared by blob ID, and within `git_limit` and stopped
-    /// by a signal like every other git command.
+    /// none: blob-less, as lockfiles are compared by blob ID, within `clone_limit` and stopped by
+    /// a signal like every other git command.
     fn clone_of(&self, repo: &str) -> Result<PathBuf, String> {
         let clone = self.clone_path(repo)?;
         if clone.join(".git").is_dir() {
@@ -476,17 +480,20 @@ impl Stores {
         let _ = fs::remove_dir_all(&making);
         let parent = clone.parent().unwrap_or(Path::new("."));
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        let cloned = self.git(parent).run(
-            &[
-                "clone",
-                "--quiet",
-                "--filter=blob:none",
-                "--no-checkout",
-                &remote,
-                &name,
-            ],
-            None,
-        );
+        let cloned = Git::new(parent)
+            .limit(self.clone_limit)
+            .stop_when(stopping)
+            .run(
+                &[
+                    "clone",
+                    "--quiet",
+                    "--filter=blob:none",
+                    "--no-checkout",
+                    &remote,
+                    &name,
+                ],
+                None,
+            );
         if let Err(why) = cloned {
             let _ = fs::remove_dir_all(&making);
             return Err(format!("couldn't clone {remote}: {why}"));
