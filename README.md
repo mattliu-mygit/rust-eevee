@@ -836,8 +836,7 @@ after that check. A service the agent needs, such as a database, goes in `RunSpe
 instead; a process that leaves the session itself, as a daemon does with `setsid`, isn't
 stopped, and the check can't vouch for what it does later. When a command left processes
 running, the run goes on and sends an `Event::Status` saying that `before command 2 of 3`
-left processes running, which were stopped, and that what must keep running goes in
-`services`. Their stdout and stderr go to a file in the run's folder, never streamed back. One
+left processes running, which were stopped. Their stdout and stderr go to a file in the run's folder, never streamed back. One
 that exits non-zero fails the run with `Kind::Failed`, naming it, such as `before command 2 of 3
 exited 3`, and quoting the last 4 KiB of their output, read back through the redaction like
 every output; neither the commands after it nor the CLI run. When that output can't be read
@@ -855,11 +854,6 @@ or `read_only` and for Cursor, that `work/` is still empty; it refuses the run
 too, so those count there.
 
 On this machine, `RunSpec::check` refuses before commands: run them before `run_once` instead.
-
-**Upgrading from a version without services:** what a before command left running used to keep
-running while the CLI ran. Now it is stopped when the command ends, so a product that starts a
-database or another server in `before` must move that command to `services`. Until it does,
-its runs still succeed, without the server, and say so in the `Event::Status` above.
 
 ### Services
 

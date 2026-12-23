@@ -1032,8 +1032,8 @@ fn a_before_commands_processes_are_stopped_before_the_start_check() {
 
 #[test]
 fn a_before_command_that_left_processes_running_says_they_were_stopped() {
-    // A product that started its database in a before command would otherwise lose it with no
-    // word: the run goes on, and says what was stopped and where to start it instead.
+    // What a before command left running is stopped when it ends, which the run says and goes
+    // on.
     let world = World::new("before-left-running");
     world.stand_in(
         "claude",
@@ -1062,6 +1062,5 @@ fn a_before_command_that_left_processes_running_says_they_were_stopped() {
         "{statuses:?}"
     );
     assert!(statuses[0].contains("stopped"), "{statuses:?}");
-    assert!(statuses[0].contains("services"), "{statuses:?}");
     assert!(world.environments().is_empty());
 }

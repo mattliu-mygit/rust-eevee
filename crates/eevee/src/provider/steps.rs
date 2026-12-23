@@ -356,9 +356,7 @@ impl<'c> Ops<'_, 'c> {
     /// Runs the spec's before or after commands (`which`) in environment `id`, in order, until
     /// `deadline`: the setup's for before commands, the CLI's for after commands. One that exits
     /// non-zero fails the run with the end of their output, read through the redaction. One that
-    /// left processes running, which were stopped, is said in a note; for a before command it
-    /// points to `services`, since a product may have meant it to start something the agent
-    /// needs.
+    /// left processes running, which were stopped, is said in a note.
     pub(super) fn commands(
         &self,
         which: Commands,
@@ -401,16 +399,9 @@ impl<'c> Ops<'_, 'c> {
             match self.command(id, &request, Vec::new(), deadline, &mut None, output) {
                 Ok(Command::Exited(0)) => {
                     if stopped.load(Ordering::Relaxed) {
-                        let hint = match which {
-                            Commands::Before => {
-                                "; start what must keep running for the run, such as a \
-                                 database, in services instead"
-                            }
-                            Commands::After => "",
-                        };
                         (self.notes)(format!(
                             "{name} command {} of {total} left processes running, which were \
-                             stopped when it ended{hint}",
+                             stopped when it ended",
                             index + 1
                         ));
                     }

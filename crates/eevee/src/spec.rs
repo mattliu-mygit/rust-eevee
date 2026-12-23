@@ -66,9 +66,9 @@ pub struct RunSpec {
     /// a service the agent needs, such as a database, goes in [`RunSpec::services`] instead (a
     /// process that leaves the session, as a daemon does with `setsid`, isn't stopped). A
     /// command that left processes running doesn't fail the run: an
-    /// [`crate::events::Event::Status`] names it, says they were stopped, and points to
-    /// `services`. What they leave can't loosen the run: after them, eevee checks the folder
-    /// the CLI starts in, as it does a start folder in the snapshot
+    /// [`crate::events::Event::Status`] names it and says they were stopped. What they leave
+    /// can't loosen the run: after them, eevee checks the folder the CLI starts in, as it does
+    /// a start folder in the snapshot
     /// ([`ProviderPlacement::start_in`]), and refuses the run ([`Kind::Refused`](crate::error::Kind::Refused)) at the project
     /// config the CLI would load there, a link, an answer file already there, or, for a CLI
     /// that needs one, a workdir no longer empty. Their output goes to a file there, never
