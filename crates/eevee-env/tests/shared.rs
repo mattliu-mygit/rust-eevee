@@ -217,9 +217,9 @@ fn environment_files_live_in_eevees_config_folder_and_products_report_what_they_
         .index()
         .change(|s| s.push(store("snap-1", 1)))
         .unwrap();
-    assert_eq!(stores.read()[0].last_used_at, 1);
+    assert_eq!(stores.read().unwrap()[0].last_used_at, 1);
     stores.mark_used("product-a", "snap-1").unwrap();
-    assert!(stores.read()[0].last_used_at > 1);
+    assert!(stores.read().unwrap()[0].last_used_at > 1);
     stores.hold("product-b", "snap-1").unwrap();
     let usage = std::fs::read_to_string(stores.folder().join("usage/product-b.json")).unwrap();
     assert!(
@@ -279,7 +279,7 @@ fn eevee_env_builds_a_store_syncs_and_evicts_past_keep_and_asks_products_to_dele
         text(&out)
     );
     let stores = world.stores();
-    let built = stores.index().read();
+    let built = stores.index().read().unwrap();
     assert_eq!(built.len(), 1);
     assert_eq!(built[0].archives.as_deref(), Some(".eevee-store"));
     assert_eq!(
@@ -306,7 +306,7 @@ fn eevee_env_builds_a_store_syncs_and_evicts_past_keep_and_asks_products_to_dele
     let out = world.eevee_env(&["store", "sync", "--quiet"]);
     assert!(text(&out).contains("started a build"), "{}", text(&out));
     let deadline = Instant::now() + Duration::from_secs(120);
-    while stores.index().read().len() < 2 || stores.building(repo) {
+    while stores.index().read().unwrap().len() < 2 || stores.building(repo) {
         assert!(Instant::now() < deadline, "the build didn't end");
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -352,13 +352,49 @@ fn eevee_env_builds_a_store_syncs_and_evicts_past_keep_and_asks_products_to_dele
         "{}",
         text(&out)
     );
-    let left = stores.index().read();
+    let left = stores.index().read().unwrap();
     assert_eq!(left.len(), 1);
     assert_ne!(left[0].snapshot, old);
     assert!(!world.0.join("provider/snapshots").join(&old).exists());
     let asked = world.stores().requests("product-a");
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].snapshot, "kept-1");
+}
+
+#[test]
+fn a_sync_with_an_index_it_cant_read_says_so_and_builds_nothing() {
+    let world = World::new("unreadable");
+    let repo = "example-org/example-repo";
+    world.commit(repo, &[("go.sum", "one\n")]);
+    world.environment(
+        repo,
+        json!({"image": "registry.example.com/tools:1", "setup": "true",
+               "store": {"lockfiles": ["go.sum"]}}),
+    );
+    let stores = world.stores();
+    std::fs::create_dir_all(stores.folder()).unwrap();
+    let index = stores.index();
+    for broken in [
+        "{\"format\": 1, \"stores\": [",
+        "{\"format\": 2, \"stores\": []}",
+    ] {
+        std::fs::write(index.path(), broken).unwrap();
+        let out = world.eevee_env(&["store", "sync"]);
+        assert!(
+            !out.status.success() && text(&out).contains("isn't an index of stores of format 1"),
+            "{}",
+            text(&out)
+        );
+        let log = stores.folder().join("repos").join(repo).join("build.log");
+        assert!(!log.exists(), "a build started: {}", text(&out));
+        let out = world.eevee_env(&["store", "status"]);
+        assert!(
+            text(&out).contains("isn't an index of stores of format 1"),
+            "{}",
+            text(&out)
+        );
+        assert_eq!(std::fs::read_to_string(index.path()).unwrap(), broken);
+    }
 }
 
 #[test]
@@ -391,7 +427,7 @@ fn clones_go_where_stores_clones_says_and_a_deleted_clone_is_made_again() {
     );
     assert!(!repo_folder.join("clone").exists());
     assert!(repo_folder.join("build.json").is_file());
-    assert_eq!(world.stores().index().read().len(), 1);
+    assert_eq!(world.stores().index().read().unwrap().len(), 1);
 
     // A deleted clone is made again from the remote, with the commit it now holds.
     std::fs::remove_dir_all(&clone).unwrap();
@@ -458,7 +494,7 @@ fn repos_whose_names_join_alike_get_folders_clones_and_stores_of_their_own() {
             let out = world.eevee_env(&["store", "build", repo]);
             assert!(out.status.success(), "{repo}: {}", text(&out));
         }
-        let built = world.stores().index().read();
+        let built = world.stores().index().read().unwrap();
         assert_eq!(built.len(), 2, "{built:?}");
         for (repo, head) in repos.iter().zip(&heads) {
             let store = built.iter().find(|s| s.repo == *repo).unwrap();
@@ -500,7 +536,7 @@ fn a_build_that_finds_one_running_waits_for_it_and_says_its_store() {
     for out in &outs {
         assert!(out.status.success(), "{}", text(out));
     }
-    let built = world.stores().index().read();
+    let built = world.stores().index().read().unwrap();
     assert_eq!(built.len(), 1, "only one build ran: {built:?}");
     assert_eq!(built[0].commit, head);
     let said: Vec<String> = outs.iter().map(text).collect();
@@ -546,7 +582,7 @@ fn a_build_stops_waiting_at_its_limit_and_builds_when_the_one_it_waited_for_left
     let why = stores.build(repo).unwrap_err();
     assert!(why.contains("still runs after"), "{why}");
     assert!(started.elapsed() >= Duration::from_millis(500));
-    assert!(stores.index().read().is_empty());
+    assert!(stores.index().read().unwrap().is_empty());
 
     // The holder ends without a record, as a killed one does: the waiter builds.
     let out = std::thread::scope(|scope| {
@@ -562,7 +598,7 @@ fn a_build_stops_waiting_at_its_limit_and_builds_when_the_one_it_waited_for_left
         "{}",
         text(&out)
     );
-    assert_eq!(world.stores().index().read().len(), 1);
+    assert_eq!(world.stores().index().read().unwrap().len(), 1);
 }
 
 /// The fake provider on the world's state, in this process, as a product starts it.
@@ -900,7 +936,7 @@ fn a_near_miss_tops_up_a_copy_of_the_store_with_the_changes_dependencies_and_lea
     let out = world.eevee_env(&["store", "build", repo]);
     assert!(out.status.success(), "{}", text(&out));
     let stores = world.stores();
-    let built = stores.index().read();
+    let built = stores.index().read().unwrap();
     let store_files = world.0.join("provider/snapshots").join(&built[0].snapshot);
     assert_eq!(
         archived(&store_files, "head/deps/how"),
@@ -991,7 +1027,7 @@ fn a_near_miss_tops_up_a_copy_of_the_store_with_the_changes_dependencies_and_lea
     assert!(!logged.contains("token-value-0123456789"), "{logged}");
     // The store is untouched, the index records no other store, and the product's hold ended.
     assert_eq!(tree(&store_files), before);
-    let index = stores.index().read();
+    let index = stores.index().read().unwrap();
     assert_eq!(index.len(), 1);
     assert_eq!(index[0].snapshot, store.snapshot);
     let usage: Value = serde_json::from_str(

@@ -544,7 +544,7 @@ fn a_store_builds_from_a_commit_with_its_setup_and_archives_and_goes_in_the_inde
         },
     )
     .unwrap();
-    assert_eq!(index.read(), std::slice::from_ref(&store));
+    assert_eq!(index.read().unwrap(), std::slice::from_ref(&store));
     assert_eq!(
         (store.commit.as_str(), store.provider.as_str()),
         (head.as_str(), "fake")

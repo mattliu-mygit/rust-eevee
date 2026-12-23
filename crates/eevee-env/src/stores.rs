@@ -5,7 +5,7 @@
 //! change's setup could poison what other work starts from): a setup environment of the
 //! environment file's image gets X checked out, runs the store's setup ([`EnvironmentFile::store_setup`]),
 //! and is snapshotted ([`crate::shared::build`], through a [`crate::runner::Runner`]). This module says when one
-//! is due ([`Index::due`], [`Index::sync`]), records it ([`Index::change`]), and later finds it;
+//! is due ([`Index::sync`]), records it ([`Index::change`]), and later finds it;
 //! [`crate::shared`] decides when and in which process a build runs.
 //!
 //! The **index** is a JSON file at a path the caller picks ([`Index::new`]); the machine's, which
@@ -269,26 +269,53 @@ impl Index {
         &self.path
     }
 
-    /// The stores it records.
-    pub fn read(&self) -> Vec<Store> {
-        std::fs::read(&self.path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .and_then(|v| v["stores"].as_array().cloned())
-            .unwrap_or_default()
+    /// The stores it records; none when there is no file. An index that exists but isn't one it
+    /// can read, as one cut short or of another format, is an error, `InvalidData`, as
+    /// [`Index::change`] refuses it: read as no stores, it would make every repository's build
+    /// due, and each build would end refused by the index.
+    pub fn read(&self) -> std::io::Result<Vec<Store>> {
+        Ok(self
+            .entries()?
             .iter()
             .filter_map(Store::from_json)
-            .collect()
+            .collect())
+    }
+
+    /// The index's entries, each store as written, or an error naming the index.
+    fn entries(&self) -> std::io::Result<Vec<Value>> {
+        let bytes = match std::fs::read(&self.path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!("couldn't read {}: {e}", self.path.display()),
+                ));
+            }
+            Ok(bytes) => bytes,
+        };
+        serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .filter(|v| v["format"] == 1)
+            .and_then(|v| v["stores"].as_array().cloned())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "{} isn't an index of stores of format 1, so it is neither read nor written",
+                        self.path.display()
+                    ),
+                )
+            })
     }
 
     /// Changes the stores with change and writes them back, whole (a new file renamed over the
     /// old, [`eevee_os::fs::write_atomic`]), under an exclusive flock on the index's folder, which
     /// every change of every product sharing the index waits for. Only the user who owns the
     /// folder changes it: anyone else gets `PermissionDenied`, naming the owner, and asks for
-    /// stores and reports what it uses instead ([`crate::shared`]). An entry it can't read, such as one a newer product wrote, is
-    /// written back as it was; an index that exists but isn't one it can read, as one cut short or
-    /// of another format, is refused, `InvalidData`, rather than written over, which would forget
-    /// every store and leave its snapshot unused and never evicted.
+    /// stores and reports what it uses instead ([`crate::shared`]). An entry it can't read, such
+    /// as one a newer product wrote, is written back as it was; an index it can't read
+    /// ([`Index::read`]) is refused rather than written over, which would forget every store and
+    /// leave its snapshot unused and never evicted.
     pub fn change<T>(&self, change: impl FnOnce(&mut Vec<Store>) -> T) -> std::io::Result<T> {
         let dir = self.path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir)?;
@@ -296,28 +323,8 @@ impl Index {
         // Held until it drops at the end, which every other change waits for.
         let held = std::fs::File::open(dir)?;
         held.lock()?;
-        let entries = match std::fs::read(&self.path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e),
-            Ok(bytes) => {
-                let index: Option<Value> = serde_json::from_slice(&bytes).ok();
-                let entries = index
-                    .as_ref()
-                    .filter(|v| v["format"] == 1)
-                    .and_then(|v| v["stores"].as_array().cloned());
-                entries.ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!(
-                            "{} isn't an index of stores of format 1, so it is left as it is",
-                            self.path.display()
-                        ),
-                    )
-                })?
-            }
-        };
         let (mut stores, mut unread) = (Vec::new(), Vec::new());
-        for entry in entries {
+        for entry in self.entries()? {
             match Store::from_json(&entry) {
                 Some(store) => stores.push(store),
                 None => unread.push(entry),
@@ -333,52 +340,15 @@ impl Index {
         Ok(result)
     }
 
-    /// The stores of target's repository on its provider built by its file's recipe, newest
-    /// first, each with the lockfiles its recipe's globs take now ([`Git::lockfiles_at`]); none
-    /// when the file names no store.
-    pub fn fitting(&self, target: Target) -> Vec<Store> {
-        let (Some(key), Some(recipe)) = (recipe_key(target.file), target.file.store.as_ref())
-        else {
-            return Vec::new();
-        };
-        let mut stores: Vec<Store> = self
-            .read()
-            .into_iter()
-            .filter(|s| s.repo == target.repo && s.provider == target.provider && s.recipe == key)
-            .map(|s| Store {
-                lockfiles: counted_only(&s.lockfiles, &recipe.lockfiles),
-                ..s
-            })
-            .collect();
-        stores.sort_by_key(|s| std::cmp::Reverse(s.built_at));
-        stores
-    }
-
-    /// The newest store of target's repository on its provider of an earlier recipe with the
-    /// file's image, which [`last_good`] keeps until a store of the recipe now is recorded, so a
-    /// changed recipe, or its build that failed, leaves work a store to top up rather than none.
-    /// Its lockfiles are those its recipe's globs took.
-    fn earlier_recipe(&self, target: Target) -> Option<Store> {
-        let key = recipe_key(target.file)?;
-        self.read()
-            .into_iter()
-            .filter(|s| {
-                s.repo == target.repo
-                    && s.provider == target.provider
-                    && s.recipe != key
-                    && s.image == target.file.image
-            })
-            .max_by_key(|s| s.built_at)
-    }
-
-    /// The newest of [`Index::fitting`], which most work starts from.
-    pub fn newest(&self, target: Target) -> Option<Store> {
-        self.fitting(target).into_iter().next()
+    /// The newest store of target's repository on its provider built by its file's recipe, which
+    /// most work starts from; None when there is none, or the file names no store.
+    pub fn newest(&self, target: Target) -> std::io::Result<Option<Store>> {
+        Ok(fitting(&self.read()?, target).into_iter().next())
     }
 
     /// Whether a store with this snapshot is still recorded.
-    pub fn exists(&self, snapshot: &str) -> bool {
-        self.read().iter().any(|s| s.snapshot == snapshot)
+    pub fn exists(&self, snapshot: &str) -> std::io::Result<bool> {
+        Ok(self.read()?.iter().any(|s| s.snapshot == snapshot))
     }
 
     /// Records the store with this snapshot as used at now (Unix seconds).
@@ -391,10 +361,10 @@ impl Index {
     }
 
     /// Where work on target's repository at head, branched from base, starts: None when its file
-    /// names no store, else a store, or why none; the caller records a store it takes as used
-    /// ([`crate::shared::Stores::find`] does, for a product). A
-    /// hit's pack is at most pack_most bytes; a near miss's has no limit, since its setup
-    /// environment takes it in parts.
+    /// names no store, else a store, or why none, such as an index it can't read
+    /// ([`Index::read`]); the caller records a store it takes as used
+    /// ([`crate::shared::Stores::find`] does, for a product). A hit's pack is at most pack_most
+    /// bytes; a near miss's has no limit, since its setup environment takes it in parts.
     pub fn lookup(
         &self,
         target: Target,
@@ -404,11 +374,15 @@ impl Index {
         pack_most: usize,
     ) -> Option<Lookup> {
         let recipe = target.file.store.as_ref()?;
-        let stores = self.fitting(target);
+        let all = match self.read() {
+            Ok(all) => all,
+            Err(e) => return Some(Lookup::Miss(e.to_string())),
+        };
+        let stores = fitting(&all, target);
         if stores.is_empty() {
             // The store eviction keeps until one of the recipe is recorded ([`last_good`]), of the
             // same image: the work's setup tops it up, as for a near miss.
-            if let Some(older) = self.earlier_recipe(target) {
+            if let Some(older) = earlier_recipe(&all, target) {
                 let found = git.pack(&older.commit, &[head, base]);
                 return Some(match found {
                     Ok(pack) => Lookup::Near(
@@ -419,7 +393,7 @@ impl Index {
                     Err(why) => Lookup::Miss(why),
                 });
             }
-            let any = self.read().iter().any(|s| s.repo == target.repo);
+            let any = all.iter().any(|s| s.repo == target.repo);
             return Some(Lookup::Miss(match any {
                 true => {
                     "no store matches the environment file's image, setup, and lockfiles yet".into()
@@ -455,25 +429,62 @@ impl Index {
         })();
         Some(found.unwrap_or_else(Lookup::Miss))
     }
+}
 
-    /// Whether target's repository needs a store built at its default branch's state: Ok with
-    /// the store that already matches, or Err with why one is due.
-    pub fn due(&self, target: Target, branch: &Branch) -> Result<Store, String> {
-        let stores = self.fitting(target);
-        if let Some(store) = stores
-            .iter()
-            .find(|s| s.lockfiles == branch.lockfiles && s.invalidated == branch.invalidated)
-        {
-            return Ok(store.clone());
-        }
-        Err(if stores.is_empty() {
-            "it has none of its recipe".into()
-        } else if stores.iter().any(|s| s.lockfiles == branch.lockfiles) {
-            "files the store's invalidate matches changed on the default branch".into()
-        } else {
-            "the default branch's lockfiles changed".into()
+/// The stores of target's repository on its provider built by its file's recipe, newest first,
+/// each with the lockfiles its recipe's globs take now ([`Git::lockfiles_at`]); none when the
+/// file names no store.
+fn fitting(stores: &[Store], target: Target) -> Vec<Store> {
+    let (Some(key), Some(recipe)) = (recipe_key(target.file), target.file.store.as_ref()) else {
+        return Vec::new();
+    };
+    let mut fitting: Vec<Store> = stores
+        .iter()
+        .filter(|s| s.repo == target.repo && s.provider == target.provider && s.recipe == key)
+        .map(|s| Store {
+            lockfiles: counted_only(&s.lockfiles, &recipe.lockfiles),
+            ..s.clone()
         })
+        .collect();
+    fitting.sort_by_key(|s| std::cmp::Reverse(s.built_at));
+    fitting
+}
+
+/// The newest store of target's repository on its provider of an earlier recipe with the file's
+/// image, which [`last_good`] keeps until a store of the recipe now is recorded, so a changed
+/// recipe, or its build that failed, leaves work a store to top up rather than none. Its
+/// lockfiles are those its recipe's globs took.
+fn earlier_recipe(stores: &[Store], target: Target) -> Option<Store> {
+    let key = recipe_key(target.file)?;
+    stores
+        .iter()
+        .filter(|s| {
+            s.repo == target.repo
+                && s.provider == target.provider
+                && s.recipe != key
+                && s.image == target.file.image
+        })
+        .max_by_key(|s| s.built_at)
+        .cloned()
+}
+
+/// Whether target's repository needs a store built at its default branch's state: Ok with the
+/// store of stores that already matches, or Err with why one is due.
+fn due(stores: &[Store], target: Target, branch: &Branch) -> Result<Store, String> {
+    let stores = fitting(stores, target);
+    if let Some(store) = stores
+        .iter()
+        .find(|s| s.lockfiles == branch.lockfiles && s.invalidated == branch.invalidated)
+    {
+        return Ok(store.clone());
     }
+    Err(if stores.is_empty() {
+        "it has none of its recipe".into()
+    } else if stores.iter().any(|s| s.lockfiles == branch.lockfiles) {
+        "files the store's invalidate matches changed on the default branch".into()
+    } else {
+        "the default branch's lockfiles changed".into()
+    })
 }
 
 /// Unix seconds now.
@@ -1138,7 +1149,8 @@ impl Index {
     /// Whether to build target's store at the default branch's state: a build of a state whose
     /// last build failed waits retry_after seconds since it ended. last is the last build that
     /// ended; whether one runs now is the product's to know, such as by a lock the build holds,
-    /// and a running one is no reason to build.
+    /// and a running one is no reason to build. An index it can't read ([`Index::read`]) is an
+    /// error, never a build.
     pub fn sync(
         &self,
         target: Target,
@@ -1146,9 +1158,9 @@ impl Index {
         last: Option<&LastBuild>,
         now: i64,
         retry_after: i64,
-    ) -> Due {
-        let why = match self.due(target, branch) {
-            Ok(store) => return Due::Fits(Box::new(store)),
+    ) -> std::io::Result<Due> {
+        let why = match due(&self.read()?, target, branch) {
+            Ok(store) => return Ok(Due::Fits(Box::new(store))),
             Err(why) => why,
         };
         let same = |l: &&LastBuild| {
@@ -1158,10 +1170,10 @@ impl Index {
                 && l.invalidated == branch.invalidated
                 && l.ended_at.is_some_and(|t| now - t < retry_after)
         };
-        match last.filter(same) {
+        Ok(match last.filter(same) {
             Some(last) => Due::Failed(last.error.clone()),
             None => Due::Build(why),
-        }
+        })
     }
 }
 
@@ -1643,17 +1655,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("eevee-env-index-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let index = Index::new(dir.join("stores").join("index.json"));
-        assert!(index.read().is_empty());
+        assert!(index.read().unwrap().is_empty());
         let s = Store {
             snapshot: "snap-1".into(),
             built_at: 5,
             ..store(&[("go.sum", "abc")])
         };
         index.change(|stores| stores.push(s.clone())).unwrap();
-        assert_eq!(index.read(), vec![s.clone()]);
+        assert_eq!(index.read().unwrap(), vec![s.clone()]);
         index.mark_used("snap-1", 99).unwrap();
-        assert_eq!(index.read()[0].last_used_at, 99);
-        assert!(index.exists("snap-1") && !index.exists("snap-2"));
+        assert_eq!(index.read().unwrap()[0].last_used_at, 99);
+        assert!(index.exists("snap-1").unwrap() && !index.exists("snap-2").unwrap());
         let written: Value = serde_json::from_slice(&std::fs::read(index.path()).unwrap()).unwrap();
         assert_eq!(written["format"], 1);
         // An entry it can't read stays; an index it can't read isn't written over.
@@ -1663,13 +1675,15 @@ mod tests {
         index.mark_used("snap-1", 100).unwrap();
         let written: Value = serde_json::from_slice(&std::fs::read(index.path()).unwrap()).unwrap();
         assert_eq!(written["stores"][1], odd);
-        assert_eq!(index.read()[0].last_used_at, 100);
+        assert_eq!(index.read().unwrap()[0].last_used_at, 100);
         for broken in [
             "{\"format\": 1, \"stores\": [",
             "{\"format\": 2, \"stores\": []}",
         ] {
             std::fs::write(index.path(), broken).unwrap();
             let e = index.mark_used("snap-1", 101).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+            let e = index.read().unwrap_err();
             assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
             assert_eq!(std::fs::read_to_string(index.path()).unwrap(), broken);
         }
@@ -1837,12 +1851,16 @@ mod tests {
         };
         let now = 1000 + 3600;
         assert_eq!(
-            index.sync(target, &branch, Some(&failed), now, 6 * 3600),
+            index
+                .sync(target, &branch, Some(&failed), now, 6 * 3600)
+                .unwrap(),
             Due::Failed("it broke".into())
         );
         // Past the retry time, or after a change of lockfiles, it builds again.
         assert!(matches!(
-            index.sync(target, &branch, Some(&failed), now, 3600),
+            index
+                .sync(target, &branch, Some(&failed), now, 3600)
+                .unwrap(),
             Due::Build(_)
         ));
         let other = LastBuild {
@@ -1850,7 +1868,9 @@ mod tests {
             ..failed.clone()
         };
         assert!(matches!(
-            index.sync(target, &branch, Some(&other), now, 6 * 3600),
+            index
+                .sync(target, &branch, Some(&other), now, 6 * 3600)
+                .unwrap(),
             Due::Build(_)
         ));
         let fits = Store {
@@ -1859,7 +1879,9 @@ mod tests {
         };
         index.change(|stores| stores.push(fits.clone())).unwrap();
         assert_eq!(
-            index.sync(target, &branch, Some(&failed), now, 6 * 3600),
+            index
+                .sync(target, &branch, Some(&failed), now, 6 * 3600)
+                .unwrap(),
             Due::Fits(Box::new(fits))
         );
         let _ = std::fs::remove_dir_all(&dir);

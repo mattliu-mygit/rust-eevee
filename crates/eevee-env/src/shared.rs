@@ -371,16 +371,17 @@ impl Stores {
         Ok(clones.join(owner).join(name))
     }
 
-    /// The stores the index records, each last used when the index or any product says.
-    pub fn read(&self) -> Vec<Store> {
+    /// The stores the index records, each last used when the index or any product says, or why
+    /// the index can't be read ([`Index::read`]).
+    pub fn read(&self) -> Result<Vec<Store>, String> {
+        let mut stores = self.index().read().map_err(|e| e.to_string())?;
         let usage = self.usage();
-        let mut stores = self.index().read();
         for s in &mut stores {
             if let Some(&used) = usage.used.get(&s.snapshot) {
                 s.last_used_at = s.last_used_at.max(used);
             }
         }
-        stores
+        Ok(stores)
     }
 
     /// What every product's usage file says.
@@ -497,9 +498,12 @@ impl Stores {
     /// For each repository whose environment file names a store, starts a build, with me (the
     /// command that runs this program, such as `["eevee-env"]`) and `store build <repo>`, in a
     /// session of its own, when a store is due on the default branch; then evicts. A line per
-    /// repository, with quiet only for one where it started a build or something failed.
+    /// repository, with quiet only for one where it started a build or something failed. An index
+    /// it can't read ([`Index::read`]) is an error, and nothing builds.
     pub fn sync(&self, me: &[String], quiet: bool) -> Result<Vec<String>, String> {
         self.ready()?;
+        // Not as an empty index, which would make every repository's build due.
+        self.index().read().map_err(|e| e.to_string())?;
         let now = stores::now();
         let mut lines = vec![];
         let mut say = |repo: &str, (line, loud): (String, bool)| {
@@ -577,7 +581,8 @@ impl Stores {
             .index()
             .sync(target, &branch, last.as_ref(), now, RETRY_AFTER)
         {
-            Due::Fits(store) => {
+            Err(e) => return (e.to_string(), true),
+            Ok(Due::Fits(store)) => {
                 return (
                     format!(
                         "its store of {} matches the default branch's lockfiles",
@@ -586,7 +591,7 @@ impl Stores {
                     false,
                 );
             }
-            Due::Failed(error) => {
+            Ok(Due::Failed(error)) => {
                 return (
                     format!(
                         "its last build failed, so it builds again {} hours after: {error}",
@@ -595,7 +600,7 @@ impl Stores {
                     false,
                 );
             }
-            Due::Build(why) => why,
+            Ok(Due::Build(why)) => why,
         };
         match self.spawn_build(me, repo) {
             Ok(()) => (
@@ -771,20 +776,26 @@ impl Stores {
             )));
         }
         let snapshot = record.snapshot.as_deref().unwrap_or_default();
-        Some(
-            match self.read().into_iter().find(|s| s.snapshot == snapshot) {
-                Some(store) => Ok(vec![format!(
-                    "{repo}: waited for the build of its store that ran ({run}), which built a store of {} in {} s, {}, snapshot {}",
-                    store.short_commit(),
-                    record.seconds.unwrap_or_default(),
-                    stores::size(store.size_bytes),
-                    store.snapshot
-                )]),
-                None => Err(format!(
-                    "{repo}: waited for the build of its store that ran ({run}), which built snapshot {snapshot}, but the index no longer holds it"
-                )),
-            },
-        )
+        let stores = match self.read() {
+            Ok(stores) => stores,
+            Err(why) => {
+                return Some(Err(format!(
+                    "{repo}: waited for the build of its store that ran ({run}), which built snapshot {snapshot}, but the index can't be read: {why}"
+                )));
+            }
+        };
+        Some(match stores.into_iter().find(|s| s.snapshot == snapshot) {
+            Some(store) => Ok(vec![format!(
+                "{repo}: waited for the build of its store that ran ({run}), which built a store of {} in {} s, {}, snapshot {}",
+                store.short_commit(),
+                record.seconds.unwrap_or_default(),
+                stores::size(store.size_bytes),
+                store.snapshot
+            )]),
+            None => Err(format!(
+                "{repo}: waited for the build of its store that ran ({run}), which built snapshot {snapshot}, but the index no longer holds it"
+            )),
+        })
     }
 
     /// The build itself: the default branch's head, the setup environment, its snapshot, and the
@@ -911,7 +922,7 @@ impl Stores {
     /// or not, and each snapshot asked for.
     pub fn evict(&self) -> Result<Vec<String>, String> {
         self.ready()?;
-        let stores = self.read();
+        let stores = self.read()?;
         let usage = self.usage();
         let mut policies = BTreeMap::new();
         let mut unknown = BTreeSet::new();
@@ -1037,7 +1048,10 @@ impl Stores {
     /// stores, and its last build.
     pub fn status(&self) -> Vec<String> {
         let now = stores::now();
-        let stores = self.read();
+        let stores = match self.read() {
+            Ok(stores) => stores,
+            Err(why) => return vec![why],
+        };
         let mut lines = vec![];
         for repo in self.status_repos(&stores) {
             lines.push(format!("{repo}:"));
@@ -1089,7 +1103,16 @@ impl Stores {
 
     /// What status says, as JSON: the folders, and each repository's stores and last build.
     pub fn status_json(&self) -> Value {
-        let stores = self.read();
+        let stores = match self.read() {
+            Ok(stores) => stores,
+            Err(why) => {
+                return json!({
+                    "index": self.index().path(),
+                    "environments": self.environments,
+                    "error": why,
+                });
+            }
+        };
         let repos: Vec<Value> = self
             .status_repos(&stores)
             .into_iter()

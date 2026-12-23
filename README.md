@@ -1926,11 +1926,14 @@ change's code: everything started from the store would run what the change insta
 
 - `Index::new(path)` is the index, a JSON file at a path the product picks, so products on one
   machine can share it; every change holds an exclusive `flock` on its folder. It is a local file
-  because not every provider can list snapshots by label.
+  because not every provider can list snapshots by label. An index file it can't read, as one cut
+  short or of another format, is an error to every call, never read as an index with no stores,
+  which would make every repository's build due: a lookup misses saying so, and a sync builds
+  nothing.
 - `Git::new(clone)` reads the product's clone, a blob-less one or not: `branch` gives the default
   branch's head with its lockfiles' blob IDs, none under a skipped folder (above) that the
   lockfile glob doesn't name, so a glob such as `**/uv.lock` takes no fixture's or example's lockfile
-  and a change to one neither makes a store due nor rules one out; `Index::due` says whether a store
+  and a change to one neither makes a store due nor rules one out; `Index::sync` says whether a store
   of it is due and why, and `recipe_key` names the recipe (the image, the store's setup, the lockfile globs, and
   the archives), so a changed recipe builds again.
 - `Index::lookup(target, git, head, base, pack_most)` says where work on a change starts: a

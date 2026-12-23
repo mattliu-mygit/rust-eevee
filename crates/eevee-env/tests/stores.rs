@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use eevee_env::stores::{Git, Index, Lookup, PACK_MOST, Store, Target, recipe_key};
+use eevee_env::stores::{Branch, Due, Git, Index, Lookup, PACK_MOST, Store, Target, recipe_key};
 use eevee_env::{EnvironmentFile, Format};
 use eevee_os::spawn::Spawn;
 
@@ -50,6 +50,16 @@ fn commit(dir: &Path, files: &[(&str, &str)], message: &str) -> String {
     git(dir, &["rev-parse", "HEAD"])
 }
 
+/// What a sync says of target's store at branch, with no build recorded: Ok with the store that
+/// fits, or Err with why one is due.
+fn due(index: &Index, target: Target, branch: &Branch) -> Result<Store, String> {
+    match index.sync(target, branch, None, 0, 0).unwrap() {
+        Due::Fits(store) => Ok(*store),
+        Due::Build(why) => Err(why),
+        Due::Failed(why) => panic!("no build is recorded, yet it says one failed: {why}"),
+    }
+}
+
 const FILE: &str = r#"{"image": "registry.example.com/tools:1", "setup": "make deps",
   "store": {"lockfiles": ["**/go.sum", "app/bun.lock"], "invalidate": ["svc/migrations/**"]}}"#;
 
@@ -88,7 +98,7 @@ fn a_store_is_due_until_one_matches_and_a_lookup_finds_a_hit_a_near_miss_or_a_mi
         ["app/bun.lock", "svc/go.sum"]
     );
     assert_eq!(
-        index.due(target, &branch).unwrap_err(),
+        due(&index, target, &branch).unwrap_err(),
         "it has none of its recipe"
     );
     match index.lookup(target, &clone, &x, &x, PACK_MOST) {
@@ -115,7 +125,7 @@ fn a_store_is_due_until_one_matches_and_a_lookup_finds_a_hit_a_near_miss_or_a_mi
         settings_file: None,
     };
     index.change(|stores| stores.push(store.clone())).unwrap();
-    assert_eq!(index.due(target, &branch).unwrap().snapshot, "snap-x");
+    assert_eq!(due(&index, target, &branch).unwrap().snapshot, "snap-x");
 
     // A change to the app only: a hit, with a pack of what X lacks; the index records no use,
     // which the product reports (`shared::Stores::find`).
@@ -129,7 +139,7 @@ fn a_store_is_due_until_one_matches_and_a_lookup_finds_a_hit_a_near_miss_or_a_mi
         }
         _ => panic!("expected a hit"),
     }
-    assert_eq!(index.read()[0].last_used_at, 1);
+    assert_eq!(index.read().unwrap()[0].last_used_at, 1);
     // Over the pack's limit, the same change is a near miss saying why.
     match index.lookup(target, &clone, &head, &x, 10) {
         Some(Lookup::Near(_, _, why)) => assert!(why.contains("over the"), "{why}"),
@@ -151,7 +161,7 @@ fn a_store_is_due_until_one_matches_and_a_lookup_finds_a_hit_a_near_miss_or_a_mi
     let branch = clone.branch(&file).unwrap().unwrap();
     assert_eq!(branch.head, main);
     assert_eq!(
-        index.due(target, &branch).unwrap_err(),
+        due(&index, target, &branch).unwrap_err(),
         "files the store's invalidate matches changed on the default branch"
     );
 
@@ -165,7 +175,7 @@ fn a_store_is_due_until_one_matches_and_a_lookup_finds_a_hit_a_near_miss_or_a_mi
         ..target
     };
     assert_eq!(
-        index.due(other_target, &branch).unwrap_err(),
+        due(&index, other_target, &branch).unwrap_err(),
         "it has none of its recipe"
     );
     match index.lookup(other_target, &clone, &head, &x, PACK_MOST) {
@@ -187,6 +197,44 @@ fn a_store_is_due_until_one_matches_and_a_lookup_finds_a_hit_a_near_miss_or_a_mi
         Some(Lookup::Miss(why)) => assert!(why.starts_with("no store matches"), "{why}"),
         _ => panic!("expected a miss"),
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_index_it_cant_read_is_an_error_to_a_lookup_and_a_sync_not_an_empty_index() {
+    let dir = folder("unreadable");
+    let origin = dir.join("origin");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-q"]);
+    let x = commit(&origin, &[("svc/go.sum", "s1")], "one");
+    git(&dir, &["clone", "-q", origin.to_str().unwrap(), "clone"]);
+    let clone = Git::new(dir.join("clone"));
+    let file = EnvironmentFile::parse(FILE, &Format::default()).unwrap();
+    let target = Target {
+        provider: "p",
+        repo: "example-org/example-repo",
+        file: &file,
+    };
+    let branch = clone.branch(&file).unwrap().unwrap();
+    let index = Index::new(dir.join("stores/index.json"));
+    std::fs::create_dir_all(dir.join("stores")).unwrap();
+    let mut wrong = vec![];
+    for broken in [
+        "{\"format\": 1, \"stores\": [",
+        "{\"format\": 2, \"stores\": []}",
+    ] {
+        std::fs::write(index.path(), broken).unwrap();
+        match index.lookup(target, &clone, &x, &x, PACK_MOST) {
+            Some(Lookup::Miss(why)) if why.contains("isn't an index of stores of format 1") => {}
+            Some(Lookup::Miss(why)) => wrong.push(format!("{broken}: lookup missed saying {why}")),
+            _ => wrong.push(format!("{broken}: lookup found a store")),
+        }
+        match index.sync(target, &branch, None, 0, 0) {
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {}
+            due => wrong.push(format!("{broken}: sync said {due:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -249,7 +297,7 @@ fn a_fixtures_or_examples_lockfile_neither_makes_a_store_due_nor_rules_one_out()
         settings_file: None,
     };
     index.change(|stores| stores.push(store)).unwrap();
-    assert_eq!(index.due(target, &branch).unwrap().snapshot, "snap-x");
+    assert_eq!(due(&index, target, &branch).unwrap().snapshot, "snap-x");
     // The default branch changes a fixture's lockfile and an example's: no store is due.
     commit(
         &origin,
@@ -260,7 +308,7 @@ fn a_fixtures_or_examples_lockfile_neither_makes_a_store_due_nor_rules_one_out()
         "samples",
     );
     let branch = clone.branch(&file).unwrap().unwrap();
-    assert_eq!(index.due(target, &branch).unwrap().snapshot, "snap-x");
+    assert_eq!(due(&index, target, &branch).unwrap().snapshot, "snap-x");
     // A change to a fixture's lockfile is a hit, as the root's lockfile matches.
     let work = dir.join("clone");
     git(&work, &["checkout", "-qb", "change"]);

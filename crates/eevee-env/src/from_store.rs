@@ -192,7 +192,12 @@ impl Stores {
         report: &Report,
         delete_kept: &mut dyn FnMut(usize) -> bool,
     ) -> Vec<String> {
-        let stores = self.read();
+        let mut lines = vec![];
+        // With no index to read, only the product's own snapshots go.
+        let stores = self.read().unwrap_or_else(|why| {
+            lines.push(format!("left the stores alone: {why}"));
+            vec![]
+        });
         let mut usage = self.usage();
         usage.in_use.extend(report.in_use.iter().cloned());
         let spared = Spared {
@@ -203,7 +208,6 @@ impl Stores {
         let owner = self.owner();
         let now = stores::now();
         let mut providers = Providers::default();
-        let mut lines = vec![];
         let index = self.index();
         stores::make_room(
             &stores,
@@ -216,7 +220,7 @@ impl Stores {
                 Doomed::Store(i) if owner => {
                     let s = &stores[i];
                     lines.push(providers.delete_store(self, s, now));
-                    !index.exists(&s.snapshot)
+                    index.exists(&s.snapshot).is_ok_and(|kept| !kept)
                 }
                 Doomed::Store(_) => false,
                 Doomed::Kept(i) => delete_kept(i),
