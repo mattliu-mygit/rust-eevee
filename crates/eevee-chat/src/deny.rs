@@ -1,0 +1,398 @@
+//! The base deny list: what a chat's agent is refused without asking, at every level
+//! ([`crate::ChatConfig::deny`]). At `full`, where nothing asks, these rules are all that stops
+//! the agent. It is Whooper's list (`src/agent/deny.rs`) with Golem's additions (`chat/deny.rs`),
+//! less what is either product's own: the product names its state folder, and the entries of it
+//! the agent may write ([`Places`]).
+//!
+//! The rules are of two kinds. A command is refused by the words it starts with, as each CLI's
+//! rules match a command (Devin's `Exec(git push)`, Claude Code's `Bash(git push *)`). A file or
+//! folder is refused to the CLI's own file-editing tools (Devin's `Write(...)`, Claude Code's
+//! `Edit(...)`); neither CLI checks a shell command's paths against those rules, so a shell
+//! command such as `rm -rf ~/.ssh` is stopped only when its words match a command rule. Deny
+//! rules beat allow rules, so a folder holding something the agent must write can't be denied
+//! whole: the product's state is denied entry by entry, leaving those [`Places::writable`]
+//! names.
+//!
+//! Devin gets every rule as a reject rule (`DevinOptions::reject`), whose hook tells the agent
+//! no and lets its turn go on, where a deny rule alone would end the turn with no answer; eevee
+//! keeps them as deny rules too, which end the turn on a call the hook lets through. Claude Code
+//! gets them as `--disallowedTools`, which refuses the call and lets the turn go on. Codex has
+//! no rules by command or path: its sandbox is the boundary at `ask` and `auto`, and a chat
+//! with the deny list at `full` is refused ([`crate::ChatConfig::session_spec`]).
+
+use std::path::{Path, PathBuf};
+
+/// The commands refused, by the words they start with.
+const COMMANDS: &[&str] = &[
+    // Running as another user.
+    "sudo",
+    "su",
+    "doas",
+    // Pushes, remote writes, and gh's named GitHub writes. `gh api <path> -f ...`, which posts
+    // without naming its method first, still runs: a rule matches only the words a command
+    // starts with, and refusing all of `gh api` would refuse its reads.
+    "git push",
+    "git remote add",
+    "git remote set-url",
+    "git config --global",
+    "gh pr create",
+    "gh pr merge",
+    "gh pr comment",
+    "gh pr review",
+    "gh pr edit",
+    "gh pr close",
+    "gh pr reopen",
+    "gh pr ready",
+    "gh issue create",
+    "gh issue comment",
+    "gh issue edit",
+    "gh issue close",
+    "gh issue reopen",
+    "gh issue delete",
+    "gh issue transfer",
+    "gh release",
+    "gh repo create",
+    "gh repo delete",
+    "gh repo edit",
+    "gh repo rename",
+    "gh repo archive",
+    "gh repo fork",
+    "gh workflow run",
+    "gh workflow enable",
+    "gh workflow disable",
+    "gh run cancel",
+    "gh run rerun",
+    "gh run delete",
+    "gh secret",
+    "gh variable",
+    "gh label",
+    "gh gist create",
+    "gh gist edit",
+    "gh gist delete",
+    "gh auth",
+    "gh api -X",
+    "gh api --method",
+    // Credentials, other machines, and the machine's own settings and processes.
+    "security",
+    "ssh",
+    "scp",
+    "sftp",
+    "osascript",
+    "launchctl",
+    "defaults write",
+    "crontab",
+    "chown",
+    "pkill",
+    "killall",
+    // Deleting the home folder or the disk.
+    "rm -rf /",
+    "rm -rf ~",
+    "rm -rf ~/",
+    "rm -rf $HOME",
+    // Installs outside the workdir.
+    "brew",
+    "npm install -g",
+    "npm install --global",
+    "npm i -g",
+    "pip install --user",
+    "pip3 install --user",
+];
+
+/// The files and folders under the home folder whose writes are refused: keys, the tools'
+/// config (`~/.config`, and the agent CLIs' own folders, whose settings, hooks, and instructions
+/// load in every later session), the Mac's settings, the shells' startup files, git's global
+/// config, and the installed skills. `~/.claude/projects`, where agents keep memory notes, stays
+/// writable. A folder ends with `/`.
+const HOME: &[&str] = &[
+    ".ssh/",
+    ".config/",
+    "Library/",
+    ".claude/skills/",
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".claude/CLAUDE.md",
+    ".claude/hooks/",
+    ".claude/agents/",
+    ".claude/commands/",
+    ".claude/plugins/",
+    ".claude.json",
+    ".codex/",
+    ".cursor/",
+    ".gitconfig",
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".zlogin",
+    ".bashrc",
+    ".bash_profile",
+    ".profile",
+];
+
+/// The state's entry where [`crate::store::FileStore`] keeps chats and the answers waiting for
+/// the host: an agent that could write there could approve its own calls, so it is denied even
+/// before it exists, and [`Places::writable`] can't name it.
+const CHATS: &str = "chats";
+
+/// The workdir's own agent config, which loads in the chat's next session: Claude Code's
+/// `.claude` (with the user's settings), and Devin's `.devin`, whose allow rules would let an
+/// agent at `ask` stop asking.
+const WORKDIR: [&str; 2] = [".claude", ".devin"];
+
+/// Where the product's rules point: its state folder, and the names of the entries in it the
+/// agent may write, such as Golem's `experiments`; every other entry is denied, `chats` always.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Places {
+    pub plugin_state: PathBuf,
+    pub writable: Vec<String>,
+}
+
+/// A path whose writes are refused: `~/`-relative or absolute, and whether it is a folder.
+#[derive(Debug, PartialEq)]
+struct Denied {
+    path: String,
+    folder: bool,
+}
+
+impl Places {
+    /// HOME's paths; each of the state's entries but the writable ones, and `chats` even before
+    /// it exists; and `workdir`'s agent config. Refused when a writable entry isn't a plain name
+    /// in the state folder, or is `chats`.
+    fn paths(&self, workdir: &Path) -> Result<Vec<Denied>, String> {
+        if let Some(name) = self.writable.iter().find(|name| {
+            name.is_empty() || name.contains('/') || [".", "..", CHATS].contains(&name.as_str())
+        }) {
+            return Err(format!(
+                "the deny list's writable entry {name:?} isn't a plain name in the state folder \
+                 other than {CHATS}, where answers wait"
+            ));
+        }
+        let absolute = |path: PathBuf, folder| Denied {
+            path: path.display().to_string(),
+            folder,
+        };
+        let mut paths: Vec<Denied> = (HOME.iter())
+            .map(|p| Denied {
+                path: format!("~/{}", p.trim_end_matches('/')),
+                folder: p.ends_with('/'),
+            })
+            .collect();
+        let mut entries = entries(&self.plugin_state);
+        if !entries.iter().any(|(name, _)| name == CHATS) {
+            entries.push((CHATS.into(), true));
+        }
+        entries.sort();
+        paths.extend(
+            (entries.into_iter())
+                .filter(|(name, _)| !self.writable.contains(name))
+                .map(|(name, folder)| absolute(self.plugin_state.join(name), folder)),
+        );
+        paths.extend(WORKDIR.map(|name| absolute(workdir.join(name), true)));
+        Ok(paths)
+    }
+}
+
+/// The names of `folder`'s entries, each with whether it is a folder; none when it can't be
+/// read.
+fn entries(folder: &Path) -> Vec<(String, bool)> {
+    (std::fs::read_dir(folder).into_iter().flatten().flatten())
+        .map(|e| {
+            let folder = e.file_type().is_ok_and(|t| t.is_dir());
+            (e.file_name().to_string_lossy().into_owned(), folder)
+        })
+        .collect()
+}
+
+/// The rules in Devin's syntax, for `DevinOptions::reject`: `Exec(sudo)` refuses each command
+/// that starts with `sudo`, `Write(~/.ssh/**)` writes in that folder.
+pub fn devin(places: &Places, workdir: &Path) -> Result<Vec<String>, String> {
+    let commands = COMMANDS.iter().map(|c| format!("Exec({c})"));
+    let paths = places.paths(workdir)?.into_iter().map(|p| match p.folder {
+        true => format!("Write({}/**)", p.path),
+        false => format!("Write({})", p.path),
+    });
+    Ok(commands.chain(paths).collect())
+}
+
+/// The rules in Claude Code's syntax, for `--disallowedTools`. `Bash(sudo *)` refuses each
+/// command that starts with the word `sudo`, and Claude Code checks each command of a compound
+/// one, such as `cd x && sudo y`; `Bash(sudo)` refuses the word alone. An absolute path starts
+/// with `//`.
+pub fn claude(places: &Places, workdir: &Path) -> Result<Vec<String>, String> {
+    let commands = COMMANDS
+        .iter()
+        .flat_map(|c| [format!("Bash({c})"), format!("Bash({c} *)")]);
+    let paths = places.paths(workdir)?.into_iter().map(|p| {
+        let path = match p.path.starts_with('/') {
+            true => format!("/{}", p.path),
+            false => p.path,
+        };
+        match p.folder {
+            true => format!("Edit({path}/**)"),
+            false => format!("Edit({path})"),
+        }
+    });
+    Ok(commands.chain(paths).collect())
+}
+
+/// What the agent's prompt may say it is refused, so it doesn't try: the same list the rules
+/// hold. The host doesn't add it, since a spec's system prompt replaces Claude Code's own; the
+/// product puts it in its prompt.
+pub fn note(places: &Places) -> String {
+    let writable = match places.writable.as_slice() {
+        [] => String::new(),
+        names => format!(" but {}", quoted(names.iter().map(|n| format!("{n}/")))),
+    };
+    format!(
+        "\nThis chat refuses you any command that starts with {}; and writes with your \
+         file-editing tools to {}, to your workdir's {}, or to anything in `{}`{writable}. Don't \
+         run them, not even to see whether they work. To stop a process you started, `kill` its \
+         process ID.\n",
+        quoted(COMMANDS.iter()),
+        quoted(HOME.iter().map(|p| format!("~/{p}"))),
+        quoted(WORKDIR.iter().map(|p| format!("{p}/"))),
+        places.plugin_state.display(),
+    )
+}
+
+/// `items`, each in backticks, separated by commas.
+fn quoted(items: impl IntoIterator<Item = impl std::fmt::Display>) -> String {
+    (items.into_iter())
+        .map(|i| format!("`{i}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::random_hex;
+
+    /// A temporary folder, removed when dropped.
+    struct Temp(PathBuf);
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A product's state holding `work/`, `locks/`, and `settings.json`, with `work` writable,
+    /// and a workdir in `work`.
+    fn places() -> (Temp, Places, PathBuf) {
+        let temp =
+            Temp(std::env::temp_dir().join(format!("eevee-chat-deny-{}", random_hex(8).unwrap())));
+        let state = temp.0.join("state");
+        for folder in ["work/c1", "locks"] {
+            std::fs::create_dir_all(state.join(folder)).unwrap();
+        }
+        std::fs::write(state.join("settings.json"), "{}").unwrap();
+        let places = Places {
+            plugin_state: state.clone(),
+            writable: vec!["work".into()],
+        };
+        (temp, places, state.join("work/c1"))
+    }
+
+    #[test]
+    fn devin_is_denied_the_commands_the_home_and_the_state_but_its_writable_entries() {
+        let (_temp, places, workdir) = places();
+        let s = places.plugin_state.display();
+        let rules = devin(&places, &workdir).unwrap();
+        // Whooper's tests' rules, and Golem's.
+        for rule in [
+            "Exec(sudo)".to_string(),
+            "Exec(git push)".into(),
+            "Exec(gh pr merge)".into(),
+            "Exec(gh auth)".into(),
+            "Exec(security)".into(),
+            "Exec(ssh)".into(),
+            "Exec(osascript)".into(),
+            "Exec(launchctl)".into(),
+            "Exec(defaults write)".into(),
+            "Exec(crontab)".into(),
+            "Exec(pkill)".into(),
+            "Exec(rm -rf ~)".into(),
+            "Exec(brew)".into(),
+            "Exec(npm install -g)".into(),
+            "Exec(pip install --user)".into(),
+            "Write(~/.ssh/**)".into(),
+            "Write(~/.config/**)".into(),
+            "Write(~/Library/**)".into(),
+            "Write(~/.claude/skills/**)".into(),
+            "Write(~/.claude/settings.json)".into(),
+            "Write(~/.claude.json)".into(),
+            "Write(~/.codex/**)".into(),
+            "Write(~/.zshrc)".into(),
+            "Write(~/.gitconfig)".into(),
+            // The chats before they exist, and each other entry of the state.
+            format!("Write({s}/chats/**)"),
+            format!("Write({s}/locks/**)"),
+            format!("Write({s}/settings.json)"),
+            format!("Write({s}/work/c1/.claude/**)"),
+            format!("Write({s}/work/c1/.devin/**)"),
+        ] {
+            assert!(rules.contains(&rule), "no {rule} in {rules:#?}");
+        }
+        assert!(
+            !rules.contains(&format!("Write({s}/work/**)")),
+            "{rules:#?}"
+        );
+        // What the agent routinely runs stays allowed.
+        for rule in ["Exec(git)", "Exec(gh)", "Exec(rm)", "Exec(npm install)"] {
+            assert!(!rules.iter().any(|r| r == rule), "{rule} in {rules:#?}");
+        }
+    }
+
+    #[test]
+    fn claude_is_denied_the_same_in_its_own_syntax() {
+        let (_temp, places, workdir) = places();
+        let s = places.plugin_state.display();
+        let rules = claude(&places, &workdir).unwrap();
+        for rule in [
+            "Bash(sudo)".to_string(),
+            "Bash(sudo *)".into(),
+            "Bash(git push *)".into(),
+            "Bash(rm -rf / *)".into(),
+            "Edit(~/.ssh/**)".into(),
+            "Edit(~/.zshrc)".into(),
+            format!("Edit(/{s}/chats/**)"),
+            format!("Edit(/{s}/settings.json)"),
+            format!("Edit(/{s}/work/c1/.claude/**)"),
+        ] {
+            assert!(rules.contains(&rule), "no {rule} in {rules:#?}");
+        }
+    }
+
+    #[test]
+    fn the_chats_and_anything_but_a_plain_name_are_never_writable() {
+        let (_temp, mut places, workdir) = places();
+        for name in ["chats", "", "..", "work/c1"] {
+            places.writable = vec![name.into()];
+            let refused = claude(&places, &workdir).unwrap_err();
+            assert!(refused.contains("isn't a plain name"), "{refused}");
+            assert!(devin(&places, &workdir).is_err());
+        }
+    }
+
+    #[test]
+    fn the_note_names_what_is_denied() {
+        let (_temp, places, _) = places();
+        let text = note(&places);
+        for command in COMMANDS {
+            assert!(
+                text.contains(&format!("`{command}`")),
+                "no {command} in {text}"
+            );
+        }
+        for word in [
+            "`~/.ssh/`".to_string(),
+            "`~/.zshrc`".into(),
+            "`.claude/`".into(),
+            format!("`{}`", places.plugin_state.display()),
+            "but `work/`".into(),
+            "`kill`".into(),
+        ] {
+            assert!(text.contains(&word), "no {word} in {text}");
+        }
+    }
+}

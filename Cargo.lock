@@ -175,6 +175,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "eevee-chat"
+version = "0.1.0"
+dependencies = [
+ "eevee",
+ "jsonschema",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "ts-rs",
+]
+
+[[package]]
 name = "eevee-env"
 version = "0.1.0"
 dependencies = [

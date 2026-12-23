@@ -1,0 +1,701 @@
+//! Where chats live: the [`Store`] trait, the rules every change follows ([`Change::apply`]),
+//! and [`FileStore`], which keeps chats as files in the product's state folder.
+//!
+//! A store keeps each chat as its [`Head`] (its settings, status, claim, session id, and queue) and its
+//! items, which only grow: an item that changes, such as an answer the agent is still writing,
+//! is added again with the same id and replaces the earlier one where it stood. Each
+//! [`Store::update`] is one step of the chat's rules, made atomically: the store reads the head,
+//! runs [`Change::apply`] on it, adds the items it returns, and saves the head, all under one
+//! lock or transaction, so the product's actions and the host never see half a step.
+
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+
+use eevee::events::EndReason;
+use serde::{Deserialize, Serialize};
+
+use crate::format::{Item, QueueItem, Status};
+use crate::{ChatId, Error, HostId, Result, now_ms, random_hex};
+
+/// Storage for chats, shared by the product's actions and its host, which may run in different
+/// processes. Every write is atomic, and every write moves [`Store::changes`].
+pub trait Store: Send + Sync {
+    /// A new idle chat holding the product's `settings`.
+    fn create(&self, settings: serde_json::Value) -> Result<ChatId>;
+    /// The chat's head and its items, each item at its latest; `NotFound` for an unknown chat.
+    fn read(&self, chat: &ChatId) -> Result<Stored>;
+    /// Makes `change` to the chat: reads its head, runs [`Change::apply`], adds the items it
+    /// returns in order, and saves the head, atomically. `apply`'s error is returned unchanged,
+    /// with nothing written.
+    fn update(&self, chat: &ChatId, change: Change) -> Result<()>;
+    /// The chats a host has to look at, each with its head: those claimed, and those whose
+    /// status isn't [`Status::Idle`].
+    fn active(&self) -> Result<Vec<(ChatId, Head)>>;
+    /// Claims the chat for `host` if no host holds it, and says whether it did.
+    fn claim(&self, chat: &ChatId, host: &HostId) -> Result<bool>;
+    /// A number that changes on every write to any chat, which the host polls.
+    fn changes(&self) -> Result<u64>;
+}
+
+/// Everything a store keeps of a chat but its items.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Head {
+    /// The product's own settings, as [`Store::create`] got them.
+    pub settings: serde_json::Value,
+    pub status: Status,
+    /// The host run that holds the chat, if one does.
+    pub claim: Option<HostId>,
+    /// The agent's session id, once the chat's session has started, which the next session
+    /// resumes.
+    pub session_id: Option<String>,
+    /// The messages waiting for their turn, front first ([`crate::format::Chat::queue`]).
+    pub queue: Vec<QueueItem>,
+    /// Whether the queue waits for the user ([`crate::format::Chat::queue_held`]).
+    pub queue_held: bool,
+    /// The approvals and questions the running turn waits on, oldest first, each with the
+    /// answer the user gave and the host hasn't taken yet.
+    pub waiting: Vec<Waiting>,
+    /// Whether the turn is stopping for a steer ([`Change::Steer`]) rather than a stop: the
+    /// queue's front is the steered message, which an agent that takes a message into its running
+    /// turn takes instead of stopping ([`Step::Steered`]).
+    pub steering: bool,
+}
+
+/// An approval or a question the running turn waits on ([`Step::Ask`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Waiting {
+    /// Its item's id.
+    pub id: String,
+    /// The user's answer, until the host takes it.
+    pub answer: Option<Given>,
+}
+
+/// An answer the user gave ([`Change::Answer`]): the reply, and the fingerprint of the text the
+/// user confirmed ([`crate::actions::answer_text`]). The host sends the reply only when the
+/// fingerprint is that of the text it makes from the request it holds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Given {
+    pub reply: Reply,
+    pub fingerprint: String,
+}
+
+/// What the user answers an approval or a question with.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reply {
+    /// One of an approval's options, by its id. With `guidance`, the option must reject the
+    /// call once, and the guidance then runs next as the user's message, steering the turn.
+    Option {
+        option: String,
+        guidance: Option<String>,
+    },
+    /// A question's answers, one per question in order, or fewer, which answer the first ones.
+    Answers(Vec<String>),
+}
+
+impl Head {
+    /// A new chat's head: idle, unclaimed, no session yet, nothing queued.
+    pub fn new(settings: serde_json::Value) -> Head {
+        Head {
+            settings,
+            status: Status::Idle,
+            claim: None,
+            session_id: None,
+            queue: Vec::new(),
+            queue_held: false,
+            waiting: Vec::new(),
+            steering: false,
+        }
+    }
+
+    /// Makes `message` the user's item of the turn the chat then waits to run.
+    fn run(&mut self, message: QueueItem) -> Item {
+        self.status = Status::Waiting;
+        Item::User {
+            id: message.id,
+            text: message.text,
+            at: now_ms(),
+        }
+    }
+
+    /// Runs the queue's front message next, if there is one.
+    fn next(&mut self) -> Option<Item> {
+        if self.queue.is_empty() {
+            return None;
+        }
+        let front = self.queue.remove(0);
+        Some(self.run(front))
+    }
+
+    /// Where the queued message `id` is; refused when none is queued, such as one already sent.
+    fn queued(&self, id: &str) -> Result<usize> {
+        (self.queue.iter().position(|message| message.id == id)).ok_or_else(|| {
+            Error::refused(format!("no message {id} is queued; it was sent or removed"))
+        })
+    }
+}
+
+/// The note of a turn that ended because its host stopped, cleanly or by a crash.
+pub(crate) const STOPPED: &str = "The plugin stopped during this turn, so it stopped.";
+
+/// A new note item saying `text`.
+pub(crate) fn note(text: &str) -> Result<Item> {
+    Ok(Item::Note {
+        id: random_hex(8)?,
+        text: text.to_string(),
+    })
+}
+
+/// A chat as [`Store::read`] returns it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stored {
+    pub head: Head,
+    pub items: Vec<Item>,
+}
+
+/// One step of a chat's rules ([`Store::update`]). A step about a queued message names it by
+/// its id; one the queue no longer holds, as it has been sent or removed, is refused.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Change {
+    /// The user sends `text`: an idle chat runs it next, adding the user's item and waiting for
+    /// a host; any other chat queues it at the back. Refused for empty text.
+    Send { text: String },
+    /// The user steers the chat: the message goes to the front of the queue, and the queue is no
+    /// longer held. An idle chat runs it next; a running turn, or one waiting on the user, is
+    /// stopping for the steer ([`Head::steering`]), and the message runs once its agent has
+    /// stopped, unless the agent takes it into the running turn ([`Step::Steered`]); a waiting
+    /// chat runs it after the waiting message.
+    Steer(Steer),
+    /// The user stops the chat: a running turn, or one waiting on the user, is stopping, and the
+    /// queue is held until the user resumes it or steers. A waiting message is dropped with a
+    /// note, the queue behind it held. A turn stopping for a steer stops instead, its queue,
+    /// the steered message first, held. An idle chat stays as it is.
+    Stop,
+    /// The user changes a queued message's text. Refused for empty text.
+    QueueEdit { id: String, text: String },
+    /// The user drops a queued message; an empty queue is no longer held.
+    QueueRemove { id: String },
+    /// The user answers the approval or question `request` (its item's id), which the host
+    /// takes at its next poll, replacing an answer it hasn't taken. Refused unless the chat's
+    /// turn waits on that request.
+    Answer { request: String, given: Given },
+    /// The user lets a held queue go: an idle chat runs its front message next.
+    QueueResume,
+    /// The agent's `propose` tool ([`crate::tools::serve`]) adds a proposal item. Refused
+    /// unless a turn runs, waits on the user, or is stopping, so a tool server, which a host
+    /// doesn't hold, writes only into the turn whose agent called it; refused for an empty
+    /// title or target.
+    Propose {
+        title: String,
+        body: String,
+        target: String,
+    },
+    /// A host that starts takes the chat from the host that held it, which has stopped: the
+    /// claim is released, and a turn left running, waiting on the user, or stopping ends with a
+    /// note, the queue held, and its approvals and questions with it. A waiting message stays
+    /// waiting, for this host to run.
+    Recover,
+    /// A step of the turn the host run `host` runs: refused unless `host` holds the chat's
+    /// claim, so a host that lost its claim writes nothing.
+    Host { host: HostId, step: Step },
+}
+
+/// The message a [`Change::Steer`] runs next.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Steer {
+    /// The queued message with this id.
+    Queued(String),
+    /// A new message with this text, refused when empty.
+    Text(String),
+}
+
+/// A host's step in a chat it holds ([`Change::Host`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    /// Starts the waiting message's turn: refused unless the chat is waiting; it runs.
+    Start,
+    /// Records the session id the chat's session runs.
+    Session(String),
+    /// Adds an item, or replaces the one with its id.
+    Item(Item),
+    /// The running turn takes the steered message, the queue's front, whose id this is, as the
+    /// user's message of the turn: refused unless the turn is stopping for a steer
+    /// ([`Head::steering`]) of that message. The message leaves the queue as a user item, and
+    /// the turn runs on, or waits on the user while a request still waits.
+    Steered(String),
+    /// Adds the approval or question `item`, which the turn waits on: a running turn then
+    /// waits on the user.
+    Ask(Item),
+    /// Replaces the approval or question `item` with its answered or cancelled form: the turn
+    /// no longer waits on it, and once nothing else waits, a turn waiting on the user runs on.
+    Settle(Item),
+    /// Drops `given`, the answer to `request` the host won't send, unless the user has replaced
+    /// it since, and adds a note saying `why`. The request still waits.
+    Discard {
+        request: String,
+        given: Given,
+        why: String,
+    },
+    /// Ends the turn as `reason` says, adding an ended item; the approvals and questions it
+    /// waited on wait no more, and read as cancelled. The queue's front message runs
+    /// next after a turn that completed, or one a steer stopped, unless the queue is held. Any
+    /// other end, such as a failure, an interrupt the user didn't ask for, or an error, holds
+    /// the queue, as a stop does; otherwise the chat is idle.
+    End {
+        reason: EndReason,
+        error: Option<String>,
+    },
+    /// Gives up the claim.
+    Release,
+}
+
+impl Change {
+    /// Makes the change to `head` and returns the items to add, in order; refused when the
+    /// chat's rules don't allow it now, with `head` unchanged.
+    pub fn apply(self, head: &mut Head) -> Result<Vec<Item>> {
+        match self {
+            Change::Send { text } => {
+                let message = QueueItem {
+                    id: random_hex(8)?,
+                    text: some_text(text)?,
+                };
+                if head.status == Status::Idle {
+                    return Ok(vec![head.run(message)]);
+                }
+                head.queue.push(message);
+                Ok(Vec::new())
+            }
+            Change::Steer(steer) => {
+                let message = match steer {
+                    Steer::Queued(id) => {
+                        let at = head.queued(&id)?;
+                        head.queue.remove(at)
+                    }
+                    Steer::Text(text) => QueueItem {
+                        id: random_hex(8)?,
+                        text: some_text(text)?,
+                    },
+                };
+                head.queue.insert(0, message);
+                head.queue_held = false;
+                match head.status {
+                    Status::Idle => Ok(head.next().into_iter().collect()),
+                    Status::Running | Status::NeedsYou => {
+                        head.status = Status::Stopping;
+                        head.steering = true;
+                        Ok(Vec::new())
+                    }
+                    _ => Ok(Vec::new()),
+                }
+            }
+            Change::Stop => match head.status {
+                Status::Waiting => {
+                    head.status = Status::Idle;
+                    head.queue_held = !head.queue.is_empty();
+                    Ok(vec![note("Stopped before the agent read this message.")?])
+                }
+                Status::Running | Status::NeedsYou => {
+                    head.status = Status::Stopping;
+                    head.queue_held = true;
+                    Ok(Vec::new())
+                }
+                Status::Stopping if head.steering => {
+                    head.steering = false;
+                    head.queue_held = true;
+                    Ok(Vec::new())
+                }
+                _ => Ok(Vec::new()),
+            },
+            Change::QueueEdit { id, text } => {
+                let text = some_text(text)?;
+                let at = head.queued(&id)?;
+                head.queue[at].text = text;
+                Ok(Vec::new())
+            }
+            Change::QueueRemove { id } => {
+                let at = head.queued(&id)?;
+                head.queue.remove(at);
+                head.queue_held &= !head.queue.is_empty();
+                Ok(Vec::new())
+            }
+            Change::QueueResume => {
+                head.queue_held = false;
+                if head.status == Status::Idle {
+                    return Ok(head.next().into_iter().collect());
+                }
+                Ok(Vec::new())
+            }
+            Change::Propose {
+                title,
+                body,
+                target,
+            } => {
+                if !matches!(
+                    head.status,
+                    Status::Running | Status::NeedsYou | Status::Stopping
+                ) {
+                    return Err(Error::refused(
+                        "nothing proposed: no turn of the agent's runs".into(),
+                    ));
+                }
+                if title.trim().is_empty() || target.trim().is_empty() {
+                    return Err(Error::refused(
+                        "nothing proposed: a proposal needs a title and a target".into(),
+                    ));
+                }
+                Ok(vec![Item::Proposal {
+                    id: random_hex(8)?,
+                    title,
+                    body,
+                    target,
+                }])
+            }
+            Change::Answer { request, given } => {
+                let waiting = (head.waiting.iter_mut())
+                    .find(|waiting| waiting.id == request)
+                    .filter(|_| head.status == Status::NeedsYou)
+                    .ok_or_else(|| {
+                        Error::refused(format!("nothing answered: no request {request} waits"))
+                    })?;
+                waiting.answer = Some(given);
+                Ok(Vec::new())
+            }
+            Change::Recover => {
+                head.claim = None;
+                if !matches!(
+                    head.status,
+                    Status::Running | Status::NeedsYou | Status::Stopping
+                ) {
+                    return Ok(Vec::new());
+                }
+                head.status = Status::Idle;
+                head.waiting.clear();
+                head.steering = false;
+                head.queue_held = !head.queue.is_empty();
+                Ok(vec![
+                    note(STOPPED)?,
+                    Item::Ended {
+                        id: random_hex(8)?,
+                        reason: EndReason::Interrupted,
+                        error: None,
+                    },
+                ])
+            }
+            Change::Host { host, step } => {
+                if head.claim.as_ref() != Some(&host) {
+                    return Err(Error::refused("this host doesn't hold the chat".into()));
+                }
+                match step {
+                    Step::Start if head.status != Status::Waiting => {
+                        Err(Error::refused("no message is waiting".into()))
+                    }
+                    Step::Start => {
+                        head.status = Status::Running;
+                        Ok(Vec::new())
+                    }
+                    Step::Session(id) => {
+                        head.session_id = Some(id);
+                        Ok(Vec::new())
+                    }
+                    Step::Item(item) => Ok(vec![item]),
+                    Step::Steered(id) => {
+                        let front = head.queue.first().map(|message| message.id.as_str());
+                        if !head.steering
+                            || head.status != Status::Stopping
+                            || front != Some(id.as_str())
+                        {
+                            return Err(Error::refused(format!(
+                                "the turn isn't stopping for a steer of {id}"
+                            )));
+                        }
+                        let message = head.queue.remove(0);
+                        head.steering = false;
+                        head.status = if head.waiting.is_empty() {
+                            Status::Running
+                        } else {
+                            Status::NeedsYou
+                        };
+                        Ok(vec![Item::User {
+                            id: message.id,
+                            text: message.text,
+                            at: now_ms(),
+                        }])
+                    }
+                    Step::Ask(item) => {
+                        head.waiting.push(Waiting {
+                            id: item.id().to_string(),
+                            answer: None,
+                        });
+                        if head.status == Status::Running {
+                            head.status = Status::NeedsYou;
+                        }
+                        Ok(vec![item])
+                    }
+                    Step::Settle(item) => {
+                        head.waiting.retain(|waiting| waiting.id != item.id());
+                        if head.status == Status::NeedsYou && head.waiting.is_empty() {
+                            head.status = Status::Running;
+                        }
+                        Ok(vec![item])
+                    }
+                    Step::Discard {
+                        request,
+                        given,
+                        why,
+                    } => {
+                        let answered = (head.waiting.iter_mut())
+                            .find(|waiting| waiting.id == request)
+                            .filter(|waiting| waiting.answer.as_ref() == Some(&given));
+                        if let Some(waiting) = answered {
+                            waiting.answer = None;
+                        }
+                        Ok(vec![note(&why)?])
+                    }
+                    Step::End { reason, error } => {
+                        let steered =
+                            reason == EndReason::Interrupted && head.status == Status::Stopping;
+                        let moves_on =
+                            error.is_none() && (reason == EndReason::Completed || steered);
+                        // A stop already held the queue; an empty queue holds nothing.
+                        head.queue_held = (head.queue_held || !moves_on) && !head.queue.is_empty();
+                        head.status = Status::Idle;
+                        head.waiting.clear();
+                        head.steering = false;
+                        let mut items = vec![Item::Ended {
+                            id: random_hex(8)?,
+                            reason,
+                            error,
+                        }];
+                        if !head.queue_held {
+                            items.extend(head.next());
+                        }
+                        Ok(items)
+                    }
+                    Step::Release => {
+                        head.claim = None;
+                        Ok(Vec::new())
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `text`, refused when it is only white space.
+fn some_text(text: String) -> Result<String> {
+    if text.trim().is_empty() {
+        return Err(Error::refused("a message needs some text".into()));
+    }
+    Ok(text)
+}
+
+/// Chats as files in a product's state folder:
+///
+/// ```text
+/// <state>/chats/     # only the user may open it (0700)
+/// ├── .lock          # every operation holds an exclusive flock on it
+/// ├── .changes       # the change counter, a decimal number, replaced whole on each write
+/// └── <chat-id>/
+///     ├── chat.json  # the head, with answers the host hasn't taken, replaced whole on each write
+///     └── items.jsonl  # one item per line, appended; a later line with an item's id replaces it
+/// ```
+///
+/// The agent's approvals wait in these files, so the product keeps its agents from writing its
+/// state folder, as an agent that could write an answer could approve its own calls.
+///
+/// One flock serializes every operation on every chat, the product's actions' and its host's.
+/// Each holds it for a few small reads and writes, so a page re-reading a long chat delays the
+/// host's next write by that read. Lock per chat if that delay ever shows.
+#[derive(Clone, Debug)]
+pub struct FileStore {
+    chats: PathBuf,
+}
+
+impl FileStore {
+    /// The store in `state`'s `chats/` folder, which it creates, for the user alone.
+    pub fn new(state: &Path) -> Result<FileStore> {
+        use std::os::unix::fs::PermissionsExt;
+        let chats = state.join("chats");
+        fs::create_dir_all(&chats).map_err(|e| failed("create", &chats, e))?;
+        fs::set_permissions(&chats, fs::Permissions::from_mode(0o700))
+            .map_err(|e| failed("protect", &chats, e))?;
+        Ok(FileStore { chats })
+    }
+
+    /// The chat's folder, where a product may keep the chat's session transcripts
+    /// (`transcript/`, as its spec's `transcript_dir`).
+    pub fn folder(&self, chat: &ChatId) -> PathBuf {
+        self.chats.join(chat.as_str())
+    }
+
+    /// An exclusive flock on `.lock`, held until the file drops and closes.
+    fn lock(&self) -> Result<File> {
+        use std::os::fd::AsRawFd;
+        let path = self.chats.join(".lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| failed("open", &path, e))?;
+        // SAFETY: flock on a descriptor this function owns.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(failed("lock", &path, std::io::Error::last_os_error()));
+        }
+        Ok(file)
+    }
+
+    fn head(&self, chat: &ChatId) -> Result<Head> {
+        let path = self.folder(chat).join("chat.json");
+        let text = match fs::read_to_string(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(Error::not_found(format!("no chat {chat}")));
+            }
+            read => read.map_err(|e| failed("read", &path, e))?,
+        };
+        serde_json::from_str(&text)
+            .map_err(|e| Error::failed(format!("{} isn't a chat: {e}", path.display())))
+    }
+
+    fn save(&self, chat: &ChatId, head: &Head) -> Result<()> {
+        let json = serde_json::to_string_pretty(head).expect("a head encodes");
+        replace(&self.folder(chat).join("chat.json"), json.as_bytes())
+    }
+
+    fn append(&self, chat: &ChatId, items: &[Item]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let path = self.folder(chat).join("items.jsonl");
+        let mut lines = String::new();
+        for item in items {
+            lines.push_str(&serde_json::to_string(item).expect("an item encodes"));
+            lines.push('\n');
+        }
+        // One write per change. A process killed mid-change doesn't split it; a full disk or a
+        // power loss can leave a partial last line, which `read` then refuses: drop a partial
+        // last line in `read` if that is ever seen.
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(lines.as_bytes()))
+            .map_err(|e| failed("write", &path, e))
+    }
+
+    fn items(&self, chat: &ChatId) -> Result<Vec<Item>> {
+        let path = self.folder(chat).join("items.jsonl");
+        let text = match fs::read_to_string(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+            read => read.map_err(|e| failed("read", &path, e))?,
+        };
+        let mut items: Vec<Item> = Vec::new();
+        let mut at: HashMap<String, usize> = HashMap::new();
+        for (n, line) in text.lines().enumerate() {
+            let item: Item = serde_json::from_str(line)
+                .map_err(|e| Error::failed(format!("{} line {}: {e}", path.display(), n + 1)))?;
+            match at.get(item.id()) {
+                Some(&index) => items[index] = item,
+                None => {
+                    at.insert(item.id().to_string(), items.len());
+                    items.push(item);
+                }
+            }
+        }
+        Ok(items)
+    }
+
+    /// Moves the change counter on, under the lock.
+    fn bump(&self) -> Result<()> {
+        let next = self.changes()? + 1;
+        replace(&self.chats.join(".changes"), next.to_string().as_bytes())
+    }
+}
+
+impl Store for FileStore {
+    fn create(&self, settings: serde_json::Value) -> Result<ChatId> {
+        let _lock = self.lock()?;
+        let chat = ChatId::new()?;
+        let folder = self.folder(&chat);
+        fs::create_dir(&folder).map_err(|e| failed("create", &folder, e))?;
+        self.save(&chat, &Head::new(settings))?;
+        self.bump()?;
+        Ok(chat)
+    }
+
+    fn read(&self, chat: &ChatId) -> Result<Stored> {
+        let _lock = self.lock()?;
+        Ok(Stored {
+            head: self.head(chat)?,
+            items: self.items(chat)?,
+        })
+    }
+
+    fn update(&self, chat: &ChatId, change: Change) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut head = self.head(chat)?;
+        let items = change.apply(&mut head)?;
+        // Items first: a crash before the head is saved leaves an item the head doesn't know
+        // of yet, rather than a head that names a message no item holds.
+        self.append(chat, &items)?;
+        self.save(chat, &head)?;
+        self.bump()
+    }
+
+    fn active(&self) -> Result<Vec<(ChatId, Head)>> {
+        let _lock = self.lock()?;
+        let entries = fs::read_dir(&self.chats).map_err(|e| failed("read", &self.chats, e))?;
+        let mut active = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| failed("read", &self.chats, e))?;
+            // `.lock`, `.changes`, and a write's temporary files aren't chats.
+            let Some(chat) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
+                continue;
+            };
+            let head = self.head(&chat)?;
+            if head.claim.is_some() || head.status != Status::Idle {
+                active.push((chat, head));
+            }
+        }
+        active.sort_by(|(one, _), (two, _)| one.cmp(two));
+        Ok(active)
+    }
+
+    fn claim(&self, chat: &ChatId, host: &HostId) -> Result<bool> {
+        let _lock = self.lock()?;
+        let mut head = self.head(chat)?;
+        if head.claim.is_some() {
+            return Ok(false);
+        }
+        head.claim = Some(host.clone());
+        self.save(chat, &head)?;
+        self.bump()?;
+        Ok(true)
+    }
+
+    fn changes(&self) -> Result<u64> {
+        let path = self.chats.join(".changes");
+        match fs::read_to_string(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(0),
+            read => read
+                .map_err(|e| failed("read", &path, e))?
+                .trim()
+                .parse()
+                .map_err(|e| Error::failed(format!("{}: {e}", path.display()))),
+        }
+    }
+}
+
+/// Replaces `path` with `contents` at once: written beside it, then renamed over it.
+fn replace(path: &Path, contents: &[u8]) -> Result<()> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let temporary = path.with_file_name(format!(".{name}.new"));
+    fs::write(&temporary, contents).map_err(|e| failed("write", &temporary, e))?;
+    fs::rename(&temporary, path).map_err(|e| failed("replace", path, e))
+}
+
+fn failed(what: &str, path: &Path, error: std::io::Error) -> Error {
+    Error::failed(format!("can't {what} {}: {error}", path.display()))
+}

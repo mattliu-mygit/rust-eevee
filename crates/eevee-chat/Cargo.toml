@@ -1,0 +1,26 @@
+[package]
+name = "eevee-chat"
+description = "One chat layer for every product's agent: a host that keeps a conversation on an eevee session, its store, and the format pages read"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+eevee = { path = "../eevee" }
+# Each tool call's input is checked against its tool's schema (`tools::serve`).
+jsonschema = { version = "0.65.0", default-features = false }
+# The file store's flock.
+libc = "0.2.191"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+# An answer's fingerprint, the SHA-256 of the text the user confirmed.
+sha2 = "0.10.9"
+# `bindings/chat-format.ts`, the TypeScript types of the chat format.
+ts-rs = { version = "12.0.1", default-features = false, features = ["serde-compat"] }
+
+# The tool server the chat tests give their agent: one tool, and `propose`.
+[[bin]]
+name = "chat-tools"
+path = "tests/bin/chat-tools.rs"
+test = false
+doc = false

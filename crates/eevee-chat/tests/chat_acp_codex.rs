@@ -1,0 +1,554 @@
+//! The host against stand-in Devin and Cursor (eevee's `acp-agent`, as `devin` and as `agent`)
+//! and Codex (`codex-app-server`), as `chat_claude.rs` runs it against Claude: a message gets
+//! the agent's answer and the next continues the agent's session; messages sent while a turn
+//! runs queue, a stop holds them, and a steer runs next, or on Codex goes into the running
+//! turn; the agent's approvals and questions wait for the answer the user confirmed; and the
+//! agent calls the product's tools.
+
+#[path = "../../eevee/tests/support/mod.rs"]
+mod support;
+
+mod common;
+
+use std::path::Path;
+
+use common::{NOT_CONFIRMED, World, item, needs_you, notes, option, queue, queued, said};
+use eevee::spec::{Agent, CodexOptions, CursorOptions, DevinOptions, Level, Settings};
+use eevee_chat::deny::Places;
+use eevee_chat::format::{Chat, Item, Status};
+use eevee_chat::store::{Reply, Steer};
+use eevee_chat::tools::{CHAT_VAR, ToolServer};
+use eevee_chat::{ChatConfig, ChatId, Kind, actions};
+use serde_json::{Value, json};
+
+/// The tool call every test's agent makes, and what it says the tool answered.
+const GREET: &str = r#"mcp chat greet {"name": "Ada"}"#;
+const GREETED: &str = "The tool said: Hello, Ada, from the chat's tool.";
+
+impl World {
+    /// The host's config for chats of `agent` at `ask`, with the tool server `chat`, the reads,
+    /// and, when `deny`, the deny list.
+    fn of(&self, agent: Agent, deny: bool) -> ChatConfig {
+        let state = self.root.join("state");
+        let mut config = self.config(1, move |_, base| {
+            Ok(base.spec(agent.clone(), Level::Ask, Settings::User))
+        });
+        config.tools = Some(ToolServer {
+            name: "chat".into(),
+            command: vec![
+                env!("CARGO_BIN_EXE_chat-tools").into(),
+                state.display().to_string(),
+            ],
+        });
+        config.reads = true;
+        config.deny = deny.then(|| Places {
+            plugin_state: state,
+            writable: Vec::new(),
+        });
+        config
+    }
+
+    fn devin(&self) -> ChatConfig {
+        let agent = Agent::Devin {
+            model: Some("devin-model".into()),
+            options: DevinOptions::default(),
+        };
+        self.of(agent, true)
+    }
+
+    /// Cursor takes no deny rules from eevee, so its chats run without the deny list.
+    fn cursor(&self) -> ChatConfig {
+        let agent = Agent::Cursor {
+            model: Some("cursor-model".into()),
+            options: CursorOptions::default(),
+        };
+        self.of(agent, false)
+    }
+
+    fn codex(&self) -> ChatConfig {
+        let agent = Agent::Codex {
+            model: None,
+            options: CodexOptions::default(),
+        };
+        self.of(agent, true)
+    }
+
+    /// Sends `text` and waits until the chat's turn for it runs, as it waits for the user,
+    /// streams, or holds.
+    #[track_caller]
+    fn running(&self, chat: &ChatId, text: &str, until: impl Fn(&Chat) -> bool) {
+        actions::send(&self.store, chat, text).unwrap();
+        self.wait(chat, |read| read.status == Status::Running && until(read));
+    }
+
+    /// The MCP calls the stand-ins logged: each call's tools listed, and the tool's text.
+    fn mcp_calls(&self) -> Vec<(Value, Value)> {
+        (self.logged("mcp").into_iter())
+            .map(|e| {
+                (
+                    e["tools"].clone(),
+                    e["called"]["result"]["content"][0]["text"].clone(),
+                )
+            })
+            .collect()
+    }
+}
+
+/// The `n`th turn's items of `chat`, from its user's item on.
+fn turn(chat: &Chat, n: usize) -> Vec<(&'static str, String, String)> {
+    let said = said(chat);
+    let starts: Vec<usize> = (said.iter().enumerate())
+        .filter(|(at, (kind, ..))| *kind == "user" && (*at == 0 || said[at - 1].0 == "ended"))
+        .map(|(at, _)| at)
+        .collect();
+    let end = starts.get(n).copied().unwrap_or(said.len());
+    said[starts[n - 1]..end].to_vec()
+}
+
+#[test]
+fn devin_answers_continues_its_session_and_calls_the_products_tools() {
+    let world = World::new("chat-devin");
+    let config = world.devin();
+    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    world.with_host(&config, || {
+        actions::send(&world.store, &chat, "Hello?").unwrap();
+        let read = world.ended(&chat, 1);
+        assert_eq!(
+            said(&read),
+            [
+                item("user", "Hello?", ""),
+                // Two messages, a tool call apart.
+                item("assistant", "Hello world.", "streaming false"),
+                item("assistant", "Done.", "streaming false"),
+                item("ended", "Completed", ""),
+            ]
+        );
+        actions::send(&world.store, &chat, GREET).unwrap();
+        let read = world.ended(&chat, 2);
+        assert_eq!(
+            turn(&read, 2),
+            [
+                item("user", GREET, ""),
+                item("assistant", GREETED, "streaming false"),
+                item("ended", "Completed", ""),
+            ]
+        );
+    });
+    // One Devin kept the session, at `ask`'s mode, and started the server with the chat's id.
+    assert_eq!(world.argvs().len(), 1, "{:?}", world.argvs());
+    let new = &world.logged("new")[0]["params"];
+    assert_eq!(
+        new["mcpServers"],
+        json!([{"name": "chat", "command": env!("CARGO_BIN_EXE_chat-tools"),
+                "args": [world.root.join("state").display().to_string()],
+                "env": [{"name": CHAT_VAR, "value": chat.to_string()}]}])
+    );
+    assert_eq!(world.logged("prompt")[0]["mode"], "accept-edits");
+    assert_eq!(world.mcp_calls()[0].0, json!(["greet", "propose"]));
+
+    // Its config allows the tools and the reads, and rejects the deny list through a hook whose
+    // command, which Devin shows when it rejects a call, names a file beside the config.
+    let argv = &world.argvs()[0];
+    let file = &argv[argv.iter().position(|a| a == "--config").unwrap() + 1];
+    let config: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let allowed = config["permissions"]["allow"].as_array().unwrap();
+    for rule in ["mcp__chat__*", "Exec(du)"] {
+        assert!(allowed.contains(&json!(rule)), "no {rule} in {allowed:?}");
+    }
+    let hook = Path::new(file).with_file_name("devin-reject.pl");
+    let command = config["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert_eq!(command, format!("exec perl '{}'", hook.display()));
+    // Run as Devin runs a hook, it rejects `sudo`, naming the rule.
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", command])
+        .current_dir(world.root.join("work"))
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let call = json!({"tool_name": "exec", "tool_input": {"command": "sudo ls"}});
+    use std::io::Write;
+    (child.stdin.take().unwrap())
+        .write_all(call.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        (out.status.code(), String::from_utf8(out.stderr).unwrap()),
+        (
+            Some(2),
+            "The command `sudo ls` is not allowed in this run: Exec(sudo). Skip it and \
+             continue.\n"
+                .into()
+        )
+    );
+}
+
+#[test]
+fn devin_stop_holds_the_queue_and_a_steer_stops_the_turn_and_runs_next() {
+    let world = World::new("chat-devin-queue");
+    let config = world.devin();
+    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    world.with_host(&config, || {
+        // "slow" holds its turn until cancelled.
+        world.running(&chat, "slow", |_| world.logged("prompt").len() == 1);
+        actions::send(&world.store, &chat, "Later").unwrap();
+        actions::stop(&world.store, &chat).unwrap();
+        let read = world.ended(&chat, 1);
+        assert_eq!(
+            said(&read),
+            [item("user", "slow", ""), item("ended", "Interrupted", "")]
+        );
+        assert_eq!(queue(&read), (vec!["Later"], true));
+        actions::queue_resume(&world.store, &chat).unwrap();
+        let read = world.ended(&chat, 2);
+        assert_eq!(turn(&read, 2)[0], item("user", "Later", ""));
+
+        world.running(&chat, "slow", |_| world.logged("prompt").len() == 3);
+        actions::send(&world.store, &chat, "Queued").unwrap();
+        actions::steer(&world.store, &chat, Steer::Text("Now".into())).unwrap();
+        let read = world.ended(&chat, 5);
+        let users: Vec<_> = (said(&read).into_iter())
+            .filter(|said| said.0 == "user" || said.0 == "ended")
+            .skip(4)
+            .collect();
+        assert_eq!(
+            users,
+            [
+                item("user", "slow", ""),
+                item("ended", "Interrupted", ""),
+                item("user", "Now", ""),
+                item("ended", "Completed", ""),
+                item("user", "Queued", ""),
+                item("ended", "Completed", ""),
+            ]
+        );
+    });
+    assert_eq!(world.logged("cancel").len(), 2);
+}
+
+#[test]
+fn devin_approval_waits_for_the_answer_the_user_confirmed() {
+    let world = World::new("chat-devin-approve");
+    let config = world.devin();
+    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    world.with_host(&config, || {
+        actions::send(&world.store, &chat, "approve").unwrap();
+        let (approval, title) = needs_you(&world, &chat);
+        assert_eq!(title, "Run make build");
+        let allow = option("allow", None);
+        let wrong = actions::fingerprint("Allow anything");
+        actions::answer_apply(&world.store, &chat, &approval, allow.clone(), &wrong).unwrap();
+        let read = world.wait(&chat, |read| notes(read) == 1);
+        assert_eq!(read.status, Status::NeedsYou);
+        assert!(world.logged("answer").is_empty());
+        world.answer(&chat, &approval, allow);
+        let read = world.ended(&chat, 1);
+        assert_eq!(
+            said(&read),
+            [
+                item("user", "approve", ""),
+                item("approval", "Run make build", "Answered allow"),
+                item("note", NOT_CONFIRMED, ""),
+                item("assistant", "Chose allow.", "streaming false"),
+                item("ended", "Completed", ""),
+            ]
+        );
+    });
+    let answers = world.logged("answer");
+    assert_eq!(
+        answers[0]["result"]["outcome"],
+        json!({"outcome": "selected", "optionId": "allow"})
+    );
+}
+
+#[test]
+fn devin_approval_offers_no_option_that_allows_more_than_the_call() {
+    let world = World::new("chat-devin-always");
+    let config = world.devin();
+    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    world.with_host(&config, || {
+        // Devin offers to allow the call this session, always in the project, or to switch to
+        // bypass mode, too; the chat offers only to allow it once or reject it.
+        actions::send(&world.store, &chat, "approve always").unwrap();
+        let (approval, _) = needs_you(&world, &chat);
+        let read = actions::read(&world.store, &chat).unwrap();
+        let offered: Vec<&str> = (read.items.iter())
+            .find_map(|item| match item {
+                Item::Approval { options, .. } => {
+                    Some(options.iter().map(|o| o.option_id.as_str()).collect())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(offered, ["allow", "reject"]);
+        // An answer naming a hidden option can't be confirmed, and one written to the store
+        // anyway answers nothing.
+        let always = option("allow_always", None);
+        let error = actions::answer_text(&world.store, &chat, &approval, &always).unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{error:?}");
+        assert!(
+            error
+                .message
+                .contains("allow_always isn't one of allow, reject"),
+            "{error:?}"
+        );
+        let fingerprint = actions::fingerprint("Always allow");
+        actions::answer_apply(&world.store, &chat, &approval, always, &fingerprint).unwrap();
+        let read = world.wait(&chat, |read| notes(read) == 1);
+        assert_eq!(read.status, Status::NeedsYou);
+        assert!(world.logged("answer").is_empty());
+        world.answer(&chat, &approval, option("reject", None));
+        let read = world.ended(&chat, 1);
+        assert_eq!(
+            said(&read),
+            [
+                item("user", "approve always", ""),
+                item("approval", "Run make build", "Answered reject"),
+                item("note", NOT_CONFIRMED, ""),
+                item("assistant", "Chose reject.", "streaming false"),
+                item("ended", "Completed", ""),
+            ]
+        );
+    });
+}
+
+#[test]
+fn cursor_asks_a_question_then_its_plan_and_calls_the_products_tools() {
+    let world = World::new("chat-cursor");
+    let config = world.cursor();
+    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    world.with_host(&config, || {
+        // Each of Cursor's prompts asks a question, then for its plan's approval.
+        actions::send(&world.store, &chat, "Which one?").unwrap();
+        let (question, asked) = needs_you(&world, &chat);
+        assert_eq!(asked, "Which target?");
+        world.answer(&chat, &question, Reply::Answers(vec!["Prod".into()]));
+        let read = world.wait(&chat, |read| {
+            said(read).iter().any(|said| said.0 == "approval")
+        });
+        let (plan, title) = needs_you(&world, &chat);
+        assert_eq!(title, "Release");
+        assert_eq!(read.status, Status::NeedsYou);
+        world.answer(&chat, &plan, option("approve", None));
+        let read = world.ended(&chat, 1);
+        assert_eq!(
+            said(&read),
+            [
+                item("user", "Which one?", ""),
+                item("question", "Which target?", "Answered Prod"),
+                item("approval", "Release", "Answered approve"),
+                item("assistant", "Plan accepted.", "streaming false"),
+                item("ended", "Completed", ""),
+            ]
+        );
+
+        actions::send(&world.store, &chat, GREET).unwrap();
+        let read = world.ended(&chat, 2);
+        assert_eq!(
+            turn(&read, 2),
+            [
+                item("user", GREET, ""),
+                item("assistant", GREETED, "streaming false"),
+                item("ended", "Completed", ""),
+            ]
+        );
+
+        // A stop holds what was sent meanwhile.
+        world.running(&chat, "slow", |_| world.logged("prompt").len() == 3);
+        actions::send(&world.store, &chat, "Later").unwrap();
+        actions::stop(&world.store, &chat).unwrap();
+        let read = world.ended(&chat, 3);
+        assert_eq!(
+            turn(&read, 3),
+            [item("user", "slow", ""), item("ended", "Interrupted", "")]
+        );
+        assert_eq!(queue(&read), (vec!["Later"], true));
+    });
+    assert_eq!(world.argvs().len(), 1, "{:?}", world.argvs());
+    assert_eq!(
+        world.mcp_calls()[0].1,
+        json!("Hello, Ada, from the chat's tool.")
+    );
+}
+
+#[test]
+fn codex_answers_continues_its_thread_and_calls_the_products_tools() {
+    let world = World::new("chat-codex");
+    let config = world.codex();
+    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    world.with_host(&config, || {
+        actions::send(&world.store, &chat, "Hello?").unwrap();
+        let read = world.ended(&chat, 1);
+        assert_eq!(
+            said(&read),
+            [
+                item("user", "Hello?", ""),
+                item("assistant", "Hello.", "streaming false"),
+                item("ended", "Completed", ""),
+            ]
+        );
+        actions::send(&world.store, &chat, GREET).unwrap();
+        let read = world.ended(&chat, 2);
+        assert_eq!(
+            turn(&read, 2),
+            [
+                item("user", GREET, ""),
+                item("assistant", GREETED, "streaming false"),
+                item("ended", "Completed", ""),
+            ]
+        );
+    });
+    // One app-server, one thread, at `ask`'s policy, its config naming the chat's tool server,
+    // approved, so Codex calls its tools without asking (the stand-in asks otherwise, as Codex
+    // does, which would fail the turn).
+    assert_eq!(world.argvs().len(), 1, "{:?}", world.argvs());
+    let read: Vec<Value> = (world.logged("read").into_iter())
+        .map(|e| e["message"].clone())
+        .collect();
+    let starts: Vec<&Value> = (read.iter())
+        .filter(|m| m["method"] == "thread/start")
+        .collect();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["params"]["approvalPolicy"], "untrusted");
+    assert_eq!(
+        starts[0]["params"]["config"],
+        json!({"mcp_servers.chat": {
+            "command": env!("CARGO_BIN_EXE_chat-tools"),
+            "args": [world.root.join("state").display().to_string()],
+            "env": {CHAT_VAR: chat.to_string()},
+            "default_tools_approval_mode": "approve",
+        }})
+    );
+    assert_eq!(world.mcp_calls()[0].0, json!(["greet", "propose"]));
+}
+
+#[test]
+fn codex_takes_a_steer_into_its_running_turn() {
+    let world = World::new("chat-codex-steer");
+    let config = world.codex();
+    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    world.with_host(&config, || {
+        // "slow" streams "Work", then holds its turn until steered or interrupted.
+        let working = |read: &Chat| said(read).iter().any(|said| said.1 == "Work");
+        world.running(&chat, "slow", working);
+        actions::send(&world.store, &chat, "Queued").unwrap();
+        actions::steer(&world.store, &chat, Steer::Text("Now".into())).unwrap();
+        let read = world.ended(&chat, 2);
+        assert_eq!(
+            turn(&read, 1),
+            [
+                item("user", "slow", ""),
+                item("assistant", "Work", "streaming false"),
+                item("user", "Now", ""),
+                item("assistant", "steered: Now", "streaming false"),
+                item("ended", "Completed", ""),
+            ]
+        );
+        assert_eq!(turn(&read, 2)[0], item("user", "Queued", ""));
+        assert_eq!(queue(&read), (Vec::new(), false));
+
+        // A steer Codex doesn't take runs once the turn has stopped, saying why.
+        world.running(&chat, "slow unsteerable", |read| {
+            said(read).iter().filter(|said| said.1 == "Work").count() == 2
+        });
+        actions::steer(&world.store, &chat, Steer::Text("Then".into())).unwrap();
+        let read = world.ended(&chat, 4);
+        let third = turn(&read, 3);
+        assert_eq!(third[2], item("user", "Then", ""));
+        assert!(
+            third[3].0 == "note"
+                && third[3]
+                    .1
+                    .starts_with("The agent didn't take this message into its turn (")
+                && third[3]
+                    .1
+                    .ends_with("), so it runs once the turn has stopped."),
+            "{third:?}"
+        );
+        assert_eq!(third[4], item("ended", "Interrupted", ""));
+        assert_eq!(
+            turn(&read, 4)[..2],
+            [
+                item("user", "Then", ""),
+                item("assistant", "Hello.", "streaming false")
+            ]
+        );
+    });
+    let methods: Vec<Value> = (world.logged("read").into_iter())
+        .map(|e| e["message"]["method"].clone())
+        .filter(|m| m == "turn/steer" || m == "turn/interrupt")
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            json!("turn/steer"),
+            json!("turn/steer"),
+            json!("turn/interrupt")
+        ]
+    );
+}
+
+#[test]
+fn codex_stop_holds_the_queue_and_requests_wait_for_confirmed_answers() {
+    let world = World::new("chat-codex-requests");
+    let config = world.codex();
+    let chat = actions::new_chat(&world.store, json!({})).unwrap();
+    world.with_host(&config, || {
+        let working = |read: &Chat| said(read).iter().any(|said| said.1 == "Work");
+        world.running(&chat, "slow", working);
+        actions::send(&world.store, &chat, "Later").unwrap();
+        actions::stop(&world.store, &chat).unwrap();
+        let read = world.ended(&chat, 1);
+        assert_eq!(said(&read)[2], item("ended", "Interrupted", ""));
+        assert_eq!(queue(&read), (vec!["Later"], true));
+        let later = queued(&read, "Later");
+        actions::queue_remove(&world.store, &chat, &later).unwrap();
+
+        // An approval: an answer the user didn't confirm answers nothing.
+        actions::send(&world.store, &chat, "approve").unwrap();
+        let (approval, title) = needs_you(&world, &chat);
+        let accept = option("accept", None);
+        let wrong = actions::fingerprint("Accept anything");
+        actions::answer_apply(&world.store, &chat, &approval, accept.clone(), &wrong).unwrap();
+        world.wait(&chat, |read| notes(read) == 1);
+        world.answer(&chat, &approval, accept);
+        let read = world.ended(&chat, 2);
+        assert_eq!(
+            turn(&read, 2),
+            [
+                item("user", "approve", ""),
+                item("approval", &title, "Answered accept"),
+                item("note", NOT_CONFIRMED, ""),
+                item("assistant", "accept", "streaming false"),
+                item("ended", "Completed", ""),
+            ]
+        );
+
+        // A question, answered in order.
+        actions::send(&world.store, &chat, "question").unwrap();
+        let (question, asked) = needs_you(&world, &chat);
+        assert_eq!(asked, "Which colour?");
+        world.answer(
+            &chat,
+            &question,
+            Reply::Answers(vec!["Blue".into(), "Ada".into()]),
+        );
+        let read = world.ended(&chat, 3);
+        let third = turn(&read, 3);
+        assert_eq!(
+            third[1],
+            item(
+                "question",
+                "Which colour?, What name?",
+                "Answered Blue, Ada"
+            )
+        );
+        let answered: Value = serde_json::from_str(&third[2].1).unwrap();
+        assert_eq!(
+            answered,
+            json!({"answers": {"colour": {"answers": ["Blue"]}, "name": {"answers": ["Ada"]}}})
+        );
+    });
+}

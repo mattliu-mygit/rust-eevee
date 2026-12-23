@@ -1,0 +1,193 @@
+//! Format 1: the chat as [`crate::actions::read`] returns it and the product's page renders it.
+//! `bindings/chat-format.ts` holds its TypeScript types, generated with ts-rs; a unit test fails
+//! when they drift. A page refuses a `format` it doesn't know rather than misread it, so a change
+//! that an older page would misread raises [`FORMAT`]; adding an item kind or a status doesn't.
+
+use eevee::events::{ApprovalOption, EndReason, Question};
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::ChatId;
+
+/// The format [`Chat::format`] says.
+pub const FORMAT: u32 = 1;
+
+/// A chat: its status, everything said in it, in order, and the messages queued to go next.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+pub struct Chat {
+    /// The format's number, [`FORMAT`]: 1.
+    pub format: u32,
+    #[ts(type = "string")]
+    pub id: ChatId,
+    pub status: Status,
+    pub items: Vec<Item>,
+    /// The messages the user sent while a turn waited or ran, front first: the front one is
+    /// the next turn's once the turn ends, unless the queue is held.
+    pub queue: Vec<QueueItem>,
+    /// Whether the queue waits for the user: after a stop, or a turn that ended any way but
+    /// completed or steered, until the user resumes it or steers.
+    pub queue_held: bool,
+}
+
+/// Where the chat's turn is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Status {
+    /// No turn runs or waits; the user may send a message.
+    Idle,
+    /// The user's message waits for the host to start its turn.
+    Waiting,
+    /// The agent's turn runs.
+    Running,
+    /// The agent's turn waits for the user to answer an approval or a question.
+    NeedsYou,
+    /// The user stopped or steered the running turn, which ends once the agent has stopped.
+    Stopping,
+}
+
+/// A message waiting in the chat's queue. It keeps its id when it becomes the user's item.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+pub struct QueueItem {
+    pub id: String,
+    pub text: String,
+}
+
+/// One thing said in the chat. Each has an id, unique in its chat, which stays the same as the
+/// item changes, such as an answer the agent is still writing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Item {
+    /// The user's message, and when it was sent, in milliseconds since the Unix epoch.
+    User {
+        id: String,
+        text: String,
+        #[ts(type = "number")]
+        at: u64,
+    },
+    /// A message of the agent's: its text so far, and whether the agent is still writing it.
+    Assistant {
+        id: String,
+        text: String,
+        streaming: bool,
+    },
+    /// The agent asks the user to approve a call, such as a command: what it asks, more about
+    /// it when the agent says, the options to answer with, and the option the user chose, once
+    /// answered. The id is 128 random bits as hex.
+    Approval {
+        id: String,
+        title: String,
+        detail: Option<String>,
+        options: Vec<ApprovalOption>,
+        status: Asked,
+        answer: Option<String>,
+    },
+    /// The agent asks the user `questions`, and the user's answers, one per question in order,
+    /// once answered. The id is 128 random bits as hex.
+    Question {
+        id: String,
+        questions: Vec<Question>,
+        status: Asked,
+        answers: Vec<String>,
+    },
+    /// A card the agent put in the chat with the built-in `propose` tool
+    /// ([`crate::tools::serve`]), pointing the user at one of the page's own buttons: what it
+    /// proposes, why, and the button's `target`, which the product's page reads. It runs
+    /// nothing: the button does, as the user presses it, and confirms it if it asks to.
+    Proposal {
+        id: String,
+        title: String,
+        body: String,
+        target: String,
+    },
+    /// A word from the chat itself rather than the agent, such as why a turn ended.
+    Note { id: String, text: String },
+    /// The end of a turn: how it ended, and why it failed, when it did.
+    Ended {
+        id: String,
+        reason: EndReason,
+        error: Option<String>,
+    },
+}
+
+/// Where an approval or a question is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum Asked {
+    /// The agent waits for the user's answer.
+    Waiting,
+    /// The agent got the user's answer.
+    Answered,
+    /// The agent took it as denied, with no answer of the user's: the user stopped the turn,
+    /// the turn ended first, or the agent took no answer.
+    Cancelled,
+}
+
+impl Item {
+    pub fn id(&self) -> &str {
+        match self {
+            Item::User { id, .. }
+            | Item::Assistant { id, .. }
+            | Item::Approval { id, .. }
+            | Item::Question { id, .. }
+            | Item::Proposal { id, .. }
+            | Item::Note { id, .. }
+            | Item::Ended { id, .. } => id,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eevee::events::{ApprovalKind, QuestionOption};
+
+    const HEADER: &str = "// Generated from crates/eevee-chat/src/format.rs by ts-rs; don't edit. Regenerate with\n// `EEVEE_WRITE_CHAT_TYPES=1 cargo test -p eevee-chat --lib`.\n";
+
+    #[test]
+    fn the_chat_format_types_are_current() {
+        let config = ts_rs::Config::default();
+        let mut fresh = HEADER.to_string();
+        for declaration in [
+            Chat::decl(&config),
+            Status::decl(&config),
+            QueueItem::decl(&config),
+            Item::decl(&config),
+            Asked::decl(&config),
+            ApprovalOption::decl(&config),
+            ApprovalKind::decl(&config),
+            Question::decl(&config),
+            QuestionOption::decl(&config),
+            EndReason::decl(&config),
+        ] {
+            fresh.push_str("\nexport ");
+            fresh.push_str(&declaration);
+            fresh.push('\n');
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("bindings/chat-format.ts");
+        if std::env::var_os("EEVEE_WRITE_CHAT_TYPES").is_some() {
+            std::fs::write(&path, &fresh).unwrap();
+        }
+        let current = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(
+            current == fresh,
+            "bindings/chat-format.ts is stale; run `EEVEE_WRITE_CHAT_TYPES=1 cargo test -p eevee-chat --lib`"
+        );
+    }
+
+    #[test]
+    fn an_item_reads_as_its_kind_and_fields() {
+        let item = Item::Ended {
+            id: "e1".into(),
+            reason: EndReason::Failed,
+            error: Some("no".into()),
+        };
+        let json = serde_json::to_value(&item).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "ended", "id": "e1", "reason": "failed", "error": "no"})
+        );
+        assert_eq!(serde_json::from_value::<Item>(json).unwrap(), item);
+    }
+}
