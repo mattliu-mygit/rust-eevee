@@ -2600,8 +2600,23 @@ fn a_session_that_would_change_the_shared_app_server_is_refused() {
     );
 }
 
+/// The stop's grace in [`short_grace`]'s tests, which sleep past it.
+const SHORT_GRACE: Duration = Duration::from_secs(3);
+
+/// Whether this process runs the test `name`'s body, with a session's cancel grace of
+/// [`SHORT_GRACE`] ([`support::with_timing`]): a test that shows the app-server outlives a
+/// stop's grace waits seconds, not the 15 s of the other tests.
+fn short_grace(name: &str) -> bool {
+    let mut timing = support::test_timing();
+    timing.session_cancel_grace = SHORT_GRACE;
+    support::with_timing(name, timing)
+}
+
 #[test]
 fn a_sessions_stop_leaves_the_shared_app_server_running() {
+    if !short_grace("a_sessions_stop_leaves_the_shared_app_server_running") {
+        return;
+    }
     let setup = Setup::new("codex-shared-stop");
     let server = CodexServer::start(&setup.spec()).unwrap();
     let pid = server_pid(&setup);
@@ -2634,7 +2649,7 @@ fn a_sessions_stop_leaves_the_shared_app_server_running() {
         Some(&end(EndReason::Completed, None))
     );
     // Past the stop's grace too, since Codex confirmed it.
-    std::thread::sleep(support::test_timing().session_cancel_grace + Duration::from_secs(1));
+    std::thread::sleep(SHORT_GRACE + Duration::from_secs(1));
     assert!(server.running());
 
     // A new session opens on it; dropping one mid-turn interrupts it the same way.
@@ -2656,6 +2671,9 @@ fn a_sessions_stop_leaves_the_shared_app_server_running() {
 
 #[test]
 fn a_session_stopped_before_codex_names_its_turn_interrupts_it_once_named() {
+    if !short_grace("a_session_stopped_before_codex_names_its_turn_interrupts_it_once_named") {
+        return;
+    }
     let setup = Setup::new("codex-shared-stop-starting");
     let server = CodexServer::start(&setup.spec()).unwrap();
     let pid = server_pid(&setup);
@@ -2675,7 +2693,7 @@ fn a_session_stopped_before_codex_names_its_turn_interrupts_it_once_named() {
         interrupt["params"],
         json!({"threadId": "thread-1", "turnId": "turn-1"})
     );
-    std::thread::sleep(support::test_timing().session_cancel_grace + Duration::from_secs(1));
+    std::thread::sleep(SHORT_GRACE + Duration::from_secs(1));
     assert!(server.running());
     assert!(!gone(pid));
     let turn = second.turn("Hello?").unwrap();

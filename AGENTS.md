@@ -313,7 +313,9 @@ would wait them out, so a test process may set other waits once, before anything
 the hidden `eevee::timing::set`. `Folder::new` in `tests/support/mod.rs` sets `test_timing` for
 every test (shorter waits, a longer lifetime margin; `--version` keeps its 10 s), and a test that
 waits for one of these reads it from `support::test_timing()` rather than repeating the number.
-`tests/version_timeout.rs` sets its own, a 1 s `--version`, in a process of its own. Only code in
+`tests/version_timeout.rs` sets its own, a 1 s `--version`, in a process of its own; a test
+that has to wait one out runs its body in a child test process with a shorter wait of its own
+(`support::with_timing`), as `tests/session_codex.rs`'s tests past a stop's grace do. Only code in
 the process can set them, never a variable or a file, so a product's runs keep `Timing::PRODUCTION`
 unless the product's own code says otherwise, as its tests may.
 

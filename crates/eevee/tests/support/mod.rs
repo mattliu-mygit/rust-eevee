@@ -10,6 +10,7 @@ pub mod spec;
 #[allow(unused_imports)]
 pub use spec::{path_env, spec};
 
+use eevee_os::spawn::Spawn;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -32,17 +33,49 @@ pub fn test_timing() -> eevee::timing::Timing {
     timing
 }
 
-/// Sets [`test_timing`] for this process, which every test does through [`Folder::new`] before
-/// it runs eevee; fails when eevee read its waits before.
+/// The waits [`with_timing`] chose for the child test process it started, if this is one.
+static CHOSEN: std::sync::OnceLock<eevee::timing::Timing> = std::sync::OnceLock::new();
+
+/// Sets [`test_timing`] for this process, or the waits [`with_timing`] chose, which every test
+/// does through [`Folder::new`] before it runs eevee; fails when eevee read its waits before.
 pub fn use_test_timing() {
-    if let Err(in_force) = eevee::timing::set(test_timing()) {
+    let wanted = CHOSEN.get().copied().unwrap_or_else(test_timing);
+    if let Err(in_force) = eevee::timing::set(wanted) {
         assert_eq!(
-            in_force,
-            test_timing(),
+            in_force, wanted,
             "eevee read its waits before the test set them: make the first thing a test does \
              create its folder"
         );
     }
+}
+
+/// The variable naming the test a [`with_timing`] child runs.
+const TIMING_CHILD_VAR: &str = "EEVEE_TIMING_TEST";
+
+/// Whether this process runs the test `name`'s body, with `timing` as eevee's waits: in a child
+/// test process started for it, yes, once it has set them; otherwise it starts that child with
+/// this process's environment, asserts it passed, and says no. For a test that waits one of
+/// eevee's waits out, so it waits a length of its own rather than [`test_timing`]'s. Call it
+/// first, before anything creates a folder.
+pub fn with_timing(name: &str, timing: eevee::timing::Timing) -> bool {
+    if std::env::var(TIMING_CHILD_VAR).as_deref() == Ok(name) {
+        let _ = CHOSEN.set(timing);
+        use_test_timing();
+        return true;
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture", "--test-threads", "1"])
+        .env(TIMING_CHILD_VAR, name)
+        .output_locked()
+        .unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr),
+    );
+    assert!(child.status.success(), "{name}: {stdout}{stderr}");
+    // A name that matches no test would pass running nothing.
+    assert!(stdout.contains("1 passed"), "{name} didn't run: {stdout}");
+    false
 }
 
 /// A temporary folder, removed when dropped.
