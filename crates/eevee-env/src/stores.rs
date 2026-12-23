@@ -40,7 +40,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 use regex::Regex;
@@ -50,7 +50,6 @@ use sha2::{Digest, Sha256};
 use crate::file::EnvironmentFile;
 use eevee_os::fs::write_atomic;
 use eevee_os::process::{self, Limits, RunError};
-use eevee_os::spawn::Spawn;
 
 /// The most bytes of objects a hit's checkout pack may take by default. The pack goes into every
 /// environment started from the store, in parts ([`crate::from_store::checkout_from`]), and a session
@@ -1044,30 +1043,18 @@ impl Git {
         scratch: &Path,
         checkout: &str,
     ) -> Result<Vec<u8>, String> {
-        let repo = scratch.join("shallow-repo");
+        let name = "shallow-repo";
+        let repo = scratch.join(name);
         let _ = std::fs::remove_dir_all(&repo);
         std::fs::create_dir_all(scratch)
             .map_err(|e| format!("couldn't make {}: {e}", scratch.display()))?;
         let made = (|| {
-            let repo_text = repo.display().to_string();
-            let git = |args: &[&str]| -> Result<(), String> {
-                let out = Command::new("git")
-                    .args(args)
-                    .env_remove("GIT_DIR")
-                    .env_remove("GIT_WORK_TREE")
-                    .stdin(Stdio::null())
-                    .output_locked()
-                    .map_err(|e| format!("git didn't start: {e}"))?;
-                match out.status.success() {
-                    true => Ok(()),
-                    false => Err(format!(
-                        "git {} failed: {}",
-                        args.join(" "),
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    )),
-                }
+            // In the scratch folder and the new repository, as limited and stopped as git here.
+            let at = |folder: &Path| Git {
+                clone: folder.to_path_buf(),
+                ..self.clone()
             };
-            git(&["init", "--quiet", "--template=", &repo_text])?;
+            at(scratch).run(&["init", "--quiet", "--template=", name], None)?;
             // Protocol v2 fetches a commit by its ID.
             let source = format!("file://{}", self.clone.display());
             let refs: Vec<String> = commits
@@ -1076,8 +1063,6 @@ impl Git {
                 .map(|(n, c)| format!("{c}:refs/heads/shallow-{n}"))
                 .collect();
             let mut fetch = vec![
-                "-C",
-                &repo_text,
                 "-c",
                 "protocol.version=2",
                 "fetch",
@@ -1087,14 +1072,8 @@ impl Git {
                 &source,
             ];
             fetch.extend(refs.iter().map(String::as_str));
-            git(&fetch)?;
-            git(&[
-                "-C",
-                &repo_text,
-                "symbolic-ref",
-                "HEAD",
-                "refs/heads/shallow-0",
-            ])?;
+            at(&repo).run(&fetch, None)?;
+            at(&repo).run(&["symbolic-ref", "HEAD", "refs/heads/shallow-0"], None)?;
             let mut tar = tar::Builder::new(Vec::new());
             tar.follow_symlinks(false);
             tar.append_dir_all(format!("{checkout}/.git"), repo.join(".git"))
@@ -1354,6 +1333,7 @@ pub fn evict(
 mod tests {
     use super::*;
     use crate::file::Format;
+    use eevee_os::spawn::Spawn;
 
     fn store(lockfiles: &[(&str, &str)]) -> Store {
         Store {
