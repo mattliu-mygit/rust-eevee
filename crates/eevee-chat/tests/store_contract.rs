@@ -4,7 +4,7 @@
 mod support;
 
 use eevee_chat::store::contract::suite;
-use eevee_chat::store::{Change, FileStore, Store};
+use eevee_chat::store::{Change, FileStore, Fingerprint, Store};
 use eevee_chat::{ChatId, Kind};
 use serde_json::json;
 use support::Folder;
@@ -58,6 +58,56 @@ fn the_active_chats_are_read_without_reading_the_idle_ones() {
     std::fs::write(store.folder(&idle).join("chat.json"), "not a chat").unwrap();
     assert_eq!(listed(&store), only);
     assert_eq!(store.read(&idle).unwrap_err().kind, Kind::Failed);
+}
+
+#[test]
+fn a_head_is_read_without_the_items() {
+    let folder = Folder::new("chat-store-head");
+    let store = FileStore::new(folder.path()).unwrap();
+    let chat = store.create(json!({}), None).unwrap();
+    store
+        .update(
+            &chat,
+            Change::Send {
+                text: "Hello?".into(),
+            },
+        )
+        .unwrap();
+    let head = store.read(&chat).unwrap().head;
+    // Items that can't be read fail a read, but not the head's.
+    std::fs::write(store.folder(&chat).join("items.jsonl"), "not an item\n").unwrap();
+    assert_eq!(store.read(&chat).unwrap_err().kind, Kind::Failed);
+    assert_eq!(store.head(&chat).unwrap(), head);
+}
+
+#[test]
+fn a_fingerprint_is_64_lowercase_hex_digits() {
+    let good = "0123456789abcdef".repeat(4);
+    let fingerprint: Fingerprint = good.parse().unwrap();
+    assert_eq!(fingerprint.as_str(), good);
+    assert_eq!(
+        serde_json::from_value::<Fingerprint>(json!(good)).unwrap(),
+        fingerprint
+    );
+    for bad in [
+        String::new(),
+        "f".into(),
+        good.to_uppercase(),
+        good[1..].into(),
+        format!("{good}0"),
+        format!("{}g", &good[1..]),
+    ] {
+        assert_eq!(
+            bad.parse::<Fingerprint>().unwrap_err().kind,
+            Kind::Refused,
+            "{bad}"
+        );
+        // A store that kept one refuses it as it reads it back.
+        assert!(
+            serde_json::from_value::<Fingerprint>(json!(bad)).is_err(),
+            "{bad}"
+        );
+    }
 }
 
 #[test]

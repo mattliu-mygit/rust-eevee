@@ -102,6 +102,7 @@ pub fn serve(
     }
     let server = Server {
         tools: checked,
+        propose: jsonschema::validator_for(&propose_schema()).expect("a valid schema"),
         store,
         chat,
     };
@@ -122,6 +123,8 @@ pub fn serve(
 
 struct Server<'a> {
     tools: Vec<(&'a Tool, jsonschema::Validator)>,
+    /// `propose`'s input schema's.
+    propose: jsonschema::Validator,
     store: &'a dyn Store,
     chat: &'a ChatId,
 }
@@ -208,8 +211,7 @@ impl Server<'_> {
     }
 
     fn propose(&self, input: &Value) -> std::result::Result<Value, String> {
-        let validator = jsonschema::validator_for(&propose_schema()).expect("a valid schema");
-        fits(&validator, input)?;
+        fits(&self.propose, input)?;
         let text = |key: &str| input[key].as_str().unwrap_or_default().to_string();
         let change = Change::Propose {
             title: text("title"),
@@ -261,16 +263,7 @@ mod tests {
     use super::*;
     use crate::format::{Item, Status};
     use crate::store::{FileStore, Step};
-    use crate::{HostId, random_hex};
-
-    /// A temporary state folder, removed when dropped.
-    struct Temp(std::path::PathBuf);
-
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::{HostId, Temp};
 
     fn greet(input: &Value) -> std::result::Result<Value, String> {
         match input["name"].as_str().unwrap() {
@@ -304,8 +297,7 @@ mod tests {
 
     /// A store in a new temporary folder, with a chat whose turn runs when `running`.
     fn world(running: bool) -> (Temp, FileStore, ChatId) {
-        let temp =
-            Temp(std::env::temp_dir().join(format!("eevee-chat-tools-{}", random_hex(8).unwrap())));
+        let temp = Temp::new("tools");
         let store = FileStore::new(&temp.0).unwrap();
         let chat = store.create(json!({}), None).unwrap();
         if running {

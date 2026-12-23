@@ -7,7 +7,7 @@ use eevee::events::EndReason;
 use serde_json::json;
 
 use crate::format::{Asked, Item, Status};
-use crate::store::{CONTEXT_MAX, Change, Given, Reply, Steer, Step, Store};
+use crate::store::{CONTEXT_MAX, Change, Fingerprint, Given, Reply, Steer, Step, Store};
 use crate::{ChatId, HostId, Kind};
 
 /// Checks `store`, which holds no chats, keeps the contract.
@@ -38,6 +38,8 @@ pub fn suite(store: &dyn Store) {
     assert_eq!(stored.head.workdir, None);
     assert!(stored.items.is_empty());
     assert!(store.active().unwrap().is_empty());
+    // The head alone is the head `read` returns.
+    assert_eq!(store.head(&chat).unwrap(), stored.head);
 
     // A context is one line of 1 to CONTEXT_MAX characters, characters rather than bytes; any
     // other is refused, writing nothing.
@@ -57,6 +59,7 @@ pub fn suite(store: &dyn Store) {
     // An unknown chat is NotFound, for reads and writes.
     let unknown = ChatId::new().unwrap();
     assert_eq!(store.read(&unknown).unwrap_err().kind, Kind::NotFound);
+    assert_eq!(store.head(&unknown).unwrap_err().kind, Kind::NotFound);
     assert_eq!(
         store.update(&unknown, send("Hello?")).unwrap_err().kind,
         Kind::NotFound
@@ -159,6 +162,7 @@ pub fn suite(store: &dyn Store) {
         .unwrap();
     moved("end");
     let stored = store.read(&chat).unwrap();
+    assert_eq!(store.head(&chat).unwrap(), stored.head);
     assert_eq!(stored.head.status, Status::Idle);
     assert_eq!(stored.head.claim, Some(one.clone()));
     let Some(Item::Ended { reason, error, .. }) = stored.items.last() else {
@@ -246,14 +250,14 @@ fn running(store: &dyn Store) -> (ChatId, HostId) {
 
 /// The chat's queued texts, front first, and whether the queue is held.
 fn queue(store: &dyn Store, chat: &ChatId) -> (Vec<String>, bool) {
-    let head = store.read(chat).unwrap().head;
+    let head = store.head(chat).unwrap();
     let texts = head.queue.into_iter().map(|m| m.text).collect();
     (texts, head.queue_held)
 }
 
 /// The queued message with `text`'s id.
 fn queued(store: &dyn Store, chat: &ChatId, text: &str) -> String {
-    let head = store.read(chat).unwrap().head;
+    let head = store.head(chat).unwrap();
     let found = head.queue.into_iter().find(|m| m.text == text);
     found.unwrap_or_else(|| panic!("{text} isn't queued")).id
 }
@@ -271,7 +275,7 @@ fn said(store: &dyn Store, chat: &ChatId) -> Vec<(&'static str, String)> {
 }
 
 fn status(store: &dyn Store, chat: &ChatId) -> Status {
-    store.read(chat).unwrap().head.status
+    store.head(chat).unwrap().status
 }
 
 fn strings(texts: &[&str]) -> Vec<String> {
@@ -658,12 +662,12 @@ fn request_rules(store: &dyn Store) {
         answer: answer.map(str::to_string),
     };
     let approval = |id: &str| item(id, Asked::Waiting, None);
-    let given = |fingerprint: &str| Given {
+    let given = |text: &str| Given {
         reply: Reply::Option {
             option: "allow".into(),
             guidance: None,
         },
-        fingerprint: fingerprint.into(),
+        fingerprint: Fingerprint::of(text),
     };
     let answer = |request: &str, fingerprint: &str| Change::Answer {
         request: request.into(),
@@ -674,14 +678,22 @@ fn request_rules(store: &dyn Store) {
         assert_eq!(store.update(&chat, change).unwrap_err().kind, Kind::Refused);
     };
     let waiting = || {
-        (store.read(&chat).unwrap().head.waiting.into_iter())
+        (store.head(&chat).unwrap().waiting.into_iter())
             .map(|waiting| (waiting.id, waiting.answer.map(|given| given.fingerprint)))
             .collect::<Vec<_>>()
     };
-    let one = |fingerprint: Option<&str>| (String::from("a1"), fingerprint.map(str::to_string));
+    let one = |text: Option<&str>| (String::from("a1"), text.map(Fingerprint::of));
 
     // A running turn waits on nothing, so it takes no answer.
     refused(answer("a1", "f"));
+    // A turn waits only on approvals and questions, and settles only them.
+    let note = Item::Note {
+        id: "n1".into(),
+        text: "Not a request.".into(),
+    };
+    refused(by(&host, Step::Ask(note.clone())));
+    refused(by(&host, Step::Settle(note)));
+    assert_eq!(status(store, &chat), Status::Running);
     store.update(&chat, ask("a1")).unwrap();
     store.update(&chat, ask("a2")).unwrap();
     assert_eq!(status(store, &chat), Status::NeedsYou);

@@ -47,6 +47,14 @@ pub enum Status {
     Stopping,
 }
 
+impl Status {
+    /// Whether a turn of the agent's is live: it runs, waits on the user, or is stopping, so its
+    /// agent may still write to the chat.
+    pub fn is_live(self) -> bool {
+        matches!(self, Status::Running | Status::NeedsYou | Status::Stopping)
+    }
+}
+
 /// A message waiting in the chat's queue. It keeps its id when it becomes the user's item.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 pub struct QueueItem {

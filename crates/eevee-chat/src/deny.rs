@@ -357,22 +357,12 @@ fn quoted(items: impl IntoIterator<Item = impl std::fmt::Display>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::random_hex;
-
-    /// A temporary folder, removed when dropped.
-    struct Temp(PathBuf);
-
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::Temp;
 
     /// A product's state holding `work/`, `locks/`, and `settings.json`, with `work` writable,
     /// and a workdir in `work`.
     fn places() -> (Temp, Places, PathBuf) {
-        let temp =
-            Temp(std::env::temp_dir().join(format!("eevee-chat-deny-{}", random_hex(8).unwrap())));
+        let temp = Temp::new("deny");
         let state = temp.0.join("state");
         for folder in ["work/c1", "locks"] {
             std::fs::create_dir_all(state.join(folder)).unwrap();

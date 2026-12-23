@@ -14,14 +14,13 @@
 //! confirmed over another context, or none, answers nothing too.
 
 use eevee::events::ApprovalKind;
-use sha2::{Digest, Sha256};
 
 use std::path::Path;
 
 use crate::choice::Choice;
 use crate::choices::{self, Ai, Choices};
 use crate::format::{Asked, Chat, FORMAT, Item, Status};
-use crate::store::{Change, Given, Reply, Steer, Store};
+use crate::store::{Change, Fingerprint, Given, Reply, Steer, Store};
 use crate::{ChatId, Error, Result};
 
 /// Makes an idle chat holding the product's `settings`, which [`crate::Product::open`] turns
@@ -39,7 +38,7 @@ pub fn new_chat(
     store.create(settings, context.map(str::to_string))
 }
 
-/// `ai`'s models and efforts, as the page offers them ([`choices`]), kept in the folder
+/// `ai`'s models and efforts, as the page offers them ([`crate::choices`]), kept in the folder
 /// `lists`: the kept list, or, with `refresh`, one read from the CLI now, as the page asks once
 /// a list it got is stale.
 pub fn choices(lists: &Path, ai: Ai, refresh: bool) -> Result<Choices> {
@@ -130,7 +129,8 @@ pub fn answer_text(
 
 /// Records the user's answer to `request` with `fingerprint`, the [`fingerprint`] of the
 /// [`answer_text`] the user confirmed, for the host to send ([`Change::Answer`]). Refused when
-/// the chat's turn doesn't wait on `request`.
+/// `fingerprint` isn't one ([`Fingerprint`]: 64 lowercase hex digits), or the chat's turn doesn't
+/// wait on `request`.
 pub fn answer_apply(
     store: &dyn Store,
     chat: &ChatId,
@@ -138,10 +138,9 @@ pub fn answer_apply(
     reply: Reply,
     fingerprint: &str,
 ) -> Result<()> {
-    let given = Given {
-        reply,
-        fingerprint: fingerprint.to_string(),
-    };
+    let fingerprint = (fingerprint.parse())
+        .map_err(|e: Error| Error::refused(format!("nothing answered: {}", e.message)))?;
+    let given = Given { reply, fingerprint };
     store.update(
         chat,
         Change::Answer {
@@ -154,7 +153,7 @@ pub fn answer_apply(
 /// The SHA-256 of `text` as 64 lowercase hex digits, the fingerprint Prompting Time's confirm
 /// actions make of the text the user confirmed.
 pub fn fingerprint(text: &str) -> String {
-    format!("{:x}", Sha256::digest(text))
+    Fingerprint::of(text).into()
 }
 
 /// The text confirming `reply` to the approval or question `item` of `chat`, whose context is
@@ -248,10 +247,7 @@ pub fn read(store: &dyn Store, chat: &ChatId) -> Result<Chat> {
     // A host that crashed mid-turn left its agent's last message streaming; nothing streams
     // once no turn runs. A tool step keeps the last status its CLI reported, as the host
     // writes it when a turn ends.
-    if !matches!(
-        stored.head.status,
-        Status::Running | Status::NeedsYou | Status::Stopping
-    ) {
+    if !stored.head.status.is_live() {
         for item in &mut items {
             if let Item::Assistant { streaming, .. } = item {
                 *streaming = false;
@@ -283,14 +279,13 @@ pub fn read(store: &dyn Store, chat: &ChatId) -> Result<Chat> {
 mod tests {
     use super::*;
     use crate::store::{FileStore, Step};
-    use crate::{HostId, random_hex};
+    use crate::{HostId, Temp};
     use eevee::events::{StepStatus, ToolKind};
 
     #[test]
     fn a_turn_a_crash_left_reads_with_nothing_streaming_and_its_steps_as_last_reported() {
-        let folder =
-            std::env::temp_dir().join(format!("eevee-chat-read-{}", random_hex(8).unwrap()));
-        let store = FileStore::new(&folder).unwrap();
+        let temp = Temp::new("read");
+        let store = FileStore::new(&temp.0).unwrap();
         let chat = new_chat(&store, serde_json::json!({}), None).unwrap();
         send(&store, &chat, "Go").unwrap();
         let host = HostId::new().unwrap();
@@ -331,6 +326,5 @@ mod tests {
             }
         ));
         assert_eq!(items[2], running[1]);
-        let _ = std::fs::remove_dir_all(folder);
     }
 }

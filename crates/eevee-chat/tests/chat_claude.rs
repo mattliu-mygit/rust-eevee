@@ -290,6 +290,12 @@ fn an_approval_waits_for_the_answer_the_user_confirmed() {
         let error = actions::answer_apply(&world.store, &chat, &other, allow.clone(), &fingerprint)
             .unwrap_err();
         assert_eq!(error.kind, Kind::Refused, "{error}");
+        // And one whose fingerprint isn't 64 lowercase hex digits, which no confirmation makes.
+        for bad in ["", "f", &fingerprint.to_uppercase()] {
+            let error = actions::answer_apply(&world.store, &chat, &approval, allow.clone(), bad)
+                .unwrap_err();
+            assert_eq!(error.kind, Kind::Refused, "{bad:?}: {error}");
+        }
 
         // An answer confirmed for other text answers nothing: the request still waits.
         let wrong = actions::fingerprint("Allow anything");
@@ -1102,6 +1108,11 @@ impl Store for Forgetting {
     fn read(&self, chat: &ChatId) -> eevee_chat::Result<Stored> {
         self.there(chat)?;
         self.store.read(chat)
+    }
+
+    fn head(&self, chat: &ChatId) -> eevee_chat::Result<Head> {
+        self.there(chat)?;
+        self.store.head(chat)
     }
 
     fn update(&self, chat: &ChatId, change: Change) -> eevee_chat::Result<()> {

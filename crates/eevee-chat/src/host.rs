@@ -95,7 +95,7 @@ use eevee::spec::{Agent, RunSpec};
 use crate::choice::Choice;
 use crate::choices;
 use crate::format::{Asked, Item, QueueItem, Status};
-use crate::store::{Change, Head, Reply, STOPPED, Steer, Step, Store, note};
+use crate::store::{Change, Fingerprint, Head, Reply, STOPPED, Steer, Step, Store, note};
 use crate::{
     ChatId, Closed, Error, Host, HostId, Keep, Kind, Opening, Plan, Product, Result, actions,
     now_ms, random_hex,
@@ -317,7 +317,7 @@ impl Chat<'_> {
                 self.close(life, Closed::Displaced);
                 return Ok(());
             }
-            let head = self.shared.store.read(self.id)?.head;
+            let head = self.shared.store.head(self.id)?;
             if head.claim.as_ref() != Some(&self.shared.host) {
                 self.close(life, Closed::HostStopped);
                 return Ok(());
@@ -446,7 +446,7 @@ impl Chat<'_> {
         // A turn stopping for a steer is the steered message's to follow; any other the store
         // has stopping is the user's stop.
         let stopped = !halted && reason == EndReason::Interrupted && {
-            let head = self.shared.store.read(self.id)?.head;
+            let head = self.shared.store.head(self.id)?;
             head.status == Status::Stopping && !head.steering
         };
         drop(turn);
@@ -567,7 +567,7 @@ impl Chat<'_> {
                 // The polling loop's signal may be from an earlier turn's stop, so the store
                 // has the last word.
                 if !halted && signals.stop.swap(false, Ordering::SeqCst) {
-                    let head = self.shared.store.read(self.id)?.head;
+                    let head = self.shared.store.head(self.id)?;
                     let steered = (head.queue.first()).filter(|_| steers && head.steering);
                     match steered {
                         Some(message) => {
@@ -703,7 +703,7 @@ impl Chat<'_> {
     /// the store holds it, and drops every other answer with a note. A guided answer then
     /// steers the turn with the user's guidance.
     fn answer(&self, turn: &Turn, asked: &mut Vec<Request>, signals: &Signals) -> Result<()> {
-        let head = self.shared.store.read(self.id)?.head;
+        let head = self.shared.store.head(self.id)?;
         for waiting in head.waiting {
             let Some(given) = waiting.answer else {
                 continue;
@@ -716,7 +716,7 @@ impl Chat<'_> {
                     &asked[at].item,
                     &given.reply,
                 )
-                .is_ok_and(|text| actions::fingerprint(&text) == given.fingerprint)
+                .is_ok_and(|text| Fingerprint::of(&text) == given.fingerprint)
             });
             let Some(at) = confirmed else {
                 let why = if held.is_some() {

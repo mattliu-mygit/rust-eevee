@@ -13,13 +13,16 @@
 pub mod contract;
 
 use std::collections::HashMap;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use eevee::events::EndReason;
 use eevee_os::fs::write_atomic;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::choice::{Choice, DEVIN_EFFORT};
 use crate::choices::Ai;
@@ -36,6 +39,9 @@ pub trait Store: Send + Sync {
     fn create(&self, settings: serde_json::Value, context: Option<String>) -> Result<ChatId>;
     /// The chat's head and its items, each item at its latest; `NotFound` for an unknown chat.
     fn read(&self, chat: &ChatId) -> Result<Stored>;
+    /// The chat's head alone, without its items, which the host reads at every step of a turn;
+    /// `NotFound` for an unknown chat.
+    fn head(&self, chat: &ChatId) -> Result<Head>;
     /// Makes `change` to the chat: reads its head, runs [`Change::apply`], adds the items it
     /// returns in order, and saves the head, atomically. `apply`'s error is returned unchanged,
     /// with nothing written.
@@ -95,7 +101,59 @@ pub struct Waiting {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Given {
     pub reply: Reply,
-    pub fingerprint: String,
+    pub fingerprint: Fingerprint,
+}
+
+/// The fingerprint of a text the user confirmed: its SHA-256 as 64 lowercase hex digits, as
+/// Prompting Time's confirm actions make it ([`crate::actions::fingerprint`]). Parsing or
+/// decoding anything else is refused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Fingerprint(String);
+
+impl Fingerprint {
+    /// `text`'s fingerprint.
+    pub(crate) fn of(text: &str) -> Fingerprint {
+        Fingerprint(format!("{:x}", Sha256::digest(text)))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for Fingerprint {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<Fingerprint> {
+        let hex = (text.bytes()).all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if text.len() != 64 || !hex {
+            return Err(Error::refused(format!(
+                "{text:?} isn't a fingerprint: 64 lowercase hex digits"
+            )));
+        }
+        Ok(Fingerprint(text.to_string()))
+    }
+}
+
+impl TryFrom<String> for Fingerprint {
+    type Error = Error;
+
+    fn try_from(text: String) -> Result<Fingerprint> {
+        text.parse()
+    }
+}
+
+impl From<Fingerprint> for String {
+    fn from(fingerprint: Fingerprint) -> String {
+        fingerprint.0
+    }
+}
+
+impl fmt::Display for Fingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// What the user answers an approval or a question with.
@@ -161,6 +219,31 @@ impl Head {
         }
         let front = self.queue.remove(0);
         Some(self.run(front))
+    }
+
+    /// Ends the turn as `reason` says: the chat is idle, and the approvals and questions it
+    /// waited on wait no more. Returns the ended item, then, when the turn `moves_on` and the
+    /// queue isn't held, the user's item of the queue's front message, which runs next. A turn
+    /// that doesn't move on holds the queue; an empty queue holds nothing.
+    fn end_turn(
+        &mut self,
+        reason: EndReason,
+        error: Option<String>,
+        moves_on: bool,
+    ) -> Result<Vec<Item>> {
+        self.queue_held = (self.queue_held || !moves_on) && !self.queue.is_empty();
+        self.status = Status::Idle;
+        self.waiting.clear();
+        self.steering = false;
+        let mut items = vec![Item::Ended {
+            id: random_hex(8)?,
+            reason,
+            error,
+        }];
+        if !self.queue_held {
+            items.extend(self.next());
+        }
+        Ok(items)
     }
 
     /// Where the queued message `id` is; refused when none is queued, such as one already sent.
@@ -267,10 +350,11 @@ pub enum Step {
     /// the turn runs on, or waits on the user while a request still waits.
     Steered(String),
     /// Adds the approval or question `item`, which the turn waits on: a running turn then
-    /// waits on the user.
+    /// waits on the user. Refused for any other item.
     Ask(Item),
     /// Replaces the approval or question `item` with its answered or cancelled form: the turn
     /// no longer waits on it, and once nothing else waits, a turn waiting on the user runs on.
+    /// Refused for any other item.
     Settle(Item),
     /// Drops `given`, the answer to `request` the host won't send, unless the user has replaced
     /// it since, and adds a note saying `why`. The request still waits.
@@ -373,10 +457,7 @@ impl Change {
                 body,
                 target,
             } => {
-                if !matches!(
-                    head.status,
-                    Status::Running | Status::NeedsYou | Status::Stopping
-                ) {
+                if !head.status.is_live() {
                     return Err(Error::refused(
                         "nothing proposed: no turn of the agent's runs".into(),
                     ));
@@ -428,24 +509,12 @@ impl Change {
             }
             Change::Recover => {
                 head.claim = None;
-                if !matches!(
-                    head.status,
-                    Status::Running | Status::NeedsYou | Status::Stopping
-                ) {
+                if !head.status.is_live() {
                     return Ok(Vec::new());
                 }
-                head.status = Status::Idle;
-                head.waiting.clear();
-                head.steering = false;
-                head.queue_held = !head.queue.is_empty();
-                Ok(vec![
-                    note(STOPPED)?,
-                    Item::Ended {
-                        id: random_hex(8)?,
-                        reason: EndReason::Interrupted,
-                        error: None,
-                    },
-                ])
+                let mut items = vec![note(STOPPED)?];
+                items.extend(head.end_turn(EndReason::Interrupted, None, false)?);
+                Ok(items)
             }
             Change::Host { host, step } => {
                 if head.claim.as_ref() != Some(&host) {
@@ -491,6 +560,14 @@ impl Change {
                             at: now_ms(),
                         }])
                     }
+                    Step::Ask(item) | Step::Settle(item)
+                        if !matches!(item, Item::Approval { .. } | Item::Question { .. }) =>
+                    {
+                        Err(Error::refused(format!(
+                            "{} isn't an approval or a question",
+                            item.id()
+                        )))
+                    }
                     Step::Ask(item) => {
                         head.waiting.push(Waiting {
                             id: item.id().to_string(),
@@ -522,24 +599,13 @@ impl Change {
                         Ok(vec![note(&why)?])
                     }
                     Step::End { reason, error } => {
+                        // A stop already held the queue, and a steer's stop moves on to the
+                        // steered message.
                         let steered =
                             reason == EndReason::Interrupted && head.status == Status::Stopping;
                         let moves_on =
                             error.is_none() && (reason == EndReason::Completed || steered);
-                        // A stop already held the queue; an empty queue holds nothing.
-                        head.queue_held = (head.queue_held || !moves_on) && !head.queue.is_empty();
-                        head.status = Status::Idle;
-                        head.waiting.clear();
-                        head.steering = false;
-                        let mut items = vec![Item::Ended {
-                            id: random_hex(8)?,
-                            reason,
-                            error,
-                        }];
-                        if !head.queue_held {
-                            items.extend(head.next());
-                        }
-                        Ok(items)
+                        head.end_turn(reason, error, moves_on)
                     }
                     Step::Release => {
                         head.claim = None;
@@ -630,7 +696,8 @@ impl FileStore {
         Ok(file)
     }
 
-    fn head(&self, chat: &ChatId) -> Result<Head> {
+    /// The chat's head, read from `chat.json` alone, under a lock the caller holds.
+    fn read_head(&self, chat: &ChatId) -> Result<Head> {
         let path = self.folder(chat).join("chat.json");
         let text = match fs::read_to_string(&path) {
             Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -723,14 +790,19 @@ impl Store for FileStore {
     fn read(&self, chat: &ChatId) -> Result<Stored> {
         let _lock = self.lock()?;
         Ok(Stored {
-            head: self.head(chat)?,
+            head: self.read_head(chat)?,
             items: self.items(chat)?,
         })
     }
 
+    fn head(&self, chat: &ChatId) -> Result<Head> {
+        let _lock = self.lock()?;
+        self.read_head(chat)
+    }
+
     fn update(&self, chat: &ChatId, change: Change) -> Result<()> {
         let _lock = self.lock()?;
-        let mut head = self.head(chat)?;
+        let mut head = self.read_head(chat)?;
         let items = change.apply(&mut head)?;
         // Items first: a crash before the head is saved leaves an item the head doesn't know
         // of yet, rather than a head that names a message no item holds.
@@ -743,7 +815,7 @@ impl Store for FileStore {
         let _lock = self.lock()?;
         let mut active = Vec::new();
         for chat in ids(&self.chats.join(ACTIVE))? {
-            let head = self.head(&chat)?;
+            let head = self.read_head(&chat)?;
             if is_active(&head) {
                 active.push((chat, head));
             } else {
@@ -757,7 +829,7 @@ impl Store for FileStore {
 
     fn claim(&self, chat: &ChatId, host: &HostId) -> Result<bool> {
         let _lock = self.lock()?;
-        let mut head = self.head(chat)?;
+        let mut head = self.read_head(chat)?;
         if head.claim.is_some() {
             return Ok(false);
         }
