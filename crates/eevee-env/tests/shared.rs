@@ -15,6 +15,7 @@ use eevee_env::{EnvironmentFile, Format, Minter};
 use eevee_sandbox::client::Provider;
 use eevee_sandbox::config::Config;
 use eevee_sandbox::error::Error as SandboxError;
+use eevee_sandbox::spawn::Spawn;
 use eevee_sandbox::types::{
     CreateRequest, EnvironmentDefinition, EnvironmentId, ExecRequest, Network, SnapshotId,
 };
@@ -84,7 +85,7 @@ impl World {
             .env("EEVEE_STATE", self.0.join("state"))
             .env("FAKE_PROVIDER_STATE", self.0.join("provider"))
             .env("PATH", "/usr/bin:/bin")
-            .output()
+            .output_locked()
             .unwrap()
     }
 }
@@ -101,7 +102,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .args(args)
         .current_dir(dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .output()
+        .output_locked()
         .unwrap();
     assert!(
         out.status.success(),
@@ -187,7 +188,7 @@ fn environment_files_live_in_eevees_config_folder_and_products_report_what_they_
     assert!(
         Command::new("mkfifo")
             .arg(&fifo)
-            .status()
+            .status_locked()
             .unwrap()
             .success()
     );
@@ -338,6 +339,210 @@ fn eevee_env_builds_a_store_syncs_and_evicts_past_keep_and_asks_products_to_dele
     let asked = world.stores().requests("product-a");
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].snapshot, "kept-1");
+}
+
+#[test]
+fn clones_go_where_stores_clones_says_and_a_deleted_clone_is_made_again() {
+    let world = World::new("clones");
+    let repo = "example-org/example-repo";
+    world.commit(repo, &[("go.sum", "one\n")]);
+    world.environment(
+        repo,
+        json!({"image": "registry.example.com/tools:1",
+               "setup": "cd head && mkdir -p deps && echo x > deps/x",
+               "store": {"lockfiles": ["go.sum"], "archive": ["head/deps"]}}),
+    );
+    let clones = world.0.join("cache/clones");
+    let config = world.0.join("config/config.toml");
+    std::fs::write(
+        &config,
+        std::fs::read_to_string(&config).unwrap() + &format!("clones = \"{}\"\n", clones.display()),
+    )
+    .unwrap();
+    let clone = clones.join("example-org/example-repo");
+    let repo_folder = world.0.join("state/stores/repos/example-org/example-repo");
+
+    let out = world.eevee_env(&["store", "build", repo]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        clone.join(".git").is_dir(),
+        "no clone at {}",
+        clone.display()
+    );
+    assert!(!repo_folder.join("clone").exists());
+    assert!(repo_folder.join("build.json").is_file());
+    assert_eq!(world.stores().index().read().len(), 1);
+
+    // A deleted clone is made again from the remote, with the commit it now holds.
+    std::fs::remove_dir_all(&clone).unwrap();
+    let second = world.commit(repo, &[("go.sum", "two\n")]);
+    let out = world.eevee_env(&["store", "build", repo]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        text(&out).contains(&format!("built a store of {}", &second[..12])),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(git(&clone, &["rev-parse", "origin/HEAD"]), second);
+    assert!(!repo_folder.join("clone").exists());
+    assert_eq!(
+        std::fs::read_dir(&clones).unwrap().count(),
+        1,
+        "only the clone is left in the clones folder"
+    );
+
+    // A relative path is refused, naming the setting.
+    std::fs::write(
+        &config,
+        std::fs::read_to_string(&config)
+            .unwrap()
+            .replace(&clones.display().to_string(), "relative/clones"),
+    )
+    .unwrap();
+    let out = world.eevee_env(&["store", "build", repo]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out).contains("[stores] clones must be an absolute path"),
+        "{}",
+        text(&out)
+    );
+}
+
+#[test]
+fn repos_whose_names_join_alike_get_folders_clones_and_stores_of_their_own() {
+    // Joined with `-`, both are example-org-repo.
+    let repos = ["example-org/repo", "example/org-repo"];
+    for clones in [false, true] {
+        let world = World::new("names");
+        let mut heads = vec![];
+        for repo in repos {
+            heads.push(world.commit(repo, &[("go.sum", &format!("{repo}\n"))]));
+            world.environment(
+                repo,
+                json!({"image": "registry.example.com/tools:1",
+                       "setup": "cd head && cat go.sum",
+                       "store": {"lockfiles": ["go.sum"]}}),
+            );
+        }
+        let clones_folder = world.0.join("cache/clones");
+        if clones {
+            let config = world.0.join("config/config.toml");
+            std::fs::write(
+                &config,
+                std::fs::read_to_string(&config).unwrap()
+                    + &format!("clones = \"{}\"\n", clones_folder.display()),
+            )
+            .unwrap();
+        }
+        for repo in repos {
+            let out = world.eevee_env(&["store", "build", repo]);
+            assert!(out.status.success(), "{repo}: {}", text(&out));
+        }
+        let built = world.stores().index().read();
+        assert_eq!(built.len(), 2, "{built:?}");
+        for (repo, head) in repos.iter().zip(&heads) {
+            let store = built.iter().find(|s| s.repo == *repo).unwrap();
+            assert_eq!(&store.commit, head, "{repo}'s store is of its own commit");
+            assert_eq!(
+                store.setup_output, *repo,
+                "{repo}'s store is of its own files"
+            );
+            let folder = world.0.join("state/stores/repos").join(repo);
+            assert!(folder.join("build.json").is_file(), "{}", folder.display());
+            let clone = match clones {
+                true => clones_folder.join(repo),
+                false => folder.join("clone"),
+            };
+            assert_eq!(git(&clone, &["rev-parse", "origin/HEAD"]), *head);
+        }
+        assert!(!world.0.join("state/stores/repos/example-org-repo").exists());
+    }
+}
+
+#[test]
+fn a_build_that_finds_one_running_waits_for_it_and_says_its_store() {
+    let world = World::new("wait");
+    let repo = "example-org/example-repo";
+    let head = world.commit(repo, &[("go.sum", "one\n")]);
+    // Long enough that the second build starts while the first runs.
+    world.environment(
+        repo,
+        json!({"image": "registry.example.com/tools:1",
+               "setup": "sleep 3 && cd head && cat go.sum",
+               "store": {"lockfiles": ["go.sum"]}}),
+    );
+    let outs: Vec<Output> = std::thread::scope(|scope| {
+        let builds: Vec<_> = (0..2)
+            .map(|_| scope.spawn(|| world.eevee_env(&["store", "build", repo])))
+            .collect();
+        builds.into_iter().map(|b| b.join().unwrap()).collect()
+    });
+    for out in &outs {
+        assert!(out.status.success(), "{}", text(out));
+    }
+    let built = world.stores().index().read();
+    assert_eq!(built.len(), 1, "only one build ran: {built:?}");
+    assert_eq!(built[0].commit, head);
+    let said: Vec<String> = outs.iter().map(text).collect();
+    let (builder, waiter): (Vec<&String>, Vec<&String>) = said.iter().partition(|t| {
+        t.contains(&format!("built a store of {}", &head[..12])) && !t.contains("waited")
+    });
+    assert_eq!((builder.len(), waiter.len()), (1, 1), "{said:?}");
+    assert!(
+        waiter[0].contains("waited for the build of its store that ran")
+            && waiter[0].contains(&format!("snapshot {}", built[0].snapshot)),
+        "the second says the first's store: {}",
+        waiter[0]
+    );
+}
+
+#[test]
+fn a_build_stops_waiting_at_its_limit_and_builds_when_the_one_it_waited_for_left_no_record() {
+    let world = World::new("wait-limit");
+    let repo = "example-org/example-repo";
+    let head = world.commit(repo, &[("go.sum", "one\n")]);
+    world.environment(
+        repo,
+        json!({"image": "registry.example.com/tools:1",
+               "setup": "cd head && cat go.sum",
+               "store": {"lockfiles": ["go.sum"]}}),
+    );
+    let folder = world.0.join("state/stores/repos").join(repo);
+    std::fs::create_dir_all(&folder).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(folder.join("build.lock"))
+        .unwrap();
+    let flock = |op| {
+        use std::os::fd::AsRawFd;
+        // SAFETY: flock on a descriptor this test owns.
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), op) }, 0);
+    };
+    // Another process's build holds the lock past the wait.
+    flock(libc::LOCK_EX);
+    let stores = world.stores().build_wait(Duration::from_millis(500));
+    let started = Instant::now();
+    let why = stores.build(repo).unwrap_err();
+    assert!(why.contains("still runs after"), "{why}");
+    assert!(started.elapsed() >= Duration::from_millis(500));
+    assert!(stores.index().read().is_empty());
+
+    // The holder ends without a record, as a killed one does: the waiter builds.
+    let out = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_secs(1));
+            flock(libc::LOCK_UN);
+        });
+        world.eevee_env(&["store", "build", repo])
+    });
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        text(&out).contains(&format!("built a store of {}", &head[..12])),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(world.stores().index().read().len(), 1);
 }
 
 /// The fake provider on the world's state, in this process, as a product starts it.
@@ -499,7 +704,7 @@ fn archived(snapshot: &Path, file: &str) -> String {
     let out = Command::new("sh")
         .args(["-c", DEPS_FILE, "sh", ".eevee-store", file])
         .current_dir(snapshot)
-        .output()
+        .output_locked()
         .unwrap();
     assert!(out.status.success(), "{}", text(&out));
     String::from_utf8_lossy(&out.stdout).into_owned()
@@ -515,7 +720,7 @@ fn product_clone(world: &World, repo: &str) -> Git {
             world.0.join("origin").join(repo).display()
         ))
         .arg(&clone)
-        .output()
+        .output_locked()
         .unwrap();
     assert!(out.status.success(), "{}", text(&out));
     Git::new(clone)

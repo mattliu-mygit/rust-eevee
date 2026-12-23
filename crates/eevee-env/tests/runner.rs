@@ -14,6 +14,7 @@ use eevee_env::runner::{
 use eevee_env::{EnvironmentFile, Format, Minted, SecretValue};
 use eevee_sandbox::client::Provider;
 use eevee_sandbox::error::Error as SandboxError;
+use eevee_sandbox::spawn::Spawn;
 use eevee_sandbox::types::{EnvironmentId, SnapshotId};
 use serde_json::{Value, json};
 
@@ -501,7 +502,7 @@ fn a_store_builds_from_a_commit_with_its_setup_and_archives_and_goes_in_the_inde
             "git init -q && echo mod > go.sum && git add go.sum && git -c user.name=t -c user.email=t@t commit -qm one && git rev-parse HEAD",
         ])
         .current_dir(&clone)
-        .output()
+        .output_locked()
         .unwrap();
     assert!(out.status.success());
     let head = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -563,7 +564,7 @@ fn a_store_builds_from_a_commit_with_its_setup_and_archives_and_goes_in_the_inde
              else gzip -dc < archives/deps.tar.gz; fi | tar -xOf - repo/deps/x",
         ])
         .current_dir(&files)
-        .output()
+        .output_locked()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&tar.stdout), "store=1 1\n");
     assert_eq!(

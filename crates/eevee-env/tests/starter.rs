@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use eevee_env::starter::{self, IMAGE_PLACEHOLDER};
 use eevee_env::stores::Git;
 use eevee_env::{Format, Tool};
+use eevee_sandbox::spawn::Spawn;
 use serde_json::{Value, json};
 
 /// A folder of the test's own: eevee's config and state, and the origins of its repositories.
@@ -56,7 +57,7 @@ impl World {
             .env("EEVEE_CONFIG", self.0.join("config/config.toml"))
             .env("EEVEE_STATE", self.0.join("state"))
             .env("PATH", "/usr/bin:/bin")
-            .output()
+            .output_locked()
             .unwrap()
     }
 
@@ -81,7 +82,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .args(args)
         .current_dir(dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .output()
+        .output_locked()
         .unwrap();
     assert!(
         out.status.success(),
@@ -252,7 +253,7 @@ fn a_products_clone_gives_the_starter_as_the_library_call() {
         .args(["clone", "-q", "--filter=blob:none", "--no-checkout"])
         .arg(format!("file://{}", origin.display()))
         .arg(&clone)
-        .output()
+        .output_locked()
         .unwrap();
     assert!(out.status.success(), "{}", text(&out));
     let git = Git::new(&clone);

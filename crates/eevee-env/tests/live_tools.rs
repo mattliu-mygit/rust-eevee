@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use eevee_env::{Changes, Context, EnvironmentFile, Format};
+use eevee_sandbox::spawn::Spawn;
 
 /// For each tool: the shell that makes its project in `repo/<folder>` with its lockfile and no
 /// installed dependencies, the changed file, and the check that runs offline in the project.
@@ -79,7 +80,7 @@ fn project(tool: &str) -> (&'static str, &'static str, &'static str, &'static st
 }
 
 fn docker(args: &[&str]) -> (bool, String) {
-    let out = Command::new("docker").args(args).output().unwrap();
+    let out = Command::new("docker").args(args).output_locked().unwrap();
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -175,7 +176,7 @@ impl Drop for Gone {
             .arg("-R")
             .arg("u+w")
             .arg(&self.0)
-            .status();
+            .status_locked();
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }

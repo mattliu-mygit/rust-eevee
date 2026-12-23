@@ -18,6 +18,7 @@ use eevee::spec::{
     Settings,
 };
 use eevee_sandbox::client::Provider;
+use eevee_sandbox::spawn::Spawn;
 use support::{Folder, stand_in};
 
 const ALL: [Cli; 4] = [Cli::Claude, Cli::Codex, Cli::Devin, Cli::Cursor];
@@ -341,7 +342,7 @@ fn login_scripts_read_only_the_environment_variable() {
             .env("CODEX_HOME", root.join("codex"))
             .env(cli.secret(), fake)
             .current_dir(root)
-            .output()
+            .output_locked()
             .unwrap();
         assert!(output.status.success(), "{cli:?}: {output:?}");
         let printed = [output.stdout, output.stderr].concat();
@@ -379,7 +380,7 @@ fn login_scripts_read_only_the_environment_variable() {
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", missing.path().join("home"))
             .env("CODEX_HOME", missing.path().join("codex"))
-            .output()
+            .output_locked()
             .unwrap();
         assert!(!output.status.success(), "{cli:?}");
         assert!(!missing.path().join(file).exists(), "{cli:?}");
@@ -397,7 +398,7 @@ fn codex_login(secret: &str) -> (Option<i32>, Vec<u8>, Option<String>) {
         .env("CODEX_HOME", folder.path().join("codex"))
         .env("CODEX_AUTH_JSON", secret)
         .current_dir(folder.path())
-        .output()
+        .output_locked()
         .unwrap();
     let written = std::fs::read_to_string(folder.path().join("codex/auth.json")).ok();
     (
@@ -457,7 +458,7 @@ fn codexs_login_step_empties_the_refresh_token() {
         .env("CODEX_HOME", folder.path().join("codex"))
         .env("CODEX_AUTH_JSON", "{}")
         .current_dir(folder.path())
-        .output()
+        .output_locked()
         .unwrap();
     assert_eq!(output.status.code(), Some(127), "{output:?}");
     assert!(!folder.path().join("codex/auth.json").exists());

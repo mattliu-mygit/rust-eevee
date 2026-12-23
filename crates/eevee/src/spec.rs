@@ -2017,7 +2017,7 @@ pub enum Effort {
     /// Claude's highest, and Codex's `max` on the models whose efforts list it.
     Max,
     /// Codex's `ultra`, on the models whose efforts list it ([`crate::session::ModelInfo`],
-    /// which a Codex session checks); only Codex takes it.
+    /// which a Codex session and `once::run_once_on` check); only Codex takes it.
     Ultra,
 }
 
@@ -2410,9 +2410,12 @@ pub const DEFAULT_SETUP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub const SNAPSHOT_FOLDER: &str = "/workspace";
 
 /// A file or folder of this machine (`local`) put at the absolute path `at` in a provider's
-/// environment, with the run's other files, before the CLI starts. A folder's contents go as
-/// the workdir's do: folders, files, and links kept as links, each with its own mode. With
-/// `read_only` they arrive read-only by the modes in the put's tar, as
+/// environment, after the run's other files, before the CLI starts. A folder's contents go as
+/// the workdir's do: folders, files, and links kept as links, each with its own mode. The
+/// placement's mounts go together as one tar of at most 256 MiB, put in parts of one put's 64
+/// MiB each and unpacked at `/` by one of eevee's steps with the image's `cat` and `tar`,
+/// keeping each entry's mode, as a provider's put does; a larger one is refused before
+/// anything is created. With `read_only` they arrive read-only by the modes in that tar, as
 /// [`ProviderPlacement::read_only`] inputs do: files without write bits, folders 0555 (set after
 /// their contents), with the same limits: modes are a guard, not a wall. Folders above `at`
 /// that don't exist there are made with the environment's default mode. [`RunSpec::check`]

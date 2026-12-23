@@ -11,6 +11,7 @@ use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, MutexGuard, mpsc};
 
 use crate::process;
+use eevee_sandbox::spawn::Spawn;
 
 /// A running agent, as a session uses it.
 pub(crate) trait AgentProcess: Send + Sync {
@@ -86,7 +87,7 @@ impl LocalProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0)
-            .spawn()?;
+            .spawn_locked()?;
         let mut stdin = child.stdin.take().expect("stdin is piped");
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();

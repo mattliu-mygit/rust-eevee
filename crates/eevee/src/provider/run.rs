@@ -67,7 +67,8 @@
 //! anything is created (`super::session`), go in the run's home after the run's other files and
 //! mounts: as a tar of their own, put in parts of at most 64 MiB at `session-parts/` in the
 //! run's folder ([`eevee_sandbox::parts`]), which one of eevee's steps joins and unpacks
-//! ([`RESTORE_SESSION`]), so a session isn't bound by one put's 64 MiB. Once the CLI has exited, after the after commands, the redaction reads
+//! ([`UNPACK_PARTS`]), so a session isn't bound by one put's 64 MiB. The mounts go the same way,
+//! at `mount-parts/`, unpacked at `/`, up to [`MOUNT_LIMIT`] (256 MiB). Once the CLI has exited, after the after commands, the redaction reads
 //! the CLI's session paths (`Cli::session_paths`) whole, with the output files: a session
 //! holding a value it would replace fails the run, as one the next run couldn't restore does
 //! (`session::SESSION_LIMIT`), and the archive is written before the answer is checked. That
@@ -145,7 +146,8 @@
 //!
 //! A run whose setup timeout plus its timeout plus 5 minutes is over the provider's longest
 //! lifetime is refused, as is
-//! one whose files, a restored session's aside, are over the contract's 64 MiB for one `put`.
+//! one whose files, a restored session's and the mounts aside, are over the contract's 64 MiB
+//! for one `put`, or whose mounts are over [`MOUNT_LIMIT`].
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -235,6 +237,13 @@ pub(crate) const UNSET: &str = "unset \"$1\" && shift && exec \"$@\"";
 
 /// The most one `put`'s tar may hold, as the contract says: 64 MiB.
 const PUT_LIMIT: usize = 64 * 1024 * 1024;
+
+/// The most the placement's mounts may take as a tar, which goes in parts of one put each: 256
+/// MiB, as a carried session (`session::SESSION_LIMIT`), the other tar eevee puts in parts. The
+/// whole tar is held in memory here while the run sets up, and a session packs and puts it again
+/// in each environment it resumes in, so the limit bounds both; a mount larger than that, such as
+/// a store's pack for a change far from the store, belongs in the snapshot instead.
+const MOUNT_LIMIT: usize = 256 * 1024 * 1024;
 
 /// Runs a before command (`$4`) in the folder `$3` with the login's variable `$1` unset, its
 /// stdout and stderr added to the file `$2`, all relative to `/`, where it starts, through
@@ -1208,16 +1217,16 @@ impl SessionEnvironment {
     }
 }
 
-/// The tar of the placement's mounts, to put at `/`, or `None` without any; refused over the
-/// contract's 64 MiB for one put.
+/// The tar of the placement's mounts, to put in parts and unpack at `/`, or `None` without any;
+/// refused over [`MOUNT_LIMIT`].
 fn pack_mounts(placement: &ProviderPlacement) -> Result<Option<Vec<u8>>, Error> {
     if placement.mounts.is_empty() {
         return Ok(None);
     }
     let too_large = |size: u64| {
         refused(format!(
-            "the run's mounts are at least {size} bytes as a tar, over the contract's limit of \
-             64 MiB ({PUT_LIMIT} bytes) for one put"
+            "the run's mounts are at least {size} bytes as a tar, over the {MOUNT_LIMIT} bytes \
+             (256 MiB) eevee puts of them"
         ))
     };
     let mut builder = tar::Builder::new(Vec::new());
@@ -1228,7 +1237,7 @@ fn pack_mounts(placement: &ProviderPlacement) -> Result<Option<Vec<u8>>, Error> 
             &mount.local,
             &mount.at,
             mount.read_only,
-            PUT_LIMIT,
+            MOUNT_LIMIT,
         )
         .map_err(|e| match full::too_large(&e) {
             Some(over) => too_large(over.size),
@@ -1248,7 +1257,7 @@ fn pack_mounts(placement: &ProviderPlacement) -> Result<Option<Vec<u8>>, Error> 
             format!("can't pack the mounts for the provider: {e}"),
         )
     })?;
-    if tar.len() > PUT_LIMIT {
+    if tar.len() > MOUNT_LIMIT {
         return Err(too_large(tar.len() as u64));
     }
     Ok(Some(tar))
@@ -1642,14 +1651,14 @@ struct Layout {
 /// other run's folder is there.
 const SESSION_ROOT: &str = "session";
 
-/// Unpacks a restored session's tar, put in parts at `$1` ([`Layout::session_parts`]), at the
-/// run's root `$2`, both relative to `/`, where it runs, keeping each entry's mode, then removes
-/// the parts. Run as `sh -c RESTORE_SESSION sh <parts> <root>`; exits non-zero, having unpacked
-/// what it could, when the first part is missing or `tar` fails, as it does on a stream cut
-/// short. The tar is eevee's
-/// own, of files [`session::restore`] checked here: only folders and plain files under the CLI's
-/// session paths.
-const RESTORE_SESSION: &str =
+/// Unpacks a tar put in parts at `$1` in the folder `$2`, both relative to `/`, where it runs,
+/// keeping each entry's mode but not its owner, as a provider's `put` does, then removes the
+/// parts. Run as `sh -c UNPACK_PARTS sh <parts> <folder>`; exits non-zero, having unpacked what
+/// it could, when the first part is missing or `tar` fails, as it does on a stream cut short.
+/// The tars are eevee's own ([`Job::put_in_parts`]): the placement's mounts ([`pack_mounts`]),
+/// and a restored session's files, which [`session::restore`] checked here: only folders and
+/// plain files under the CLI's session paths.
+const UNPACK_PARTS: &str =
     r#"[ -f "$1/part-0000" ] && cat "$1"/part-* | tar -x -p -o -f - -C "$2" && rm -rf "$1""#;
 
 /// The workdir of a run that carries its session ([`SESSION_ROOT`]'s `work/`), the same in every
@@ -1805,7 +1814,7 @@ impl Layout {
 
     /// The tar of the `restored` session's files in the run's home, relative to the root, or
     /// `None` without any: put in parts, as it may pass one put's 64 MiB, and unpacked there
-    /// ([`RESTORE_SESSION`]).
+    /// ([`UNPACK_PARTS`]).
     fn pack_session(&self, restored: &[SessionFile]) -> Result<Option<Vec<u8>>, Error> {
         if restored.is_empty() {
             return Ok(None);
@@ -1819,11 +1828,6 @@ impl Layout {
             )
         })?;
         Ok(Some(tar))
-    }
-
-    /// Where the restored session's parts go before they are unpacked: a folder of the run's.
-    fn session_parts(&self) -> PathBuf {
-        self.root.join("session-parts")
     }
 }
 
@@ -1839,9 +1843,10 @@ struct Job<'a, 'c> {
     line: &'a CommandLine,
     tar: Vec<u8>,
     /// The tar of the restored session's files ([`session::put_tar`]), put in parts after the
-    /// run's files and mounts and unpacked at the root ([`RESTORE_SESSION`]); `None` without any.
+    /// run's files and mounts and unpacked at the root ([`UNPACK_PARTS`]); `None` without any.
     session: Option<Vec<u8>>,
-    /// The tar of the placement's mounts, put at `/` after the run's files.
+    /// The tar of the placement's mounts ([`pack_mounts`]), put in parts after the run's files
+    /// and unpacked at `/` ([`UNPACK_PARTS`]); `None` without any.
     mounts: Option<Vec<u8>>,
     /// The placement's own outputs, besides the command line's.
     outputs: Vec<PathBuf>,
@@ -2599,37 +2604,42 @@ impl<'c> Job<'_, 'c> {
         }
         // Each put stops at the run's timeout or its cancel; the environment, deleted then, takes
         // whatever the provider still unpacks with it.
-        let mut puts = vec![(
-            "put the run's files",
-            path_text(&self.layout.root),
-            &self.tar,
-        )];
-        if let Some(mounts) = &self.mounts {
-            puts.push(("put the run's mounts", "/".to_string(), mounts));
+        if self.cancelled() {
+            return Err(Ok(Ended::Cancelled));
         }
-        for (doing, path, tar) in puts {
-            if self.cancelled() {
-                return Err(Ok(Ended::Cancelled));
+        let wait = self.provider.deadlines().transfer;
+        let wait = match deadline {
+            Some(deadline) => wait.min(deadline.saturating_duration_since(Instant::now())),
+            None => wait,
+        };
+        let put =
+            self.provider
+                .put_within(id, &path_text(&self.layout.root), &self.tar, wait, &|| {
+                    self.cancelled()
+                });
+        match put {
+            Ok(()) => {}
+            Err(_) if self.cancelled() => return Err(Ok(Ended::Cancelled)),
+            Err(_) if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
+                return Err(Ok(Ended::TimedOut));
             }
-            let wait = self.provider.deadlines().transfer;
-            let wait = match deadline {
-                Some(deadline) => wait.min(deadline.saturating_duration_since(Instant::now())),
-                None => wait,
-            };
-            let put = self
-                .provider
-                .put_within(id, &path, tar, wait, &|| self.cancelled());
-            match put {
-                Ok(()) => {}
-                Err(_) if self.cancelled() => return Err(Ok(Ended::Cancelled)),
-                Err(_) if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
-                    return Err(Ok(Ended::TimedOut));
-                }
-                Err(error) => return Err(Err(provider_failure(doing)(error))),
-            }
+            Err(error) => return Err(Err(provider_failure("put the run's files")(error))),
+        }
+        if let Some(mounts) = &self.mounts {
+            let parts = self.layout.root.join("mount-parts");
+            self.put_in_parts(
+                id,
+                mounts,
+                &parts,
+                Path::new("/"),
+                "the run's mounts",
+                deadline,
+            )?;
         }
         if let Some(session) = &self.session {
-            self.restore_session(id, session, deadline)?;
+            let parts = self.layout.root.join("session-parts");
+            let root = &self.layout.root;
+            self.put_in_parts(id, session, &parts, root, "the restored session", deadline)?;
         }
         if self.cancelled() {
             return Err(Ok(Ended::Cancelled));
@@ -3058,21 +3068,24 @@ impl<'c> Job<'_, 'c> {
         Ok(services)
     }
 
-    /// Puts the restored session's tar in environment `id` in parts, at the run's
-    /// [`Layout::session_parts`], each put waiting as long as the run's other puts, then
-    /// unpacks it at the root ([`RESTORE_SESSION`], one of eevee's steps). `Err(Ok(..))` is how
-    /// the run ended meanwhile.
-    fn restore_session(
+    /// Puts `tar`, one of eevee's own (the mounts' or a restored session's), in environment `id`
+    /// in parts ([`eevee_sandbox::parts`]) at the folder `parts`, one of the run's, each put
+    /// waiting as long as the run's files' put, then unpacks it at the folder `into`
+    /// ([`UNPACK_PARTS`], one of eevee's steps); `what` names it in a failure. `Err(Ok(..))` is
+    /// how the run ended meanwhile.
+    fn put_in_parts(
         &self,
         id: &EnvironmentId,
-        session: &[u8],
+        tar: &[u8],
+        parts: &Path,
+        into: &Path,
+        what: &str,
         deadline: Option<Instant>,
     ) -> Result<(), Result<Ended, Failure>> {
         let late = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
         if self.cancelled() {
             return Err(Ok(Ended::Cancelled));
         }
-        let parts = self.layout.session_parts();
         let wait = || {
             let wait = self.provider.deadlines().transfer;
             match deadline {
@@ -3083,8 +3096,8 @@ impl<'c> Job<'_, 'c> {
         let put = eevee_sandbox::parts::put_parts(
             self.provider,
             id,
-            &path_text(&parts),
-            session,
+            &path_text(parts),
+            tar,
             eevee_sandbox::parts::PUT_PART,
             &wait,
             &|| self.cancelled(),
@@ -3095,27 +3108,30 @@ impl<'c> Job<'_, 'c> {
             Err(_) if late() => return Err(Ok(Ended::TimedOut)),
             Err(error) => {
                 return Err(Err(Failure::Provider {
-                    doing: "put the restored session".into(),
+                    doing: format!("put {what}"),
                     error,
                     exited: None,
                     cli_started: false,
                 }));
             }
         }
-        let mut argv = ["sh", "-c", RESTORE_SESSION, "sh"]
-            .map(String::from)
-            .to_vec();
-        argv.extend([relative(&parts), relative(&self.layout.root)]);
+        let mut argv = ["sh", "-c", UNPACK_PARTS, "sh"].map(String::from).to_vec();
+        // `/` itself is `.`, where the step runs.
+        let into = match relative(into) {
+            into if into.is_empty() => ".".to_string(),
+            into => into,
+        };
+        argv.extend([relative(parts), into]);
         let failed = |why: String| {
             Err(Err(Failure::Final(Error::new(
                 Kind::Failed,
                 format!(
-                    "{}'s restored session couldn't be unpacked there: {why}",
+                    "{what} couldn't be unpacked in {}'s environment: {why}",
                     self.cli.binary()
                 ),
             ))))
         };
-        // Its output is dropped unread: the files are eevee's own, checked before the put.
+        // Its output is dropped unread: the tar is eevee's own, packed here before the put.
         match self.step(id, argv, BTreeMap::new(), deadline, |_, _| {}) {
             Ok(Command::Exited(0)) => Ok(()),
             Ok(Command::Exited(code)) => failed(format!(
@@ -3127,7 +3143,7 @@ impl<'c> Job<'_, 'c> {
             }
             Ok(Command::Cancelled) => Err(Ok(Ended::Cancelled)),
             Err((step, error)) => Err(Err(Failure::Provider {
-                doing: format!("{step} the step that unpacks the restored session"),
+                doing: format!("{step} the step that unpacks {what}"),
                 error,
                 exited: None,
                 cli_started: false,

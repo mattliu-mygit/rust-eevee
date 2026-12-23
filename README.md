@@ -43,6 +43,13 @@ Both entry points block; a product that uses an async runtime calls them from a 
 own. Each starts the CLI as a process in a group of its own, and every way out of a run (an
 answer, an error, a timeout, a cancel, a stop, a drop) stops the whole group.
 
+eevee starts every child process under one process-wide lock (`eevee_sandbox::spawn`), because on
+macOS a child started by another thread while the standard library makes a child's pipes inherits
+them and holds that child's output open. A product that starts children of its own in the same
+process starts them through the same lock (`Spawn::spawn_locked`, `output_locked`,
+`status_locked`), or a run's output may wait on one of the product's children, and theirs on
+eevee's.
+
 `run_once(spec, prompt, cancel, events)` runs the CLI's print mode once (`claude -p`,
 `codex exec`, `devin -p`, `agent -p`) and returns an `Outcome`: the answer, the structured answer
 when the spec gives a JSON Schema (checked against it, `answer_invalid` when it doesn't fit), the
@@ -225,7 +232,8 @@ with its reasoning efforts and default effort, and `server.configured_effort(fol
 effort Codex's config names for a thread there (`config/read`'s `model_reasoning_effort`), or
 none, when the model's default applies. `session.codex_models()` reads the same list from any
 Codex session's app-server: its own, a shared one, or its own in its environment on a provider
-(below).
+(below). `eevee::once::run_once_on(&server, ..)` checks a one-shot Codex run's effort against
+the server's list before it runs (`effort`, under Profiles).
 
 ```rust,no_run
 use eevee::session::{CodexServer, Session};
@@ -364,8 +372,16 @@ What runs where today (anything else is refused):
   list doesn't hold the thread's model; a list that can't be had fails the turn with its own
   error (`Failed` when Codex refuses it, `Protocol` when it doesn't read), saying the effort
   couldn't be checked, and a turn naming no effort still runs. `session.codex_models()` and
-  `server.models()` give a product the same list to offer from. A `run_once` on Codex sends its
-  effort unchecked: `codex exec` has no model list to ask.
+  `server.models()` give a product the same list to offer from. `codex exec` has no model list
+  to ask, so a one-shot Codex run checks its effort only on a shared app-server:
+  `eevee::once::run_once_on(&server, spec, prompt, cancel, events)` reads `server.models()` and
+  refuses, before anything runs, an effort the list doesn't give the spec's model, any effort
+  when the list doesn't hold that model or the spec names none, and fails, as a session's turn
+  does, when the list can't be had; then it runs as `run_once`. The server should sign in with
+  the run's login, whose account the list is for. It runs only on this machine. `run_once` sends
+  its effort unchecked, and so does every run on a provider: a check there would start an
+  app-server in the run's environment, sign it in, and read its list back through the
+  redaction before every run naming an effort.
 - `keep_session`: whether the CLI keeps the session so a later run can resume it.
 
 `web`, `network`, and `folders` are upper bounds: a run never gets more than it asks for, but
@@ -626,8 +642,12 @@ refusing a provider that doesn't speak contract version 1, are the product's.
   [Levels on a provider](#levels-on-a-provider)).
 - `mounts`: files and folders of this machine put at absolute paths in the environment, outside
   the workdir, such as inputs a prompt names by absolute path: `Mount { local, at, read_only }`.
-  They go in a second put, at `/`, after the run's own files, a folder's contents as the
+  They go as one tar of at most 256 MiB, after the run's own files, in parts of at most 64 MiB
+  (one put each) that one of eevee's steps joins and unpacks at `/` with the image's `cat` and
+  `tar`, keeping each entry's mode, as a provider's put does: a folder's contents as the
   workdir's (links kept as links), and with `read_only` by the same modes as `read_only` inputs.
+  256 MiB bounds what eevee holds in memory while the run sets up, and what a session puts again
+  in each environment it resumes in; anything larger belongs in a snapshot.
   Folders above `at` that don't exist are made with the provider's default mode. `RunSpec::check`
   refuses an `at` that isn't a plain absolute path (no `..`), that is `/`, `/tmp`, or in a run's
   folder (`/tmp/eevee-run-…`); two mounts where one is at or under the other; and a `local` that
@@ -662,7 +682,7 @@ of it still ends soon after the run would have. Before anything is created, eeve
 - on a provider without a network allowlist, or, for every CLI but Devin (which reads its prompt
   from a file), one that can't give a command stdin;
 - whose files are over the contract's 64 MiB for one `put` as a tar, which in practice means the
-  workdir is too large, or whose mounts are, which go in a put of their own;
+  workdir is too large, or whose mounts are over 256 MiB as a tar;
 - that asks for `settings: user`: the user's settings exist only on this machine;
 - that asks for `keep_session` or `resume` without `session`: the environment and any session in
   it are deleted when the run ends (see [Session carry](#session-carry));
@@ -1939,19 +1959,33 @@ what they keep.
 | --- | --- |
 | The index | `<state>/stores/index.json`; `<state>` is `$EEVEE_STATE`, else `$XDG_STATE_HOME/eevee`, else `~/.local/state/eevee` |
 | A repository's environment file | `environments/<owner>/<name>.json` beside eevee's `config.toml` (or the file `$EEVEE_CONFIG` names), one per repository, shared by every product |
-| eevee's clone of a repository, its last build's record, lock, and logs | `<state>/stores/repos/<owner>-<name>/` |
+| A repository's last build's record, lock, and logs | `<state>/stores/repos/<owner>/<name>/` |
+| eevee's clone of a repository | `<state>/stores/repos/<owner>/<name>/clone`, or `<owner>/<name>` in the folder `[stores] clones` names |
 | What each product uses and keeps | `<state>/stores/usage/<product>.json` |
 | What eviction asks each product to delete | `<state>/stores/requests/<product>.json` |
 
+A repository's folders are its owner and its name, one inside the other. eevee once joined them
+with `-`, as `repos/<owner>-<name>`, so `a-b/c` and `a/b-c` shared one folder and one clone. A
+folder of that form, which holds `build.json` or `clone` itself, is no longer read: eevee clones
+the repository again at the new place, and the index keeps its stores. Delete the old folder, and
+`<owner>-<name>` in `[stores] clones`, to free the space.
+
 eevee's config says where stores are built, how much they and the products' kept snapshots may
-take together, and where eevee clones each repository from:
+take together, where eevee clones each repository from, and, optionally, where it keeps the
+clones:
 
 ```toml
 [stores]
 build = "coreweave"
 budget_gb = 50
 remote = "https://github.com/{repo}.git"
+clones = "/var/cache/eevee-clones"   # an absolute path; leave it out to keep clones in <state>
 ```
+
+A clone only holds what eevee can fetch again, so a machine that backs up or snapshots `<state>`
+can keep the clones elsewhere with `clones`, such as a cache folder, while build records, locks,
+and logs stay in `<state>`. eevee clones a repository again whenever its clone is missing, so
+the folder may be emptied at any time no build or sync is running.
 
 The commands:
 
@@ -1965,7 +1999,9 @@ The commands:
   writes over a file there, and writes none for a branch with no lockfile a step installs from.
 - `eevee-env store build <owner/name>` builds now in this process; `rebuild` starts that in a
   session of its own; `evict` evicts only; `status [--json]` lists each repository's stores and
-  last build.
+  last build. A build that finds another build of the repository running, such as a sync's,
+  builds nothing: it waits for that build to end, up to 70 minutes, and says the store it built,
+  which the index then holds, or why it failed.
 
 A build checks the default branch out at `/workspace/head`, runs the store's setup there with
 `EEVEE_STORE=1` (and the recipe's own `store.variable`, for a setup written to test another
@@ -2004,8 +2040,8 @@ budget, it asks the products to delete the snapshots they keep, least recently u
   resumes in starts again from the store's snapshot, gets its mounts again from this machine, and
   runs the before command again, which checks the same commits out over the same files. The
   agent's work since is the product's to carry ("Pausing and resuming"). eevee puts a session's
-  mounts in one put of at most 64 MiB, so a larger pack can't reach a session this way yet: a
-  hit's is under the lookup's `pack_most`, and a near miss with a larger one is topped up first
+  mounts in parts, up to 256 MiB together, so a hit's pack, which the lookup's `pack_most` bounds,
+  reaches a session this way when `pack_most` is up to that; a near miss is topped up first
   (below).
 - `Stores::prepare(product, runner, TopUp { from, base, git, key, lifetime, deadline, mint,
   noted, logged })` tops up a near miss for the product's work, as Whooper's reviews do, with the

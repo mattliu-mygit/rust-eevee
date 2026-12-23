@@ -66,6 +66,7 @@ use serde_json::{Value, json};
 use super::{CommandLine, NO_TOOLS};
 use crate::error::{Error, Kind};
 use crate::spec::{DevinOptions, Level, RunSpec, Settings};
+use eevee_sandbox::spawn::Spawn;
 
 /// The prompt file, in the run's folder.
 pub(crate) const PROMPT_FILE: &str = "prompt.txt";
@@ -481,7 +482,7 @@ pub(crate) fn quietly(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0)
-        .spawn()
+        .spawn_locked()
         .ok()?;
     let mut stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
@@ -530,6 +531,7 @@ mod tests {
     use serde_json::json;
 
     use super::REJECT_SCRIPT;
+    use eevee_sandbox::spawn::Spawn;
 
     /// A folder of this test's own, removed when it is dropped.
     struct Temp(std::path::PathBuf);
@@ -567,7 +569,7 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_locked()
             .unwrap();
         child
             .stdin

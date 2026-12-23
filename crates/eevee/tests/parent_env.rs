@@ -21,6 +21,7 @@ use eevee::spec::{
     Additions, Agent, ClaudeOptions, CodexOptions, CursorOptions, DevinOptions, Level, Login,
     Placement, Profile, RunSpec, Settings,
 };
+use eevee_sandbox::spawn::Spawn;
 use support::{Folder, stand_in};
 
 /// The variable naming the test a child test process runs.
@@ -58,7 +59,7 @@ fn hermetic(name: &str) -> bool {
         .env("CURSOR_API_KEY", "process-cursor-key")
         .env("CLAUDE_CONFIG_DIR", "/process/claude")
         .env(CHILD_VAR, name)
-        .output()
+        .output_locked()
         .unwrap();
     assert!(
         child.status.success(),

@@ -4,7 +4,8 @@
 //!   its last build.
 //! - `eevee-env store sync [--quiet]`: starts the builds that are due, then evicts; what a timer or
 //!   a product runs, such as every 15 minutes.
-//! - `eevee-env store build <owner/name>`: builds a store of the repository now, in this process.
+//! - `eevee-env store build <owner/name>`: builds a store of the repository now, in this process,
+//!   or waits for the build of it that runs and says what that built.
 //! - `eevee-env store rebuild <owner/name>`: starts that build in a session of its own.
 //! - `eevee-env store evict`: evicts only.
 //! - `eevee-env env init <owner/name> [--image <reference>]`: writes the repository's starter

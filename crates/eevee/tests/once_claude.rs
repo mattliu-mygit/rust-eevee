@@ -18,6 +18,7 @@ use eevee::once::{Outcome, Usage, run_once};
 use eevee::spec::{
     Additions, Agent, ClaudeOptions, Effort, Level, Login, Placement, Profile, RunSpec, Settings,
 };
+use eevee_sandbox::spawn::Spawn;
 use serde_json::{Value, json};
 use support::{Folder, Recorded, assert_same_command_line, recording_stand_in, stand_in};
 
@@ -1308,7 +1309,7 @@ fn a_messages_text_blocks_join_with_a_blank_line_as_it_streams() {
 fn alive(pid: i32) -> bool {
     let out = std::process::Command::new("/bin/ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
+        .output_locked()
         .unwrap();
     let stat = String::from_utf8_lossy(&out.stdout);
     !stat.trim().is_empty() && !stat.trim().starts_with('Z')

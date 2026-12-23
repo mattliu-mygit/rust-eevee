@@ -596,6 +596,7 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+    use eevee_sandbox::spawn::Spawn;
 
     /// Runs the script in `root` with the secret `CRED` set to `secret`.
     fn redact(root: &Path, secret: &str, login: &str, files: &[&str]) -> (i32, Vec<u8>) {
@@ -629,7 +630,7 @@ mod tests {
             .env("PATH", "/usr/bin:/bin")
             .env("CRED", secret)
             .current_dir(root)
-            .output()
+            .output_locked()
             .unwrap();
         assert!(output.stderr.is_empty(), "{output:?}");
         (output.status.code().unwrap(), output.stdout)
@@ -835,7 +836,7 @@ mod tests {
                 .env("PATH", "/usr/bin:/bin")
                 .env("CRED", secret)
                 .current_dir(&root)
-                .output()
+                .output_locked()
                 .unwrap();
             assert!(output.stderr.is_empty(), "{output:?}");
             (output.status.code().unwrap(), output.stdout)
@@ -881,7 +882,7 @@ mod tests {
                 .env("GH_TOKEN", "gh-token-value-5678")
                 .env("SHORT", "abc")
                 .current_dir(&root)
-                .output()
+                .output_locked()
                 .unwrap();
             assert!(output.stderr.is_empty(), "{output:?}");
             (output.status.code().unwrap(), output.stdout)
@@ -911,7 +912,7 @@ mod tests {
             .env("GH_TOKEN", "gh-token-value-5678")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .spawn()
+            .spawn_locked()
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
         writeln!(stdin, "a login-value-1234 b gh-token-value-5678").unwrap();
@@ -953,7 +954,7 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_locked()
             .unwrap()
     }
 

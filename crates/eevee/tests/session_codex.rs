@@ -23,6 +23,7 @@ use eevee::spec::{
     Additions, Agent, CodexOptions, Effort, Level, Login, McpServer, Placement, Profile, RunSpec,
     Settings,
 };
+use eevee_sandbox::spawn::Spawn;
 use serde_json::{Value, json};
 use support::{Folder, bare_stand_in};
 
@@ -1898,7 +1899,7 @@ fn settings_a_session_cant_keep_are_refused() {
 fn exited(pid: i32) -> bool {
     let stat = std::process::Command::new("/bin/ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
+        .output_locked()
         .unwrap();
     let stat = String::from_utf8_lossy(&stat.stdout);
     gone(pid) || stat.trim().is_empty() || stat.trim().starts_with('Z')

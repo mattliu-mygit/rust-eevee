@@ -4,9 +4,9 @@
 //!
 //! - **The index** is `<state>/stores/index.json` ([`Stores::index`]), where `<state>` is
 //!   `$EEVEE_STATE`, else `$XDG_STATE_HOME/eevee`, else `~/.local/state/eevee` ([`state_dir`]).
-//!   Beside it: `repos/<owner>-<name>/` holds eevee's clone of each repository (`clone`), its last
-//!   build's record (`build.json`), lock (`build.lock`), output (`build.log`), and setup log
-//!   (`setup.log`); `usage/<product>.json` what each product uses and keeps; and
+//!   Beside it: `repos/<owner>/<name>/` holds eevee's clone of each repository (`clone`, or
+//!   `<owner>/<name>` in the folder `[stores] clones` names), its last build's record
+//!   (`build.json`), lock (`build.lock`), output (`build.log`), and setup log (`setup.log`); `usage/<product>.json` what each product uses and keeps; and
 //!   `requests/<product>.json` the snapshots eviction asks each product to delete.
 //! - **The environment files** are `environments/<owner>/<name>.json` in eevee's config folder
 //!   (beside `config.toml`, or the file `$EEVEE_CONFIG` names), one per repository, shared by every
@@ -20,13 +20,15 @@
 //!   build = "coreweave"                                # the provider stores are built on
 //!   budget_gb = 50                                     # stores and products' kept snapshots, together
 //!   remote = "https://github.com/{repo}.git"           # where eevee clones each repository from
+//!   clones = "/var/cache/eevee-clones"                 # where the clones go, when not in state
 //!   ```
 //!
 //! **Builds** happen only through [`Stores::sync`] (`eevee-env store sync`, which a product or a
 //! timer runs, such as every 15 minutes): for each repository whose file names a store, it reads
 //! the default branch on the remote through eevee's own clone and, when a store is due
 //! ([`crate::stores::Index::sync`]), starts [`Stores::build`] in a session of its own, one per
-//! repository at a time (a `flock` on `build.lock`); a build that failed waits [`RETRY_AFTER`]
+//! repository at a time (a `flock` on `build.lock`; a build that finds it held waits for that
+//! build and says what it did); a build that failed waits [`RETRY_AFTER`]
 //! before the same state builds again. Then it evicts ([`Stores::evict`]). A build is
 //! [`crate::stores::build`] in eevee's layout ([`crate::stores::CHECKOUT`],
 //! [`crate::stores::ARCHIVES`], [`crate::stores::SETTINGS_FILE`]), with
@@ -83,6 +85,7 @@ use crate::stores::{
     self, ARCHIVES, Build, BuildFailed, CHECKOUT, Doomed, Due, Git, Index, Kept, LastBuild, Lookup,
     PARTS, Policy, ROOT, SETTINGS_FILE, Spared, Store, Target, digest, recipe_key,
 };
+use eevee_sandbox::spawn::Spawn;
 
 /// The variable naming the state folder to use instead of the default one.
 pub const STATE_VARIABLE: &str = "EEVEE_STATE";
@@ -99,6 +102,10 @@ pub const RETRY_AFTER: i64 = 6 * 3600;
 pub const BUILD_LIMIT: Duration = Duration::from_secs(60 * 60);
 /// How much longer than its build the setup environment may live, for its teardown and delete.
 const LIFETIME_MARGIN: Duration = Duration::from_secs(5 * 60);
+/// How long a build that finds another build of its repository running waits for it to end.
+pub const BUILD_WAIT: Duration = Duration::from_secs(BUILD_LIMIT.as_secs() + 10 * 60);
+/// How often a build waiting for another tries the lock.
+const WAIT_STEP: Duration = Duration::from_millis(250);
 /// How long a build's checkout may take.
 const CHECKOUT_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// How long a product's report of what it uses counts: one older is a product that stopped
@@ -209,6 +216,7 @@ pub struct Stores {
     environments: PathBuf,
     config: Config,
     recent: i64,
+    build_wait: Duration,
 }
 
 impl Stores {
@@ -231,6 +239,7 @@ impl Stores {
             environments,
             config,
             recent: stores::RECENT_USE,
+            build_wait: BUILD_WAIT,
         }
     }
 
@@ -238,6 +247,13 @@ impl Stores {
     /// [`stores::RECENT_USE`], such as a test's.
     pub fn recent_use(mut self, seconds: i64) -> Stores {
         self.recent = seconds.clamp(0, stores::RECENT_USE);
+        self
+    }
+
+    /// Waits at most wait, less than [`BUILD_WAIT`], for another build of a repository to end
+    /// ([`Stores::build`]), such as a test's.
+    pub fn build_wait(mut self, wait: Duration) -> Stores {
+        self.build_wait = wait.min(BUILD_WAIT);
         self
     }
 
@@ -360,10 +376,33 @@ impl Stores {
         Ok(template.replace("{repo}", repo))
     }
 
-    /// The folder of repo's clone and builds.
+    /// The folder of repo's build record, lock, and logs, and of its clone unless
+    /// `[stores] clones` names another folder: `repos/<owner>/<name>`, two folders, since an owner
+    /// holds no `/` but either part may hold `-`, so no two repositories share one.
     fn repo_folder(&self, repo: &str) -> Result<PathBuf, String> {
         let (owner, name) = repo_name(repo)?;
-        Ok(self.folder.join("repos").join(format!("{owner}-{name}")))
+        Ok(self.folder.join("repos").join(owner).join(name))
+    }
+
+    /// Where eevee's clone of repo is: `<clones>/<owner>/<name>` when `[stores] clones` names a
+    /// folder, which must be an absolute path, else `clone` in [`Stores::repo_folder`].
+    fn clone_path(&self, repo: &str) -> Result<PathBuf, String> {
+        let Some(clones) = self
+            .config
+            .setting(SECTION, "clones")
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(self.repo_folder(repo)?.join("clone"));
+        };
+        let clones = PathBuf::from(clones);
+        if !clones.is_absolute() {
+            return Err(format!(
+                "[stores] clones must be an absolute path, not `{}`",
+                clones.display()
+            ));
+        }
+        let (owner, name) = repo_name(repo)?;
+        Ok(clones.join(owner).join(name))
     }
 
     /// The stores the index records, each last used when the index or any product says.
@@ -588,15 +627,19 @@ impl Stores {
             .map_err(|e| format!("couldn't write {}: {e}", dir.join("build.json").display()))
     }
 
-    /// eevee's clone of repo, made from `[stores] remote` when there is none: blob-less, as
-    /// lockfiles are compared by blob ID.
+    /// eevee's clone of repo ([`Stores::clone_path`]), made from `[stores] remote` when there is
+    /// none: blob-less, as lockfiles are compared by blob ID.
     fn clone_of(&self, repo: &str) -> Result<PathBuf, String> {
-        let clone = self.repo_folder(repo)?.join("clone");
+        let clone = self.clone_path(repo)?;
         if clone.join(".git").is_dir() {
             return Ok(clone);
         }
         let remote = self.remote(repo)?;
-        let making = clone.with_file_name(format!(".clone.{}", std::process::id()));
+        let making = clone.with_file_name(format!(
+            ".{}.{}",
+            name_of(&clone).unwrap_or_default(),
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&making);
         fs::create_dir_all(clone.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
         let out = std::process::Command::new("git")
@@ -605,7 +648,7 @@ impl Stores {
             .arg(&making)
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(std::process::Stdio::null())
-            .output()
+            .output_locked()
             .map_err(|e| format!("git didn't start: {e}"))?;
         if !out.status.success() {
             let _ = fs::remove_dir_all(&making);
@@ -768,7 +811,7 @@ impl Stores {
             });
         }
         let status = command
-            .status()
+            .status_locked()
             .map_err(|e| format!("couldn't start a build: {e}"))?;
         match status.success() {
             true => Ok(()),
@@ -776,9 +819,12 @@ impl Stores {
         }
     }
 
-    /// Builds a store of repo from its default branch's newest commit on the remote, unless
-    /// another build of it runs, then evicts. Returns what it did, a line for the build and one
-    /// for each store eviction deleted.
+    /// Builds a store of repo from its default branch's newest commit on the remote, then
+    /// evicts. Returns what it did, a line for the build and one for each store eviction deleted.
+    ///
+    /// When another build of repo runs, it builds nothing: it waits for that build to end, at most
+    /// [`BUILD_WAIT`], and returns what it did, so the caller finds its store in the index, or its
+    /// error. When that build left no end in its record, as when it was killed, this one builds.
     pub fn build(&self, repo: &str) -> Result<Vec<String>, String> {
         self.ready()?;
         let dir = self.repo_folder(repo)?;
@@ -788,8 +834,15 @@ impl Stores {
             .append(true)
             .open(dir.join("build.lock"))
             .map_err(|e| e.to_string())?;
-        let Some(_held) = try_flock(&lock).map_err(|e| e.to_string())? else {
-            return Ok(vec![format!("{repo}: a build of its store runs already")]);
+        let _held = match try_flock(&lock).map_err(|e| e.to_string())? {
+            Some(held) => held,
+            None => {
+                let held = self.wait_for_build(repo, &lock)?;
+                if let Some(said) = self.what_it_built(repo) {
+                    return said;
+                }
+                held
+            }
         };
         let env = match self.environment(repo, &Format::default())? {
             Some(env) if env.file.store.is_some() => env,
@@ -846,6 +899,65 @@ impl Stores {
                 Err(lines.join("\n"))
             }
         }
+    }
+
+    /// Waits for the build of repo that holds lock to end, at most `build_wait`, then takes lock.
+    fn wait_for_build<'a>(&self, repo: &str, lock: &'a fs::File) -> Result<Flock<'a>, String> {
+        let deadline = Instant::now() + self.build_wait;
+        loop {
+            if let Some(held) = try_flock(lock).map_err(|e| e.to_string())? {
+                return Ok(held);
+            }
+            if stopping() {
+                return Err(format!(
+                    "{repo}: stopped while waiting for the build of its store that runs"
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "{repo}: a build of its store still runs after {} min of waiting for it; eevee-env store status shows it",
+                    self.build_wait.as_secs() / 60
+                ));
+            }
+            std::thread::sleep(WAIT_STEP);
+        }
+    }
+
+    /// What the last build of repo did, from its record, as [`Stores::build`] says it; None when
+    /// the record holds no end, as when that build was killed. Called once the build this waited
+    /// for let go of the lock, the record is that build's: it writes its end before it evicts, so
+    /// the record can't say when that build ended against when this began waiting. Only a build
+    /// that failed before it wrote a record, such as one with no environment file, leaves an
+    /// earlier build's record, whose age the line says.
+    fn what_it_built(&self, repo: &str) -> Option<Result<Vec<String>, String>> {
+        let record = self.build_record(repo);
+        let ended = record["ended_at"].as_i64()?;
+        let run = format!(
+            "{}, ended {}",
+            record["run"].as_str().unwrap_or("?"),
+            ago(stores::now() - ended)
+        );
+        if record["ok"] != true {
+            let error = record["error"].as_str().unwrap_or("it left no error");
+            return Some(Err(format!(
+                "{repo}: waited for the build of its store that ran ({run}), which failed: {error}"
+            )));
+        }
+        let snapshot = record["snapshot"].as_str().unwrap_or_default();
+        Some(
+            match self.read().into_iter().find(|s| s.snapshot == snapshot) {
+                Some(store) => Ok(vec![format!(
+                    "{repo}: waited for the build of its store that ran ({run}), which built a store of {} in {} s, {}, snapshot {}",
+                    store.short_commit(),
+                    record["seconds"],
+                    stores::size(store.size_bytes),
+                    store.snapshot
+                )]),
+                None => Err(format!(
+                    "{repo}: waited for the build of its store that ran ({run}), which built snapshot {snapshot}, but the index no longer holds it"
+                )),
+            },
+        )
     }
 
     /// The build itself: the default branch's head, the setup environment, its snapshot, and the
@@ -1337,10 +1449,11 @@ pub struct SessionPlacement {
 /// out over the same files, as the start did; the agent's work since, which that environment
 /// lacks, is the product's to carry (README's "Pausing and resuming").
 ///
-/// eevee puts a session's mounts in one put, which carries at most 64 MiB, so today a pack
-/// larger than that can't reach a session this way: a lookup's `pack_most` keeps a hit's under
-/// it, and a near miss whose pack is larger is topped up ([`Stores::prepare`]), whose setup
-/// environment takes any pack in parts, and the session starts from [`Topped::session`].
+/// eevee puts a session's mounts in parts, up to 256 MiB together, so a hit's pack, which a
+/// lookup's `pack_most` bounds, reaches a session this way when `pack_most` is up to that; a
+/// larger mount is refused when the session starts. A near miss is topped up
+/// ([`Stores::prepare`]), whose setup environment takes any pack in parts, and the session
+/// starts from [`Topped::session`].
 pub fn session_from(
     from: FromStore,
     folder: &Path,
@@ -1945,7 +2058,7 @@ mod tests {
     #[test]
     fn a_process_that_runs_is_alive_and_one_that_ended_is_not() {
         assert!(alive(std::process::id() as i64));
-        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let mut child = std::process::Command::new("true").spawn_locked().unwrap();
         let pid = child.id() as i64;
         child.wait().unwrap();
         assert!(!alive(pid));

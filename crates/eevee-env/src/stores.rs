@@ -51,6 +51,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::file::EnvironmentFile;
+use eevee_sandbox::spawn::Spawn;
 
 /// The most bytes of objects a hit's checkout pack may take by default: a product puts it in an
 /// environment with its other files, and a put carries at most 64 MiB. A change further from the
@@ -878,7 +879,7 @@ impl Git {
             .stderr(Stdio::piped())
             .process_group(0);
         let mut child = command
-            .spawn()
+            .spawn_locked()
             .map_err(|e| format!("git didn't start: {e}"))?;
         let writer = input.map(|bytes| {
             let mut stdin = child.stdin.take().expect("piped");
@@ -1115,7 +1116,7 @@ impl Git {
                     .env_remove("GIT_DIR")
                     .env_remove("GIT_WORK_TREE")
                     .stdin(Stdio::null())
-                    .output()
+                    .output_locked()
                     .map_err(|e| format!("git didn't start: {e}"))?;
                 match out.status.success() {
                     true => Ok(()),
@@ -2071,7 +2072,7 @@ mod tests {
             let out = Command::new("sh")
                 .args(["-c", script])
                 .current_dir(cwd)
-                .output()
+                .output_locked()
                 .unwrap();
             assert!(
                 out.status.success(),
@@ -2102,7 +2103,7 @@ mod tests {
         let out = Command::new("sh")
             .args(["-c", &script, "sh", head, base])
             .current_dir(&env)
-            .output()
+            .output_locked()
             .unwrap();
         assert!(
             out.status.success(),

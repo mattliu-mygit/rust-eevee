@@ -27,6 +27,7 @@ use eevee_sandbox::types::{CreateRequest, EnvironmentDefinition, Network, Resour
 use serde_json::{Value, json};
 
 use crate::support::{Folder, stand_in};
+use eevee_sandbox::spawn::Spawn;
 
 pub const IMAGE: &str = "registry.example.com/agents:1";
 
@@ -467,7 +468,7 @@ pub fn hermetic(name: &str) -> bool {
         .env("TMPDIR", std::env::temp_dir())
         .env("HOME", home.path())
         .env(CHILD_VAR, name)
-        .output()
+        .output_locked()
         .unwrap();
     assert!(
         child.status.success(),

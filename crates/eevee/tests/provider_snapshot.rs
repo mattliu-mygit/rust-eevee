@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use eevee::error::Kind;
 use eevee::events::Event;
 use eevee::spec::{Level, Login, Placement, SNAPSHOT_FOLDER};
+use eevee_sandbox::spawn::Spawn;
 use eevee_sandbox::types::{CreateRequest, EnvironmentDefinition, Network, Resources, SnapshotId};
 use provider::*;
 use serde_json::json;
@@ -998,7 +999,7 @@ fn a_before_commands_processes_are_stopped_before_the_start_check() {
     let pid = std::fs::read_to_string(&pid).unwrap();
     let alive = std::process::Command::new("kill")
         .args(["-0", pid.trim()])
-        .status()
+        .status_locked()
         .unwrap()
         .success();
     assert!(

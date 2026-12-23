@@ -23,6 +23,7 @@ use eevee::spec::{
     Additions, Agent, ClaudeOptions, Effort, Level, Login, McpServer, Placement, Profile, RunSpec,
     Settings,
 };
+use eevee_sandbox::spawn::Spawn;
 use serde_json::{Value, json};
 use support::{Folder, stand_in};
 
@@ -1400,7 +1401,7 @@ fn assert_exited(pid: i64) {
     loop {
         let out = std::process::Command::new("/bin/ps")
             .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output()
+            .output_locked()
             .unwrap();
         if String::from_utf8_lossy(&out.stdout).trim().is_empty() {
             return;
@@ -1861,7 +1862,7 @@ fn a_turns_claude_has_ended_when_the_turn_has() {
     let running = |pid: i64| {
         let out = std::process::Command::new("/bin/ps")
             .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output()
+            .output_locked()
             .unwrap();
         let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
         !stat.is_empty() && !stat.starts_with('Z')

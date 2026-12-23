@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 
 use eevee_env::prepare::{self, Layout};
 use eevee_env::{Changes, Context, Minted, SecretValue, Setup};
+use eevee_sandbox::spawn::Spawn;
 
 /// A fresh folder for one test, removed first.
 fn folder(name: &str) -> PathBuf {
@@ -29,7 +30,7 @@ fn run(dir: &Path, argv: &[String], input: &[u8], env: &[(&str, &Path)]) -> (i32
         // SETUP_RUN stops its whole process group past its time, as a provider runs each command
         // in a group of its own.
         .process_group(0)
-        .spawn()
+        .spawn_locked()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let input = input.to_vec();
@@ -116,7 +117,7 @@ fn try_sh(
         .args(args)
         .current_dir(dir)
         .envs(env.iter().copied())
-        .output()
+        .output_locked()
         .unwrap();
     (
         out.status.success(),

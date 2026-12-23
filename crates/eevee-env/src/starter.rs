@@ -9,7 +9,8 @@
 //! JavaScript project's `node_modules` and Python project's `.venv` as archives, pruned, and 2
 //! kept. Lockfiles under a skipped folder ([`crate::skipped_folder`]: vendored or generated
 //! folders, test fixtures, test data, and examples) are left out, by the rule the steps and store
-//! builds share. Work environments reach no host (`work_network` off).
+//! builds share, as are those whose path the file can't name, such as one with a control
+//! character, which git allows. Work environments reach no host (`work_network` off).
 //!
 //! The image is the caller's: a product passes its default image, or [`IMAGE_PLACEHOLDER`] for
 //! the user to replace. The file's `generated` key says who wrote it and what to check, and that
@@ -52,7 +53,9 @@ pub fn starter(files: &[String], image: &str, repo: &str, writer: &str) -> Start
     let mut lockfiles: BTreeSet<String> = BTreeSet::new();
     let mut archive: BTreeSet<String> = BTreeSet::new();
     for file in files {
-        if crate::in_skipped_folder(file) {
+        // A path the file can't name, such as one with a control character, which git allows,
+        // is left out like a skipped folder's.
+        if !crate::steps::plain_relative(file) || crate::in_skipped_folder(file) {
             continue;
         }
         let (dir, name) = file.rsplit_once('/').unwrap_or(("", file.as_str()));
@@ -70,15 +73,13 @@ pub fn starter(files: &[String], image: &str, repo: &str, writer: &str) -> Start
             "" => format!("{}/{folder}", crate::stores::CHECKOUT),
             dir => format!("{}/{dir}/{folder}", crate::stores::CHECKOUT),
         };
-        match tool {
-            Tool::Npm | Tool::Pnpm | Tool::Yarn | Tool::Bun => {
-                archive.insert(under("node_modules"));
-            }
-            Tool::Uv | Tool::Pip => {
-                archive.insert(under(".venv"));
-            }
-            Tool::Go | Tool::Cargo => {}
-        }
+        let folder = match tool {
+            Tool::Npm | Tool::Pnpm | Tool::Yarn | Tool::Bun => Some(under("node_modules")),
+            Tool::Uv | Tool::Pip => Some(under(".venv")),
+            Tool::Go | Tool::Cargo => None,
+        };
+        // A folder the store may not archive, such as one under the checkout's `.git`, isn't.
+        archive.extend(folder.filter(|f| crate::stores::archive_allowed(f)));
     }
     let generated = json!({
         "note": format!("{writer} wrote this file for {repo} from the lockfiles on its default branch. Check its image, setup, hosts, and store, then delete this key: {writer} never writes the file again, and while the key is here, work whose setup fails says {writer} wrote it."),
@@ -259,5 +260,32 @@ mod tests {
         assert!(made.value["setup"].is_null() && made.tools.is_empty());
         assert!(made.file.setup.is_none() && made.file.store.is_none());
         assert_eq!(made.file.image, IMAGE_PLACEHOLDER);
+    }
+
+    #[test]
+    fn a_path_the_file_cant_name_is_left_out() {
+        let made = starter(
+            &files(&[
+                "web\napp/package-lock.json",
+                "bad\u{7f}/uv.lock",
+                "tab\there/go.sum",
+                "/abs/bun.lock",
+                "a//b/yarn.lock",
+                ".git/package-lock.json",
+                "api/package-lock.json",
+            ]),
+            IMAGE_PLACEHOLDER,
+            "o/r",
+            "eevee-env",
+        );
+        assert_eq!(made.tools, [Tool::Npm]);
+        assert_eq!(
+            made.value["store"]["lockfiles"],
+            json!(["**/package-lock.json"])
+        );
+        assert_eq!(
+            made.value["store"]["archive"],
+            json!([".cache", "head/api/node_modules"])
+        );
     }
 }

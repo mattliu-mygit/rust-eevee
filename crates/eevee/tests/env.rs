@@ -18,6 +18,7 @@ use eevee::spec::{
     Additions, Agent, ClaudeOptions, CodexOptions, CursorOptions, DevinOptions, Level, Login,
     Placement, Profile, RunSpec, Settings,
 };
+use eevee_sandbox::spawn::Spawn;
 use support::{Folder, Recorded, recording_stand_in};
 
 const ALL: [Cli; 4] = [Cli::Claude, Cli::Codex, Cli::Devin, Cli::Cursor];
@@ -193,7 +194,7 @@ fn the_environment_holds_only_the_allowlist_and_additions() {
         .envs(&env)
         .current_dir(&workdir)
         .stdin(Stdio::null())
-        .status()
+        .status_locked()
         .unwrap();
     assert!(status.success());
     let seen = Recorded::read(&record);
@@ -551,7 +552,7 @@ fn a_parent_variable_that_isnt_utf8_is_skipped() {
             .env("LC_ALL", OsString::from_vec(b"en_US.\xff".to_vec()))
             .env(OsString::from_vec(b"NOT_\xffUTF8".to_vec()), "1")
             .env(CHILD_VAR, name)
-            .output()
+            .output_locked()
             .unwrap();
         assert!(
             child.status.success(),

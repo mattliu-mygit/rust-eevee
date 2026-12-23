@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Kind};
 use crate::spec::RunSpec;
+use eevee_sandbox::spawn::Spawn;
 
 /// How long a stopped CLI gets between `SIGTERM` and `SIGKILL`, and how long the stream's last
 /// lines get to arrive after the CLI exits.
@@ -150,8 +151,10 @@ fn processes() -> Vec<Row> {
     let Ok(out) = std::process::Command::new("/bin/ps")
         .args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="])
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .output()
+        .spawn_locked()
+        .and_then(std::process::Child::wait_with_output)
     else {
         return Vec::new();
     };

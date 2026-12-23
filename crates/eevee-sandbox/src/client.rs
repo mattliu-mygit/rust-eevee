@@ -40,6 +40,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::error::{Error, ErrorKind};
+use crate::spawn::Spawn;
 use crate::types::*;
 
 /// The contract versions this client speaks.
@@ -148,7 +149,7 @@ impl Provider {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_locked()
             .map_err(|e| error(ErrorKind::Provider, format!("can't start {program}: {e}")))?;
         let stderr = Arc::new(Stderr::default());
         let pipe = child.stderr.take().expect("stderr is piped");
@@ -582,7 +583,8 @@ fn initialize(connection: &Arc<Connection>, options: &Value) -> Result<Capabilit
 
 /// Fails every waiting call once the provider process has exited. Its stdout closing does that
 /// too, but on macOS another process spawned at the same moment can inherit the pipe and hold it
-/// open, because the standard library sets close-on-exec there only after creating the pipe.
+/// open, because the standard library sets close-on-exec there only after creating the pipe, when
+/// that process isn't started under [`crate::spawn`]'s lock.
 fn watch(connection: &Connection, child: &Mutex<Child>) {
     loop {
         std::thread::sleep(EXIT_POLL);

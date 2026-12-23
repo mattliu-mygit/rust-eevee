@@ -23,6 +23,7 @@ use eevee::once::{Outcome, Usage, run_once};
 use eevee::spec::{
     Additions, Agent, DevinOptions, Effort, Level, Login, Placement, Profile, RunSpec, Settings,
 };
+use eevee_sandbox::spawn::Spawn;
 use serde_json::{Value, json};
 use support::{Folder, Recorded, assert_same_command_line, stand_in};
 
@@ -1280,7 +1281,7 @@ fn the_stream_becomes_events() {
 fn alive(pid: i32) -> bool {
     let out = std::process::Command::new("/bin/ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
+        .output_locked()
         .unwrap();
     let stat = String::from_utf8_lossy(&out.stdout);
     !stat.trim().is_empty() && !stat.trim().starts_with('Z')
@@ -1693,7 +1694,7 @@ fn rejected_rules_become_a_hook_and_deny_rules() {
             .current_dir(setup.workdir())
             .stdin(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .spawn()
+            .spawn_locked()
             .unwrap();
         use std::io::Write;
         (child.stdin.take().unwrap())

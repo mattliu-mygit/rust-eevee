@@ -32,6 +32,10 @@
 //! `--sandbox` or `--add-dir`, also takes, so the run that starts a session and those that resume
 //! it run alike.
 //!
+//! An effort goes as `-c model_reasoning_effort="<effort>"`. `codex exec` takes one its model
+//! doesn't list without an error, and has no model list to ask, so [`super::run_once`] sends it
+//! unchecked; [`super::run_once_on`] first checks it against a shared app-server's `model/list`.
+//!
 //! An answer schema goes to Codex as its strict mode takes it ([`strict_schema`]), in a file in the
 //! run's folder (`--output-schema`); the answer is checked against the schema as given, after the
 //! nulls Codex gives for fields the schema left optional are dropped ([`without_optional_nulls`]).

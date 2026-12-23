@@ -625,15 +625,38 @@ fn check_effort(conn: &Conn, model: Option<&str>, effort: &str) -> Result<(), Er
              checked against model/list"
         )));
     };
-    let models = models(conn).map_err(|error| {
-        Error::new(
-            error.kind,
-            format!(
-                "codex: the effort {effort} can't be checked against model/list: {}",
-                error.message
-            ),
-        )
-    })?;
+    let models = models(conn).map_err(|error| unchecked(effort, error))?;
+    check_listed(
+        &models,
+        model,
+        effort,
+        "the thread's",
+        "send the turn without one",
+    )
+}
+
+/// `error`, why `model/list` couldn't be had, saying the effort `effort` couldn't be checked.
+pub(crate) fn unchecked(effort: &str, error: Error) -> Error {
+    Error::new(
+        error.kind,
+        format!(
+            "codex: the effort {effort} can't be checked against model/list: {}",
+            error.message
+        ),
+    )
+}
+
+/// Refuses `effort` unless `models`, `model/list`'s, lists `model` once, with that effort, for
+/// a session's turn ([`check_effort`]) and a one-shot run (`crate::once::run_once_on`). `whose`
+/// says whose model it is ("the thread's"), and `without` how to go on unchecked. A model listed
+/// twice is `Protocol`.
+pub(crate) fn check_listed(
+    models: &[ModelInfo],
+    model: &str,
+    effort: &str,
+    whose: &str,
+    without: &str,
+) -> Result<(), Error> {
     let mut listed = models.iter().filter(|info| info.id == model);
     match (listed.next(), listed.next()) {
         (Some(info), None) if info.supported_efforts.iter().any(|known| known == effort) => Ok(()),
@@ -645,8 +668,8 @@ fn check_effort(conn: &Conn, model: Option<&str>, effort: &str) -> Result<(), Er
             }
         ))),
         (None, _) => Err(refused(format!(
-            "codex: model/list doesn't list the thread's model {model}, so the effort {effort} \
-             can't be checked; send the turn without one"
+            "codex: model/list doesn't list {whose} model {model}, so the effort {effort} can't \
+             be checked; {without}"
         ))),
         (Some(_), Some(_)) => Err(protocol(format!(
             "codex's model/list lists the model {model} more than once"
