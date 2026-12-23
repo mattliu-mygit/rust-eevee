@@ -16,11 +16,22 @@
 //! Devin gets every rule as a reject rule (`DevinOptions::reject`), whose hook tells the agent
 //! no and lets its turn go on, where a deny rule alone would end the turn with no answer; eevee
 //! keeps them as deny rules too, which end the turn on a call the hook lets through. Claude Code
-//! gets them as `--disallowedTools`, which refuses the call and lets the turn go on. Codex has
-//! no rules by command or path: its sandbox is the boundary at `ask` and `auto`, and a chat
-//! with the deny list at `full` is refused ([`crate::ChatConfig::session_spec`]).
+//! gets them as `--disallowedTools`, which refuses the call and lets the turn go on.
+//!
+//! Codex has no rules by command or path, so a Codex chat with the deny list runs only where
+//! Codex itself stops what the list is for: at `ask`, where it asks before each command it
+//! doesn't trust, or at `auto` with `profile.network` off, where its sandbox keeps the agent's
+//! writes in the workdir and its commands off the network, so a push, a GitHub write, or `ssh`
+//! fails. At `auto` with the network on, `git push`, `gh pr merge`, and `ssh host` would run
+//! without asking, and at `full` anything would, so a chat there is refused
+//! ([`crate::ChatConfig::session_spec`]).
+//!
+//! On every CLI, the folders the agent may use besides its workdir (`profile.folders`: Claude
+//! Code's `--add-dir`, the writable roots of Codex's sandbox) keep clear of the product's state
+//! folder, as one that held, was, or lay in it would let Codex write `chats` and answer its own
+//! approvals there.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// The commands refused, by the words they start with.
 const COMMANDS: &[&str] = &[
@@ -154,6 +165,36 @@ struct Denied {
 }
 
 impl Places {
+    /// Refused when one of `folders`, the folders the agent may use besides its workdir
+    /// (`profile.folders`), holds the state folder, is it, or lies in it, or isn't an absolute
+    /// path without `..`, which can't be checked. Each is compared as written and, when it
+    /// exists, with its links resolved, so a link to the state folder is refused too.
+    pub(crate) fn check_folders(&self, folders: &[PathBuf]) -> Result<(), String> {
+        let resolved = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+        let state = [self.plugin_state.clone(), resolved(&self.plugin_state)];
+        for folder in folders {
+            if !folder.is_absolute() || folder.components().any(|c| c == Component::ParentDir) {
+                return Err(format!(
+                    "profile.folders: {} isn't an absolute path without `..`, so the deny list \
+                     can't tell whether it holds the state folder",
+                    folder.display()
+                ));
+            }
+            let overlaps = [folder.clone(), resolved(folder)].iter().any(|folder| {
+                (state.iter()).any(|state| folder.starts_with(state) || state.starts_with(folder))
+            });
+            if overlaps {
+                return Err(format!(
+                    "profile.folders: {} holds, is, or lies in the state folder {}, where the \
+                     agent could answer its own approvals; the deny list keeps the agent out of it",
+                    folder.display(),
+                    self.plugin_state.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// HOME's paths; each of the state's entries but the writable ones, and `chats` even before
     /// it exists; and `workdir`'s agent config. Refused when a writable entry isn't a plain name
     /// in the state folder, or is `chats`.
@@ -371,6 +412,25 @@ mod tests {
             let refused = claude(&places, &workdir).unwrap_err();
             assert!(refused.contains("isn't a plain name"), "{refused}");
             assert!(devin(&places, &workdir).is_err());
+        }
+    }
+
+    #[test]
+    fn a_folder_linked_to_the_state_folder_is_refused() {
+        let (temp, places, workdir) = places();
+        let other = temp.0.join("other");
+        std::fs::create_dir(&other).unwrap();
+        // A folder beside the state is the agent's to use; one in it isn't, even in a writable
+        // entry.
+        places.check_folders(&[other]).unwrap();
+        places.check_folders(&[workdir]).unwrap_err();
+        let (to_state, to_chats) = (temp.0.join("to-state"), temp.0.join("to-chats"));
+        std::os::unix::fs::symlink(&places.plugin_state, &to_state).unwrap();
+        std::fs::create_dir(places.plugin_state.join("chats")).unwrap();
+        std::os::unix::fs::symlink(places.plugin_state.join("chats"), &to_chats).unwrap();
+        for link in [to_state, to_chats] {
+            let refused = places.check_folders(&[link]).unwrap_err();
+            assert!(refused.contains("holds, is, or lies in"), "{refused}");
         }
     }
 

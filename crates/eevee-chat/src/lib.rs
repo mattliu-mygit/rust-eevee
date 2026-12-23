@@ -156,13 +156,14 @@ impl ChatConfig {
     /// | --- | --- | --- | --- |
     /// | Claude | `--mcp-config`, allowed as `mcp__<name>` | `--allowedTools` | `--disallowedTools` |
     /// | Devin | ACP's `mcpServers`, allowed as `mcp__<name>__*` | allow rules | reject rules |
-    /// | Codex | the thread's config, approved (`approved_mcp_servers`) | none: its sandbox decides | none: its sandbox, at `ask` and `auto`; refused at `full` |
+    /// | Codex | the thread's config, approved (`approved_mcp_servers`) | none: its sandbox decides | none: Codex asks at `ask`, and its sandbox holds at `auto` with `profile.network` off; refused otherwise |
     /// | Cursor, other ACP agents | ACP's `mcpServers`, each call following the level | none | refused |
     ///
     /// The tool server gets the chat's id in [`tools::CHAT_VAR`]. Reads a CLI can't take are
     /// left out, which only means it asks more; a deny list a CLI can't take refuses the
     /// session, as does a server name other than letters, digits, `-`, and `_`, or one the
-    /// spec's servers already use.
+    /// spec's servers already use. With the deny list, a folder of `profile.folders` that holds,
+    /// is, or lies in the product's state folder refuses the session too ([`deny`] says why).
     pub fn session_spec(
         &self,
         chat: &ChatId,
@@ -190,7 +191,11 @@ impl ChatConfig {
                 env: BTreeMap::from([(tools::CHAT_VAR.to_string(), chat.to_string())]),
             });
         }
+        if let Some(places) = &self.deny {
+            places.check_folders(&spec.profile.folders)?;
+        }
         let workdir = spec.workdir.clone();
+        let (level, network) = (spec.profile.level, spec.profile.network);
         match &mut spec.agent {
             Agent::Claude { options, .. } => {
                 options
@@ -214,15 +219,21 @@ impl ChatConfig {
                     options.reject.extend(deny::devin(places, &workdir)?);
                 }
             }
-            // Codex has no rules by tool, command, or path. Its sandbox keeps the agent's
-            // writes in the workdir at `ask` and `auto`, which the TDD takes as its deny list;
-            // at `full` nothing would hold it.
+            // Codex has no rules by tool, command, or path: only its own asking at `ask`, or
+            // its sandbox at `auto` with the network off, stops what the deny list is for.
             Agent::Codex { options, .. } => {
                 options.approved_mcp_servers.extend(server.cloned());
-                if self.deny.is_some() && spec.profile.level == Level::Full {
-                    return Err("codex: at level full nothing would refuse the chat's deny list; run it at \
-                         ask or auto"
-                        .into());
+                let unheld = match level {
+                    Level::Full => Some("at level full"),
+                    Level::Auto if network => Some("at level auto with profile.network on"),
+                    _ => None,
+                };
+                if let (Some(unheld), Some(_)) = (unheld, &self.deny) {
+                    return Err(format!(
+                        "codex: {unheld}, commands such as `git push` and `ssh` run without \
+                         asking, so nothing would refuse the chat's deny list; run it at ask, or \
+                         at auto with profile.network false"
+                    ));
                 }
             }
             Agent::Cursor { .. } | Agent::Acp { .. } if self.deny.is_some() => {
@@ -440,14 +451,28 @@ mod tests {
         spec.check().unwrap();
     }
 
+    /// `config` with `change` made to each spec it makes.
+    fn with(
+        mut config: ChatConfig,
+        change: impl Fn(&mut RunSpec) + Send + Sync + 'static,
+    ) -> ChatConfig {
+        let spec = config.spec;
+        config.spec = Box::new(move |chat, settings| {
+            let mut made = spec(chat, settings)?;
+            change(&mut made);
+            Ok(made)
+        });
+        config
+    }
+
     #[test]
-    fn codex_relies_on_its_sandbox_but_at_full_and_takes_the_server_to_eevee() {
+    fn codex_takes_the_deny_list_only_where_it_asks_or_its_sandbox_holds() {
         let chat = ChatId::new().unwrap();
         let codex = Agent::Codex {
             model: None,
             options: CodexOptions::default(),
         };
-        let spec = config(codex.clone(), Level::Auto)
+        let spec = config(codex.clone(), Level::Ask)
             .session_spec(&chat, &json!({}))
             .unwrap();
         // No rules to add; eevee's Codex session puts the server in its thread's config,
@@ -458,11 +483,70 @@ mod tests {
         assert_eq!(options.approved_mcp_servers, ["chat"]);
         assert_eq!(spec.additions.mcp_servers[0].name, "chat");
         spec.check().unwrap();
-        let refused = config(codex.clone(), Level::Full).session_spec(&chat, &json!({}));
-        assert!(refused.unwrap_err().contains("codex: at level full"));
-        let mut no_deny = config(codex, Level::Full);
-        no_deny.deny = None;
-        assert!(no_deny.session_spec(&chat, &json!({})).is_ok());
+        for (level, network, refused) in [
+            (Level::Ask, true, None),
+            (Level::Auto, false, None),
+            (
+                Level::Auto,
+                true,
+                Some("codex: at level auto with profile.network on"),
+            ),
+            (Level::Full, false, Some("codex: at level full")),
+            (Level::Full, true, Some("codex: at level full")),
+        ] {
+            let mut config = with(config(codex.clone(), level), move |spec| {
+                spec.profile.network = network;
+            });
+            let made = config.session_spec(&chat, &json!({}));
+            match refused {
+                None => assert!(made.is_ok(), "{level:?} {network}: {made:?}"),
+                Some(why) => {
+                    let refused = made.unwrap_err();
+                    assert!(refused.contains(why), "{refused}");
+                    assert!(refused.contains("profile.network false"), "{refused}");
+                }
+            }
+            config.deny = None;
+            assert!(config.session_spec(&chat, &json!({})).is_ok());
+        }
+    }
+
+    #[test]
+    fn with_the_deny_list_a_folder_keeps_clear_of_the_state_folder() {
+        let chat = ChatId::new().unwrap();
+        let claude = Agent::Claude {
+            model: None,
+            options: ClaudeOptions::default(),
+        };
+        let folders = |folder: &str| {
+            let folder = PathBuf::from(folder);
+            with(config(claude.clone(), Level::Ask), move |spec| {
+                spec.profile.folders = vec![PathBuf::from("/data"), folder.clone()];
+            })
+        };
+        for folder in [
+            "/nonexistent-state",
+            "/nonexistent-state/",
+            "/nonexistent-state/chats",
+            "/nonexistent-state/work/c1",
+            "/",
+        ] {
+            let refused = folders(folder).session_spec(&chat, &json!({})).unwrap_err();
+            assert!(
+                refused.contains("holds, is, or lies in"),
+                "{folder}: {refused}"
+            );
+        }
+        for folder in ["data", "/data/../nonexistent-state"] {
+            let refused = folders(folder).session_spec(&chat, &json!({})).unwrap_err();
+            assert!(refused.contains("without `..`"), "{folder}: {refused}");
+        }
+        for folder in ["/nonexistent-state-2", "/data/nonexistent-state"] {
+            assert!(folders(folder).session_spec(&chat, &json!({})).is_ok());
+        }
+        let mut config = folders("/nonexistent-state/chats");
+        config.deny = None;
+        assert!(config.session_spec(&chat, &json!({})).is_ok());
     }
 
     #[test]
