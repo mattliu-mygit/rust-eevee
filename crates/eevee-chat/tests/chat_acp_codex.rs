@@ -310,6 +310,35 @@ fn an_opening_says_its_notes_and_a_session_resumed_elsewhere_tells_the_agent() {
 }
 
 #[test]
+fn a_turn_past_its_timeout_ends_failed_saying_so_and_the_next_message_runs() {
+    let world = World::new("chat-devin-timeout");
+    let mut config = world.devin();
+    let made = config.spec;
+    config.spec = Box::new(move |chat, settings| {
+        let mut opening = made(chat, settings)?;
+        opening.spec.timeout = Duration::from_secs(1);
+        Ok(opening)
+    });
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
+    world.with_host(&config, || {
+        // "slow" holds its turn until eevee cancels it at the timeout.
+        actions::send(&world.store, &chat, "slow").unwrap();
+        let read = world.ended(&chat, 1);
+        assert_eq!(
+            said(&read),
+            [
+                item("user", "slow", ""),
+                item("ended", "Failed", "timed out after 1 s"),
+            ]
+        );
+        assert_eq!(world.logged("cancel").len(), 1);
+        actions::send(&world.store, &chat, "Hello?").unwrap();
+        let read = world.ended(&chat, 2);
+        assert_eq!(turn(&read, 2).last(), Some(&item("ended", "Completed", "")));
+    });
+}
+
+#[test]
 fn devin_stop_holds_the_queue_and_a_steer_stops_the_turn_and_runs_next() {
     let world = World::new("chat-devin-queue");
     let config = world.devin();

@@ -23,8 +23,10 @@
 //! When the agent can't resume the session, or start a turn on it, such as a session its CLI no
 //! longer has, the message runs on a new session instead, with a note saying the earlier
 //! messages are gone; a CLI that isn't installed fails the turn.
-//! A session whose turn fails, or that couldn't start a turn, is dropped, and the next message
-//! opens it again.
+//! A turn that runs past its spec's `timeout`, which eevee ends interrupted, as a stop, ends
+//! failed instead, its error saying "timed out after 30 min", so a product doesn't take it for
+//! the user's stop. A session whose turn fails, or that couldn't start a turn, is dropped, and
+//! the next message opens it again.
 //!
 //! When the user stops or steers a running turn, the store says the chat is stopping
 //! ([`Change::Stop`], [`Change::Steer`]): the polling loop tells the chat's thread, which
@@ -61,7 +63,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread::{Scope, ScopedJoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eevee::events::{ApprovalKind, EndReason, Event};
 use eevee::session::{Answer, Session, Turn};
@@ -319,7 +321,19 @@ impl Chat<'_> {
         if stored.head.workdir.as_ref() != Some(&open.workdir) {
             self.step(Step::Workdir(open.workdir.clone()))?;
         }
-        let (reason, error, halted) = self.drain(&turn, open.steers, signals, halt)?;
+        let (mut reason, mut error, halted) = self.drain(&turn, open.steers, signals, halt)?;
+        // eevee ends a turn past its spec's timeout interrupted, as a stop, which a product reads
+        // as the user's; the chat ends it failed, saying so. Such a turn's end came with an
+        // error, and its wait, which says it timed out, is over once its end is told.
+        if reason == EndReason::Interrupted
+            && error.is_some()
+            && turn
+                .wait()
+                .is_err_and(|e| e.kind == eevee::error::Kind::Timeout)
+        {
+            reason = EndReason::Failed;
+            error = Some(format!("timed out after {}", span(open.timeout)));
+        }
         if halted && reason == EndReason::Interrupted {
             self.step(Step::Item(note(STOPPED)?))?;
         }
@@ -350,6 +364,7 @@ impl Chat<'_> {
                 session,
                 steers: matches!(spec.agent, Agent::Codex { .. }),
                 workdir: spec.workdir.clone(),
+                timeout: spec.timeout,
             };
             Ok::<_, eevee::error::Error>((open, turn))
         };
@@ -631,11 +646,20 @@ impl Chat<'_> {
 }
 
 /// A chat's open session, whether its agent takes a steered message into its running turn
-/// (Codex), rather than stopping it, and the working folder it runs in.
+/// (Codex), rather than stopping it, the working folder it runs in, and its turns' time limit.
 struct Open {
     session: Session,
     steers: bool,
     workdir: PathBuf,
+    timeout: Duration,
+}
+
+/// `limit` for people: whole minutes as "30 min", any other as seconds, "90 s".
+fn span(limit: Duration) -> String {
+    match limit.as_secs() {
+        secs if secs >= 60 && secs % 60 == 0 => format!("{} min", secs / 60),
+        secs => format!("{secs} s"),
+    }
 }
 
 /// The line the agent reads before the user's message when the chat's session resumes in
@@ -775,5 +799,16 @@ impl Pieces {
         }
         self.started = false;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_time_limit_reads_in_whole_minutes_else_seconds() {
+        let said = [1, 60, 90, 1800].map(|secs| span(Duration::from_secs(secs)));
+        assert_eq!(said, ["1 s", "1 min", "90 s", "30 min"]);
     }
 }
