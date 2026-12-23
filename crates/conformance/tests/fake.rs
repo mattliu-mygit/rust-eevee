@@ -59,55 +59,9 @@ fn the_fake_passes_every_case_it_can_run() {
         .collect();
     assert_eq!(
         skipped,
-        [
-            "unreported_snapshot_labels_are_unsupported",
-            "the_network_allowlist_reaches_only_allowed_hosts"
-        ]
+        ["the_network_allowlist_reaches_only_allowed_hosts"]
     );
-    assert_eq!(report.cases.len(), 22);
-}
-
-#[test]
-fn a_fake_without_snapshot_labels_refuses_them_and_passes() {
-    let state = std::env::temp_dir().join(format!("conformance-nolabels-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&state);
-    let cases = [
-        "a_snapshot_restores_only_the_workdir",
-        "list_snapshots_finds_by_labels_and_forgets_deleted",
-        "unreported_snapshot_labels_are_unsupported",
-    ];
-    let mut args = skip_all_but(&cases);
-    args.extend(
-        [
-            "env",
-            &format!("FAKE_PROVIDER_STATE={}", state.display()),
-            r#"FAKE_PROVIDER_CAPABILITIES={"snapshot_labels": false}"#,
-            env!("CARGO_BIN_EXE_conformance-fake-provider"),
-        ]
-        .map(String::from),
-    );
-    let mut settings = Settings::from_args(&args).unwrap();
-    settings.timing = FAKE_TIMING;
-    let report = conformance::run(&settings);
-    let leftovers: Vec<_> = std::fs::read_dir(state.join("snapshots"))
-        .map(|entries| entries.flatten().map(|e| e.file_name()).collect())
-        .unwrap_or_default();
-    let _ = std::fs::remove_dir_all(&state);
-
-    println!("{report}");
-    let outcome = |name: &str| {
-        &report
-            .cases
-            .iter()
-            .find(|c| c.name == name)
-            .unwrap()
-            .outcome
-    };
-    assert_eq!(*outcome(cases[0]), Outcome::Passed, "{report}");
-    assert!(matches!(outcome(cases[1]), Outcome::Skipped(_)), "{report}");
-    assert_eq!(*outcome(cases[2]), Outcome::Passed, "{report}");
-    assert!(report.passed(), "{report}");
-    assert!(leftovers.is_empty(), "left snapshots {leftovers:?}");
+    assert_eq!(report.cases.len(), 20);
 }
 
 /// `--skip` flags for every case but `keep`.

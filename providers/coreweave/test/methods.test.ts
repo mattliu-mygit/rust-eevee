@@ -70,7 +70,6 @@ describe("initialize", () => {
         max_lifetime_seconds: 2592000,
         max_cpu: null,
         max_memory: null,
-        snapshot_labels: false,
       },
     });
   });
@@ -430,19 +429,6 @@ describe("ids, files, snapshots, and list", () => {
     expect(double.created[1]?.fileSystemSnapshot).toEqual({ mountPath: "/workspace", restoreFromSnapshotId: snapshot_id });
     expect(await call("delete_snapshot", { snapshot_id })).toEqual({});
     expect(double.snapshots.has(snapshot_id)).toBe(false);
-  });
-
-  it("a labeled snapshot and list_snapshots are unsupported; labels {} is a plain snapshot", async () => {
-    const { double, call } = await started();
-    const { id } = (await call("create", createParams())) as { id: string };
-    const labeled = await refusal(call("snapshot", { id, labels: { store: "deps" } }));
-    expect(labeled.kind).toBe("unsupported");
-    expect(labeled.message).toContain("snapshot_labels");
-    expect(double.snapshots.size).toBe(0);
-    expect((await refusal(call("list_snapshots", { labels: {} }))).kind).toBe("unsupported");
-    expect((await refusal(call("snapshot", { id, labels: { store: 1 } }))).kind).toBe("invalid");
-    const { snapshot_id } = (await call("snapshot", { id, labels: {} })) as { snapshot_id: string };
-    expect(double.snapshots.has(snapshot_id)).toBe(true);
   });
 
   it("list filters by tags and reads labels back from them", async () => {

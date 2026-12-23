@@ -740,14 +740,6 @@ and every absolute path in them, are where the setup left them. A snapshot keeps
 folder, so caches the setup fills (`GOMODCACHE`, `npm_config_cache`) must be in it too. The
 product deletes the snapshot (`delete_snapshot`) when its runs are done.
 
-A snapshot a product keeps across runs, such as one per repository with its dependencies
-installed, can carry labels on a provider whose `initialize` reports `snapshot_labels`:
-`Provider::snapshot_labeled` takes them, and `Provider::list_snapshots` finds the snapshots
-carrying given labels, with each one's creation time, size, and state, so any machine using the
-same provider account can find them by asking it, without a record of the ids. The client refuses
-both on a provider that doesn't report `snapshot_labels`, which the CoreWeave provider doesn't:
-its snapshots have no tags (`docs/contract.md`).
-
 By default the CLI still starts in the run's own `work/`, holding the local workdir's contents,
 which is what eevee checks for project config that would loosen the run (see
 [Levels on a provider](#levels-on-a-provider)); its prompt names the snapshot's files by their

@@ -160,27 +160,13 @@ impl Provider {
                 reply(GetResult { tar_base64 })
             }
             "snapshot" => {
-                let params: SnapshotParams = parse(params)?;
+                let params: EnvironmentParams = parse(params)?;
                 if !capabilities.snapshots {
                     return Err(unsupported("this provider has no snapshots"));
                 }
-                if !params.labels.is_empty() && !capabilities.snapshot_labels {
-                    return Err(unsupported("this provider has no snapshot labels"));
-                }
-                if let Some(problem) = labels_problem(&params.labels) {
-                    return Err(invalid(problem));
-                }
                 let environment = self.store.environment(&params.id)?;
-                let snapshot_id = self.store.snapshot(&environment, &params.labels)?;
+                let snapshot_id = self.store.snapshot(&environment)?;
                 reply(SnapshotResult { snapshot_id })
-            }
-            "list_snapshots" => {
-                let params: ListSnapshotsParams = parse(params)?;
-                if !capabilities.snapshots || !capabilities.snapshot_labels {
-                    return Err(unsupported("this provider has no snapshot labels"));
-                }
-                let snapshots = self.store.list_snapshots(&params.labels)?;
-                reply(ListSnapshotsResult { snapshots })
             }
             "delete_snapshot" => {
                 let params: DeleteSnapshotParams = parse(params)?;
@@ -258,7 +244,6 @@ fn capabilities() -> io::Result<Capabilities> {
         "max_lifetime_seconds": 2_592_000,
         "max_cpu": null,
         "max_memory": null,
-        "snapshot_labels": true,
     });
     if let Ok(text) = std::env::var("FAKE_PROVIDER_CAPABILITIES") {
         let overrides: serde_json::Map<String, Value> =

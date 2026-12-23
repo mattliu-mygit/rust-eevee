@@ -5,11 +5,10 @@
 //! Each case starts a provider process of its own, so a case that crashes the provider fails
 //! alone, and runs on a thread of its own with a 15-minute deadline, so a provider that stops
 //! answering still gets a report. The slow cases, which wait 30 to 90 seconds for a stopped
-//! command's background job, `list`, `list_snapshots`, or a lifetime, run beside the others.
-//! Every environment the suite creates, and every snapshot it labels, carries the label
-//! `conformance=<random>`; at the end, pass or fail, the suite deletes the snapshots it made or
-//! `list_snapshots` finds with that label, and every environment it created or `list` finds with
-//! it.
+//! command's background job, `list`, or a lifetime, run beside the others. Every environment the
+//! suite creates carries the label `conformance=<random>`; at the end, pass or fail, the suite
+//! deletes the snapshots it made, and every environment it created or `list` finds with that
+//! label.
 //!
 //! The commands use `sh`, `cat`, `sleep`, `test`, `printf`, `wc`, and `cksum`, which the image
 //! must have, and paths relative to their folder, so they mean the same on the fake provider, whose
@@ -421,9 +420,8 @@ impl Run {
         report
     }
 
-    /// Deletes this run's snapshots and those `list_snapshots` finds with its label (on a provider
-    /// with `snapshot_labels`), every environment a create answered, and every environment `list`
-    /// finds with its label, and returns what failed. It lists environments until nothing is
+    /// Deletes this run's snapshots, every environment a create answered, and every environment
+    /// `list` finds with its label, and returns what failed. It lists environments until nothing is
     /// left, for up to `list_delay` (60 seconds) after its last delete, the time the contract
     /// gives `list` to reflect one. An environment whose create answer was lost, and that `list`
     /// doesn't show yet, is missed; its 10-minute lifetime ends it.
@@ -441,16 +439,6 @@ impl Run {
         let mut errors = Vec::new();
         let labels = BTreeMap::from([("conformance".to_string(), self.label.clone())]);
         let mut snapshots = self.snapshots.lock().unwrap().clone();
-        // A labeled snapshot whose answer was lost is found by its label.
-        if provider.capabilities().snapshot_labels {
-            match provider.list_snapshots(&labels) {
-                Ok(listed) => snapshots.extend(listed.into_iter().map(|found| found.snapshot_id)),
-                Err(e) => errors.push(format!(
-                    "listing snapshots labelled conformance={} failed: {e}",
-                    self.label
-                )),
-            }
-        }
         snapshots.sort();
         snapshots.dedup();
         for snapshot in &snapshots {
@@ -600,8 +588,6 @@ const CASES: &[Case] = &[
     case!(put_then_get_round_trips_modes),
     case!(put_past_64_mib_is_invalid_naming_the_limit),
     case!(a_snapshot_restores_only_the_workdir),
-    case!(list_snapshots_finds_by_labels_and_forgets_deleted, slow),
-    case!(unreported_snapshot_labels_are_unsupported),
     case!(list_finds_by_labels_and_forgets_after_delete),
     case!(a_label_outside_the_rule_is_invalid),
     case!(deleting_twice_or_a_never_created_id_succeeds),
@@ -701,19 +687,7 @@ impl Context<'_> {
 
     /// Takes a snapshot, noting it for cleanup.
     fn snapshot(&self, provider: &Provider, id: &EnvironmentId) -> Result<SnapshotId, Fail> {
-        self.snapshot_labeled(provider, id, &BTreeMap::new())
-    }
-
-    /// Takes a snapshot carrying `labels`, noting it for cleanup.
-    fn snapshot_labeled(
-        &self,
-        provider: &Provider,
-        id: &EnvironmentId,
-        labels: &BTreeMap<String, String>,
-    ) -> Result<SnapshotId, Fail> {
-        let snapshot = provider
-            .snapshot_labeled(id, labels)
-            .must(&format!("snapshot with labels {labels:?}"))?;
+        let snapshot = provider.snapshot(id).must("snapshot")?;
         self.run.snapshots.lock().unwrap().push(snapshot.clone());
         Ok(snapshot)
     }
@@ -1402,231 +1376,6 @@ fn a_snapshot_restores_only_the_workdir(context: &Context) -> CaseResult {
         "create from a deleted snapshot",
     )?;
     Ok(())
-}
-
-fn snapshot_ids(snapshots: &[ListedSnapshot]) -> Vec<&str> {
-    snapshots.iter().map(|s| s.snapshot_id.0.as_str()).collect()
-}
-
-/// Lists snapshots by `labels` until `done` holds for the list, for up to `list_delay` (60
-/// seconds), the time the contract gives `list_snapshots` to reflect a snapshot or a delete, and
-/// returns the last list.
-fn list_snapshots_until(
-    context: &Context,
-    provider: &Provider,
-    labels: &BTreeMap<String, String>,
-    done: impl Fn(&[ListedSnapshot]) -> bool,
-) -> Result<Vec<ListedSnapshot>, Fail> {
-    let until = Instant::now() + context.settings().timing.list_delay;
-    loop {
-        let listed = provider.list_snapshots(labels).must("list_snapshots")?;
-        if done(&listed) || Instant::now() >= until {
-            return Ok(listed);
-        }
-        std::thread::sleep(LIST_POLL);
-    }
-}
-
-/// A labeled snapshot is listed by its labels, with them, a creation time, and state `ready`; one
-/// without those labels never is; a label outside the rule is `invalid`; and a deleted snapshot
-/// leaves the list.
-fn list_snapshots_finds_by_labels_and_forgets_deleted(context: &Context) -> CaseResult {
-    let provider = context.provider()?;
-    let capabilities = provider.capabilities();
-    if !capabilities.snapshots || !capabilities.snapshot_labels {
-        return Err(Fail::Skipped(
-            "the provider reports snapshots or snapshot_labels false".into(),
-        ));
-    }
-    let started = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let environment = context.create(&provider)?;
-    provider
-        .put(
-            &environment,
-            "/workspace",
-            &tar(&[("kept.txt", 0o644, b"kept\n")]),
-        )
-        .must("put into /workspace")?;
-    let mut labels = context.labels();
-    labels.insert("which".to_string(), "a".to_string());
-    let labeled = context.snapshot_labeled(&provider, &environment, &labels)?;
-    let unlabeled = context.snapshot(&provider, &environment)?;
-    let mut others = context.labels();
-    others.insert("which".to_string(), "b".to_string());
-    let other = context.snapshot_labeled(&provider, &environment, &others)?;
-
-    let ready = |l: &[ListedSnapshot]| {
-        l.iter()
-            .any(|s| s.snapshot_id == labeled && s.state == "ready")
-    };
-    let listed = list_snapshots_until(context, &provider, &context.labels(), ready)?;
-    let waited = describe(context.settings().timing.list_delay);
-    let Some(found) = listed.iter().find(|s| s.snapshot_id == labeled) else {
-        return Err(Fail::Failed(format!(
-            "{waited} after snapshot answered {}, list_snapshots of this case's labels found {:?}",
-            labeled.0,
-            snapshot_ids(&listed)
-        )));
-    };
-    ensure!(
-        found.state == "ready",
-        "{waited} after snapshot answered, list_snapshots shows {} in state {:?}; want ready",
-        labeled.0,
-        found.state
-    );
-    ensure!(
-        labels.iter().all(|(k, v)| found.labels.get(k) == Some(v)),
-        "list_snapshots shows {} with labels {:?}; want at least {labels:?}",
-        labeled.0,
-        found.labels
-    );
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    // An hour either way, for a platform whose clock is off from this machine's.
-    ensure!(
-        (started.saturating_sub(3600)..=now + 3600).contains(&found.created_unix_seconds),
-        "list_snapshots shows {} created at {} seconds since the epoch; want about {now}",
-        labeled.0,
-        found.created_unix_seconds
-    );
-    ensure!(
-        found.size_bytes != Some(0),
-        "list_snapshots shows {}, which holds a file, with size_bytes 0",
-        labeled.0
-    );
-    let only_a = provider.list_snapshots(&labels).must("list_snapshots")?;
-    ensure!(
-        snapshot_ids(&only_a)
-            .iter()
-            .all(|id| *id == labeled.0.as_str()),
-        "list_snapshots of which=a found {:?}; want only {}",
-        snapshot_ids(&only_a),
-        labeled.0
-    );
-
-    // The unlabeled snapshot must never show under this case's labels, within the time a list
-    // may lag.
-    let until = Instant::now() + context.settings().timing.list_delay;
-    loop {
-        let listed = provider
-            .list_snapshots(&context.labels())
-            .must("list_snapshots")?;
-        ensure!(
-            !listed.iter().any(|s| s.snapshot_id == unlabeled),
-            "list_snapshots of this case's labels found {}, a snapshot taken without labels",
-            unlabeled.0
-        );
-        if Instant::now() >= until {
-            break;
-        }
-        std::thread::sleep(LIST_POLL);
-    }
-
-    let long = "v".repeat(55);
-    for (key, value) in [("bad.key", "v"), ("key", "ends_"), ("long", long.as_str())] {
-        // With this case's labels too, so cleanup finds a snapshot a provider wrongly takes.
-        let mut bad = context.labels();
-        bad.insert(key.to_string(), value.to_string());
-        let what = format!("snapshot with the label {key:?} = {value:?}");
-        let taken = provider.snapshot_labeled(&environment, &bad);
-        if let Ok(snapshot) = &taken {
-            note_snapshot(context, snapshot.clone());
-        }
-        let e = must_fail(taken, ErrorKind::Invalid, &what)?;
-        ensure!(
-            e.message.contains(key),
-            "{what} failed with {e:?}, whose message doesn't name {key:?}"
-        );
-        let bad = BTreeMap::from([(key.to_string(), value.to_string())]);
-        must_fail(
-            provider.list_snapshots(&bad),
-            ErrorKind::Invalid,
-            &format!("list_snapshots of the label {key:?} = {value:?}"),
-        )?;
-    }
-    provider.delete(&environment).must("delete")?;
-
-    provider.delete_snapshot(&labeled).must("delete_snapshot")?;
-    let gone = |l: &[ListedSnapshot]| !l.iter().any(|s| s.snapshot_id == labeled);
-    let left = list_snapshots_until(context, &provider, &context.labels(), gone)?;
-    ensure!(
-        gone(&left),
-        "{waited} after delete_snapshot of {}, list_snapshots still finds it",
-        labeled.0
-    );
-    ensure!(
-        left.iter().any(|s| s.snapshot_id == other),
-        "after delete_snapshot of {}, list_snapshots lost {}, which is still there: {:?}",
-        labeled.0,
-        other.0,
-        snapshot_ids(&left)
-    );
-    provider.delete_snapshot(&other).must("delete_snapshot")?;
-    provider
-        .delete_snapshot(&unlabeled)
-        .must("delete_snapshot")?;
-    let left = list_snapshots_until(context, &provider, &context.labels(), <[_]>::is_empty)?;
-    ensure!(
-        left.is_empty(),
-        "{waited} after deleting every snapshot, list_snapshots found {:?}",
-        snapshot_ids(&left)
-    );
-    Ok(())
-}
-
-/// A provider that doesn't report `snapshot_labels` refuses a labeled snapshot and
-/// `list_snapshots` with `unsupported`, rather than taking a snapshot without the labels; an
-/// unlabeled one, `labels` `{}`, still works. Sent raw, since the client refuses both itself.
-fn unreported_snapshot_labels_are_unsupported(context: &Context) -> CaseResult {
-    let capabilities = context.provider()?.capabilities().clone();
-    if capabilities.snapshot_labels || !capabilities.snapshots {
-        return Err(Fail::Skipped(
-            "the provider reports snapshot_labels true or snapshots false".into(),
-        ));
-    }
-    let mut raw = context.raw()?;
-    let id = context.raw_create(&mut raw, &context.request())?;
-    let answer = raw.call(
-        "snapshot",
-        json!({"id": id, "labels": context.labels()}),
-        CREATE_WAIT,
-    )?;
-    if let Ok(result) = &answer
-        && let Ok(SnapshotResult { snapshot_id }) = serde_json::from_value(result.clone())
-    {
-        note_snapshot(context, snapshot_id);
-    }
-    must_fail(answer, ErrorKind::Unsupported, "snapshot with labels")?;
-    must_fail(
-        raw.call("list_snapshots", json!({"labels": {}}), COMMAND_WAIT)?,
-        ErrorKind::Unsupported,
-        "list_snapshots",
-    )?;
-    let result = raw
-        .call("snapshot", json!({"id": id, "labels": {}}), CREATE_WAIT)?
-        .must("snapshot with labels {}")?;
-    let SnapshotResult { snapshot_id } = serde_json::from_value(result)
-        .map_err(|e| format!("snapshot's answer doesn't fit the contract: {e}"))?;
-    note_snapshot(context, snapshot_id.clone());
-    raw.call(
-        "delete_snapshot",
-        json!({"snapshot_id": snapshot_id}),
-        COMMAND_WAIT,
-    )?
-    .must("delete_snapshot")?;
-    raw.call("delete", json!({"id": id}), COMMAND_WAIT)?
-        .must("delete")?;
-    Ok(())
-}
-
-/// Notes a snapshot taken over a raw connection for cleanup.
-fn note_snapshot(context: &Context, snapshot: SnapshotId) {
-    context.run.snapshots.lock().unwrap().push(snapshot);
 }
 
 fn list_finds_by_labels_and_forgets_after_delete(context: &Context) -> CaseResult {

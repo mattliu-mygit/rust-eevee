@@ -13,9 +13,6 @@ export type Run = (
 
 const SERVICE = "eevee.coreweave";
 const ITEM = ["-s", SERVICE, "-a", "forge-api-key"];
-/** The Keychain item `set-key` used before the repository was renamed. */
-const OLD_SERVICE = "execution-providers.coreweave";
-const OLD_ITEM = ["-s", OLD_SERVICE, "-a", "forge-api-key"];
 
 /**
  * Runs a program to completion in a session of its own. `security` reads a password from the
@@ -40,23 +37,10 @@ export function forgeKey(env: Record<string, string | undefined>, run: Run): str
   if (fromEnv !== undefined && fromEnv !== "") return fromEnv;
   const stored = keychainKey(run);
   if (stored !== undefined) return stored;
-  // A key stored before the rename is never read: the user stores it again under the new name.
-  if (oldItemExists(run)) {
-    throw new ContractError(
-      "auth",
-      `the Forge API key is in the Keychain under its old name, ${OLD_SERVICE}, which this provider no longer reads: run \`coreweave-provider set-key\` again to store it as ${SERVICE}, or set WANDB_API_KEY`,
-    );
-  }
   throw new ContractError(
     "auth",
     "no Forge API key: set WANDB_API_KEY, or store one in the Keychain with `coreweave-provider set-key`",
   );
-}
-
-/** Whether the old Keychain item exists. Without `-w` or `-g`, `security` prints only the item's
- * attributes, never its password, and that output isn't read. */
-function oldItemExists(run: Run): boolean {
-  return run("security", ["find-generic-password", ...OLD_ITEM]).status === 0;
 }
 
 function keychainKey(run: Run): string | undefined {

@@ -207,59 +207,6 @@ fn create_exec_put_get_snapshot_list_delete_against_the_fake() {
     assert_eq!(ids(fake.list(&labels).unwrap()), []);
 }
 
-#[test]
-fn a_labeled_snapshot_is_listed_by_its_labels_until_deleted() {
-    let fake = Fake::start();
-    let labels = labels();
-    let environment = fake.create(&create_request(&labels)).unwrap();
-    let mut store = labels.clone();
-    store.insert("store".to_string(), "deps".to_string());
-    let labeled = fake.snapshot_labeled(&environment, &store).unwrap();
-    let unlabeled = fake.snapshot(&environment).unwrap();
-
-    let listed = fake.list_snapshots(&labels).unwrap();
-    assert_eq!(listed.len(), 1, "{listed:?}");
-    assert_eq!(listed[0].snapshot_id, labeled);
-    assert_eq!(listed[0].labels, store);
-    assert_eq!(listed[0].state, "ready");
-    assert!(
-        fake.list_snapshots(&BTreeMap::new())
-            .unwrap()
-            .iter()
-            .any(|found| found.snapshot_id == unlabeled)
-    );
-
-    fake.delete_snapshot(&labeled).unwrap();
-    fake.delete_snapshot(&unlabeled).unwrap();
-    assert_eq!(fake.list_snapshots(&labels).unwrap(), []);
-    fake.delete(&environment).unwrap();
-}
-
-/// A provider that doesn't report `snapshot_labels`, as one written before it existed, could
-/// ignore a snapshot's labels: the client asks it neither, refusing both itself.
-#[test]
-fn the_client_refuses_snapshot_labels_a_provider_doesnt_report() {
-    let fake = Fake::try_start(&[(
-        "FAKE_PROVIDER_CAPABILITIES",
-        r#"{"snapshot_labels": false}"#,
-    )])
-    .unwrap();
-    assert!(!fake.capabilities().snapshot_labels);
-    let labels = labels();
-    let environment = fake.create(&create_request(&labels)).unwrap();
-    let error = fake.snapshot_labeled(&environment, &labels).unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Unsupported, "{error}");
-    assert!(error.message.contains("snapshot_labels"), "{error}");
-    let error = fake.list_snapshots(&labels).unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Unsupported, "{error}");
-    // Asked nothing: a snapshot without labels still works.
-    let snapshot = fake
-        .snapshot_labeled(&environment, &BTreeMap::new())
-        .unwrap();
-    fake.delete_snapshot(&snapshot).unwrap();
-    fake.delete(&environment).unwrap();
-}
-
 /// Kills, when dropped, every process whose command line holds its marker.
 struct Leftover(&'static str);
 

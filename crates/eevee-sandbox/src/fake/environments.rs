@@ -1,8 +1,6 @@
 //! Environments as folders. Environment `<id>` is `<state>/envs/<id>/`, holding `meta.json` and
 //! `root/`, the folder that stands for the environment's `/`. Snapshot `<id>` is
-//! `<state>/snapshots/<id>/`, a copy of an environment's `root/<workdir>`, with its labels,
-//! creation time, and size in `<state>/snapshots/<id>.json`, written once the copy is whole. A
-//! deleted or expired environment's folder moves to `<state>/trash/<id>/` in one rename, and is
+//! `<state>/snapshots/<id>/`, a copy of an environment's `root/<workdir>`. A deleted or expired environment's folder moves to `<state>/trash/<id>/` in one rename, and is
 //! removed from there.
 //! `<state>/unpacking.lock` keeps a `put` and a delete apart, across fake providers sharing the
 //! state folder.
@@ -22,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use super::{error, invalid, provider, unsupported};
 use crate::error::{Error, ErrorKind};
 use crate::types::{
-    Capabilities, CreateRequest, EnvironmentDefinition, EnvironmentId, Listed, ListedSnapshot,
-    Network, SnapshotId, labels_problem,
+    Capabilities, CreateRequest, EnvironmentDefinition, EnvironmentId, Listed, Network, SnapshotId,
+    labels_problem,
 };
 
 /// The most one `put` or `get` tar may hold, decoded.
@@ -53,14 +51,6 @@ struct Meta {
     labels: BTreeMap<String, String>,
     idempotency_key: String,
     deadline_unix_ms: u64,
-}
-
-/// What `snapshots/<id>.json` holds.
-#[derive(Serialize, Deserialize)]
-struct SnapshotMeta {
-    labels: BTreeMap<String, String>,
-    created_unix_seconds: u64,
-    size_bytes: u64,
 }
 
 pub(super) struct Environment {
@@ -286,85 +276,29 @@ impl Store {
         Ok(listed)
     }
 
-    /// Copies the environment's workdir to a new snapshot, then writes its record, so
-    /// `list_snapshots` never finds a snapshot whose copy isn't whole.
-    pub(super) fn snapshot(
-        &self,
-        environment: &Environment,
-        labels: &BTreeMap<String, String>,
-    ) -> Result<SnapshotId, Error> {
+    /// Copies the environment's workdir to a new snapshot.
+    pub(super) fn snapshot(&self, environment: &Environment) -> Result<SnapshotId, Error> {
         let (id, folder) = new_folder(&self.snapshots, "snap")?;
         let workdir = environment.resolve(&environment.meta.definition.workdir)?;
-        let made = (|| {
-            if workdir.is_dir() {
-                copy_folder(&workdir, &folder)?;
-            }
-            let meta = SnapshotMeta {
-                labels: labels.clone(),
-                created_unix_seconds: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs(),
-                size_bytes: folder_size(&folder)?,
-            };
-            fs::write(self.snapshot_meta(&id), serde_json::to_vec(&meta)?)
-        })();
-        if let Err(e) = made {
+        if workdir.is_dir()
+            && let Err(e) = copy_folder(&workdir, &folder)
+        {
             let _ = remove_all(&folder);
-            let _ = fs::remove_file(self.snapshot_meta(&id));
             return Err(provider(format!("can't copy the workdir: {e}")));
         }
         Ok(SnapshotId(id))
     }
 
-    /// Removes the snapshot's record first, so `list_snapshots` stops finding it before its files
-    /// go.
     pub(super) fn delete_snapshot(&self, id: &SnapshotId) -> Result<(), Error> {
         let Some(folder) = self.snapshot_folder(id) else {
             return Ok(());
         };
-        let gone = |result: io::Result<()>| match result {
+        match remove_all(&folder) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => {
                 Err(provider(format!("can't remove {}: {e}", id.0)))
             }
             _ => Ok(()),
-        };
-        gone(fs::remove_file(self.snapshot_meta(&id.0)))?;
-        gone(remove_all(&folder))
-    }
-
-    /// The snapshots carrying every one of `labels`, in id order.
-    pub(super) fn list_snapshots(
-        &self,
-        labels: &BTreeMap<String, String>,
-    ) -> Result<Vec<ListedSnapshot>, Error> {
-        if let Some(problem) = labels_problem(labels) {
-            return Err(invalid(problem));
         }
-        let entries = fs::read_dir(&self.snapshots)
-            .map_err(|e| provider(format!("can't list snapshots: {e}")))?;
-        let mut listed: Vec<ListedSnapshot> = entries
-            .filter_map(|entry| {
-                let name = entry.ok()?.file_name().into_string().ok()?;
-                let id = name.strip_suffix(".json")?;
-                if !is_id(id, "snap") {
-                    return None;
-                }
-                // A record deleted since the folder was read is a snapshot deleted meanwhile.
-                let meta: SnapshotMeta =
-                    serde_json::from_slice(&fs::read(self.snapshot_meta(id)).ok()?).ok()?;
-                Some(ListedSnapshot {
-                    snapshot_id: SnapshotId(id.to_string()),
-                    labels: meta.labels,
-                    created_unix_seconds: meta.created_unix_seconds,
-                    size_bytes: Some(meta.size_bytes),
-                    state: "ready".to_string(),
-                })
-            })
-            .filter(|found| labels.iter().all(|(k, v)| found.labels.get(k) == Some(v)))
-            .collect();
-        listed.sort_by(|a, b| a.snapshot_id.cmp(&b.snapshot_id));
-        Ok(listed)
     }
 
     /// Every environment that exists, skipping a folder still being created.
@@ -385,11 +319,6 @@ impl Store {
 
     fn snapshot_folder(&self, id: &SnapshotId) -> Option<PathBuf> {
         is_id(&id.0, "snap").then(|| self.snapshots.join(&id.0))
-    }
-
-    /// The record of the snapshot `id`, an id this store made.
-    fn snapshot_meta(&self, id: &str) -> PathBuf {
-        self.snapshots.join(format!("{id}.json"))
     }
 }
 
@@ -571,21 +500,6 @@ fn make_writable(folder: &Path) {
     for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
         make_writable(&entry.path());
     }
-}
-
-/// The bytes of the files in `folder` and every folder in it, following no symlink.
-fn folder_size(folder: &Path) -> io::Result<u64> {
-    let mut size = 0;
-    for entry in fs::read_dir(folder)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            size += folder_size(&entry.path())?;
-        } else if kind.is_file() {
-            size += entry.metadata()?.len();
-        }
-    }
-    Ok(size)
 }
 
 /// Copies the folder `from` to `to`, keeping files' modes and symlinks as symlinks.

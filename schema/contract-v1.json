@@ -91,10 +91,6 @@
             "string",
             "null"
           ]
-        },
-        "snapshot_labels": {
-          "description": "snapshot takes labels and list_snapshots works; false when left out.",
-          "type": "boolean"
         }
       },
       "required": [
@@ -476,9 +472,6 @@
       "properties": {
         "id": {
           "$ref": "#/$defs/environment_id"
-        },
-        "labels": {
-          "$ref": "#/$defs/labels"
         }
       },
       "required": [
@@ -569,66 +562,6 @@
       },
       "required": [
         "environments"
-      ],
-      "additionalProperties": false
-    },
-    "list_snapshots_params": {
-      "type": "object",
-      "properties": {
-        "labels": {
-          "$ref": "#/$defs/labels"
-        }
-      },
-      "required": [
-        "labels"
-      ],
-      "additionalProperties": false
-    },
-    "list_snapshots_result": {
-      "type": "object",
-      "properties": {
-        "snapshots": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "snapshot_id": {
-                "$ref": "#/$defs/snapshot_id"
-              },
-              "labels": {
-                "$ref": "#/$defs/labels"
-              },
-              "created_unix_seconds": {
-                "description": "When snapshot captured it, in whole seconds since the Unix epoch.",
-                "type": "integer",
-                "minimum": 0
-              },
-              "size_bytes": {
-                "description": "Bytes the provider stores it in, or null when unknown.",
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "minimum": 0
-              },
-              "state": {
-                "description": "ready when create can restore it; any other word is the provider's own.",
-                "type": "string"
-              }
-            },
-            "required": [
-              "snapshot_id",
-              "labels",
-              "created_unix_seconds",
-              "size_bytes",
-              "state"
-            ],
-            "additionalProperties": false
-          }
-        }
-      },
-      "required": [
-        "snapshots"
       ],
       "additionalProperties": false
     },

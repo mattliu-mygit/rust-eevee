@@ -64,8 +64,7 @@ skipping a tool that isn't installed; install `shellcheck` before changing a scr
   `1.3.0`. The lockfile is committed. The CoreWeave provider has no other runtime dependency.
 - The CoreWeave provider reads the Forge API key from `WANDB_API_KEY` when set, else from the macOS
   Keychain item with service `eevee.coreweave` and account `forge-api-key`. Never from the config
-  file. A key left under the old service, `execution-providers.coreweave`, is never read: its
-  presence only makes the `auth` error say to run `set-key` again.
+  file.
 - Every environment carries the labels the caller passes. A label's key and value use only letters,
   digits, `_`, and `-`, the value ends in a letter or digit, and the two together are at most 58
   characters (`types::label_problem`); anything else is `invalid`. The CoreWeave provider stores

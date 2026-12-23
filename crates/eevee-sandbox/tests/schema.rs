@@ -37,8 +37,6 @@ const EXPECTED: &[&str] = &[
     "delete_result",
     "list_params",
     "list_result",
-    "list_snapshots_params",
-    "list_snapshots_result",
     "network",
     "error",
 ];
@@ -119,14 +117,12 @@ fn round_trip(name: &str, example: &Value) -> Value {
         "put_params" => through::<PutParams>(example),
         "get_params" => through::<GetParams>(example),
         "get_result" => through::<GetResult>(example),
-        "snapshot_params" => through::<SnapshotParams>(example),
+        "snapshot_params" => through::<EnvironmentParams>(example),
         "delete_params" => through::<EnvironmentParams>(example),
         "snapshot_result" => through::<SnapshotResult>(example),
         "delete_snapshot_params" => through::<DeleteSnapshotParams>(example),
         "list_params" => through::<ListParams>(example),
         "list_result" => through::<ListResult>(example),
-        "list_snapshots_params" => through::<ListSnapshotsParams>(example),
-        "list_snapshots_result" => through::<ListSnapshotsResult>(example),
         "network" => through::<Network>(example),
         "error" => through::<Error>(example),
         "check_params"
@@ -143,38 +139,4 @@ fn through<T: DeserializeOwned + Serialize>(example: &Value) -> Value {
     let decoded: T = serde_json::from_value(example.clone())
         .unwrap_or_else(|error| panic!("{example} should decode: {error}"));
     serde_json::to_value(decoded).unwrap()
-}
-
-/// A provider written before `snapshot_labels` existed leaves it out: its capabilities still fit
-/// the schema and decode with it `false`. A snapshot without labels is written as such a
-/// provider reads it, with no `labels` at all.
-#[test]
-fn snapshot_labels_left_out_is_false_and_no_labels_are_left_out() {
-    let older = json!({
-        "snapshots": true,
-        "network_allowlist": true,
-        "services": false,
-        "stdin": true,
-        "max_lifetime_seconds": 3600,
-        "max_cpu": null,
-        "max_memory": null
-    });
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut schema: Value = serde_json::from_str(
-        &std::fs::read_to_string(root.join("schema/contract-v1.json")).unwrap(),
-    )
-    .unwrap();
-    schema["$ref"] = json!("#/$defs/capabilities");
-    assert!(jsonschema::validator_for(&schema).unwrap().is_valid(&older));
-    let capabilities: Capabilities = serde_json::from_value(older).unwrap();
-    assert!(!capabilities.snapshot_labels);
-
-    let unlabeled = SnapshotParams {
-        id: EnvironmentId("env-7d41".into()),
-        labels: Default::default(),
-    };
-    assert_eq!(
-        serde_json::to_value(&unlabeled).unwrap(),
-        json!({"id": "env-7d41"})
-    );
 }

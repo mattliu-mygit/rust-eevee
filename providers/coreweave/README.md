@@ -21,10 +21,8 @@ shell history shows it:
 pbpaste | coreweave-provider/bin/coreweave-provider set-key
 ```
 
-The provider reads `WANDB_API_KEY` first when it is set, then the Keychain. A key stored before the
-rename, under service `execution-providers.coreweave`, isn't read: the provider fails with `auth`
-saying to run `set-key` again, which stores it under the new name. Then point a product at it in
-`~/.config/eevee/config.toml`:
+The provider reads `WANDB_API_KEY` first when it is set, then the Keychain. Then point a product at
+it in `~/.config/eevee/config.toml`:
 
 ```toml
 [providers.coreweave]
@@ -130,22 +128,9 @@ To update the SDK:
 | `put` | `files.write` of the tar under `/tmp`, then `tar -x -p -o` of it in `path` |
 | `get` | `tar -c` of `path` under `/tmp` (size checked against 64 MiB), then `files.read` of it |
 | `snapshot` | `sandbox.snapshot()` → `snapshotId`; a failed one's record is deleted (see Other limits) |
-| `snapshot` `labels` | `unsupported` for any label, and `initialize` reports `snapshot_labels: false` (see below); `{}` is a plain snapshot |
-| `list_snapshots` | `unsupported` |
 | `delete_snapshot` | `client.deleteSnapshot(id, {missingOk: true})` |
 | `delete` | `client.delete(id, {missingOk: true})` |
 | `list` | `client.listAll({tags})`; labels come back by splitting each tag at its first `.` |
-
-### Snapshot labels
-
-A CoreWeave snapshot has nothing a label could be stored in: `sandbox.snapshot()` takes only a
-retry budget and a request id, and the record `client.getSnapshot` and `client.listSnapshots`
-answer (`FileSystemSnapshotResult` in SDK 1.3.0) holds its id, state, size, source sandbox, and
-times, with no tags or name; `listSnapshots` filters only by source sandbox and state. A record of
-the labels kept on this machine would be found from this machine alone, which defeats the point
-of finding snapshots by asking the provider, so the provider reports `snapshot_labels: false`
-rather than faking it. When CoreWeave's snapshots gain tags, map labels onto them as environments'
-labels map onto sandbox tags.
 
 ### Idempotency
 
