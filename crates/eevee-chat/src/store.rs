@@ -24,7 +24,7 @@ use eevee_os::fs::write_atomic;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::choice::{Choice, DEVIN_EFFORT, check_budget};
+use crate::choice::{CHOICE_KEYS, Choice, DEVIN_EFFORT, check_budget};
 use crate::choices::Ai;
 use crate::format::{ContextTokens, Item, QueueItem, Status};
 use crate::{ChatId, Error, HostId, Result, now_ms, random_hex};
@@ -397,6 +397,14 @@ pub enum Change {
     /// for an effort on Devin, and for a budget the AI doesn't take
     /// ([`crate::choice::check_budget`]).
     Choose(Choice),
+    /// The product sets its own setting `key` in the chat's settings
+    /// ([`crate::actions::set_setting`]) to `value`, or removes it for `null`, for the host to
+    /// run from the next turn. Refused for a key a choice holds ([`CHOICE_KEYS`]), which only
+    /// [`Change::Choose`] changes, and for settings that aren't an object.
+    Set {
+        key: String,
+        value: serde_json::Value,
+    },
     /// A host that starts takes the chat from the host that held it, which has stopped: the
     /// claim is released, and a turn left running, waiting on the user, or stopping ends with a
     /// note, the queue held, and its approvals and questions with it. A waiting message stays
@@ -609,6 +617,21 @@ impl Change {
                         None => settings.remove(key),
                     };
                 }
+                Ok(Vec::new())
+            }
+            Change::Set { key, value } => {
+                if CHOICE_KEYS.contains(&key.as_str()) {
+                    return Err(Error::refused(format!(
+                        "nothing set: a chat's {key} is chosen, not set"
+                    )));
+                }
+                let settings = (head.settings.as_object_mut()).ok_or_else(|| {
+                    Error::refused("nothing set: this chat's settings aren't an object".into())
+                })?;
+                match value {
+                    serde_json::Value::Null => settings.remove(&key),
+                    value => settings.insert(key, value),
+                };
                 Ok(Vec::new())
             }
             Change::Recover => {

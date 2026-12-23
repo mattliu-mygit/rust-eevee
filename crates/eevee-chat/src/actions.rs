@@ -60,6 +60,27 @@ pub fn choose(store: &dyn Store, chat: &ChatId, choice: Choice, lists: &Path) ->
     store.update(chat, Change::Choose(choice))
 }
 
+/// Sets the product's own setting `key` in the chat's settings to `value`, or removes it for
+/// `null` ([`Change::Set`]): the host opens the chat's session again, resuming it, at its next
+/// turn, as after [`choose`], so the product's [`crate::Product::open`] plans it from the new
+/// settings from the next message on, and a turn running keeps its session. Refused for the
+/// keys a choice holds ([`crate::choice::CHOICE_KEYS`]), which go through [`choose`], and for
+/// a chat whose settings aren't an object; `NotFound` for an unknown chat.
+pub fn set_setting(
+    store: &dyn Store,
+    chat: &ChatId,
+    key: &str,
+    value: serde_json::Value,
+) -> Result<()> {
+    store.update(
+        chat,
+        Change::Set {
+            key: key.to_string(),
+            value,
+        },
+    )
+}
+
 /// Sends the user's `text` to the chat: an idle chat waits for a host to run it; otherwise it
 /// joins the back of the queue ([`Change::Send`]). Refused for empty text.
 pub fn send(store: &dyn Store, chat: &ChatId, text: &str) -> Result<()> {
@@ -478,6 +499,37 @@ mod tests {
         assert_eq!(
             (kept.title.as_deref(), kept.messages, kept.started_at),
             (Some("First"), 1, at)
+        );
+    }
+
+    #[test]
+    fn a_product_sets_its_own_settings_but_not_a_choices_nor_an_unknown_chats() {
+        let temp = Temp::new("set");
+        let store = FileStore::new(&temp.0).unwrap();
+        let chat = new_chat(
+            &store,
+            json!({"ai": "codex", "model": "m", "level": "ask"}),
+            None,
+        )
+        .unwrap();
+        set_setting(&store, &chat, "level", json!("auto")).unwrap();
+        set_setting(&store, &chat, "extra", json!({"n": 1})).unwrap();
+        set_setting(&store, &chat, "extra", serde_json::Value::Null).unwrap();
+        assert_eq!(
+            store.head(&chat).unwrap().settings,
+            json!({"ai": "codex", "model": "m", "level": "auto"})
+        );
+
+        for key in ["ai", "model", "effort", "context_budget"] {
+            let error = set_setting(&store, &chat, key, json!("x")).unwrap_err();
+            assert_eq!(error.kind, crate::Kind::Refused, "{key}");
+        }
+        let unknown: ChatId = "f".repeat(32).parse().unwrap();
+        let error = set_setting(&store, &unknown, "level", json!("auto")).unwrap_err();
+        assert_eq!(error.kind, crate::Kind::NotFound);
+        assert_eq!(
+            store.head(&chat).unwrap().settings,
+            json!({"ai": "codex", "model": "m", "level": "auto"})
         );
     }
 

@@ -877,6 +877,41 @@ fn a_chosen_devin_model_runs_from_the_next_message_on_the_loaded_session() {
 }
 
 #[test]
+fn a_products_setting_runs_from_the_next_message_on_the_loaded_session() {
+    let world = World::new("chat-devin-set");
+    // As a product's `open` does: its own setting `level` makes the spec's level.
+    let config = world.config(1, |settings, base| {
+        let agent = Agent::Devin {
+            model: None,
+            options: DevinOptions::default(),
+        };
+        let level = match settings["level"].as_str() {
+            Some("auto") => Level::Auto,
+            _ => Level::Ask,
+        };
+        Ok(base.spec(agent, level, Settings::User))
+    });
+    let chat = actions::new_chat(&world.store, json!({"level": "ask"}), None).unwrap();
+    world.with_host(&config, || {
+        actions::send(&world.store, &chat, "Hello?").unwrap();
+        world.ended(&chat, 1);
+        actions::set_setting(&world.store, &chat, "level", json!("auto")).unwrap();
+        actions::send(&world.store, &chat, "Again?").unwrap();
+        world.ended(&chat, 2);
+    });
+    // The first Devin closed, and the second loaded its session at the new level's mode.
+    let argvs = world.argvs();
+    assert_eq!(argvs.len(), 2, "{argvs:?}");
+    let session = world.store.read(&chat).unwrap().head.session_id.unwrap();
+    assert_eq!(world.logged("load")[0]["params"]["sessionId"], session);
+    let modes: Vec<Value> = (world.logged("prompt").iter())
+        .map(|p| p["mode"].clone())
+        .collect();
+    assert_eq!(modes, [json!("accept-edits"), json!("smart")]);
+    assert_eq!(config.closes()[0].1, Closed::Rechosen);
+}
+
+#[test]
 fn a_chat_shows_how_full_its_context_is_and_a_compaction_empties_it() {
     let world = World::new("chat-codex-context");
     let config = world.codex();

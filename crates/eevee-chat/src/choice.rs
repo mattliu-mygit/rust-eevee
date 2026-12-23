@@ -23,6 +23,10 @@ use ts_rs::TS;
 
 use crate::choices::{Ai, Choices};
 
+/// The settings' keys a choice holds, which only [`crate::actions::choose`] changes in a chat;
+/// [`crate::actions::set_setting`] refuses them.
+pub const CHOICE_KEYS: [&str; 4] = ["ai", "model", "effort", "context_budget"];
+
 /// The AI, model, and effort a chat's settings choose.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct Choice {

@@ -27,7 +27,8 @@
 //! the turn.
 //!
 //! The settings a session opened with stay its own: once the chat's change, as when the user
-//! chooses another model or effort ([`crate::actions::choose`]), the next turn closes the
+//! chooses another model or effort ([`crate::actions::choose`]) or the product sets one of its
+//! own settings ([`crate::actions::set_setting`]), the next turn closes the
 //! session ([`Closed::Rechosen`]) and opens it again as the product plans it from the new
 //! settings, resuming the session id the store keeps, so the change applies from that message
 //! on, and a turn running keeps its model: Claude's turn runs `--resume` with the new

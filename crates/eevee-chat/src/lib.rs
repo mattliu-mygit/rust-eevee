@@ -36,6 +36,8 @@
 //!   [`choices`] reads from each CLI and keeps; [`actions::choices`] returns a list and
 //!   [`actions::choose`] changes a chat's model and effort, which its next message runs with.
 //!   The product's [`Product::open`] makes the spec run the choice with [`choice::apply`].
+//!   [`actions::set_setting`] changes one of the product's own settings in a chat, such as its
+//!   level, which its next message runs with the same way.
 //!
 //! - An agent job that isn't a chat, such as a review's or a fix's agent, which the product runs
 //!   on its own session, has its approvals and questions wait for the user's confirmed answer
