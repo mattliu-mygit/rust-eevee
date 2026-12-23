@@ -1174,7 +1174,8 @@ pub struct Kept {
     pub snapshot: String,
     /// Its size, when measured; the largest known counts for it otherwise.
     pub bytes: Option<u64>,
-    /// When it was last used, in Unix seconds.
+    /// When it was last used, in Unix seconds: [`evict`] and [`make_room`] delete the least
+    /// recently used first.
     pub used: i64,
     /// Whether work uses it now, which spares it.
     pub in_use: bool,
@@ -1203,6 +1204,14 @@ impl Kept {
     }
 }
 
+/// The indexes of kept, least recently used first, the order [`make_room`] and [`evict`] delete
+/// them in.
+fn least_used(kept: &[Kept]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..kept.len()).collect();
+    order.sort_by_key(|&i| kept[i].used);
+    order
+}
+
 /// What [`make_room`] and [`evict`] ask the product to delete: a store, or a kept snapshot, by
 /// index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1223,7 +1232,7 @@ pub fn largest(stores: &[Store], kept: &[Kept]) -> u64 {
 /// Makes room for a snapshot of about needed bytes (without needed, the largest known) on
 /// provider, which had none: has delete remove, until they free needed bytes, stores there past
 /// their repository's newest, least recently used first, never one spared; then kept snapshots
-/// there that nothing uses, in the order given. delete says whether it deleted it. Returns how
+/// there that nothing uses, least recently used first. delete says whether it deleted it. Returns how
 /// many delete was asked for.
 pub fn make_room(
     stores: &[Store],
@@ -1264,10 +1273,11 @@ pub fn make_room(
             freed += stores[i].size_bytes.max(1);
         }
     }
-    for (i, k) in kept.iter().enumerate() {
+    for i in least_used(kept) {
         if freed >= needed {
             break;
         }
+        let k = &kept[i];
         if k.provider != provider || k.in_use {
             continue;
         }
@@ -1281,8 +1291,8 @@ pub fn make_room(
 
 /// Evicts ([`choose`]) the stores past each repository's policy and, while the rest and the
 /// kept snapshots that count take more than budget bytes, the least recently used across
-/// repositories; then, while still over, kept snapshots that count and nothing uses, in the
-/// order given.
+/// repositories; then, while still over, kept snapshots that count and nothing uses, least
+/// recently used first.
 /// delete deletes each and says whether it did.
 pub fn evict(
     stores: &[Store],
@@ -1314,10 +1324,11 @@ pub fn evict(
             .filter(|i| !doomed.contains(i))
             .map(|i| stores[i].size_bytes)
             .sum::<u64>();
-    for (i, k) in kept.iter().enumerate() {
+    for i in least_used(kept) {
         if total <= budget {
             break;
         }
+        let k = &kept[i];
         if k.in_use || !k.counts {
             continue;
         }
@@ -1767,6 +1778,33 @@ mod tests {
         // Over 10, a kept snapshot nothing uses goes too, but never the newest store, one in
         // use, or one that counts nothing.
         assert_eq!(run(15), [Doomed::Store(1), Doomed::Kept(0)]);
+    }
+
+    #[test]
+    fn kept_snapshots_go_least_recently_used_first_whatever_order_they_come_in() {
+        let used = |used: i64| Kept {
+            used,
+            ..kept("p", Some(10), false, true)
+        };
+        let others = vec![used(300), used(100), used(200)];
+        let spared = Spared {
+            recent: RECENT_USE,
+            ..Spared::default()
+        };
+        let now = 1_000_000;
+        let mut asked = vec![];
+        let none = BTreeMap::new();
+        evict(&[], &others, &none, &spared, 15, now, &mut |d| {
+            asked.push(d);
+            true
+        });
+        assert_eq!(asked, [Doomed::Kept(1), Doomed::Kept(2)]);
+        let mut asked = vec![];
+        make_room(&[], &others, "p", Some(15), &spared, now, &mut |d| {
+            asked.push(d);
+            true
+        });
+        assert_eq!(asked, [Doomed::Kept(1), Doomed::Kept(2)]);
     }
 
     #[test]

@@ -75,6 +75,7 @@ use eevee_sandbox::client::Provider;
 use eevee_sandbox::config::{Config, ProviderSpec};
 use eevee_sandbox::error::Error as SandboxError;
 use eevee_sandbox::types::{EnvironmentId, SnapshotId};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -422,7 +423,6 @@ impl Stores {
                     .map(|k| (product.clone(), k)),
             );
         }
-        usage.kept.sort_by_key(|(_, k)| k.used);
         usage
     }
 
@@ -437,18 +437,18 @@ impl Stores {
         }
     }
 
-    /// The record of repo's last build: building now, or how it ended.
-    fn build_record(&self, repo: &str) -> Value {
-        self.repo_folder(repo)
-            .ok()
-            .and_then(|dir| read_json(&dir.join("build.json")))
-            .unwrap_or_default()
+    /// The record of repo's last build: building now, or how it ended; None when it has none
+    /// it can read.
+    fn build_record(&self, repo: &str) -> Option<BuildRecord> {
+        let dir = self.repo_folder(repo).ok()?;
+        serde_json::from_value(read_json(&dir.join("build.json"))?).ok()
     }
 
-    fn write_build_record(&self, repo: &str, record: &Value) -> Result<(), String> {
+    fn write_build_record(&self, repo: &str, record: &BuildRecord) -> Result<(), String> {
         let dir = self.repo_folder(repo)?;
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        write_atomic(&dir.join("build.json"), (pretty(record) + "\n").as_bytes())
+        let text = serde_json::to_string_pretty(record).expect("a build record encodes") + "\n";
+        write_atomic(&dir.join("build.json"), text.as_bytes())
             .map_err(|e| format!("couldn't write {}: {e}", dir.join("build.json").display()))
     }
 
@@ -572,18 +572,10 @@ impl Stores {
             repo,
             file,
         };
-        let last = self.build_record(repo);
-        let last = LastBuild {
-            recipe: last["recipe"].as_str().unwrap_or_default().to_string(),
-            lockfiles: last["lockfiles"].as_str().unwrap_or_default().to_string(),
-            invalidated: last["invalidated"].as_str().unwrap_or_default().to_string(),
-            ok: last["ok"] != false,
-            ended_at: last["ended_at"].as_i64(),
-            error: last["error"].as_str().unwrap_or_default().to_string(),
-        };
+        let last = self.build_record(repo).map(BuildRecord::last);
         let why = match self
             .index()
-            .sync(target, &branch, Some(&last), now, RETRY_AFTER)
+            .sync(target, &branch, last.as_ref(), now, RETRY_AFTER)
         {
             Due::Fits(store) => {
                 return (
@@ -696,21 +688,24 @@ impl Stores {
         })?;
         let started = stores::now();
         let run = format!("store-{started}-{:04x}", std::process::id() & 0xffff);
-        let mut record = json!({
-            "run": run, "recipe": recipe_key(&env.file).unwrap_or_default(),
-            "started_at": started, "provider": spec.name,
-        });
+        let mut record = BuildRecord {
+            run: run.clone(),
+            recipe: recipe_key(&env.file).unwrap_or_default(),
+            started_at: started,
+            provider: spec.name.clone(),
+            ..BuildRecord::default()
+        };
         self.write_build_record(repo, &record)?;
         let built = self.build_in(repo, &env, &spec, &dir, &run, &mut record);
         let ended = stores::now();
-        record["ended_at"] = json!(ended);
-        record["seconds"] = json!(ended - started);
+        record.ended_at = Some(ended);
+        record.seconds = Some(ended - started);
         let mut lines = vec![];
         match &built {
             Ok(store) => {
-                record["ok"] = json!(true);
-                record["snapshot"] = json!(store.snapshot);
-                record["size_bytes"] = json!(store.size_bytes);
+                record.ok = Some(true);
+                record.snapshot = Some(store.snapshot.clone());
+                record.size_bytes = Some(store.size_bytes);
                 lines.push(format!(
                     "{repo}: built a store of {} in {} s, {}, snapshot {}",
                     store.short_commit(),
@@ -720,8 +715,8 @@ impl Stores {
                 ));
             }
             Err(why) => {
-                record["ok"] = json!(false);
-                record["error"] = json!(why);
+                record.ok = Some(false);
+                record.error = Some(why.clone());
             }
         }
         self.write_build_record(repo, &record)?;
@@ -766,26 +761,22 @@ impl Stores {
     /// that failed before it wrote a record, such as one with no environment file, leaves an
     /// earlier build's record, whose age the line says.
     fn what_it_built(&self, repo: &str) -> Option<Result<Vec<String>, String>> {
-        let record = self.build_record(repo);
-        let ended = record["ended_at"].as_i64()?;
-        let run = format!(
-            "{}, ended {}",
-            record["run"].as_str().unwrap_or("?"),
-            ago(stores::now() - ended)
-        );
-        if record["ok"] != true {
-            let error = record["error"].as_str().unwrap_or("it left no error");
+        let record = self.build_record(repo)?;
+        let ended = record.ended_at?;
+        let run = format!("{}, ended {}", record.run, ago(stores::now() - ended));
+        if record.ok != Some(true) {
+            let error = record.error.as_deref().unwrap_or("it left no error");
             return Some(Err(format!(
                 "{repo}: waited for the build of its store that ran ({run}), which failed: {error}"
             )));
         }
-        let snapshot = record["snapshot"].as_str().unwrap_or_default();
+        let snapshot = record.snapshot.as_deref().unwrap_or_default();
         Some(
             match self.read().into_iter().find(|s| s.snapshot == snapshot) {
                 Some(store) => Ok(vec![format!(
                     "{repo}: waited for the build of its store that ran ({run}), which built a store of {} in {} s, {}, snapshot {}",
                     store.short_commit(),
-                    record["seconds"],
+                    record.seconds.unwrap_or_default(),
                     stores::size(store.size_bytes),
                     store.snapshot
                 )]),
@@ -805,16 +796,16 @@ impl Stores {
         spec: &ProviderSpec,
         dir: &Path,
         run: &str,
-        record: &mut Value,
+        record: &mut BuildRecord,
     ) -> Result<Store, String> {
         let clone = self.clone_of(repo)?;
         let git = self.git(&clone);
         let branch = git
             .branch(&env.file)
             .unwrap_or_else(|| Err("its environment file names no store".into()))?;
-        record["commit"] = json!(branch.head);
-        record["lockfiles"] = json!(digest(&branch.lockfiles));
-        record["invalidated"] = json!(branch.invalidated);
+        record.commit = Some(branch.head.clone());
+        record.lockfiles = Some(digest(&branch.lockfiles));
+        record.invalidated = Some(branch.invalidated.clone());
         self.write_build_record(repo, record)?;
         let provider = Provider::spawn(&spec.command, &spec.options, &[])
             .map_err(|e| format!("couldn't start provider {}: {e}", spec.name))?;
@@ -1066,27 +1057,25 @@ impl Stores {
             if mine.is_empty() {
                 lines.push("  no store yet".into());
             }
-            let last = self.build_record(&repo);
+            let last = self.build_record(&repo).unwrap_or_default();
+            let ended = ago(now - last.ended_at.unwrap_or(now));
             if self.building(&repo) {
                 lines.push(format!(
                     "  building{} since {}",
-                    last["commit"]
-                        .as_str()
+                    last.commit
                         .map(|c| format!(" {}", &c[..c.len().min(12)]))
                         .unwrap_or_default(),
-                    ago(now - last["started_at"].as_i64().unwrap_or(now))
+                    ago(now - last.started_at)
                 ));
-            } else if last["ok"] == false {
+            } else if last.ok == Some(false) {
                 lines.push(format!(
-                    "  last build failed {}: {}",
-                    ago(now - last["ended_at"].as_i64().unwrap_or(now)),
-                    last["error"].as_str().unwrap_or("")
+                    "  last build failed {ended}: {}",
+                    last.error.unwrap_or_default()
                 ));
-            } else if last["ok"] == true {
+            } else if last.ok == Some(true) {
                 lines.push(format!(
-                    "  last build took {} s, {}",
-                    last["seconds"],
-                    ago(now - last["ended_at"].as_i64().unwrap_or(now))
+                    "  last build took {} s, {ended}",
+                    last.seconds.unwrap_or_default()
                 ));
             }
         }
@@ -1291,6 +1280,55 @@ pub fn build(
         .change(|stores| stores.push(store.clone()))
         .map_err(BuildFailed::Index)?;
     Ok(store)
+}
+
+/// A repository's last build, as its `build.json` records it: written as the build starts, again
+/// once it knows the default branch's state, and once more as it ends.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct BuildRecord {
+    run: String,
+    /// The recipe ([`recipe_key`]) it builds.
+    recipe: String,
+    /// Unix seconds.
+    started_at: i64,
+    provider: String,
+    /// The default branch's head it builds, its lockfiles' [`digest`], and the digest of the files
+    /// `invalidate` matches there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lockfiles: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    invalidated: Option<String>,
+    /// When it ended, in Unix seconds, and how long it took; None while it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seconds: Option<i64>,
+    /// Whether it built a store, once it ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ok: Option<bool>,
+    /// The store it built, or why it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+impl BuildRecord {
+    /// It as [`Index::sync`] reads it.
+    fn last(self) -> LastBuild {
+        LastBuild {
+            recipe: self.recipe,
+            lockfiles: self.lockfiles.unwrap_or_default(),
+            invalidated: self.invalidated.unwrap_or_default(),
+            ok: self.ok != Some(false),
+            ended_at: self.ended_at,
+            error: self.error.unwrap_or_default(),
+        }
+    }
 }
 
 /// The hooks of a store's build: its labels, the stop, and its log on standard error.
