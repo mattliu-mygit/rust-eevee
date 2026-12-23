@@ -647,6 +647,30 @@ fn a_loaded_session_keeps_its_model_under_a_name_it_doesnt_offer() {
     );
 }
 
+#[test]
+fn a_loaded_session_takes_a_variants_model_thought_level_and_speed() {
+    // `devin-model-high-fast` isn't offered; the model of its base is, and the variant's
+    // thought level and speed are set after it, since the switch resets them.
+    let setup = Setup::new("session-resume-variant");
+    let mut spec = setup.devin();
+    spec.agent = Agent::Devin {
+        model: Some("devin-model-high-fast".into()),
+        options: DevinOptions::default(),
+    };
+    let session = Session::resume(&spec, "session-old").unwrap();
+    let set: Vec<Value> = (setup.logged("config").iter())
+        .map(|entry| entry["params"]["configId"].clone())
+        .collect();
+    assert_eq!(set, ["model", "thought_level", "speed"]);
+    let turn = session.turn("Hello?").unwrap();
+    until(&turn, ended);
+    let prompt = &setup.logged("prompt")[0];
+    assert_eq!(
+        [&prompt["model"], &prompt["thought_level"], &prompt["speed"]],
+        [&json!("devin-model"), &json!("high"), &json!("fast")]
+    );
+}
+
 /// Starts a turn whose agent ignores `SIGTERM` and starts a child, and returns their ids.
 fn agent_and_child(setup: &Setup, session: &Session) -> (Turn, i32, i32) {
     let turn = session.turn("Start children").unwrap();

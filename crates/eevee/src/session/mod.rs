@@ -20,9 +20,11 @@
 //! and opens a session: `initialize`, then `session/new` (or `session/load` to resume), after
 //! `authenticate` when Cursor asks for its login, waiting up to 180 s for each answer
 //! (`SETUP_TIMEOUT`). Devin's `--model` sets only a new session's model, so a loaded Devin
-//! session runs the spec's model only when its `model` config option offers that exact name:
-//! `session/set_config_option` then switches that same session to it, if it runs another. Then
-//! it sets the mode the spec's level needs:
+//! session runs the spec's model only when its `model` config option offers that name, or the
+//! model of a variant's base (such as `claude-opus-5-5-medium` for `claude-opus-5-5-xhigh-fast`):
+//! `session/set_config_option` then switches that same session to it, if it runs another, and
+//! to the variant's thought level and speed ([`crate::models::DevinModel`]). Then it sets the mode the spec's
+//! level needs:
 //!
 //! | Level  | Devin          | Cursor  | Custom ACP command   |
 //! | ------ | -------------- | ------- | -------------------- |
@@ -117,6 +119,7 @@ use serde_json::{Value, json};
 
 use crate::error::{Error, Kind};
 use crate::events::{AgentInfo, EndReason, Event};
+use crate::models::DevinModel;
 use crate::once::Transcript;
 use crate::registry::Cli;
 use crate::spec::check::{Usage, check_context_budget};
@@ -923,23 +926,51 @@ fn set_mode(conn: &Conn, id: &str, level: Level, mode: &str, opened: &Value) -> 
     })
 }
 
-/// Switches the loaded Devin session `id`, whose `session/load` result is `loaded`, to `model`
-/// when the session offers it as a value of its `model` config option and runs another model.
+/// Switches the loaded Devin session `id`, whose `session/load` result is `loaded`, to `model`.
 /// `devin acp --model` sets only a new session's model, and takes the fuzzy names Devin's
-/// `/model` does (a family, an alias, part of a name), which only Devin resolves, while
-/// `session/set_config_option` takes only an offered value: a loaded session keeps its own
-/// model under any other name, as it does in Devin. Devin resets the thought level and speed to
-/// the new model's defaults. A switch that fails leaves the model as it was.
+/// `/model` does (a family, an alias, part of a name, a variant such as
+/// `claude-opus-5-5-xhigh-fast`), which only Devin resolves, while `session/set_config_option`
+/// takes only an offered value, and Devin 3000.11.234 offers one `model` value a family (such as
+/// `claude-opus-5-5-medium`), with the variant's thought level and speed as options of their
+/// own (`thought_level`, `speed`). So the session switches to the offered model `model` names
+/// ([`DevinModel`]): `model` itself, else the one of the same base; then to the thought
+/// level `model` ends in, and to its speed (`fast`, else `standard`), each when offered and not
+/// already the session's (Devin resets both to the new model's defaults on a switch). A name
+/// whose model isn't offered, such as an alias, leaves the session's model, thought level, and
+/// speed as they were; a switch that fails leaves the rest as they were.
 fn switch_model(conn: &Conn, id: &str, model: &str, loaded: &Value) {
-    if !acp::offers(loaded, "model", model)
-        || acp::config_value(loaded, "model").as_deref() == Some(model)
-    {
+    let wanted = DevinModel::parse(model);
+    let value = match acp::offers(loaded, "model", model) {
+        true => Some(model),
+        false => acp::offered(loaded, "model")
+            .find(|offered| DevinModel::parse(offered).base == wanted.base),
+    };
+    let Some(value) = value else {
         return;
+    };
+    let set = |option: &str, value: &str| {
+        conn.call(
+            "session/set_config_option",
+            json!({"sessionId": id, "configId": option, "value": value}),
+        )
+    };
+    let mut configuration = loaded.clone();
+    if acp::config_value(&configuration, "model").as_deref() != Some(value) {
+        match set("model", value) {
+            Ok(answered) => configuration = answered,
+            Err(_) => return,
+        }
     }
-    let _ = conn.call(
-        "session/set_config_option",
-        json!({"sessionId": id, "configId": "model", "value": model}),
-    );
+    let speed = if wanted.fast { "fast" } else { "standard" };
+    for (option, wanted) in [("thought_level", wanted.effort), ("speed", Some(speed))] {
+        if let Some(wanted) = wanted
+            && acp::offers(&configuration, option, wanted)
+            && acp::config_value(&configuration, option).as_deref() != Some(wanted)
+            && set(option, wanted).is_err()
+        {
+            return;
+        }
+    }
 }
 
 /// The spec's MCP servers as `session/new` and `session/load` take them.

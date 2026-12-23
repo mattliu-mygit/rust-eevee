@@ -218,16 +218,18 @@ pub(crate) fn config_value(configuration: &Value, id: &str) -> Option<String> {
 
 /// Whether a session's configuration offers `value` for the config option `id`.
 pub(crate) fn offers(configuration: &Value, id: &str, value: &str) -> bool {
-    configuration["configOptions"]
+    offered(configuration, id).any(|offered| offered == value)
+}
+
+/// The values a session's configuration offers for the config option `id`, in its order.
+pub(crate) fn offered<'a>(configuration: &'a Value, id: &str) -> impl Iterator<Item = &'a str> {
+    (configuration["configOptions"]
         .as_array()
-        .is_some_and(|options| {
-            options.iter().any(|o| {
-                o["id"] == id
-                    && o["options"]
-                        .as_array()
-                        .is_some_and(|v| v.iter().any(|v| v["value"] == value))
-            })
-        })
+        .into_iter()
+        .flatten())
+    .filter(move |option| option["id"] == id)
+    .flat_map(|option| option["options"].as_array().into_iter().flatten())
+    .filter_map(|value| value["value"].as_str())
 }
 
 /// How a prompt's response ends its turn: `end_turn` (or none) completed, `cancelled`

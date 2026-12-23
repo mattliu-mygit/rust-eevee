@@ -5,7 +5,7 @@ It speaks the messages `devin acp` sends, one JSON-RPC 2.0 object per line: init
 (loadSession true, after a `_vendor/hello` notification), session/new (offering Devin's modes
 and its model, thought level, and speed config options), session/load (replaying an old reply
 and the user's message first; a loaded session keeps its old configuration), session/set_mode,
-session/set_config_option (its mode or its model), session/prompt, and session/cancel. What a
+session/set_config_option (its mode, model, thought level, or speed), session/prompt, and session/cancel. What a
 prompt does depends on its last block's text:
 
 - "approve": asks permission (request 101) to run a command; an answer selecting an option adds
@@ -52,8 +52,8 @@ STAND_IN_MODES, a comma-separated list, replaces the modes it offers; with STAND
 set, it refuses every mode change.
 
 As Devin, it reads `--model` only after `acp`, where `devin acp` takes it. As Devin 3000.11 does,
-the name may be an alias (`devin-fast` here) that it resolves to a model, a thought level, and a
-speed, and it sets only a new session's configuration; session/set_config_option takes only a
+the name may be an alias (`devin-fast` here) or a variant's id (`devin-model-high-fast`) that it
+resolves to a model, a thought level, and a speed, and it sets only a new session's configuration; session/set_config_option takes only a
 value its option offers ("Invalid value" otherwise) and answers with the configuration alone,
 and switching the model resets the thought level and speed to their defaults.
 
@@ -88,7 +88,8 @@ if not CURSOR and "acp" in args:
     args = args[args.index("acp") + 1:]
 name = next((a.split("=", 1)[1] for a in args if a.startswith("--model=")),
             args[args.index("--model") + 1] if "--model" in args else "default-model")
-ALIASES = {"devin-fast": ("devin-model", "high", "fast")}
+ALIASES = {"devin-fast": ("devin-model", "high", "fast"),
+           "devin-model-high-fast": ("devin-model", "high", "fast")}
 DEFAULTS = ("medium", "standard")
 model, thought, speed = ALIASES.get(name, (name,) + DEFAULTS)
 MODELS = ["default-model", "old-model", "devin-model"]
@@ -224,6 +225,22 @@ for line in sys.stdin:
             continue
         model = message["params"]["value"]
         thought, speed = DEFAULTS
+        send({"id": message["id"], "result": configuration()})
+    elif method == "session/set_config_option" and \
+            message["params"]["configId"] in ("thought_level", "speed"):
+        log({"event": "config", "params": message["params"]})
+        option = message["params"]["configId"]
+        value = message["params"]["value"]
+        if value not in (["low", "medium", "high"] if option == "thought_level"
+                         else ["standard", "fast"]):
+            send({"id": message["id"], "error": {
+                "code": -32602, "message": "Invalid params",
+                "data": "Invalid value '%s' for config option '%s'" % (value, option)}})
+            continue
+        if option == "thought_level":
+            thought = value
+        else:
+            speed = value
         send({"id": message["id"], "result": configuration()})
     elif method in ("session/set_mode", "session/set_config_option"):
         params = message["params"]

@@ -46,6 +46,7 @@ pub mod events;
 #[cfg(feature = "fake")]
 pub mod fake;
 pub mod home;
+pub mod models;
 pub mod once;
 mod provider;
 pub mod registry;
