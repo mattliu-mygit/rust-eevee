@@ -240,6 +240,76 @@ fn with_release_idle_devin_stops_once_its_turn_ends_and_the_next_message_resumes
 }
 
 #[test]
+fn an_opening_says_its_notes_and_a_session_resumed_elsewhere_tells_the_agent() {
+    let world = World::new("chat-devin-opening");
+    let mut config = world.devin();
+    // Each message opens the session again: the first starts it, the rest resume it.
+    config.release_idle = true;
+    let moved = world.root.join("moved");
+    std::fs::create_dir_all(&moved).unwrap();
+    let opens = std::sync::atomic::AtomicUsize::new(0);
+    let made = config.spec;
+    config.spec = Box::new({
+        let moved = moved.clone();
+        move |chat, settings| {
+            let mut opening = made(chat, settings)?;
+            let n = opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            // The third and fourth open in another folder.
+            if n >= 3 {
+                opening.spec.workdir = moved.clone();
+            }
+            opening.agent_note = Some(format!("Opening {n}."));
+            opening.notes = vec![format!("Opened {n}.")];
+            Ok(opening)
+        }
+    });
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
+    world.with_host(&config, || {
+        for (n, text) in ["Hello?", "Again", "Elsewhere", "Still"].iter().enumerate() {
+            actions::send(&world.store, &chat, text).unwrap();
+            let read = world.ended(&chat, n + 1);
+            // The chat keeps the message as sent, the product's note after it.
+            assert_eq!(
+                turn(&read, n + 1)[..3],
+                [
+                    item("user", text, ""),
+                    item("note", &format!("Opened {}.", n + 1), ""),
+                    item("assistant", "Hello world.", "streaming false"),
+                ]
+            );
+        }
+    });
+    // The agent reads the opening's note before each message, and, only once its session
+    // resumed in another folder than its last turn's, a line saying so before that.
+    let prompts = |log: &Path| -> Vec<String> {
+        (std::fs::read_to_string(log.join("agent-log.jsonl"))
+            .unwrap()
+            .lines())
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|entry| entry["event"] == "prompt")
+        .map(|entry| entry["prompt"][0]["text"].as_str().unwrap().to_string())
+        .collect()
+    };
+    assert_eq!(
+        prompts(&world.root.join("work")),
+        ["Opening 1.\n\nHello?", "Opening 2.\n\nAgain"]
+    );
+    assert_eq!(
+        prompts(&moved),
+        [
+            format!(
+                "Your working folder is now {}; paths from earlier in this conversation may no \
+                 longer exist.\nOpening 3.\n\nElsewhere",
+                moved.display()
+            ),
+            "Opening 4.\n\nStill".to_string(),
+        ]
+    );
+    let head = world.store.read(&chat).unwrap().head;
+    assert_eq!(head.workdir, Some(moved));
+}
+
+#[test]
 fn devin_stop_holds_the_queue_and_a_steer_stops_the_turn_and_runs_next() {
     let world = World::new("chat-devin-queue");
     let config = world.devin();

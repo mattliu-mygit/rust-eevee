@@ -1,7 +1,8 @@
 //! Where chats live: the [`Store`] trait, the rules every change follows ([`Change::apply`]),
 //! and [`FileStore`], which keeps chats as files in the product's state folder.
 //!
-//! A store keeps each chat as its [`Head`] (its settings, context, status, claim, session id, and queue) and its
+//! A store keeps each chat as its [`Head`] (its settings, context, status, claim, session id and
+//! workdir, and queue) and its
 //! items, which only grow: an item that changes, such as an answer the agent is still writing,
 //! is added again with the same id and replaces the earlier one where it stood. Each
 //! [`Store::update`] is one step of the chat's rules, made atomically: the store reads the head,
@@ -60,6 +61,11 @@ pub struct Head {
     /// The agent's session id, once the chat's session has started, which the next session
     /// resumes.
     pub session_id: Option<String>,
+    /// The working folder of the session's last turn, once one has started: when the session
+    /// resumes in another, the host tells the agent so ([`crate::host`]). A chat a store kept
+    /// before this field existed reads as `None`.
+    #[serde(default)]
+    pub workdir: Option<PathBuf>,
     /// The messages waiting for their turn, front first ([`crate::format::Chat::queue`]).
     pub queue: Vec<QueueItem>,
     /// Whether the queue waits for the user ([`crate::format::Chat::queue_held`]).
@@ -129,6 +135,7 @@ impl Head {
             status: Status::Idle,
             claim: None,
             session_id: None,
+            workdir: None,
             queue: Vec::new(),
             queue_held: false,
             waiting: Vec::new(),
@@ -244,6 +251,8 @@ pub enum Step {
     Start,
     /// Records the session id the chat's session runs.
     Session(String),
+    /// Records the working folder the chat's session runs its turn in ([`Head::workdir`]).
+    Workdir(PathBuf),
     /// Adds an item, or replaces the one with its id.
     Item(Item),
     /// The running turn takes the steered message, the queue's front, whose id this is, as the
@@ -423,6 +432,10 @@ impl Change {
                     }
                     Step::Session(id) => {
                         head.session_id = Some(id);
+                        Ok(Vec::new())
+                    }
+                    Step::Workdir(folder) => {
+                        head.workdir = Some(folder);
                         Ok(Vec::new())
                     }
                     Step::Item(item) => Ok(vec![item]),

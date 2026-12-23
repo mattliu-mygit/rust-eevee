@@ -121,15 +121,41 @@ impl HostId {
     }
 }
 
-/// What turns a chat's settings into its session's spec ([`ChatConfig::spec`]).
+/// What turns a chat's settings into what its session opens with ([`ChatConfig::spec`]).
 pub type MakeSpec =
-    dyn Fn(&ChatId, &serde_json::Value) -> std::result::Result<RunSpec, String> + Send + Sync;
+    dyn Fn(&ChatId, &serde_json::Value) -> std::result::Result<Opening, String> + Send + Sync;
+
+/// What a chat's session opens with: its spec, and what the product says as it opens. A
+/// product whose spec step says nothing returns its [`RunSpec`] alone (`From<RunSpec>`).
+#[derive(Clone, Debug)]
+pub struct Opening {
+    pub spec: RunSpec,
+    /// A line the agent reads before the user's message of the turn that opens the session,
+    /// such as "Your earlier edits to the checkouts didn't carry over". The chat neither shows
+    /// nor keeps it: the user's item holds the message alone.
+    pub agent_note: Option<String>,
+    /// Notes the chat shows the user as the session opens, in order, such as "Started the
+    /// browser.": each a note item of the turn, after the user's message.
+    pub notes: Vec<String>,
+}
+
+impl From<RunSpec> for Opening {
+    fn from(spec: RunSpec) -> Opening {
+        Opening {
+            spec,
+            agent_note: None,
+            notes: Vec::new(),
+        }
+    }
+}
 
 /// What the product's host runs its chats with.
 pub struct ChatConfig {
     /// Turns a chat's settings, the JSON the product gave [`actions::new_chat`], into the spec
-    /// of the session the chat runs on; an `Err` ends the chat's turn failed with its message.
-    /// The host sets the spec's `resume` itself, from the session id the store keeps.
+    /// of the session the chat runs on, with what the product says as it opens ([`Opening`]);
+    /// an `Err` ends the chat's turn failed with its message. The host calls it each time the
+    /// chat's session opens, not for each turn, and sets the spec's `resume` itself, from the
+    /// session id the store keeps.
     pub spec: Box<MakeSpec>,
     /// How many chats the host runs at once, each holding its session (at least 1). Another
     /// chat with a message waiting waits until a running one ends its turn and gives up its
@@ -164,14 +190,14 @@ impl ChatConfig {
     /// A config running `spec`'s sessions one chat at a time, polling the store every 250 ms,
     /// with a 50 ms tick, no tools, reads, or deny list, and each chat keeping its session
     /// between messages.
-    pub fn new(
-        spec: impl Fn(&ChatId, &serde_json::Value) -> std::result::Result<RunSpec, String>
+    pub fn new<S: Into<Opening>>(
+        spec: impl Fn(&ChatId, &serde_json::Value) -> std::result::Result<S, String>
         + Send
         + Sync
         + 'static,
     ) -> ChatConfig {
         ChatConfig {
-            spec: Box::new(spec),
+            spec: Box::new(move |chat, settings| spec(chat, settings).map(Into::into)),
             concurrency: 1,
             poll: Duration::from_millis(250),
             tick: Duration::from_millis(50),
@@ -182,8 +208,8 @@ impl ChatConfig {
         }
     }
 
-    /// The spec `chat`'s session runs: [`ChatConfig::spec`]'s, with the product's tool server,
-    /// the read-only preset, and the deny list added, as each CLI takes them:
+    /// What `chat`'s session opens with: [`ChatConfig::spec`]'s, its spec with the product's tool
+    /// server, the read-only preset, and the deny list added, as each CLI takes them:
     ///
     /// | | Tools | Reads | Deny list |
     /// | --- | --- | --- | --- |
@@ -202,8 +228,9 @@ impl ChatConfig {
         &self,
         chat: &ChatId,
         settings: &serde_json::Value,
-    ) -> std::result::Result<RunSpec, String> {
-        let mut spec = (self.spec)(chat, settings)?;
+    ) -> std::result::Result<Opening, String> {
+        let mut opening = (self.spec)(chat, settings)?;
+        let spec = &mut opening.spec;
         (spec.additions.env).insert(AGENT_VAR.to_string(), chat.to_string());
         let server = self.tools.as_ref().map(|server| &server.name);
         if let Some(server) = &self.tools {
@@ -280,7 +307,7 @@ impl ChatConfig {
             }
             Agent::Cursor { .. } | Agent::Acp { .. } => {}
         }
-        Ok(spec)
+        Ok(opening)
     }
 }
 
@@ -418,7 +445,7 @@ mod tests {
             },
             Level::Ask,
         );
-        let spec = config.session_spec(&chat, &json!({})).unwrap();
+        let spec = config.session_spec(&chat, &json!({})).unwrap().spec;
         let Agent::Claude { options, .. } = &spec.agent else {
             panic!("{spec:?}");
         };
@@ -459,7 +486,8 @@ mod tests {
         };
         let spec = config(agent, Level::Ask)
             .session_spec(&chat, &json!({}))
-            .unwrap();
+            .unwrap()
+            .spec;
         let Agent::Devin { options, .. } = &spec.agent else {
             panic!("{spec:?}");
         };
@@ -495,7 +523,7 @@ mod tests {
         let spec = config.spec;
         config.spec = Box::new(move |chat, settings| {
             let mut made = spec(chat, settings)?;
-            change(&mut made);
+            change(&mut made.spec);
             Ok(made)
         });
         config
@@ -510,7 +538,8 @@ mod tests {
         };
         let spec = config(codex.clone(), Level::Ask)
             .session_spec(&chat, &json!({}))
-            .unwrap();
+            .unwrap()
+            .spec;
         // No rules to add; eevee's Codex session puts the server in its thread's config,
         // approved, so its tools run without asking.
         let Agent::Codex { options, .. } = &spec.agent else {
@@ -602,7 +631,7 @@ mod tests {
             let refused = config.session_spec(&chat, &json!({})).unwrap_err();
             assert!(refused.contains("deny"), "{refused}");
             config.deny = None;
-            let spec = config.session_spec(&chat, &json!({})).unwrap();
+            let spec = config.session_spec(&chat, &json!({})).unwrap().spec;
             assert_eq!(spec.additions.mcp_servers.len(), 1);
         }
     }
@@ -624,7 +653,7 @@ mod tests {
         let spec = config.spec;
         config.spec = Box::new(move |chat, settings| {
             let mut made = spec(chat, settings)?;
-            made.additions.mcp_servers.push(McpServer {
+            made.spec.additions.mcp_servers.push(McpServer {
                 name: "chat".into(),
                 command: vec!["other".into()],
                 env: BTreeMap::new(),
@@ -651,7 +680,7 @@ mod tests {
                 .insert(AGENT_VAR.into(), "the product's".into());
         });
         (config.tools, config.reads, config.deny) = (None, false, None);
-        let spec = config.session_spec(&chat, &json!({})).unwrap();
+        let spec = config.session_spec(&chat, &json!({})).unwrap().spec;
         assert_eq!(spec.agent, claude);
         assert!(spec.additions.mcp_servers.is_empty());
         // But for the variable marking the agent's environment, the host's.

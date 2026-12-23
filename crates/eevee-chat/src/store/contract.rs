@@ -35,6 +35,7 @@ pub fn suite(store: &dyn Store) {
     assert_eq!(stored.head.status, Status::Idle);
     assert_eq!(stored.head.claim, None);
     assert_eq!(stored.head.session_id, None);
+    assert_eq!(stored.head.workdir, None);
     assert!(stored.items.is_empty());
     assert!(store.active().unwrap().is_empty());
 
@@ -117,6 +118,12 @@ pub fn suite(store: &dyn Store) {
         store.read(&chat).unwrap().head.session_id.as_deref(),
         Some("session-1")
     );
+    let workdir = std::path::PathBuf::from("/home/user/work");
+    store
+        .update(&chat, by(&one, Step::Workdir(workdir.clone())))
+        .unwrap();
+    moved("workdir");
+    assert_eq!(store.read(&chat).unwrap().head.workdir, Some(workdir));
 
     // An item written again with its id replaces it where it stood.
     let answer = |text: &str, streaming| Item::Assistant {

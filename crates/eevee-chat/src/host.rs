@@ -13,7 +13,13 @@
 //! message it starts the turn, writes the agent's messages and tool steps to the store as they
 //! come (each as it starts, then at most once a [`ChatConfig::tick`]), and ends the turn with
 //! how it ended, each step keeping the last status its CLI reported. A session opens at the chat's first turn on
-//! this thread: it resumes the session id the store keeps, else starts one and records its id.
+//! this thread: it resumes the session id the store keeps, else starts one and records its id,
+//! and records the working folder it runs in ([`Head::workdir`]). As it opens, the product's
+//! notes ([`crate::Opening`]) go into the chat after the user's message, and the agent reads
+//! the opening's agent note before the message, which the chat keeps as the user sent it. A
+//! session resumed in another working folder than its last turn's also tells the agent first:
+//! "Your working folder is now <folder>; paths from earlier in this conversation may no longer
+//! exist."
 //! When the agent can't resume the session, or start a turn on it, such as a session its CLI no
 //! longer has, the message runs on a new session instead, with a note saying the earlier
 //! messages are gone; a CLI that isn't installed fails the turn.
@@ -50,6 +56,7 @@
 //! any other way, such as a crash, leaves its chats claimed, and the next host to start takes
 //! them back ([`run`]).
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
@@ -62,7 +69,9 @@ use eevee::spec::Agent;
 
 use crate::format::{Asked, Item, QueueItem, Status};
 use crate::store::{Change, Head, Reply, STOPPED, Steer, Step, Store, note};
-use crate::{ChatConfig, ChatId, Error, HostId, Kind, Result, actions, now_ms, random_hex};
+use crate::{
+    ChatConfig, ChatId, Error, HostId, Kind, Opening, Result, actions, now_ms, random_hex,
+};
 
 /// Runs the store's chats as [`crate::host`] describes until `stop` is set, then interrupts
 /// every running turn, waits for each to end, gives up every claim, and returns `Ok`. A store
@@ -285,10 +294,19 @@ impl Chat<'_> {
                 Ok(turn) => (open, turn, None),
                 Err(error) => return failed(error.to_string()),
             },
-            None => match self.open(&stored.head, text) {
-                Ok(opened) => opened,
-                Err(error) => return failed(error),
-            },
+            None => {
+                let opening = match self.config.session_spec(self.id, &stored.head.settings) {
+                    Ok(opening) => opening,
+                    Err(error) => return failed(error),
+                };
+                for said in &opening.notes {
+                    self.step(Step::Item(note(said)?))?;
+                }
+                match self.open(&stored.head, opening, text) {
+                    Ok(opened) => opened,
+                    Err(error) => return failed(error),
+                }
+            }
         };
         if let Some(why) = renewed {
             self.step(Step::Item(note(&why)?))?;
@@ -297,6 +315,9 @@ impl Chat<'_> {
         // can resume until its first message is sent.
         if stored.head.session_id.as_deref() != Some(open.session.id()) {
             self.step(Step::Session(open.session.id().to_string()))?;
+        }
+        if stored.head.workdir.as_ref() != Some(&open.workdir) {
+            self.step(Step::Workdir(open.workdir.clone()))?;
         }
         let (reason, error, halted) = self.drain(&turn, open.steers, signals, halt)?;
         if halted && reason == EndReason::Interrupted {
@@ -309,23 +330,40 @@ impl Chat<'_> {
         Ok(())
     }
 
-    /// The chat's session, with the turn of `text` started on it: the one its head names,
-    /// resumed, else a new one. When resuming it or starting its turn fails, but for a CLI that
-    /// isn't installed, a new one, and the note saying why.
-    fn open(&self, head: &Head, text: &str) -> Result<(Open, Turn, Option<String>), String> {
-        let spec = self.config.session_spec(self.id, &head.settings)?;
-        let steers = matches!(spec.agent, Agent::Codex { .. });
-        let opened = |session: Session| {
+    /// The chat's session, opened as `opening` says, with the turn of `text` started on it: the
+    /// one its head names, resumed, else a new one. When resuming it or starting its turn
+    /// fails, but for a CLI that isn't installed, a new one, and the note saying why. The agent
+    /// reads the opening's agent note before `text`, and before both, on a session resumed in
+    /// another working folder than its last turn's, a line saying so ([`moved`]).
+    fn open(
+        &self,
+        head: &Head,
+        opening: Opening,
+        text: &str,
+    ) -> Result<(Open, Turn, Option<String>), String> {
+        let Opening {
+            spec, agent_note, ..
+        } = opening;
+        let opened = |session: Session, text: &str| {
             let turn = session.turn(text)?;
-            Ok::<_, eevee::error::Error>((Open { session, steers }, turn))
+            let open = Open {
+                session,
+                steers: matches!(spec.agent, Agent::Codex { .. }),
+                workdir: spec.workdir.clone(),
+            };
+            Ok::<_, eevee::error::Error>((open, turn))
         };
+        let fresh = told(&[agent_note.as_deref()], text);
         let Some(id) = &head.session_id else {
             let (open, turn) = Session::start(&spec)
-                .and_then(opened)
+                .and_then(|session| opened(session, &fresh))
                 .map_err(|e| e.to_string())?;
             return Ok((open, turn, None));
         };
-        let error = match Session::resume(&spec, id).and_then(opened) {
+        let elsewhere = head.workdir.as_ref().filter(|was| **was != spec.workdir);
+        let line = elsewhere.map(|_| moved(&spec.workdir));
+        let resumed = told(&[line.as_deref(), agent_note.as_deref()], text);
+        let error = match Session::resume(&spec, id).and_then(|s| opened(s, &resumed)) {
             Ok((open, turn)) => return Ok((open, turn, None)),
             Err(error) if error.kind == eevee::error::Kind::CliMissing => {
                 return Err(error.to_string());
@@ -333,7 +371,7 @@ impl Chat<'_> {
             Err(error) => error,
         };
         let (open, turn) = Session::start(&spec)
-            .and_then(opened)
+            .and_then(|session| opened(session, &fresh))
             .map_err(|e| e.to_string())?;
         let why = format!(
             "The agent couldn't resume this chat's session ({}), so this message starts a new \
@@ -592,11 +630,35 @@ impl Chat<'_> {
     }
 }
 
-/// A chat's open session, and whether its agent takes a steered message into its running turn
-/// (Codex), rather than stopping it.
+/// A chat's open session, whether its agent takes a steered message into its running turn
+/// (Codex), rather than stopping it, and the working folder it runs in.
 struct Open {
     session: Session,
     steers: bool,
+    workdir: PathBuf,
+}
+
+/// The line the agent reads before the user's message when the chat's session resumes in
+/// another working folder than its last turn ran in, such as a product's checkout taken again
+/// in another place: Devin's and Codex's sessions get no system prompt on resume, so nothing
+/// else tells the agent its earlier paths may be gone.
+fn moved(workdir: &Path) -> String {
+    format!(
+        "Your working folder is now {}; paths from earlier in this conversation may no longer \
+         exist.",
+        workdir.display()
+    )
+}
+
+/// The user's message `text` as the agent reads it: after each of `lines` that is there, and a
+/// blank line.
+fn told(lines: &[Option<&str>], text: &str) -> String {
+    let mut told: Vec<&str> = lines.iter().flatten().copied().collect();
+    if told.is_empty() {
+        return text.to_string();
+    }
+    told.extend(["", text]);
+    told.join("\n")
 }
 
 /// The note of an answer whose fingerprint isn't that of the text made from the request the host
