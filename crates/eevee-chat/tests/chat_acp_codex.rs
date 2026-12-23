@@ -120,6 +120,7 @@ fn devin_answers_continues_its_session_and_calls_the_products_tools() {
                 item("user", "Hello?", ""),
                 // Two messages, a tool call apart.
                 item("assistant", "Hello world.", "streaming false"),
+                item("step", "Read notes.txt", "Completed"),
                 item("assistant", "Done.", "streaming false"),
                 item("ended", "Completed", ""),
             ]
@@ -130,6 +131,7 @@ fn devin_answers_continues_its_session_and_calls_the_products_tools() {
             turn(&read, 2),
             [
                 item("user", GREET, ""),
+                item("step", "mcp__chat__greet", "Completed"),
                 item("assistant", GREETED, "streaming false"),
                 item("ended", "Completed", ""),
             ]
@@ -250,6 +252,8 @@ fn devin_approval_waits_for_the_answer_the_user_confirmed() {
             said(&read),
             [
                 item("user", "approve", ""),
+                // The stand-in never says the call finished, so the turn's end failed it.
+                item("step", "Run make build", "Failed"),
                 item("approval", "Run make build", "Answered allow"),
                 item("note", NOT_CONFIRMED, ""),
                 item("assistant", "Chose allow.", "streaming false"),
@@ -306,6 +310,7 @@ fn devin_approval_offers_no_option_that_allows_more_than_the_call() {
             said(&read),
             [
                 item("user", "approve always", ""),
+                item("step", "Run make build", "Failed"),
                 item("approval", "Run make build", "Answered reject"),
                 item("note", NOT_CONFIRMED, ""),
                 item("assistant", "Chose reject.", "streaming false"),
@@ -351,6 +356,7 @@ fn cursor_asks_a_question_then_its_plan_and_calls_the_products_tools() {
             turn(&read, 2),
             [
                 item("user", GREET, ""),
+                item("step", "mcp__chat__greet", "Completed"),
                 item("assistant", GREETED, "streaming false"),
                 item("ended", "Completed", ""),
             ]
@@ -387,6 +393,8 @@ fn codex_answers_continues_its_thread_and_calls_the_products_tools() {
             [
                 item("user", "Hello?", ""),
                 item("assistant", "Hello.", "streaming false"),
+                item("step", "List files", "Completed"),
+                item("step", "Add notes.txt", "Completed"),
                 item("ended", "Completed", ""),
             ]
         );
@@ -396,6 +404,7 @@ fn codex_answers_continues_its_thread_and_calls_the_products_tools() {
             turn(&read, 2),
             [
                 item("user", GREET, ""),
+                item("step", "Tool greet", "Completed"),
                 item("assistant", GREETED, "streaming false"),
                 item("ended", "Completed", ""),
             ]
@@ -520,6 +529,7 @@ fn codex_stop_holds_the_queue_and_requests_wait_for_confirmed_answers() {
             turn(&read, 2),
             [
                 item("user", "approve", ""),
+                item("step", "Run touch notes.txt", "Completed"),
                 item("approval", &title, "Answered accept"),
                 item("note", NOT_CONFIRMED, ""),
                 item("assistant", "accept", "streaming false"),

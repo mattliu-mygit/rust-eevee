@@ -21,9 +21,13 @@ export type Status = "idle" | "waiting" | "running" | "needs_you" | "stopping";
 
 export type QueueItem = { id: string, text: string, };
 
-export type Item = { "kind": "user", id: string, text: string, at: number, } | { "kind": "assistant", id: string, text: string, streaming: boolean, } | { "kind": "approval", id: string, title: string, detail: string | null, options: Array<ApprovalOption>, status: Asked, answer: string | null, } | { "kind": "question", id: string, questions: Array<Question>, status: Asked, answers: Array<string>, } | { "kind": "proposal", id: string, title: string, body: string, target: string, } | { "kind": "note", id: string, text: string, } | { "kind": "ended", id: string, reason: EndReason, error: string | null, };
+export type Item = { "kind": "user", id: string, text: string, at: number, } | { "kind": "assistant", id: string, text: string, streaming: boolean, } | { "kind": "step", id: string, tool: ToolKind, title: string, detail: string | null, status: StepStatus, started_at: number, } | { "kind": "approval", id: string, title: string, detail: string | null, options: Array<ApprovalOption>, status: Asked, answer: string | null, } | { "kind": "question", id: string, questions: Array<Question>, status: Asked, answers: Array<string>, } | { "kind": "proposal", id: string, title: string, body: string, target: string, } | { "kind": "note", id: string, text: string, } | { "kind": "ended", id: string, reason: EndReason, error: string | null, };
 
 export type Asked = "waiting" | "answered" | "cancelled";
+
+export type ToolKind = "read" | "edit" | "search" | "execute" | "fetch" | "think" | "other";
+
+export type StepStatus = "pending" | "running" | "completed" | "failed";
 
 export type ApprovalOption = { option_id: string, label: string, kind: ApprovalKind, };
 

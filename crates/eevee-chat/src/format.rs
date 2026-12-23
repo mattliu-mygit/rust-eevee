@@ -3,7 +3,7 @@
 //! when they drift. A page refuses a `format` it doesn't know rather than misread it, so a change
 //! that an older page would misread raises [`FORMAT`]; adding an item kind or a status doesn't.
 
-use eevee::events::{ApprovalOption, EndReason, Question};
+use eevee::events::{ApprovalOption, EndReason, Question, StepStatus, ToolKind};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -72,6 +72,20 @@ pub enum Item {
         text: String,
         streaming: bool,
     },
+    /// A tool call of the agent's, such as a command it runs or a file it reads: its kind of
+    /// tool, what it does and more about it when the agent says, both for people, where it is,
+    /// and when the chat first saw it, in milliseconds since the Unix epoch. It is written
+    /// again, under the same id, as its status changes. A call its turn ended before finishing
+    /// is failed.
+    Step {
+        id: String,
+        tool: ToolKind,
+        title: String,
+        detail: Option<String>,
+        status: StepStatus,
+        #[ts(type = "number")]
+        started_at: u64,
+    },
     /// The agent asks the user to approve a call, such as a command: what it asks, more about
     /// it when the agent says, the options to answer with, and the option the user chose, once
     /// answered. The id is 128 random bits as hex.
@@ -129,6 +143,7 @@ impl Item {
         match self {
             Item::User { id, .. }
             | Item::Assistant { id, .. }
+            | Item::Step { id, .. }
             | Item::Approval { id, .. }
             | Item::Question { id, .. }
             | Item::Proposal { id, .. }
@@ -155,6 +170,8 @@ mod tests {
             QueueItem::decl(&config),
             Item::decl(&config),
             Asked::decl(&config),
+            ToolKind::decl(&config),
+            StepStatus::decl(&config),
             ApprovalOption::decl(&config),
             ApprovalKind::decl(&config),
             Question::decl(&config),

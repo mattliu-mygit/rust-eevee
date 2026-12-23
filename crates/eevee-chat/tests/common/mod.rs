@@ -281,6 +281,7 @@ pub fn said(chat: &Chat) -> Vec<(&'static str, String, String)> {
                     format!("{status:?} {answers}"),
                 )
             }
+            Item::Step { title, status, .. } => ("step", title.clone(), format!("{status:?}")),
             Item::Note { text, .. } => ("note", text.clone(), String::new()),
             Item::Proposal {
                 title,

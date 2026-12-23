@@ -13,7 +13,7 @@
 //! ([`new_chat`]), which [`answer_text`] and the host both read from the store, so an answer
 //! confirmed over another context, or none, answers nothing too.
 
-use eevee::events::ApprovalKind;
+use eevee::events::{ApprovalKind, StepStatus};
 use sha2::{Digest, Sha256};
 
 use crate::format::{Asked, Chat, FORMAT, Item, Status};
@@ -220,15 +220,22 @@ pub(crate) fn shown(
 pub fn read(store: &dyn Store, chat: &ChatId) -> Result<Chat> {
     let stored = store.read(chat)?;
     let mut items = stored.items;
-    // A host that crashed mid-turn left its agent's last message streaming; nothing streams
-    // once no turn runs.
+    // A host that crashed mid-turn left its agent's last message streaming, and maybe a tool
+    // call running; once no turn runs, nothing streams, and a call that didn't finish failed,
+    // as the host writes it when a turn ends.
     if !matches!(
         stored.head.status,
         Status::Running | Status::NeedsYou | Status::Stopping
     ) {
         for item in &mut items {
-            if let Item::Assistant { streaming, .. } = item {
-                *streaming = false;
+            match item {
+                Item::Assistant { streaming, .. } => *streaming = false,
+                Item::Step { status, .. }
+                    if matches!(status, StepStatus::Pending | StepStatus::Running) =>
+                {
+                    *status = StepStatus::Failed;
+                }
+                _ => {}
             }
         }
     }
@@ -251,4 +258,66 @@ pub fn read(store: &dyn Store, chat: &ChatId) -> Result<Chat> {
         queue: stored.head.queue,
         queue_held: stored.head.queue_held,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{FileStore, Step};
+    use crate::{HostId, random_hex};
+    use eevee::events::ToolKind;
+
+    #[test]
+    fn a_turn_a_crash_left_reads_with_nothing_streaming_or_running() {
+        let folder =
+            std::env::temp_dir().join(format!("eevee-chat-read-{}", random_hex(8).unwrap()));
+        let store = FileStore::new(&folder).unwrap();
+        let chat = new_chat(&store, serde_json::json!({}), None).unwrap();
+        send(&store, &chat, "Go").unwrap();
+        let host = HostId::new().unwrap();
+        assert!(store.claim(&chat, &host).unwrap());
+        let step = |step| Change::Host {
+            host: host.clone(),
+            step,
+        };
+        store.update(&chat, step(Step::Start)).unwrap();
+        let running = [
+            Item::Assistant {
+                id: "a".into(),
+                text: "Work".into(),
+                streaming: true,
+            },
+            Item::Step {
+                id: "s".into(),
+                tool: ToolKind::Execute,
+                title: "Run make".into(),
+                detail: None,
+                status: StepStatus::Running,
+                started_at: 1,
+            },
+        ];
+        for item in running.clone() {
+            store.update(&chat, step(Step::Item(item))).unwrap();
+        }
+        assert_eq!(read(&store, &chat).unwrap().items[1..], running);
+
+        // The host died; the next one takes the chat back.
+        store.update(&chat, Change::Recover).unwrap();
+        let items = read(&store, &chat).unwrap().items;
+        assert!(matches!(
+            items[1],
+            Item::Assistant {
+                streaming: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            items[2],
+            Item::Step {
+                status: StepStatus::Failed,
+                ..
+            }
+        ));
+        let _ = std::fs::remove_dir_all(folder);
+    }
 }

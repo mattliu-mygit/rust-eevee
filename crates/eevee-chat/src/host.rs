@@ -10,11 +10,12 @@
 //! A chat's thread owns the chat's eevee [`Session`] and each [`eevee::session::Turn`], and
 //! keeps the session between messages, so an agent that runs one process for its session
 //! (Devin's, Cursor's) isn't started and loaded again for each message. For each waiting
-//! message it starts the turn, writes the agent's messages to the store as they come (at most
-//! once a [`ChatConfig::tick`] each), and ends the turn with how it ended. A session opens at
-//! the chat's first turn on this thread: it resumes the session id the store keeps, else starts
-//! one and records its id. A session whose turn fails, or that couldn't start a turn, is
-//! dropped, and the next message opens it again.
+//! message it starts the turn, writes the agent's messages and tool steps to the store as they
+//! come (each as it starts, then at most once a [`ChatConfig::tick`]), and ends the turn with
+//! how it ended, a step still running then failed. A session opens at the chat's first turn on
+//! this thread: it resumes the session id the store keeps, else starts one and records its id.
+//! A session whose turn fails, or that couldn't start a turn, is dropped, and the next message
+//! opens it again.
 //!
 //! When the user stops or steers a running turn, the store says the chat is stopping
 //! ([`Change::Stop`], [`Change::Steer`]): the polling loop tells the chat's thread, which
@@ -51,13 +52,13 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread::{Scope, ScopedJoinHandle};
 use std::time::Instant;
 
-use eevee::events::{ApprovalKind, EndReason, Event};
+use eevee::events::{ApprovalKind, EndReason, Event, StepStatus};
 use eevee::session::{Answer, Session, Turn};
 use eevee::spec::Agent;
 
 use crate::format::{Asked, Item, QueueItem, Status};
 use crate::store::{Change, Head, Reply, STOPPED, Steer, Step, Store, note};
-use crate::{ChatConfig, ChatId, Error, HostId, Kind, Result, actions, random_hex};
+use crate::{ChatConfig, ChatId, Error, HostId, Kind, Result, actions, now_ms, random_hex};
 
 /// Runs the store's chats as [`crate::host`] describes until `stop` is set, then interrupts
 /// every running turn, waits for each to end, gives up every claim, and returns `Ok`. A store
@@ -311,10 +312,10 @@ impl Chat<'_> {
         })
     }
 
-    /// Writes the turn's messages, approvals, and questions to the store until it ends, sends
-    /// the user's answers, interrupts it once the host halts or the store says it is stopping,
-    /// unless it `steers` a steered message into the turn, and returns how it ended and whether
-    /// the host's halt interrupted it.
+    /// Writes the turn's messages, tool steps, approvals, and questions to the store until it
+    /// ends, sends the user's answers, interrupts it once the host halts or the store says it is
+    /// stopping, unless it `steers` a steered message into the turn, and returns how it ended and
+    /// whether the host's halt interrupted it.
     fn drain(
         &self,
         turn: &Turn,
@@ -322,7 +323,7 @@ impl Chat<'_> {
         signals: &Signals,
         halt: &AtomicBool,
     ) -> Result<(EndReason, Option<String>, bool)> {
-        let mut messages = Messages::default();
+        let mut pieces = Pieces::default();
         let mut asked: Vec<Request> = Vec::new();
         let (mut interrupted, mut halted) = (false, false);
         let mut written = Instant::now();
@@ -355,13 +356,53 @@ impl Chat<'_> {
             match turn.events().recv_timeout(self.config.tick) {
                 Ok(Event::TurnEnded { reason, error }) => break (reason, error),
                 Ok(Event::MessageDelta { message_id, text }) => {
-                    let said = messages.said(message_id)?;
-                    said.text.push_str(&text);
-                    (said.streaming, said.unwritten) = (true, true);
+                    if let Item::Assistant {
+                        text: said,
+                        streaming,
+                        ..
+                    } = pieces.get(Source::Message(message_id), assistant)?
+                    {
+                        said.push_str(&text);
+                        *streaming = true;
+                    }
                 }
                 Ok(Event::Message { message_id, text }) => {
-                    let said = messages.said(message_id)?;
-                    (said.text, said.streaming, said.unwritten) = (text, false, true);
+                    if let Item::Assistant {
+                        text: said,
+                        streaming,
+                        ..
+                    } = pieces.get(Source::Message(message_id), assistant)?
+                    {
+                        (*said, *streaming) = (text, false);
+                    }
+                }
+                Ok(Event::ToolStep {
+                    step_id,
+                    kind: tool,
+                    title,
+                    status,
+                    detail,
+                    ..
+                }) => {
+                    let item = pieces.get(Source::Step(step_id), |id| Item::Step {
+                        id,
+                        tool,
+                        title: String::new(),
+                        detail: None,
+                        status,
+                        started_at: now_ms(),
+                    })?;
+                    if let Item::Step {
+                        tool: was_tool,
+                        title: was_title,
+                        detail: was_detail,
+                        status: was_status,
+                        ..
+                    } = item
+                    {
+                        (*was_tool, *was_title, *was_detail, *was_status) =
+                            (tool, title, detail, status);
+                    }
                 }
                 Ok(Event::ApprovalRequested {
                     request_id,
@@ -412,15 +453,15 @@ impl Chat<'_> {
             if !interrupted && signals.answered.swap(false, Ordering::SeqCst) {
                 self.answer(turn, &mut asked, signals)?;
             }
-            if written.elapsed() >= self.config.tick {
-                messages.write(self)?;
+            // A piece that started is written at once, so it stands before what the turn adds
+            // next, such as the approval of its call or the card its call proposes.
+            if pieces.started || written.elapsed() >= self.config.tick {
+                pieces.write(self)?;
                 written = Instant::now();
             }
         };
-        for said in messages.all.iter_mut().filter(|said| said.streaming) {
-            (said.streaming, said.unwritten) = (false, true);
-        }
-        messages.write(self)?;
+        pieces.finish();
+        pieces.write(self)?;
         Ok((reason, error, halted))
     }
 
@@ -566,52 +607,83 @@ fn settled(mut item: Item, reply: Option<&Reply>) -> Item {
     item
 }
 
-/// The agent's messages in a turn, as the store has them and as they are since.
+/// The turn's items that come in pieces, the agent's messages and its tool steps, in the order
+/// they started, as they are since the store last had them.
 #[derive(Default)]
-struct Messages {
-    all: Vec<Said>,
+struct Pieces {
+    all: Vec<Piece>,
+    /// Whether a piece started since they were last written.
+    started: bool,
 }
 
-struct Said {
-    /// The agent's id for the message.
-    message_id: String,
-    /// Its item's id.
-    id: String,
-    text: String,
-    streaming: bool,
+struct Piece {
+    source: Source,
+    item: Item,
     /// Whether it changed since it was last written.
     unwritten: bool,
 }
 
-impl Messages {
-    /// The message `message_id`, new and empty the first time.
-    fn said(&mut self, message_id: String) -> Result<&mut Said> {
-        let at = match self.all.iter().position(|s| s.message_id == message_id) {
+/// The agent's id for a piece: a message's, or a tool call's.
+#[derive(PartialEq)]
+enum Source {
+    Message(String),
+    Step(String),
+}
+
+/// A new, empty message of the agent's, its item's id `id`.
+fn assistant(id: String) -> Item {
+    Item::Assistant {
+        id,
+        text: String::new(),
+        streaming: false,
+    }
+}
+
+impl Pieces {
+    /// The item of `source`, made by `new` with a new id the first time, to be written.
+    fn get(&mut self, source: Source, new: impl FnOnce(String) -> Item) -> Result<&mut Item> {
+        let at = match self.all.iter().position(|piece| piece.source == source) {
             Some(at) => at,
             None => {
-                self.all.push(Said {
-                    message_id,
-                    id: random_hex(8)?,
-                    text: String::new(),
-                    streaming: false,
+                let item = new(random_hex(8)?);
+                self.all.push(Piece {
+                    source,
+                    item,
                     unwritten: false,
                 });
+                self.started = true;
                 self.all.len() - 1
             }
         };
-        Ok(&mut self.all[at])
+        let piece = &mut self.all[at];
+        piece.unwritten = true;
+        Ok(&mut piece.item)
     }
 
-    /// Writes each message that changed since it was last written.
-    fn write(&mut self, chat: &Chat) -> Result<()> {
-        for said in self.all.iter_mut().filter(|said| said.unwritten) {
-            chat.step(Step::Item(Item::Assistant {
-                id: said.id.clone(),
-                text: said.text.clone(),
-                streaming: said.streaming,
-            }))?;
-            said.unwritten = false;
+    /// Ends every piece as the turn ends: no message streams, and a tool call that hasn't
+    /// finished failed, as Codex reports a call its turn's interrupt cut off.
+    fn finish(&mut self) {
+        for piece in &mut self.all {
+            match &mut piece.item {
+                Item::Assistant { streaming, .. } if *streaming => *streaming = false,
+                Item::Step { status, .. }
+                    if matches!(status, StepStatus::Pending | StepStatus::Running) =>
+                {
+                    *status = StepStatus::Failed;
+                }
+                _ => continue,
+            }
+            piece.unwritten = true;
         }
+    }
+
+    /// Writes each piece that changed since it was last written.
+    fn write(&mut self, chat: &Chat) -> Result<()> {
+        for piece in self.all.iter_mut().filter(|piece| piece.unwritten) {
+            chat.step(Step::Item(piece.item.clone()))?;
+            piece.unwritten = false;
+        }
+        self.started = false;
         Ok(())
     }
 }

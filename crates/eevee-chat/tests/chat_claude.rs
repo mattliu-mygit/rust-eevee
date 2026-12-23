@@ -186,10 +186,12 @@ fn an_approval_waits_for_the_answer_the_user_confirmed() {
     let config = world.claude(1);
     let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
     world.with_host(&config, || {
-        // "approve" asks before a Write.
+        // "approve" asks before a Write, whose step shows above the approval, running.
         actions::send(&world.store, &chat, "approve").unwrap();
         let (approval, title) = needs_you(&world, &chat);
         assert_eq!(approval.len(), 32, "{approval}");
+        let read = actions::read(&world.store, &chat).unwrap();
+        assert_eq!(said(&read)[1], item("step", "Write notes.txt", "Running"));
 
         // The text the user confirms says what the agent asks and the answer.
         let allow = option("allow", None);
@@ -235,7 +237,7 @@ fn an_approval_waits_for_the_answer_the_user_confirmed() {
         actions::answer_apply(&world.store, &chat, &approval, allow.clone(), &wrong).unwrap();
         let read = world.wait(&chat, |read| notes(read) == 1);
         assert_eq!(read.status, Status::NeedsYou);
-        assert_eq!(said(&read)[2], item("note", NOT_CONFIRMED, ""));
+        assert_eq!(said(&read)[3], item("note", NOT_CONFIRMED, ""));
         let waiting = world.store.read(&chat).unwrap().head.waiting;
         assert_eq!((waiting.len(), waiting[0].answer.is_none()), (1, true));
 
@@ -279,16 +281,18 @@ fn an_approval_waits_for_the_answer_the_user_confirmed() {
         )
         .unwrap();
         let read = world.wait(&chat, |read| notes(read) == 3);
-        assert_eq!(said(&read)[5], item("note", NOT_ASKED, ""));
+        assert_eq!(said(&read)[6], item("note", NOT_ASKED, ""));
         assert!(world.behaviors().is_empty(), "{:?}", world.behaviors());
 
-        // The answer the user confirmed allows the call.
+        // The answer the user confirmed allows the call, and the call's step, in its place,
+        // completes.
         actions::answer_apply(&world.store, &chat, &approval, allow, &fingerprint).unwrap();
         let read = world.ended(&chat, 1);
         assert_eq!(
             said(&read),
             [
                 item("user", "approve", ""),
+                item("step", "Write notes.txt", "Completed"),
                 item("approval", &title, "Answered allow"),
                 item("note", NOT_CONFIRMED, ""),
                 item("note", NOT_CONFIRMED, ""),
@@ -359,7 +363,7 @@ fn the_text_the_user_confirms_names_the_chats_context() {
         actions::answer_apply(&world.store, &chat, &approval, allow, &fingerprint).unwrap();
         let read = world.ended(&chat, 1);
         assert_eq!(
-            said(&read)[2..],
+            said(&read)[3..],
             [
                 item("note", NOT_CONFIRMED, ""),
                 item("note", NOT_CONFIRMED, ""),
@@ -387,10 +391,12 @@ fn a_guided_answer_denies_the_call_and_the_guidance_runs_next() {
         let fingerprint = actions::fingerprint(&text);
         actions::answer_apply(&world.store, &chat, &approval, guided, &fingerprint).unwrap();
 
-        // The call is denied, the turn steered, and the guidance runs next as the user's.
+        // The call is denied, so its step failed, the turn steered, and the guidance runs next
+        // as the user's.
         let read = world.ended(&chat, 2);
         let said = said(&read);
-        assert_eq!(said[1], item("approval", &title, "Answered deny"));
+        assert_eq!(said[1], item("step", "Write notes.txt", "Failed"));
+        assert_eq!(said[2], item("approval", &title, "Answered deny"));
         let guidance = format!(
             "I rejected the call you asked to make ({title}). My guidance: Write it to the log instead."
         );
@@ -417,6 +423,8 @@ fn stopping_while_an_approval_waits_denies_it() {
             said(&read),
             [
                 item("user", "approve", ""),
+                // The call its stop cut off failed.
+                item("step", "Write notes.txt", "Failed"),
                 item("approval", &title, "Cancelled "),
                 item("ended", "Interrupted", ""),
             ]
@@ -762,17 +770,23 @@ fn the_agent_calls_the_products_tools_without_asking_and_proposes() {
             said(&read),
             [
                 item("user", r#"mcp chat greet {"name": "Ada"}"#, ""),
+                item("step", "mcp__chat__greet", "Completed"),
                 item("assistant", greeted, "streaming false"),
                 item("ended", "Completed", ""),
             ]
         );
 
-        // propose puts its card in the running turn.
+        // propose puts its card in the running turn. The tool server writes the card while the
+        // host may still be writing the call's step, so either may come first.
         let propose = r#"mcp chat propose {"title": "Free 2 GB", "body": "Three caches.", "target": "add-to-selection"}"#;
         actions::send(&world.store, &chat, propose).unwrap();
         let read = world.ended(&chat, 2);
+        let mut turn = said(&read).split_off(4);
+        let step = item("step", "mcp__chat__propose", "Completed");
+        assert_eq!(turn.iter().filter(|said| **said == step).count(), 1);
+        turn.retain(|said| *said != step);
         assert_eq!(
-            said(&read)[3..],
+            turn,
             [
                 item("user", propose, ""),
                 item("proposal", "Free 2 GB", "Three caches. -> add-to-selection"),
