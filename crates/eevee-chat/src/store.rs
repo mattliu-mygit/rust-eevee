@@ -20,7 +20,7 @@ use eevee::events::EndReason;
 use serde::{Deserialize, Serialize};
 
 use crate::format::{Item, QueueItem, Status};
-use crate::{ChatId, Error, HostId, Result, now_ms, random_hex};
+use crate::{ChatId, Error, HostId, Kind, Result, now_ms, random_hex};
 
 /// Storage for chats, shared by the product's actions and its host, which may run in different
 /// processes. Every write is atomic, and every write moves [`Store::changes`].
@@ -523,6 +523,7 @@ fn some_text(text: String) -> Result<String> {
 /// <state>/chats/     # only the user may open it (0700)
 /// ├── .lock          # every operation holds an exclusive flock on it
 /// ├── .changes       # the change counter, a decimal number, replaced whole on each write
+/// ├── .active/       # an empty file named by each chat that is claimed or not idle
 /// └── <chat-id>/
 ///     ├── chat.json  # the head, with answers the host hasn't taken, replaced whole on each write
 ///     └── items.jsonl  # one item per line, appended; a later line with an item's id replaces it
@@ -534,6 +535,13 @@ fn some_text(text: String) -> Result<String> {
 /// One flock serializes every operation on every chat, the product's actions' and its host's.
 /// Each holds it for a few small reads and writes, so a page re-reading a long chat delays the
 /// host's next write by that read. Lock per chat if that delay ever shows.
+///
+/// [`Store::active`], which the host calls at each poll that finds a change, reads only the
+/// chats `.active/` names, not every chat the store has kept. Each save of a head, under the
+/// lock, adds the chat's file there before writing an active head and removes it after writing
+/// an idle one, so a crash between the two leaves a file too many, never one too few;
+/// [`Store::active`] removes a file whose chat it finds idle and unclaimed. A store made before
+/// `.active/` existed gets it, filled from every chat, the first time [`FileStore::new`] opens it.
 #[derive(Clone, Debug)]
 pub struct FileStore {
     chats: PathBuf,
@@ -547,7 +555,41 @@ impl FileStore {
         fs::create_dir_all(&chats).map_err(|e| failed("create", &chats, e))?;
         fs::set_permissions(&chats, fs::Permissions::from_mode(0o700))
             .map_err(|e| failed("protect", &chats, e))?;
-        Ok(FileStore { chats })
+        let store = FileStore { chats };
+        if !store.chats.join(ACTIVE).is_dir() {
+            store.index()?;
+        }
+        Ok(store)
+    }
+
+    /// Makes `.active/` from every chat's head, for a store made before it existed: filled in a
+    /// folder beside it, then renamed into place, under the lock.
+    fn index(&self) -> Result<()> {
+        let _lock = self.lock()?;
+        let active = self.chats.join(ACTIVE);
+        if active.is_dir() {
+            return Ok(());
+        }
+        let filling = self.chats.join(".active.new");
+        let _ = fs::remove_dir_all(&filling);
+        fs::create_dir(&filling).map_err(|e| failed("create", &filling, e))?;
+        for chat in ids(&self.chats)? {
+            // A folder whose chat a crash cut off before its first head has nothing to run.
+            let head = match self.head(&chat) {
+                Err(e) if e.kind == Kind::NotFound => continue,
+                head => head?,
+            };
+            if is_active(&head) {
+                let marker = filling.join(chat.as_str());
+                File::create(&marker).map_err(|e| failed("create", &marker, e))?;
+            }
+        }
+        fs::rename(&filling, &active).map_err(|e| failed("create", &active, e))
+    }
+
+    /// The chat's file in `.active/`.
+    fn marker(&self, chat: &ChatId) -> PathBuf {
+        self.chats.join(ACTIVE).join(chat.as_str())
     }
 
     /// The chat's folder, where a product may keep the chat's session transcripts
@@ -585,9 +627,20 @@ impl FileStore {
             .map_err(|e| Error::failed(format!("{} isn't a chat: {e}", path.display())))
     }
 
+    /// Saves the chat's head, and its file in `.active/` with it: added before an active head,
+    /// removed after an idle one, so `.active/` never misses an active chat.
     fn save(&self, chat: &ChatId, head: &Head) -> Result<()> {
+        let marker = self.marker(chat);
+        let active = is_active(head);
+        if active {
+            File::create(&marker).map_err(|e| failed("create", &marker, e))?;
+        }
         let json = serde_json::to_string_pretty(head).expect("a head encodes");
-        replace(&self.folder(chat).join("chat.json"), json.as_bytes())
+        replace(&self.folder(chat).join("chat.json"), json.as_bytes())?;
+        if !active {
+            unmark(&marker)?;
+        }
+        Ok(())
     }
 
     fn append(&self, chat: &ChatId, items: &[Item]) -> Result<()> {
@@ -673,17 +726,14 @@ impl Store for FileStore {
 
     fn active(&self) -> Result<Vec<(ChatId, Head)>> {
         let _lock = self.lock()?;
-        let entries = fs::read_dir(&self.chats).map_err(|e| failed("read", &self.chats, e))?;
         let mut active = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|e| failed("read", &self.chats, e))?;
-            // `.lock`, `.changes`, and a write's temporary files aren't chats.
-            let Some(chat) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
-                continue;
-            };
+        for chat in ids(&self.chats.join(ACTIVE))? {
             let head = self.head(&chat)?;
-            if head.claim.is_some() || head.status != Status::Idle {
+            if is_active(&head) {
                 active.push((chat, head));
+            } else {
+                // Left by a crash between saving the head and removing its file.
+                unmark(&self.marker(&chat))?;
             }
         }
         active.sort_by(|(one, _), (two, _)| one.cmp(two));
@@ -712,6 +762,36 @@ impl Store for FileStore {
                 .parse()
                 .map_err(|e| Error::failed(format!("{}: {e}", path.display()))),
         }
+    }
+}
+
+/// The folder in `chats/` holding a file for each chat that is claimed or not idle.
+const ACTIVE: &str = ".active";
+
+/// Whether a host has to look at the chat ([`Store::active`]).
+fn is_active(head: &Head) -> bool {
+    head.claim.is_some() || head.status != Status::Idle
+}
+
+/// The chats `folder` names, leaving out every other entry, such as `.lock`, `.changes`, and a
+/// write's temporary files.
+fn ids(folder: &Path) -> Result<Vec<ChatId>> {
+    let entries = fs::read_dir(folder).map_err(|e| failed("read", folder, e))?;
+    let mut chats = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| failed("read", folder, e))?;
+        if let Some(chat) = entry.file_name().to_str().and_then(|n| n.parse().ok()) {
+            chats.push(chat);
+        }
+    }
+    Ok(chats)
+}
+
+/// Removes the file `marker`, if it is there.
+fn unmark(marker: &Path) -> Result<()> {
+    match fs::remove_file(marker) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(failed("remove", marker, e)),
+        _ => Ok(()),
     }
 }
 

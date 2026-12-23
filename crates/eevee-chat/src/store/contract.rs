@@ -505,8 +505,14 @@ fn steer_rules(store: &dyn Store) {
 }
 
 /// A stop holds the queue until the user resumes it or steers; a stopped waiting message is
-/// dropped with a note.
+/// dropped with a note, and a chat no host holds is then no longer active.
 fn stop_rules(store: &dyn Store) {
+    let unclaimed = store.create(json!({}), None).unwrap();
+    store.update(&unclaimed, send("Never mind")).unwrap();
+    assert!(active(store).iter().any(|(chat, ..)| *chat == unclaimed));
+    store.update(&unclaimed, Change::Stop).unwrap();
+    assert!(!active(store).iter().any(|(chat, ..)| *chat == unclaimed));
+
     let (chat, host) = running(store);
     store.update(&chat, send("Later")).unwrap();
     store.update(&chat, Change::Stop).unwrap();
@@ -612,6 +618,15 @@ fn recovery_rules(store: &dyn Store) {
     assert_eq!(
         said(store, &left_waiting),
         [("user", "Waiting".to_string())]
+    );
+    // The chats it left idle and unclaimed are no longer active; the waiting one is, unclaimed.
+    let listed = active(store);
+    let found = |chat: &ChatId| listed.iter().find(|(id, ..)| id == chat).cloned();
+    assert_eq!(found(&left_running), None);
+    assert_eq!(found(&left_stopping), None);
+    assert_eq!(
+        found(&left_waiting),
+        Some((left_waiting.clone(), Status::Waiting, None))
     );
     // Recovering a chat no host holds changes nothing.
     store.update(&left_waiting, Change::Recover).unwrap();
