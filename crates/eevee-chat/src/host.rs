@@ -14,6 +14,9 @@
 //! come (each as it starts, then at most once a [`ChatConfig::tick`]), and ends the turn with
 //! how it ended, a step still running then failed. A session opens at the chat's first turn on
 //! this thread: it resumes the session id the store keeps, else starts one and records its id.
+//! When the agent can't resume the session, or start a turn on it, such as a session its CLI no
+//! longer has, the message runs on a new session instead, with a note saying the earlier
+//! messages are gone; a CLI that isn't installed fails the turn.
 //! A session whose turn fails, or that couldn't start a turn, is dropped, and the next message
 //! opens it again.
 //!
@@ -271,17 +274,19 @@ impl Chat<'_> {
         let Some(text) = text else {
             return failed("no message waits".into());
         };
-        let open = match session.take() {
-            Some(open) => open,
-            None => match self.open(&stored.head) {
-                Ok(open) => open,
+        let (open, turn, renewed) = match session.take() {
+            Some(open) => match open.session.turn(text) {
+                Ok(turn) => (open, turn, None),
+                Err(error) => return failed(error.to_string()),
+            },
+            None => match self.open(&stored.head, text) {
+                Ok(opened) => opened,
                 Err(error) => return failed(error),
             },
         };
-        let turn = match open.session.turn(text) {
-            Ok(turn) => turn,
-            Err(error) => return failed(error.to_string()),
-        };
+        if let Some(why) = renewed {
+            self.step(Step::Item(note(&why)?))?;
+        }
         // Recorded once the turn has started: a new Claude session's id names nothing Claude
         // can resume until its first message is sent.
         if stored.head.session_id.as_deref() != Some(open.session.id()) {
@@ -298,18 +303,38 @@ impl Chat<'_> {
         Ok(())
     }
 
-    /// The chat's session: the one its head names, resumed, else a new one.
-    fn open(&self, head: &Head) -> Result<Open, String> {
+    /// The chat's session, with the turn of `text` started on it: the one its head names,
+    /// resumed, else a new one. When resuming it or starting its turn fails, but for a CLI that
+    /// isn't installed, a new one, and the note saying why.
+    fn open(&self, head: &Head, text: &str) -> Result<(Open, Turn, Option<String>), String> {
         let spec = self.config.session_spec(self.id, &head.settings)?;
-        let session = match &head.session_id {
-            Some(id) => Session::resume(&spec, id),
-            None => Session::start(&spec),
-        }
-        .map_err(|error| error.to_string())?;
-        Ok(Open {
-            session,
-            steers: matches!(spec.agent, Agent::Codex { .. }),
-        })
+        let steers = matches!(spec.agent, Agent::Codex { .. });
+        let opened = |session: Session| {
+            let turn = session.turn(text)?;
+            Ok::<_, eevee::error::Error>((Open { session, steers }, turn))
+        };
+        let Some(id) = &head.session_id else {
+            let (open, turn) = Session::start(&spec)
+                .and_then(opened)
+                .map_err(|e| e.to_string())?;
+            return Ok((open, turn, None));
+        };
+        let error = match Session::resume(&spec, id).and_then(opened) {
+            Ok((open, turn)) => return Ok((open, turn, None)),
+            Err(error) if error.kind == eevee::error::Kind::CliMissing => {
+                return Err(error.to_string());
+            }
+            Err(error) => error,
+        };
+        let (open, turn) = Session::start(&spec)
+            .and_then(opened)
+            .map_err(|e| e.to_string())?;
+        let why = format!(
+            "The agent couldn't resume this chat's session ({}), so this message starts a new \
+             one, without the earlier messages.",
+            error.message.trim()
+        );
+        Ok((open, turn, Some(why)))
     }
 
     /// Writes the turn's messages, tool steps, approvals, and questions to the store until it

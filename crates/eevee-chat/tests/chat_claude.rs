@@ -2,7 +2,8 @@
 //! answer in the store, the chat's next message continues its session, also after the host
 //! restarts, and stopping the host interrupts a running turn; messages sent while a turn runs
 //! queue, and the user's steer and stop reach the running turn; a host killed mid-turn leaves
-//! the turn for the next host to end with a note; the agent's approvals and questions wait for
+//! the turn for the next host to end with a note; a session Claude no longer has goes on in a new
+//! one, with a note; the agent's approvals and questions wait for
 //! the answer the user confirmed, and are denied when the turn stops or ends first; the agent
 //! calls the product's tools without asking, and `propose` adds a proposal. The `claude`
 //! here is eevee's own
@@ -28,7 +29,7 @@ use eevee_chat::deny::Places;
 use eevee_chat::format::{Asked, Item, Status};
 use eevee_chat::store::{Change, Reply, Steer, Step, Store};
 use eevee_chat::tools::{CHAT_VAR, ToolServer};
-use eevee_chat::{ChatConfig, ChatId, Kind, actions, host};
+use eevee_chat::{ChatConfig, ChatId, HostId, Kind, actions, host};
 use eevee_sandbox::spawn::Spawn;
 use serde_json::{Value, json};
 
@@ -146,6 +147,51 @@ fn a_message_gets_the_agents_answer_and_the_next_continues_its_session() {
     assert_eq!(stored.items.len(), 9);
     // The session's transcript is in the chat's folder, where the spec put it.
     assert!(world.store.folder(&chat).join("transcript").is_dir());
+}
+
+#[test]
+fn a_session_the_agent_cant_resume_goes_on_in_a_new_one_with_a_note() {
+    let world = World::new("chat-claude-renew");
+    let config = world.claude(1);
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
+    // The chat ran on a session Claude no longer has.
+    let gone = HostId::new().unwrap();
+    assert!(world.store.claim(&chat, &gone).unwrap());
+    let by = |step| Change::Host {
+        host: gone.clone(),
+        step,
+    };
+    let session = Step::Session("missing-session".into());
+    world.store.update(&chat, by(session)).unwrap();
+    world.store.update(&chat, by(Step::Release)).unwrap();
+    world.with_host(&config, || {
+        actions::send(&world.store, &chat, "Hello?").unwrap();
+        let read = world.ended(&chat, 1);
+        let [user, note, answer, ended] = said(&read).try_into().unwrap();
+        assert_eq!(user, item("user", "Hello?", ""));
+        assert!(
+            note.1
+                .starts_with("The agent couldn't resume this chat's session (")
+                && note.1.contains("No conversation found")
+                && note
+                    .1
+                    .ends_with("starts a new one, without the earlier messages."),
+            "{note:?}"
+        );
+        assert_eq!(
+            [answer, ended],
+            [
+                item("assistant", "Hello.", "streaming false"),
+                item("ended", "Completed", "")
+            ]
+        );
+    });
+    // The chat keeps the new session, which its next message resumes.
+    let session = world.store.read(&chat).unwrap().head.session_id.unwrap();
+    assert_ne!(session, "missing-session");
+    let argvs = world.argvs();
+    assert!(argvs[0].contains(&"--resume=missing-session".to_string()));
+    assert!(argvs[1].contains(&format!("--session-id={session}")));
 }
 
 #[test]
