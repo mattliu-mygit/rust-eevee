@@ -21,7 +21,7 @@ use eevee::spec::{
     Additions, Agent, ClaudeOptions, CodexOptions, CursorOptions, DevinOptions, Level, Login,
     Placement, Profile, RunSpec, Settings,
 };
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::spawn::Spawn;
 use support::{Folder, stand_in};
 
 /// The variable naming the test a child test process runs.

@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 
 use eevee_env::prepare::{self, Layout};
 use eevee_env::{Changes, Context, Minted, SecretValue, Setup};
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::spawn::Spawn;
 
 /// A fresh folder for one test, removed first.
 fn folder(name: &str) -> PathBuf {

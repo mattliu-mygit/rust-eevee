@@ -108,6 +108,7 @@ name = "conformance"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "eevee-os",
  "eevee-sandbox",
  "serde_json",
  "tar",
@@ -163,6 +164,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "eevee-env",
+ "eevee-os",
  "eevee-sandbox",
  "flate2",
  "jsonschema",
@@ -180,7 +182,7 @@ version = "0.1.0"
 dependencies = [
  "eevee",
  "eevee-chat",
- "eevee-sandbox",
+ "eevee-os",
  "jsonschema",
  "libc",
  "serde",
@@ -193,6 +195,7 @@ dependencies = [
 name = "eevee-env"
 version = "0.1.0"
 dependencies = [
+ "eevee-os",
  "eevee-sandbox",
  "libc",
  "regex",
@@ -202,10 +205,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "eevee-os"
+version = "0.1.0"
+dependencies = [
+ "etcetera",
+ "libc",
+ "tempfile",
+]
+
+[[package]]
 name = "eevee-sandbox"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "eevee-os",
  "jsonschema",
  "libc",
  "serde",
@@ -231,6 +244,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
+name = "errno"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
+dependencies = [
+ "libc",
+ "windows-sys",
+]
+
+[[package]]
+name = "etcetera"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de48cc4d1c1d97a20fd819def54b890cadde72ed3ad0c614822a0a433361be96"
+dependencies = [
+ "cfg-if",
+ "windows-sys",
+]
+
+[[package]]
 name = "fancy-regex"
 version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -240,6 +273,12 @@ dependencies = [
  "regex-automata",
  "regex-syntax",
 ]
+
+[[package]]
+name = "fastrand"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "filetime"
@@ -428,6 +467,12 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "lock_api"
@@ -635,6 +680,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "rustix"
+version = "1.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+dependencies = [
+ "bitflags",
+ "errno",
+ "libc",
+ "linux-raw-sys",
+ "windows-sys",
+]
+
+[[package]]
 name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -774,6 +832,19 @@ checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
 dependencies = [
  "filetime",
  "libc",
+]
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom 0.4.4",
+ "once_cell",
+ "rustix",
+ "windows-sys",
 ]
 
 [[package]]

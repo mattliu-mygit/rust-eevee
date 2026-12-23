@@ -12,10 +12,10 @@ use eevee_env::runner::{Failure, Hooks, Labels, Role, Runner};
 use eevee_env::shared::{FromStore, Mount, Report, SessionPlacement, Stores, TopUp, session_from};
 use eevee_env::stores::{BuildFailed, Git, Kept, Lookup, PACK_MOST, ROOT, Store, Target};
 use eevee_env::{EnvironmentFile, Format, Minter};
+use eevee_os::spawn::Spawn;
 use eevee_sandbox::client::Provider;
 use eevee_sandbox::config::Config;
 use eevee_sandbox::error::Error as SandboxError;
-use eevee_sandbox::spawn::Spawn;
 use eevee_sandbox::types::{
     CreateRequest, EnvironmentDefinition, EnvironmentId, ExecRequest, Network, SnapshotId,
 };

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Kind};
 use crate::spec::RunSpec;
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::spawn::Spawn;
 
 /// How long a stopped CLI gets between `SIGTERM` and `SIGKILL`, and how long the stream's last
 /// lines get to arrive after the CLI exits.

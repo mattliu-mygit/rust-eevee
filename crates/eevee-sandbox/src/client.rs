@@ -35,12 +35,12 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use eevee_os::spawn::Spawn;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::error::{Error, ErrorKind};
-use crate::spawn::Spawn;
 use crate::types::*;
 
 /// The contract versions this client speaks.
@@ -584,7 +584,7 @@ fn initialize(connection: &Arc<Connection>, options: &Value) -> Result<Capabilit
 /// Fails every waiting call once the provider process has exited. Its stdout closing does that
 /// too, but on macOS another process spawned at the same moment can inherit the pipe and hold it
 /// open, because the standard library sets close-on-exec there only after creating the pipe, when
-/// that process isn't started under [`crate::spawn`]'s lock.
+/// that process isn't started under [`eevee_os::spawn`]'s lock.
 fn watch(connection: &Connection, child: &Mutex<Child>) {
     loop {
         std::thread::sleep(EXIT_POLL);

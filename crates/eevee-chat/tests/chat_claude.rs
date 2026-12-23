@@ -32,7 +32,7 @@ use eevee_chat::format::{Asked, Item, Status};
 use eevee_chat::store::{Change, Head, Reply, Steer, Step, Store, Stored};
 use eevee_chat::tools::{CHAT_VAR, ToolServer};
 use eevee_chat::{ChatId, Closed, HostId, Kind, Plan, actions};
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::spawn::Spawn;
 use serde_json::{Value, json};
 
 /// Set to a world's folder, it makes `host_process_for_the_crash_test` run a host there.

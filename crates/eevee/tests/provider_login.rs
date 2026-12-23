@@ -17,8 +17,8 @@ use eevee::spec::{
     Additions, Agent, ClaudeOptions, Level, Login, Placement, Profile, ProviderPlacement, RunSpec,
     Settings,
 };
+use eevee_os::spawn::Spawn;
 use eevee_sandbox::client::Provider;
-use eevee_sandbox::spawn::Spawn;
 use support::{Folder, stand_in};
 
 const ALL: [Cli; 4] = [Cli::Claude, Cli::Codex, Cli::Devin, Cli::Cursor];

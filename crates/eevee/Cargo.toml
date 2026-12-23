@@ -11,6 +11,7 @@ fake = ["eevee-sandbox/fake"]
 
 [dependencies]
 base64 = "0.23.1"
+eevee-os = { path = "../eevee-os" }
 eevee-sandbox = { path = "../eevee-sandbox" }
 # Session archives (`ProviderPlacement::session`): gzip in Rust (miniz_oxide), no C library.
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }

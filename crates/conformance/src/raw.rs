@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use eevee_os::spawn::Spawn;
 use eevee_sandbox::error::Error;
-use eevee_sandbox::spawn::Spawn;
 use serde_json::{Value, json};
 
 /// How much of the provider's stderr an error message quotes.

@@ -12,9 +12,9 @@ use eevee_env::runner::{
     Checkout, Command, Failure, Hooks, Labels, Open, Prepare, Prepared, Put, Role, Runner, Work,
 };
 use eevee_env::{EnvironmentFile, Format, Minted, SecretValue};
+use eevee_os::spawn::Spawn;
 use eevee_sandbox::client::Provider;
 use eevee_sandbox::error::Error as SandboxError;
-use eevee_sandbox::spawn::Spawn;
 use eevee_sandbox::types::{EnvironmentId, SnapshotId};
 use serde_json::{Value, json};
 

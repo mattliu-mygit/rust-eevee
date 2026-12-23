@@ -23,7 +23,7 @@ use eevee::spec::{
     Additions, Agent, CodexOptions, Effort, Level, Login, McpServer, Placement, Profile, RunSpec,
     Settings,
 };
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::spawn::Spawn;
 use serde_json::{Value, json};
 use support::{Folder, bare_stand_in};
 

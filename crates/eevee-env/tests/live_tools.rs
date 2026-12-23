@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use eevee_env::{Changes, Context, EnvironmentFile, Format};
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::spawn::Spawn;
 
 /// For each tool: the shell that makes its project in `repo/<folder>` with its lockfile and no
 /// installed dependencies, the changed file, and the check that runs offline in the project.

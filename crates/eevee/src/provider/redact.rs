@@ -596,7 +596,7 @@ mod tests {
     use std::process::Command;
 
     use super::*;
-    use eevee_sandbox::spawn::Spawn;
+    use eevee_os::spawn::Spawn;
 
     /// Runs the script in `root` with the secret `CRED` set to `secret`.
     fn redact(root: &Path, secret: &str, login: &str, files: &[&str]) -> (i32, Vec<u8>) {

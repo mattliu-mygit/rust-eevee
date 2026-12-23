@@ -6,7 +6,7 @@ use std::process::Command;
 
 use eevee_env::stores::{Git, Index, Lookup, PACK_MOST, Store, Target, recipe_key};
 use eevee_env::{EnvironmentFile, Format};
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::spawn::Spawn;
 
 fn folder(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("eevee-env-stores-{name}-{}", std::process::id()));

@@ -10,6 +10,7 @@ publish.workspace = true
 fake = ["eevee-sandbox/fake"]
 
 [dependencies]
+eevee-os = { path = "../eevee-os" }
 eevee-sandbox = { path = "../eevee-sandbox" }
 # Stops a secret's command and everything it started when it runs past its time.
 libc = "0.2.191"

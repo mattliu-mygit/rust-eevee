@@ -23,7 +23,7 @@ use eevee_chat::format::{Chat, Item, Status};
 use eevee_chat::store::{Reply, Steer, Store};
 use eevee_chat::tools::{CHAT_VAR, ToolServer};
 use eevee_chat::{AGENT_VAR, ChatId, Closed, Keep, Kind, actions};
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::spawn::Spawn;
 use serde_json::{Value, json};
 
 /// The tool call every test's agent makes, and what it says the tool answered.

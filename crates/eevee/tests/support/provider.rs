@@ -27,7 +27,7 @@ use eevee_sandbox::types::{CreateRequest, EnvironmentDefinition, Network, Resour
 use serde_json::{Value, json};
 
 use crate::support::{Folder, stand_in};
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::spawn::Spawn;
 
 pub const IMAGE: &str = "registry.example.com/agents:1";
 

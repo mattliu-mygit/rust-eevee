@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use eevee_env::{Changes, Context, EnvironmentFile, Format};
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::spawn::Spawn;
 
 struct Folder(PathBuf);
 

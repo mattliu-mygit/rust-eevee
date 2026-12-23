@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value};
 
 use crate::file::Error;
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::spawn::Spawn;
 
 /// The shortest value a secret made on the product's machine may have: shorter text turns up in
 /// output by chance, so it couldn't be replaced safely.

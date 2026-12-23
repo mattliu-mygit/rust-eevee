@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use eevee::error::Kind;
 use eevee::events::Event;
 use eevee::spec::{Level, Login, Placement, SNAPSHOT_FOLDER};
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::spawn::Spawn;
 use eevee_sandbox::types::{CreateRequest, EnvironmentDefinition, Network, Resources, SnapshotId};
 use provider::*;
 use serde_json::json;

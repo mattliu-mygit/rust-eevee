@@ -3,9 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use eevee_os::spawn::Spawn;
 use eevee_sandbox::config::{Config, ProviderSpec};
 use eevee_sandbox::error::{Error, ErrorKind};
-use eevee_sandbox::spawn::Spawn;
 use serde_json::json;
 
 /// The design's example config.

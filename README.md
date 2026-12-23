@@ -25,6 +25,9 @@ sessions run on this machine.
 ## Contents
 
 - `crates/eevee`: the agent layer.
+- `crates/eevee-os`: the operating-system plumbing every other crate and the products share: the
+  spawn lock every child process starts under (`eevee_os::spawn`), whole-file writes
+  (`eevee_os::fs`), and state folders (`eevee_os::dirs`).
 - `crates/eevee-sandbox`: the sandbox layer.
 - `crates/eevee-env`: environment files, setup secrets, and setup steps (see
   [Environments](#environments-eevee-env)).
@@ -43,7 +46,7 @@ Both entry points block; a product that uses an async runtime calls them from a 
 own. Each starts the CLI as a process in a group of its own, and every way out of a run (an
 answer, an error, a timeout, a cancel, a stop, a drop) stops the whole group.
 
-eevee starts every child process under one process-wide lock (`eevee_sandbox::spawn`), because on
+eevee starts every child process under one process-wide lock (`eevee_os::spawn`), because on
 macOS a child started by another thread while the standard library makes a child's pipes inherits
 them and holds that child's output open. A product that starts children of its own in the same
 process starts them through the same lock (`Spawn::spawn_locked`, `output_locked`,

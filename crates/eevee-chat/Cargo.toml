@@ -11,6 +11,8 @@ contract = []
 
 [dependencies]
 eevee = { path = "../eevee" }
+# The spawn lock, and the store's whole-file writes.
+eevee-os = { path = "../eevee-os" }
 # Each tool call's input is checked against its tool's schema (`tools::serve`).
 jsonschema = { version = "0.65.0", default-features = false }
 # The file store's flock.
@@ -32,5 +34,3 @@ doc = false
 [dev-dependencies]
 # The tests run the store contract (`store::contract`) for `FileStore`.
 eevee-chat = { path = ".", features = ["contract"] }
-# eevee's test support (`crates/eevee/tests/support`), which the tests share, spawns under its lock.
-eevee-sandbox = { path = "../eevee-sandbox" }

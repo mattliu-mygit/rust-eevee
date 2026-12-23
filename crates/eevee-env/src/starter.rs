@@ -21,7 +21,6 @@
 //! writes over an edit.
 
 use std::collections::BTreeSet;
-use std::io::Write;
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -131,28 +130,17 @@ impl Starter {
         serde_json::to_string_pretty(&self.value).expect("JSON values encode") + "\n"
     }
 
-    /// Writes the file at path, making its folder, but never over a file there, even one that
-    /// appeared meanwhile, which fails saying so.
+    /// Writes the file at path whole ([`eevee_os::fs::write_new`]), making its folder, but never
+    /// over a file there, even one that appeared meanwhile, which fails saying so.
     pub fn write_new(&self, path: &Path) -> Result<(), String> {
-        let failed = |e: std::io::Error| format!("couldn't write {}: {e}", path.display());
-        if let Some(folder) = path.parent() {
-            std::fs::create_dir_all(folder).map_err(failed)?;
+        match eevee_os::fs::write_new(path, self.text().as_bytes()) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+                "{} exists already; a starter file is written only where there is none, so move it aside first to start over",
+                path.display()
+            )),
+            Err(e) => Err(format!("couldn't write {}: {e}", path.display())),
         }
-        let mut file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(format!(
-                    "{} exists already; a starter file is written only where there is none, so move it aside first to start over",
-                    path.display()
-                ));
-            }
-            Err(e) => return Err(failed(e)),
-        };
-        file.write_all(self.text().as_bytes()).map_err(failed)
     }
 }
 

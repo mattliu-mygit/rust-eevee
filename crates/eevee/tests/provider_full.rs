@@ -19,7 +19,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use eevee::error::Kind;
 use eevee::events::EndReason;
 use eevee::spec::{Agent, CursorOptions, Level, Login, Mount, Placement, RunSpec, Settings};
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::spawn::Spawn;
 use provider::*;
 use serde_json::{Value, json};
 use support::assert_same_command_line;

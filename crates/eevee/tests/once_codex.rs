@@ -23,7 +23,7 @@ use eevee::session::CodexServer;
 use eevee::spec::{
     Additions, Agent, CodexOptions, Effort, Level, Login, Placement, Profile, RunSpec, Settings,
 };
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::spawn::Spawn;
 use serde_json::{Value, json};
 use support::{
     Folder, Recorded, assert_ends_soon, assert_same_command_line, bare_stand_in, detached_sleeper,

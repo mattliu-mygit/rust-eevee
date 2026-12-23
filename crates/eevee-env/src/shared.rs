@@ -63,7 +63,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -85,7 +85,8 @@ use crate::stores::{
     self, ARCHIVES, Build, BuildFailed, CHECKOUT, Doomed, Due, Git, Index, Kept, LastBuild, Lookup,
     PARTS, Policy, ROOT, SETTINGS_FILE, Spared, Store, Target, digest, recipe_key,
 };
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::fs::write_atomic;
+use eevee_os::spawn::Spawn;
 
 /// The variable naming the state folder to use instead of the default one.
 pub const STATE_VARIABLE: &str = "EEVEE_STATE";
@@ -121,23 +122,9 @@ const TAG: &str = "eevee";
 const PACK_PARTS: &str = ".eevee-store-pack";
 
 /// The machine's state folder: `$EEVEE_STATE`, else `$XDG_STATE_HOME/eevee`, else
-/// `~/.local/state/eevee`.
+/// `~/.local/state/eevee` ([`eevee_os::dirs::state_dir`]).
 pub fn state_dir() -> Result<PathBuf, String> {
-    let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
-    if let Some(path) = set(STATE_VARIABLE) {
-        return Ok(PathBuf::from(path));
-    }
-    if let Some(path) = set("XDG_STATE_HOME").map(PathBuf::from)
-        && path.is_absolute()
-    {
-        return Ok(path.join("eevee"));
-    }
-    match set("HOME") {
-        Some(home) => Ok(PathBuf::from(home).join(".local/state/eevee")),
-        None => Err(format!(
-            "HOME is not set, so eevee's state folder can't be found; set {STATE_VARIABLE}"
-        )),
-    }
+    eevee_os::dirs::state_dir("eevee", Some(STATE_VARIABLE)).map_err(|e| e.to_string())
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -554,7 +541,7 @@ impl Stores {
             .unwrap_or_else(|| json!({"format": 1, "product": product}));
         change(&mut value);
         value["written_at"] = json!(stores::now());
-        write_new(&path, &(pretty(&value) + "\n")).map_err(failed)
+        write_atomic(&path, (pretty(&value) + "\n").as_bytes()).map_err(failed)
     }
 
     /// What every product's usage file says.
@@ -623,7 +610,7 @@ impl Stores {
     fn write_build_record(&self, repo: &str, record: &Value) -> Result<(), String> {
         let dir = self.repo_folder(repo)?;
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        write_new(&dir.join("build.json"), &(pretty(record) + "\n"))
+        write_atomic(&dir.join("build.json"), (pretty(record) + "\n").as_bytes())
             .map_err(|e| format!("couldn't write {}: {e}", dir.join("build.json").display()))
     }
 
@@ -1153,7 +1140,7 @@ impl Stores {
             "format": 1, "written_at": stores::now(),
             "snapshots": snapshots.iter().map(Kept::to_json).collect::<Vec<_>>(),
         });
-        write_new(&path, &(pretty(&value) + "\n"))
+        write_atomic(&path, (pretty(&value) + "\n").as_bytes())
             .map_err(|e| format!("couldn't write {}: {e}", path.display()))
     }
 
@@ -1961,22 +1948,6 @@ fn read_json(path: &Path) -> Option<Value> {
     let mut bytes = Vec::new();
     file.take(USAGE_MOST).read_to_end(&mut bytes).ok()?;
     serde_json::from_slice(&bytes).ok()
-}
-
-/// Writes text to path whole: a new file, every user may read, renamed over it.
-fn write_new(path: &Path, text: &str) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let name = name_of(path).unwrap_or_default();
-    let new = dir.join(format!(".{name}.{}.new", std::process::id()));
-    let _ = fs::remove_file(&new);
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o644)
-        .open(&new)?;
-    file.write_all(text.as_bytes())?;
-    drop(file);
-    fs::rename(&new, path)
 }
 
 fn pretty(v: &Value) -> String {

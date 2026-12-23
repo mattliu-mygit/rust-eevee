@@ -66,7 +66,7 @@ use serde_json::{Value, json};
 use super::{CommandLine, NO_TOOLS};
 use crate::error::{Error, Kind};
 use crate::spec::{DevinOptions, Level, RunSpec, Settings};
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::spawn::Spawn;
 
 /// The prompt file, in the run's folder.
 pub(crate) const PROMPT_FILE: &str = "prompt.txt";
@@ -515,7 +515,7 @@ mod tests {
     use serde_json::json;
 
     use super::REJECT_SCRIPT;
-    use eevee_sandbox::spawn::Spawn;
+    use eevee_os::spawn::Spawn;
 
     /// A folder of this test's own, removed when it is dropped.
     struct Temp(std::path::PathBuf);

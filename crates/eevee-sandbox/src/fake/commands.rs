@@ -14,12 +14,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use eevee_os::spawn::Spawn;
 
 use super::environments::Environment;
 use super::server::Output;
 use super::{error, invalid, provider};
 use crate::error::{Error, ErrorKind};
-use crate::spawn::Spawn;
 use crate::types::{EnvironmentId, ExecOutput, ExecRequest, ExecResult, ExecStdin, Stream};
 
 /// How long a stopped command's answer waits for its output to close once its process group is
@@ -308,7 +308,7 @@ fn execute(
         if state.stopped.is_some() {
             return Err(provider("stopped before it started"));
         }
-        // Under the process-wide lock (`crate::spawn`), so a held command, such as a sandbox's
+        // Under the process-wide lock (`eevee_os::spawn`), so a held command, such as a sandbox's
         // start command waiting on its stdin, can't inherit another command's output and keep that
         // command's answer waiting until it is cancelled, which may itself wait on that answer.
         let spawned = command.spawn_locked();

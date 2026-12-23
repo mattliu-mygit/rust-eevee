@@ -18,6 +18,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use eevee::events::EndReason;
+use eevee_os::fs::write_atomic;
 use serde::{Deserialize, Serialize};
 
 use crate::format::{Item, QueueItem, Status};
@@ -808,12 +809,9 @@ fn unmark(marker: &Path) -> Result<()> {
     }
 }
 
-/// Replaces `path` with `contents` at once: written beside it, then renamed over it.
+/// Replaces `path` with `contents` at once ([`write_atomic`]).
 fn replace(path: &Path, contents: &[u8]) -> Result<()> {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let temporary = path.with_file_name(format!(".{name}.new"));
-    fs::write(&temporary, contents).map_err(|e| failed("write", &temporary, e))?;
-    fs::rename(&temporary, path).map_err(|e| failed("replace", path, e))
+    write_atomic(path, contents).map_err(|e| failed("replace", path, e))
 }
 
 fn failed(what: &str, path: &Path, error: std::io::Error) -> Error {

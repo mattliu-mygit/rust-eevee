@@ -29,7 +29,7 @@ use eevee::once::{Outcome, Usage, run_once};
 use eevee::spec::{
     Additions, Agent, CursorOptions, Effort, Level, Login, Placement, Profile, RunSpec, Settings,
 };
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::spawn::Spawn;
 use serde_json::{Value, json};
 use support::{Folder, Recorded, assert_same_command_line, stand_in};
 

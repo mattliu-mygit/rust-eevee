@@ -1,4 +1,4 @@
-//! Children started under `eevee_sandbox::spawn`'s lock from many threads at once inherit no other
+//! Children started under `eevee_os::spawn`'s lock from many threads at once inherit no other
 //! child's pipes (`src/spawn.rs` says why they would without it).
 //!
 //! Each child is `ls /dev/fd`, which lists the descriptors it was given: any more than a child
@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::spawn::Spawn;
 
 /// Keeps the two tests apart, since unlocked children could inherit the locked ones' pipes.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());

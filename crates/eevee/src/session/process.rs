@@ -11,7 +11,7 @@ use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, MutexGuard, mpsc};
 
 use crate::process;
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::spawn::Spawn;
 
 /// A running agent, as a session uses it.
 pub(crate) trait AgentProcess: Send + Sync {

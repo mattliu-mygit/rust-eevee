@@ -4,7 +4,7 @@
 
 #![allow(dead_code)]
 
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::spawn::Spawn;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

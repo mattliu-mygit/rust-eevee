@@ -301,7 +301,7 @@ pub(crate) fn setup_command(secret: &str, paths: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::provider::redact::stream_command;
-    use eevee_sandbox::spawn::Spawn;
+    use eevee_os::spawn::Spawn;
     use std::process::Command;
 
     /// The image the container test runs in, native on both architectures, with `perl`'s core

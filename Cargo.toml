@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/eevee-sandbox", "crates/eevee", "crates/eevee-env", "crates/eevee-chat", "crates/conformance"]
+members = ["crates/eevee-os", "crates/eevee-sandbox", "crates/eevee", "crates/eevee-env", "crates/eevee-chat", "crates/conformance"]
 
 [workspace.package]
 edition = "2024"

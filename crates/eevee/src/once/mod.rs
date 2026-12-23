@@ -48,7 +48,7 @@ use crate::streams::codex::CodexStream;
 use crate::streams::cursor::CursorStream;
 use crate::streams::devin::DevinStream;
 use crate::version::Checked;
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::spawn::Spawn;
 
 pub(crate) mod claude;
 pub(crate) mod codex;

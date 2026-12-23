@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use eevee_env::starter::{self, IMAGE_PLACEHOLDER};
 use eevee_env::stores::Git;
 use eevee_env::{Format, Tool};
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::spawn::Spawn;
 use serde_json::{Value, json};
 
 /// A folder of the test's own: eevee's config and state, and the origins of its repositories.

@@ -1,0 +1,14 @@
+[package]
+name = "eevee-os"
+description = "The operating-system plumbing eevee's crates and the products share: the spawn lock, whole-file writes, and state folders"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The XDG state folder (`dirs::state_dir`), on macOS too, where the `dirs` crate gives none.
+etcetera = "0.11.0"
+# The temporary file `fs` writes beside its target and moves over it.
+tempfile = "3.27.0"
+# `fs`'s fsync: plain `fsync(2)`, which std's `sync_all` replaces with `F_FULLFSYNC` on macOS.
+libc = "0.2.191"

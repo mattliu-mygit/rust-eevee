@@ -40,7 +40,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -51,7 +50,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::file::EnvironmentFile;
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::fs::write_atomic;
+use eevee_os::spawn::Spawn;
 
 /// The most bytes of objects a hit's checkout pack may take by default. The pack goes into every
 /// environment started from the store, in parts ([`crate::shared::checkout_from`]), and a session
@@ -287,7 +287,7 @@ impl Index {
     }
 
     /// Changes the stores with change and writes them back, whole (a new file renamed over the
-    /// old, which every user may read), under an exclusive flock on the index's folder, which
+    /// old, [`eevee_os::fs::write_atomic`]), under an exclusive flock on the index's folder, which
     /// every change of every product sharing the index waits for. Only the user who owns the
     /// folder changes it: anyone else gets `PermissionDenied`, naming the owner, and asks for
     /// stores and reports what it uses instead ([`crate::shared`]). An entry it can't read, such as one a newer product wrote, is
@@ -332,22 +332,7 @@ impl Index {
         let text = serde_json::to_string_pretty(&json!({"format": 1, "stores": entries}))
             .expect("JSON values encode")
             + "\n";
-        let name = self
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let new = dir.join(format!(".{name}.{}.new", std::process::id()));
-        let _ = std::fs::remove_file(&new);
-        // Every user reads the index; only its folder's owner writes it.
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .open(&new)?;
-        file.write_all(text.as_bytes())?;
-        drop(file);
-        std::fs::rename(&new, &self.path)?;
+        write_atomic(&self.path, text.as_bytes())?;
         Ok(result)
     }
 

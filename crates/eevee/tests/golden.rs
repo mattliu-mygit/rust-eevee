@@ -50,7 +50,7 @@ use eevee::spec::{
     Additions, Agent, ClaudeOptions, CodexOptions, CursorOptions, DevinOptions, Level, Login,
     Placement, Profile, RunSpec, Settings,
 };
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::spawn::Spawn;
 use serde_json::Value;
 use support::{Folder, assert_same_command_line};
 

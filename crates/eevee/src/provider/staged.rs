@@ -316,7 +316,7 @@ mod tests {
 
     use super::*;
     use crate::provider::redact::{Form, redact_command, redacted};
-    use eevee_sandbox::spawn::Spawn;
+    use eevee_os::spawn::Spawn;
 
     /// A folder holding a session tree, `sessions/`, of files that don't compress, so the staged
     /// file is a few KiB.

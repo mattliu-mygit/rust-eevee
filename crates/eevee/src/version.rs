@@ -33,7 +33,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::error::{Error, Kind};
 use crate::process::{POLL, exited, kill_tree};
 use crate::registry::Cli;
-use eevee_sandbox::spawn::Spawn;
+use eevee_os::spawn::Spawn;
 
 /// The longest `--version` may run.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
