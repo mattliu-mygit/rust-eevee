@@ -339,6 +339,26 @@ fn a_turn_past_its_timeout_ends_failed_saying_so_and_the_next_message_runs() {
 }
 
 #[test]
+fn devins_connection_retry_leaves_its_message_once() {
+    let world = World::new("chat-devin-retry");
+    let config = world.devin();
+    let chat = actions::new_chat(&world.store, json!({}), None).unwrap();
+    world.with_host(&config, || {
+        // The stand-in streams "Whole ", loses its connection, and streams "Whole text." again.
+        actions::send(&world.store, &chat, "retry").unwrap();
+        let read = world.ended(&chat, 1);
+        assert_eq!(
+            said(&read),
+            [
+                item("user", "retry", ""),
+                item("assistant", "Whole text.", "streaming false"),
+                item("ended", "Completed", ""),
+            ]
+        );
+    });
+}
+
+#[test]
 fn devin_stop_holds_the_queue_and_a_steer_stops_the_turn_and_runs_next() {
     let world = World::new("chat-devin-queue");
     let config = world.devin();

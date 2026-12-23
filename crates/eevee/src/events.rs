@@ -23,9 +23,11 @@ pub enum Event {
         agent: Option<AgentInfo>,
     },
     /// A chunk of a message the agent is still writing; the chunks of one `message_id` joined
-    /// in order are its text so far.
+    /// in order, after the text of its last `message` if one came, are its text so far.
     MessageDelta { message_id: String, text: String },
-    /// A finished message: its whole text, which replaces the deltas before it.
+    /// A message's whole text, which replaces the deltas before it: the finished message, or
+    /// empty when the CLI starts the message over, as Devin does after a dropped connection,
+    /// its deltas then coming again from the start under the same `message_id`.
     Message { message_id: String, text: String },
     Thinking {
         text: String,

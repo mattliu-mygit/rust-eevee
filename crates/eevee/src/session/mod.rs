@@ -1721,10 +1721,10 @@ impl Conn {
                     return;
                 }
                 let updates = state.reader.acp();
-                let events = if method == "session/update" {
-                    updates.update(&params)
-                } else {
-                    updates.other(json!({"method": method, "params": params}))
+                let events = match method.as_str() {
+                    "session/update" => updates.update(&params),
+                    acp::CONNECTION_RETRY => updates.retry(&params),
+                    _ => updates.other(json!({"method": method, "params": params})),
                 };
                 state.emit_all(events);
             }

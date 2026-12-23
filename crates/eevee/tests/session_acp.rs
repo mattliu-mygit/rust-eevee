@@ -1067,6 +1067,31 @@ fn an_agent_refusing_the_mode_is_refused_and_stopped() {
 }
 
 #[test]
+fn devins_connection_retry_starts_the_message_over() {
+    let setup = Setup::new("session-retry");
+    let session = Session::start(&setup.devin()).unwrap();
+    let turn = session.turn("retry").unwrap();
+    let status = |text: &str| Event::Status { text: text.into() };
+    // The cut text and the thought that came with it go: the message's text starts over under
+    // its id, and the finished message holds the retried text once.
+    assert_eq!(
+        until(&turn, ended),
+        [
+            started("turn-1", "session-1", "devin"),
+            delta("message-1", "Whole "),
+            message("message-1", ""),
+            status("Lost the connection to the model; the agent tries again."),
+            message("message-1", ""),
+            status("Lost the connection to the model; the agent tries again (attempt 1 of 3)."),
+            delta("message-1", "Whole "),
+            delta("message-1", "text."),
+            message("message-1", "Whole text."),
+            end(EndReason::Completed, None),
+        ]
+    );
+}
+
+#[test]
 fn a_turn_past_its_timeout_ends_interrupted() {
     let setup = Setup::new("session-timeout");
     let mut spec = setup.devin();

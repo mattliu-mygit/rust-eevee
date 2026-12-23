@@ -90,7 +90,7 @@
       "additionalProperties": false
     },
     "message_delta": {
-      "description": "A chunk of a message the agent is still writing; the chunks of one message_id joined in order are its text so far.",
+      "description": "A chunk of a message the agent is still writing; the chunks of one message_id joined in order, after the text of its last message if one came, are its text so far.",
       "type": "object",
       "required": [
         "type",
@@ -111,7 +111,7 @@
       "additionalProperties": false
     },
     "message": {
-      "description": "A finished message: its whole text, which replaces the deltas before it.",
+      "description": "A message's whole text, which replaces the deltas before it: the finished message, or empty when the CLI starts the message over, as Devin does after a dropped connection, its deltas then coming again from the start under the same message_id.",
       "type": "object",
       "required": [
         "type",

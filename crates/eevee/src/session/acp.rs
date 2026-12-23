@@ -17,7 +17,15 @@
 //! ← session/request_permission {toolCall, options: [{optionId, name, kind}]}   (a request)
 //! → {outcome: {outcome: "selected", optionId}} or {outcome: {outcome: "cancelled"}}
 //! → session/cancel {sessionId}                                      (a notification)
+//! ← _cognition.ai/connection_retry {sessionId, attempt, maxAttempts, isStreamRetry}
+//!                                                                   (a notification)
 //! ```
+//!
+//! Devin sends `_cognition.ai/connection_retry` when it lost its connection to the model and
+//! sends its request again, as Devin 3000.11.234 does 240 s into a stream that went silent
+//! (attempt 0, `isStreamRetry` true) and for each try after (attempt 1 of 3, ...): the message
+//! it was writing then streams again from its start. So the message being written starts over
+//! ([`Updates::retry`]) rather than gluing the cut text to the retried one.
 //!
 //! Cursor's `agent acp` adds, from Cursor's docs: `authenticate {methodId: "cursor_login"}` when
 //! opening a session fails for want of a login and `initialize` listed that method; and two
@@ -59,6 +67,8 @@ const CREATE_PLAN: &str = "cursor/create_plan";
 pub(crate) const SOURCE: &str = "acp";
 /// Where Devin names the tool behind a tool call.
 const TOOL_NAME_META: &str = "cognition.ai/inferenceToolName";
+/// Devin's notification that it sends its request to the model again.
+pub(crate) const CONNECTION_RETRY: &str = "_cognition.ai/connection_retry";
 
 /// One message from the agent.
 #[derive(Debug, PartialEq)]
@@ -575,6 +585,30 @@ impl Updates {
             }
             _ => events.push(raw(update.clone())),
         }
+        events
+    }
+
+    /// Devin's connection retry ([`CONNECTION_RETRY`]), whose `params` say which try it is: the
+    /// message being written starts over, so an empty [`Event::Message`] replaces its text so
+    /// far, and its deltas come again under the same id; a thought not yet sent goes too, as it
+    /// streams again. An [`Event::Status`] says the agent tries again.
+    pub(crate) fn retry(&mut self, params: &Value) -> Vec<Event> {
+        self.thought = None;
+        let mut events = Vec::new();
+        if let Some((id, held)) = &mut self.open {
+            held.clear();
+            events.push(Event::Message {
+                message_id: id.clone(),
+                text: String::new(),
+            });
+        }
+        let attempt = match (params["attempt"].as_u64(), params["maxAttempts"].as_u64()) {
+            (Some(n), Some(of)) if n > 0 => format!(" (attempt {n} of {of})"),
+            _ => String::new(),
+        };
+        events.push(Event::Status {
+            text: format!("Lost the connection to the model; the agent tries again{attempt}."),
+        });
         events
     }
 

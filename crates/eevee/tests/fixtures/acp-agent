@@ -26,6 +26,9 @@ prompt does depends on its last block's text:
   value of the variable `DEVIN_CREDS` (or "unset"), and of `GH_TOKEN` when it is set, then ends
   the turn.
 - "flood": sends a text chunk of 16 MiB and one byte, in one line, then ends the turn.
+- "retry": as Devin does when its stream to the model went silent, sends the chunk "Whole " and
+  a thought, then `_cognition.ai/connection_retry` twice (attempt 0, a stream retry, then attempt
+  1 of 3), then streams its message again from its start, "Whole " and "text.", and ends the turn.
 - "remember ...": appends the prompt to its session store (`$FAKE_PROVIDER_ROOT$HOME/.local/
   share/devin/cli/sessions.db`, Devin's), answers "noted", and ends the turn; "recall" answers
   "you said: " and what the store holds, its lines joined by " | ". With "bulk", "remember ..."
@@ -305,6 +308,19 @@ for line in sys.stdin:
             continue
         if "flood" in text:
             chunk("a" * (16 * 1024 * 1024 + 1))
+            send({"id": prompt_id, "result": {"stopReason": "end_turn"}})
+            prompt_id = None
+            continue
+        if "retry" in text:
+            chunk("Whole ")
+            update({"sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "Cut short."}})
+            for attempt, stream in ((0, True), (1, False)):
+                send({"method": "_cognition.ai/connection_retry", "params": {
+                    "sessionId": SESSION, "attempt": attempt, "maxAttempts": 3,
+                    "isStreamRetry": stream}})
+            chunk("Whole ")
+            chunk("text.")
             send({"id": prompt_id, "result": {"stopReason": "end_turn"}})
             prompt_id = None
             continue
