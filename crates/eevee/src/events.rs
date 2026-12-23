@@ -92,16 +92,8 @@ pub enum Event {
     Status { text: String },
     /// Tokens used so far in the turn, and their cost when the CLI reports it.
     Usage {
-        /// Input tokens, not counting those read from the cache (`cache_read_tokens`), on every
-        /// CLI.
-        #[ts(type = "number")]
-        input_tokens: u64,
-        #[ts(type = "number")]
-        output_tokens: u64,
-        #[ts(type = "number")]
-        cache_read_tokens: u64,
-        #[ts(type = "number")]
-        cache_write_tokens: u64,
+        #[serde(flatten)]
+        tokens: TokenCounts,
         cost_usd: Option<f64>,
     },
     /// The CLI compacted its context, with the summary it kept when it reports one.
@@ -154,10 +146,11 @@ pub struct AgentInfo {
     pub version: Option<String>,
 }
 
-/// Tokens one model message used. Input tokens don't count those read from the cache
-/// (`cache_read_tokens`), as in [`Event::Usage`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+/// Tokens a model message, a turn, or a run used: [`Event::MessageInfo`]'s, [`Event::Usage`]'s
+/// (its fields beside the event's own on the wire), and [`crate::once::Usage`]'s.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct TokenCounts {
+    /// Input tokens, not counting those read from the cache (`cache_read_tokens`), on every CLI.
     #[ts(type = "number")]
     pub input_tokens: u64,
     #[ts(type = "number")]

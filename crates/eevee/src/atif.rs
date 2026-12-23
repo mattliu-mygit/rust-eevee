@@ -277,19 +277,8 @@ impl Thread {
                 };
                 self.said("system", said);
             }
-            Event::Usage {
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-                cost_usd,
-            } => {
-                self.usage = Some(metrics(&TokenCounts {
-                    input_tokens: *input_tokens,
-                    output_tokens: *output_tokens,
-                    cache_read_tokens: *cache_read_tokens,
-                    cache_write_tokens: *cache_write_tokens,
-                }));
+            Event::Usage { tokens, cost_usd } => {
+                self.usage = Some(metrics(tokens));
                 self.cost = *cost_usd;
             }
             _ => {}

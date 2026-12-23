@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use eevee::error::Kind;
 use eevee::events::{
-    AgentInfo, EndReason, Event, FileChange, FileChangeKind, StepStatus, ToolCall, ToolKind,
+    AgentInfo, EndReason, Event, FileChange, FileChangeKind, StepStatus, TokenCounts, ToolCall,
+    ToolKind,
 };
 use eevee::once::{Outcome, Usage, run_once, run_once_on};
 use eevee::session::CodexServer;
@@ -817,10 +818,12 @@ fn a_schema_answer_is_written_to_a_file_and_checked() {
         outcome.usage,
         // Codex's input count holds its cache reads; eevee's doesn't.
         Some(Usage {
-            input_tokens: 290,
-            output_tokens: 25,
-            cache_read_tokens: 10,
-            cache_write_tokens: 0,
+            tokens: TokenCounts {
+                input_tokens: 290,
+                output_tokens: 25,
+                cache_read_tokens: 10,
+                cache_write_tokens: 0,
+            },
             cost_usd: None,
         })
     );
@@ -1082,10 +1085,12 @@ fn the_stream_becomes_events() {
                 text: "{\"reply\":\"hi\"}".into()
             },
             Event::Usage {
-                input_tokens: 15891,
-                output_tokens: 53,
-                cache_read_tokens: 32000,
-                cache_write_tokens: 12,
+                tokens: TokenCounts {
+                    input_tokens: 15891,
+                    output_tokens: 53,
+                    cache_read_tokens: 32000,
+                    cache_write_tokens: 12,
+                },
                 cost_usd: None
             },
             Event::TurnEnded {

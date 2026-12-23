@@ -182,17 +182,21 @@ fn examples() -> Vec<Event> {
             text: "Compacting".into(),
         },
         Event::Usage {
-            input_tokens: 1200,
-            output_tokens: 300,
-            cache_read_tokens: 800,
-            cache_write_tokens: 0,
+            tokens: TokenCounts {
+                input_tokens: 1200,
+                output_tokens: 300,
+                cache_read_tokens: 800,
+                cache_write_tokens: 0,
+            },
             cost_usd: Some(0.0125),
         },
         Event::Usage {
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
+            tokens: TokenCounts {
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            },
             cost_usd: None,
         },
         Event::Compacted {

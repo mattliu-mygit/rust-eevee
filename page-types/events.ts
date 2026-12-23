@@ -41,12 +41,11 @@ scope: string | null,
  * "reason"}`, `{"kind": "permissionProfile", "cwd", "profile"}`, or `{"kind":
  * "mcpToolCall", "server", "tool", "arguments"}`; `null` when it has none of these.
  */
-details: unknown, } | { "type": "question_asked", request_id: string, questions: Array<Question>, } | { "type": "status", text: string, } | { "type": "usage", 
+details: unknown, } | { "type": "question_asked", request_id: string, questions: Array<Question>, } | { "type": "status", text: string, } | { "type": "usage", cost_usd: number | null, 
 /**
- * Input tokens, not counting those read from the cache (`cache_read_tokens`), on every
- * CLI.
+ * Input tokens, not counting those read from the cache (`cache_read_tokens`), on every CLI.
  */
-input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_write_tokens: number, cost_usd: number | null, } | { "type": "compacted", summary: string | null, 
+input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_write_tokens: number, } | { "type": "compacted", summary: string | null, 
 /**
  * The CLI's id of the session or thread that compacted.
  */
@@ -69,7 +68,11 @@ native_status: string | null, } | { "type": "sub_agent_event", agent_id: string,
 
 export type AgentInfo = { name: string, version: string | null, };
 
-export type TokenCounts = { input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_write_tokens: number, };
+export type TokenCounts = { 
+/**
+ * Input tokens, not counting those read from the cache (`cache_read_tokens`), on every CLI.
+ */
+input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_write_tokens: number, };
 
 export type ToolCall = { 
 /**

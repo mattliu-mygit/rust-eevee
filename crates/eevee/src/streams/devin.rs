@@ -57,10 +57,16 @@ impl DevinStream {
 }
 
 impl Stream for DevinStream {
+    /// What Devin prints is its answer, kept as it is, blank lines included; its events come
+    /// from its export once it exits.
     fn line(&mut self, line: &str) -> Vec<Event> {
         self.printed.push_str(line);
         self.printed.push('\n');
         Vec::new()
+    }
+
+    fn json(&mut self, _line: Value) -> Vec<Event> {
+        unreachable!("Devin's printed lines are its answer, never parsed")
     }
 
     fn exited(&mut self, success: bool) -> Vec<Event> {
@@ -83,15 +89,7 @@ impl Stream for DevinStream {
             agent,
         }];
         let usage = export.as_ref().and_then(|e| turn(e, &mut events));
-        if let Some(usage) = &usage {
-            events.push(Event::Usage {
-                input_tokens: usage.input_tokens,
-                output_tokens: usage.output_tokens,
-                cache_read_tokens: usage.cache_read_tokens,
-                cache_write_tokens: usage.cache_write_tokens,
-                cost_usd: None,
-            });
-        }
+        events.extend(usage.as_ref().map(Usage::event));
         let end = if success {
             EndReason::Completed
         } else {
@@ -120,7 +118,7 @@ impl Stream for DevinStream {
         self.session_id.clone()
     }
 
-    fn result(&self) -> Option<&Finished> {
+    fn finished(&self) -> Option<&Finished> {
         self.finished.as_ref()
     }
 }
@@ -154,13 +152,12 @@ fn turn(export: &Value, events: &mut Vec<Event>) -> Option<Usage> {
                         }
                     });
                 if let Some(counts) = &counts {
-                    let total = usage.get_or_insert(Usage {
-                        input_tokens: 0,
-                        output_tokens: 0,
-                        cache_read_tokens: 0,
-                        cache_write_tokens: 0,
-                        cost_usd: None,
-                    });
+                    let total = &mut usage
+                        .get_or_insert(Usage {
+                            tokens: TokenCounts::default(),
+                            cost_usd: None,
+                        })
+                        .tokens;
                     total.input_tokens = total.input_tokens.saturating_add(counts.input_tokens);
                     total.output_tokens = total.output_tokens.saturating_add(counts.output_tokens);
                     total.cache_read_tokens = total
@@ -172,10 +169,7 @@ fn turn(export: &Value, events: &mut Vec<Event>) -> Option<Usage> {
                 }
                 agent_step(step, counts, events);
             }
-            _ => events.push(Event::Raw {
-                source: SOURCE.into(),
-                value: step.clone(),
-            }),
+            _ => events.push(super::raw(SOURCE, step.clone())),
         }
     }
     usage
@@ -308,11 +302,7 @@ mod tests {
         let events = DevinStream::new(export, true).exited(true);
         let _ = std::fs::remove_dir_all(&dir);
         let counts = events.iter().rev().find_map(|event| match event {
-            Event::Usage {
-                output_tokens,
-                cache_read_tokens,
-                ..
-            } => Some((*output_tokens, *cache_read_tokens)),
+            Event::Usage { tokens, .. } => Some((tokens.output_tokens, tokens.cache_read_tokens)),
             _ => None,
         });
         assert_eq!(counts, Some((u64::MAX, u64::MAX)), "{events:?}");

@@ -16,9 +16,10 @@
 
 use serde_json::Value;
 
-use super::{Finished, Stream, result_text};
+use super::{Finished, Stream, Turns, result_text};
 use crate::events::{
-    AgentInfo, EndReason, Event, FileChange, FileChangeKind, StepStatus, ToolCall, ToolKind,
+    AgentInfo, EndReason, Event, FileChange, FileChangeKind, StepStatus, TokenCounts, ToolCall,
+    ToolKind,
 };
 use crate::once::Usage;
 
@@ -37,7 +38,7 @@ const RESULT_FIELDS: [&str; 6] = [
 
 #[derive(Default)]
 pub(crate) struct CodexStream {
-    turns: u32,
+    turns: Turns,
     session_id: Option<String>,
     /// The last message, the answer when the turn completes.
     last_message: Option<String>,
@@ -133,22 +134,15 @@ impl CodexStream {
         let count = |key: &str| line["usage"][key].as_u64().unwrap_or(0);
         // Codex counts its cache reads among its input tokens; eevee's input excludes them.
         let usage = line["usage"].is_object().then(|| Usage {
-            input_tokens: count("input_tokens").saturating_sub(count("cached_input_tokens")),
-            output_tokens: count("output_tokens"),
-            cache_read_tokens: count("cached_input_tokens"),
-            cache_write_tokens: count("cache_write_input_tokens"),
+            tokens: TokenCounts {
+                input_tokens: count("input_tokens").saturating_sub(count("cached_input_tokens")),
+                output_tokens: count("output_tokens"),
+                cache_read_tokens: count("cached_input_tokens"),
+                cache_write_tokens: count("cache_write_input_tokens"),
+            },
             cost_usd: None,
         });
-        let mut events = Vec::new();
-        if let Some(usage) = &usage {
-            events.push(Event::Usage {
-                input_tokens: usage.input_tokens,
-                output_tokens: usage.output_tokens,
-                cache_read_tokens: usage.cache_read_tokens,
-                cache_write_tokens: usage.cache_write_tokens,
-                cost_usd: None,
-            });
-        }
+        let mut events: Vec<Event> = usage.iter().map(Usage::event).collect();
         events.push(Event::TurnEnded {
             reason: EndReason::Completed,
             error: None,
@@ -185,13 +179,7 @@ impl CodexStream {
 }
 
 impl Stream for CodexStream {
-    fn line(&mut self, text: &str) -> Vec<Event> {
-        if text.trim().is_empty() {
-            return Vec::new();
-        }
-        let Ok(line) = serde_json::from_str::<Value>(text) else {
-            return vec![raw(Value::String(text.to_string()))];
-        };
+    fn json(&mut self, line: Value) -> Vec<Event> {
         match line["type"].as_str() {
             Some("thread.started") => {
                 match line["thread_id"].as_str() {
@@ -201,9 +189,8 @@ impl Stream for CodexStream {
                 Vec::new()
             }
             Some("turn.started") => {
-                self.turns += 1;
                 vec![Event::TurnStarted {
-                    turn_id: format!("turn-{}", self.turns),
+                    turn_id: self.turns.start(),
                     session_id: self.session_id.clone(),
                     agent: Some(AgentInfo {
                         name: AGENT.into(),
@@ -230,16 +217,13 @@ impl Stream for CodexStream {
         self.session_id.clone()
     }
 
-    fn result(&self) -> Option<&Finished> {
+    fn finished(&self) -> Option<&Finished> {
         self.finished.as_ref()
     }
 }
 
 fn raw(value: Value) -> Event {
-    Event::Raw {
-        source: SOURCE.into(),
-        value,
-    }
+    super::raw(SOURCE, value)
 }
 
 /// An item's call: its type, its fields but those of the result, and, once `completed`, its

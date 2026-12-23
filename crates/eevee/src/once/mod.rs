@@ -37,7 +37,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::env::{parent_of, run_env_from};
 use crate::error::{Error, Kind, Stage, tail};
-use crate::events::{AgentInfo, EndReason, Event};
+use crate::events::{AgentInfo, EndReason, Event, TokenCounts};
 use crate::home::{RunHome, user_home_in};
 use crate::registry::Cli;
 use crate::session::CodexServer;
@@ -290,12 +290,18 @@ pub(crate) fn run_folder(spec: &RunSpec, name: &str) -> Result<PathBuf, Error> {
 /// Tokens a run used, and their cost when the CLI reports it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Usage {
-    /// Input tokens, not counting those read from the cache, on every CLI.
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
+    pub tokens: TokenCounts,
     pub cost_usd: Option<f64>,
+}
+
+impl Usage {
+    /// The [`Event::Usage`] that says it.
+    pub(crate) fn event(&self) -> Event {
+        Event::Usage {
+            tokens: self.tokens.clone(),
+            cost_usd: self.cost_usd,
+        }
+    }
 }
 
 /// Runs `spec`'s agent once on `prompt`, until it ends, `spec.timeout` passes, or `cancel` is
@@ -547,7 +553,7 @@ pub(crate) fn finish(
         Ended::Exited(status) => status,
     };
     let session_id = shared.stream.session_id();
-    let Some(mut finished) = shared.stream.result().cloned() else {
+    let Some(mut finished) = shared.stream.finished().cloned() else {
         let message = format!(
             "{name} exited ({status}) without a result: {} ({place})",
             tail(&stderr)

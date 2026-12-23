@@ -50,7 +50,7 @@ use serde_json::{Value, json};
 use super::Answer;
 use crate::events::{
     ApprovalKind, ApprovalOption, EndReason, Event, FileChange, FileChangeKind, Question,
-    QuestionOption, StepStatus, ToolCall, ToolKind,
+    QuestionOption, StepStatus, TokenCounts, ToolCall, ToolKind,
 };
 
 pub(crate) const PROTOCOL_VERSION: i64 = 1;
@@ -250,10 +250,12 @@ pub(crate) fn usage(result: &Value) -> Option<Event> {
     let count = |key: &str| usage[key].as_u64().unwrap_or(0);
     let cache_read = count("cachedReadTokens");
     Some(Event::Usage {
-        input_tokens: count("inputTokens").saturating_sub(cache_read),
-        output_tokens: count("outputTokens"),
-        cache_read_tokens: cache_read,
-        cache_write_tokens: count("cachedWriteTokens"),
+        tokens: TokenCounts {
+            input_tokens: count("inputTokens").saturating_sub(cache_read),
+            output_tokens: count("outputTokens"),
+            cache_read_tokens: cache_read,
+            cache_write_tokens: count("cachedWriteTokens"),
+        },
         cost_usd: None,
     })
 }
@@ -771,10 +773,7 @@ impl Updates {
 }
 
 fn raw(value: Value) -> Event {
-    Event::Raw {
-        source: SOURCE.into(),
-        value,
-    }
+    crate::streams::raw(SOURCE, value)
 }
 
 /// A `cursor/ask_question` request. Guessed shape: `{toolCallId, title, questions: [{id, prompt,

@@ -751,10 +751,12 @@ fn a_schema_answer_is_returned_and_checked() {
     assert_eq!(
         outcome.usage,
         Some(Usage {
-            input_tokens: 300,
-            output_tokens: 25,
-            cache_read_tokens: 10,
-            cache_write_tokens: 40,
+            tokens: TokenCounts {
+                input_tokens: 300,
+                output_tokens: 25,
+                cache_read_tokens: 10,
+                cache_write_tokens: 40,
+            },
             cost_usd: Some(0.02),
         })
     );
@@ -951,10 +953,12 @@ fn the_stream_becomes_events() {
                 text: "{\"reply\": \"hi\"}".into()
             },
             Event::Usage {
-                input_tokens: 470,
-                output_tokens: 49,
-                cache_read_tokens: 80,
-                cache_write_tokens: 0,
+                tokens: TokenCounts {
+                    input_tokens: 470,
+                    output_tokens: 49,
+                    cache_read_tokens: 80,
+                    cache_write_tokens: 0,
+                },
                 cost_usd: Some(0.01)
             },
             Event::TurnEnded {

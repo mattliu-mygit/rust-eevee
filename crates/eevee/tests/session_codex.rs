@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use eevee::error::Kind;
 use eevee::events::{
     AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, FileChange, FileChangeKind,
-    Question, QuestionOption, StepStatus, ToolCall, ToolKind,
+    Question, QuestionOption, StepStatus, TokenCounts, ToolCall, ToolKind,
 };
 use eevee::session::{Answer, CodexServer, ModelInfo, Session, Turn, TurnOptions};
 use eevee::spec::{Agent, CodexOptions, Effort, Level, McpServer, Profile, RunSpec, Settings};
@@ -308,10 +308,12 @@ fn a_turn_streams_messages_and_tool_steps() {
             ),
             // The turn's usage, each model call's summed, its input less its cache reads.
             Event::Usage {
-                input_tokens: 120,
-                output_tokens: 40,
-                cache_read_tokens: 80,
-                cache_write_tokens: 0,
+                tokens: TokenCounts {
+                    input_tokens: 120,
+                    output_tokens: 40,
+                    cache_read_tokens: 80,
+                    cache_write_tokens: 0,
+                },
                 cost_usd: None,
             },
             Event::TurnEnded {

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use eevee::error::Kind;
 use eevee::events::{
     AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, Question, QuestionOption,
-    StepStatus, ToolCall, ToolKind,
+    StepStatus, TokenCounts, ToolCall, ToolKind,
 };
 use eevee::session::{Answer, Session, Turn, TurnOptions};
 use eevee::spec::{Agent, CursorOptions, DevinOptions, Level, RunSpec, Settings};
@@ -159,10 +159,12 @@ fn a_turn_streams_messages_and_tool_steps() {
             delta("message-2", "Done."),
             message("message-2", "Done."),
             Event::Usage {
-                input_tokens: 100,
-                output_tokens: 60,
-                cache_read_tokens: 20,
-                cache_write_tokens: 10,
+                tokens: TokenCounts {
+                    input_tokens: 100,
+                    output_tokens: 60,
+                    cache_read_tokens: 20,
+                    cache_write_tokens: 10,
+                },
                 cost_usd: None,
             },
             end(EndReason::Completed, None),

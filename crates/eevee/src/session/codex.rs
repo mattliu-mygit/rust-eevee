@@ -169,7 +169,7 @@ use crate::cli::codex::{effort_value, network_access, servers_off, web_search, w
 use crate::error::{Error, Kind};
 use crate::events::{
     AgentInfo, ApprovalKind, ApprovalOption, EndReason, Event, FileChange, FileChangeKind,
-    Question, StepStatus, ToolCall, ToolKind, labelled,
+    Question, StepStatus, TokenCounts, ToolCall, ToolKind, labelled,
 };
 use crate::once::Transcript;
 use crate::registry::Cli;
@@ -758,10 +758,12 @@ impl Reader {
         self.usage
             .take()
             .map(|[input, cached, output, write]| Event::Usage {
-                input_tokens: input.saturating_sub(cached),
-                output_tokens: output,
-                cache_read_tokens: cached,
-                cache_write_tokens: write,
+                tokens: TokenCounts {
+                    input_tokens: input.saturating_sub(cached),
+                    output_tokens: output,
+                    cache_read_tokens: cached,
+                    cache_write_tokens: write,
+                },
                 cost_usd: None,
             })
     }
@@ -2516,10 +2518,7 @@ fn sub(agent_id: &str, event: Event) -> Event {
 }
 
 fn raw(value: Value) -> Event {
-    Event::Raw {
-        source: SOURCE.into(),
-        value,
-    }
+    crate::streams::raw(SOURCE, value)
 }
 
 impl Conn {

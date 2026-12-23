@@ -25,20 +25,20 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use super::{Finished, Stream, result_text};
+use super::{Finished, Stream, Turns, result_text};
 use crate::events::{
     AgentInfo, EndReason, Event, FileChange, FileChangeKind, StepStatus, TokenCounts, ToolCall,
     ToolKind,
 };
 use crate::once::Usage;
 
-const SOURCE: &str = "claude";
+pub(crate) const SOURCE: &str = "claude";
 /// Claude Code's name in transcripts.
 pub(crate) const AGENT: &str = "claude-code";
 
 #[derive(Default)]
 pub(crate) struct ClaudeStream {
-    turns: u32,
+    turns: Turns,
     session_id: Option<String>,
     /// The message partial messages are streaming now.
     streaming: Option<String>,
@@ -86,15 +86,9 @@ impl ClaudeStream {
         let message = &line["message"];
         let mut events = Vec::new();
         let model = message["model"].as_str().map(str::to_string);
-        let usage = message["usage"].is_object().then(|| {
-            let count = |key: &str| message["usage"][key].as_u64().unwrap_or(0);
-            TokenCounts {
-                input_tokens: count("input_tokens"),
-                output_tokens: count("output_tokens"),
-                cache_read_tokens: count("cache_read_input_tokens"),
-                cache_write_tokens: count("cache_creation_input_tokens"),
-            }
-        });
+        let usage = message["usage"]
+            .is_object()
+            .then(|| tokens(&message["usage"]));
         if model.is_some() || usage.is_some() {
             events.push(Event::MessageInfo {
                 message_id: id.clone(),
@@ -217,12 +211,8 @@ impl ClaudeStream {
         {
             self.session_id = Some(id.to_string());
         }
-        let count = |key: &str| line["usage"][key].as_u64().unwrap_or(0);
         let usage = line["usage"].is_object().then(|| Usage {
-            input_tokens: count("input_tokens"),
-            output_tokens: count("output_tokens"),
-            cache_read_tokens: count("cache_read_input_tokens"),
-            cache_write_tokens: count("cache_creation_input_tokens"),
+            tokens: tokens(&line["usage"]),
             cost_usd: line["total_cost_usd"].as_f64(),
         });
         let answer = line["result"].as_str().unwrap_or_default().to_string();
@@ -241,15 +231,7 @@ impl ClaudeStream {
             EndReason::Failed
         };
         let mut events = Vec::new();
-        if let Some(usage) = &usage {
-            events.push(Event::Usage {
-                input_tokens: usage.input_tokens,
-                output_tokens: usage.output_tokens,
-                cache_read_tokens: usage.cache_read_tokens,
-                cache_write_tokens: usage.cache_write_tokens,
-                cost_usd: usage.cost_usd,
-            });
-        }
+        events.extend(usage.as_ref().map(Usage::event));
         events.push(Event::TurnEnded {
             reason: end,
             error: error.clone(),
@@ -269,13 +251,7 @@ impl ClaudeStream {
 }
 
 impl Stream for ClaudeStream {
-    fn line(&mut self, text: &str) -> Vec<Event> {
-        if text.trim().is_empty() {
-            return Vec::new();
-        }
-        let Ok(line) = serde_json::from_str::<Value>(text) else {
-            return vec![raw(Value::String(text.to_string()))];
-        };
+    fn json(&mut self, line: Value) -> Vec<Event> {
         if let Some(parent) = line["parent_tool_use_id"].as_str() {
             let events = match line["type"].as_str() {
                 Some("assistant") => self.assistant(&line, true),
@@ -299,9 +275,8 @@ impl Stream for ClaudeStream {
                 if let Some(id) = line["session_id"].as_str() {
                     self.session_id = Some(id.to_string());
                 }
-                self.turns += 1;
                 vec![Event::TurnStarted {
-                    turn_id: format!("turn-{}", self.turns),
+                    turn_id: self.turns.start(),
                     session_id: self.session_id.clone(),
                     agent: Some(AgentInfo {
                         name: AGENT.into(),
@@ -331,16 +306,24 @@ impl Stream for ClaudeStream {
         self.session_id.clone()
     }
 
-    fn result(&self) -> Option<&Finished> {
+    fn finished(&self) -> Option<&Finished> {
         self.finished.as_ref()
     }
 }
 
 /// `value` kept as Claude Code wrote it.
 pub(crate) fn raw(value: Value) -> Event {
-    Event::Raw {
-        source: SOURCE.into(),
-        value,
+    super::raw(SOURCE, value)
+}
+
+/// The token counts in a message's or a result's `usage`.
+fn tokens(usage: &Value) -> TokenCounts {
+    let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+    TokenCounts {
+        input_tokens: count("input_tokens"),
+        output_tokens: count("output_tokens"),
+        cache_read_tokens: count("cache_read_input_tokens"),
+        cache_write_tokens: count("cache_creation_input_tokens"),
     }
 }
 

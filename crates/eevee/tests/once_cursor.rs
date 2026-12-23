@@ -22,7 +22,8 @@ use std::time::{Duration, Instant};
 
 use eevee::error::Kind;
 use eevee::events::{
-    AgentInfo, EndReason, Event, FileChange, FileChangeKind, StepStatus, ToolCall, ToolKind,
+    AgentInfo, EndReason, Event, FileChange, FileChangeKind, StepStatus, TokenCounts, ToolCall,
+    ToolKind,
 };
 use eevee::once::{Outcome, Usage, run_once};
 use eevee::spec::{Agent, CursorOptions, Effort, Level, RunSpec, Settings};
@@ -709,10 +710,12 @@ fn the_stream_becomes_events() {
             },
             // Its input count leaves its cache reads out already.
             Event::Usage {
-                input_tokens: 14365,
-                output_tokens: 445,
-                cache_read_tokens: 23816,
-                cache_write_tokens: 0,
+                tokens: TokenCounts {
+                    input_tokens: 14365,
+                    output_tokens: 445,
+                    cache_read_tokens: 23816,
+                    cache_write_tokens: 0,
+                },
                 cost_usd: None
             },
             Event::TurnEnded {
@@ -732,10 +735,12 @@ fn the_stream_becomes_events() {
     assert_eq!(
         outcome.usage,
         Some(Usage {
-            input_tokens: 14365,
-            output_tokens: 445,
-            cache_read_tokens: 23816,
-            cache_write_tokens: 0,
+            tokens: TokenCounts {
+                input_tokens: 14365,
+                output_tokens: 445,
+                cache_read_tokens: 23816,
+                cache_write_tokens: 0,
+            },
             cost_usd: None,
         })
     );
@@ -907,10 +912,12 @@ fn the_stream_becomes_events() {
                 text: "{\"reply\":\"hi\"}".into()
             },
             Event::Usage {
-                input_tokens: 1200,
-                output_tokens: 82,
-                cache_read_tokens: 2700,
-                cache_write_tokens: 600,
+                tokens: TokenCounts {
+                    input_tokens: 1200,
+                    output_tokens: 82,
+                    cache_read_tokens: 2700,
+                    cache_write_tokens: 600,
+                },
                 cost_usd: None
             },
             Event::TurnEnded {

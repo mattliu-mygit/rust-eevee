@@ -887,10 +887,12 @@ fn a_schema_answer_is_written_to_a_file_and_checked() {
         assert_eq!(
             outcome.usage,
             Some(Usage {
-                input_tokens: 300,
-                output_tokens: 25,
-                cache_read_tokens: 100,
-                cache_write_tokens: 0,
+                tokens: TokenCounts {
+                    input_tokens: 300,
+                    output_tokens: 25,
+                    cache_read_tokens: 100,
+                    cache_write_tokens: 0,
+                },
                 cost_usd: None,
             })
         );
@@ -1209,10 +1211,12 @@ fn the_stream_becomes_events() {
             },
             // The turn's steps' counts, less cache reads and writes in the input.
             Event::Usage {
-                input_tokens: 1200,
-                output_tokens: 82,
-                cache_read_tokens: 2700,
-                cache_write_tokens: 600,
+                tokens: TokenCounts {
+                    input_tokens: 1200,
+                    output_tokens: 82,
+                    cache_read_tokens: 2700,
+                    cache_write_tokens: 600,
+                },
                 cost_usd: None
             },
             Event::TurnEnded {

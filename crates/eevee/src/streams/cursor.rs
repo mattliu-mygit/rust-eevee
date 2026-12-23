@@ -19,9 +19,10 @@
 
 use serde_json::Value;
 
-use super::{Finished, Stream, result_text};
+use super::{Finished, Stream, Turns, result_text};
 use crate::events::{
-    AgentInfo, EndReason, Event, FileChange, FileChangeKind, StepStatus, ToolCall, ToolKind,
+    AgentInfo, EndReason, Event, FileChange, FileChangeKind, StepStatus, TokenCounts, ToolCall,
+    ToolKind,
 };
 use crate::once::Usage;
 
@@ -43,7 +44,7 @@ const TITLE_ARGS: [&str; 7] = [
 
 #[derive(Default)]
 pub(crate) struct CursorStream {
-    turns: u32,
+    turns: Turns,
     messages: u32,
     session_id: Option<String>,
     /// Thinking deltas not yet sent.
@@ -137,10 +138,12 @@ impl CursorStream {
     fn result(&mut self, line: &Value) -> Vec<Event> {
         let count = |key: &str| line["usage"][key].as_u64().unwrap_or(0);
         let usage = line["usage"].is_object().then(|| Usage {
-            input_tokens: count("inputTokens"),
-            output_tokens: count("outputTokens"),
-            cache_read_tokens: count("cacheReadTokens"),
-            cache_write_tokens: count("cacheWriteTokens"),
+            tokens: TokenCounts {
+                input_tokens: count("inputTokens"),
+                output_tokens: count("outputTokens"),
+                cache_read_tokens: count("cacheReadTokens"),
+                cache_write_tokens: count("cacheWriteTokens"),
+            },
             cost_usd: None,
         });
         let answer = line["result"].as_str().unwrap_or_default().to_string();
@@ -156,16 +159,7 @@ impl CursorStream {
         } else {
             (EndReason::Completed, None)
         };
-        let mut events = Vec::new();
-        if let Some(usage) = &usage {
-            events.push(Event::Usage {
-                input_tokens: usage.input_tokens,
-                output_tokens: usage.output_tokens,
-                cache_read_tokens: usage.cache_read_tokens,
-                cache_write_tokens: usage.cache_write_tokens,
-                cost_usd: None,
-            });
-        }
+        let mut events: Vec<Event> = usage.iter().map(Usage::event).collect();
         events.push(Event::TurnEnded {
             reason: end,
             error: error.clone(),
@@ -182,17 +176,7 @@ impl CursorStream {
 }
 
 impl Stream for CursorStream {
-    fn line(&mut self, text: &str) -> Vec<Event> {
-        if text.trim().is_empty() {
-            return Vec::new();
-        }
-        let Ok(line) = serde_json::from_str::<Value>(text) else {
-            return self
-                .thought()
-                .into_iter()
-                .chain([raw(Value::String(text.to_string()))])
-                .collect();
-        };
+    fn json(&mut self, line: Value) -> Vec<Event> {
         let kind = (line["type"].as_str(), line["subtype"].as_str());
         if let (Some("thinking"), Some("delta")) = kind {
             self.thinking
@@ -207,9 +191,8 @@ impl Stream for CursorStream {
                 if let Some(id) = line["session_id"].as_str() {
                     self.session_id = Some(id.to_string());
                 }
-                self.turns += 1;
                 vec![Event::TurnStarted {
-                    turn_id: format!("turn-{}", self.turns),
+                    turn_id: self.turns.start(),
                     session_id: self.session_id.clone(),
                     agent: Some(AgentInfo {
                         name: AGENT.into(),
@@ -222,7 +205,7 @@ impl Stream for CursorStream {
                 self.messages += 1;
                 vec![Event::Message {
                     message_id: format!("message-{}", self.messages),
-                    text: message_text(&line["message"]["content"]),
+                    text: result_text(&line["message"]["content"]),
                 }]
             }
             (Some("tool_call"), Some("started")) => self.tool_call(&line, false),
@@ -237,7 +220,7 @@ impl Stream for CursorStream {
         self.session_id.clone()
     }
 
-    fn result(&self) -> Option<&Finished> {
+    fn finished(&self) -> Option<&Finished> {
         self.finished.as_ref()
     }
 
@@ -247,23 +230,6 @@ impl Stream for CursorStream {
     }
 }
 
-/// A message's text: its content when that is text, else the text of each of its blocks, one per
-/// line.
-fn message_text(content: &Value) -> String {
-    match content {
-        Value::String(text) => text.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter_map(|block| block["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
-    }
-}
-
 fn raw(value: Value) -> Event {
-    Event::Raw {
-        source: SOURCE.into(),
-        value,
-    }
+    super::raw(SOURCE, value)
 }
