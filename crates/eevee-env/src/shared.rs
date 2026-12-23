@@ -522,7 +522,8 @@ impl Stores {
             .custom_flags(libc::O_NOFOLLOW)
             .open(dir.join(format!(".{product}.lock")))
             .map_err(failed)?;
-        let _held = flock(&lock).map_err(failed)?;
+        // Held until lock drops at the end.
+        lock.lock().map_err(failed)?;
         let path = dir.join(format!("{product}.json"));
         let mut value = read_json(&path)
             .filter(|v| v["format"] == 1)
@@ -582,7 +583,7 @@ impl Stores {
             return false;
         };
         match fs::File::open(dir.join("build.lock")) {
-            Ok(file) => try_flock(&file).ok().flatten().is_none(),
+            Ok(file) => file.try_lock().is_err(),
             Err(_) => false,
         }
     }
@@ -817,16 +818,17 @@ impl Stores {
             .append(true)
             .open(dir.join("build.lock"))
             .map_err(|e| e.to_string())?;
-        let _held = match try_flock(&lock).map_err(|e| e.to_string())? {
-            Some(held) => held,
-            None => {
-                let held = self.wait_for_build(repo, &lock)?;
+        // Held until lock drops at the end.
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                self.wait_for_build(repo, &lock)?;
                 if let Some(said) = self.what_it_built(repo) {
                     return said;
                 }
-                held
             }
-        };
+            Err(fs::TryLockError::Error(e)) => return Err(e.to_string()),
+        }
         let env = match self.environment(repo, &Format::default())? {
             Some(env) if env.file.store.is_some() => env,
             Some(_) => return Err(format!("{repo}: its environment file names no store")),
@@ -885,11 +887,13 @@ impl Stores {
     }
 
     /// Waits for the build of repo that holds lock to end, at most `build_wait`, then takes lock.
-    fn wait_for_build<'a>(&self, repo: &str, lock: &'a fs::File) -> Result<Flock<'a>, String> {
+    fn wait_for_build(&self, repo: &str, lock: &fs::File) -> Result<(), String> {
         let deadline = Instant::now() + self.build_wait;
         loop {
-            if let Some(held) = try_flock(lock).map_err(|e| e.to_string())? {
-                return Ok(held);
+            match lock.try_lock() {
+                Ok(()) => return Ok(()),
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(fs::TryLockError::Error(e)) => return Err(e.to_string()),
             }
             if stopping() {
                 return Err(format!(
@@ -1474,7 +1478,7 @@ fn write_parts(folder: &Path, bytes: &[u8], part: usize) -> std::io::Result<()> 
         }
     }
     for (n, chunk) in bytes.chunks(part.clamp(1, runner::PUT_PART)).enumerate() {
-        fs::write(folder.join(format!("part-{n:04}")), chunk)?;
+        fs::write(folder.join(eevee_sandbox::parts::part_name(n)), chunk)?;
     }
     Ok(())
 }
@@ -1964,40 +1968,6 @@ fn entries(dir: &Path) -> Vec<PathBuf> {
 
 fn name_of(path: &Path) -> Option<&str> {
     path.file_name().and_then(|n| n.to_str())
-}
-
-/// An exclusive flock on file, held until it drops, waiting for it.
-struct Flock<'a>(&'a fs::File);
-
-impl Drop for Flock<'_> {
-    fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
-        // SAFETY: flock on a descriptor the caller owns.
-        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
-
-fn flock(file: &fs::File) -> std::io::Result<Flock<'_>> {
-    use std::os::fd::AsRawFd;
-    // SAFETY: flock on a descriptor the caller owns.
-    match unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } {
-        0 => Ok(Flock(file)),
-        _ => Err(std::io::Error::last_os_error()),
-    }
-}
-
-/// An exclusive flock on file if no one holds one, else None.
-fn try_flock(file: &fs::File) -> std::io::Result<Option<Flock<'_>>> {
-    use std::os::fd::AsRawFd;
-    // SAFETY: flock on a descriptor the caller owns.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(Some(Flock(file)));
-    }
-    let e = std::io::Error::last_os_error();
-    match e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-        true => Ok(None),
-        false => Err(e),
-    }
 }
 
 #[cfg(test)]

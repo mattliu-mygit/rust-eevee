@@ -38,7 +38,6 @@
 //! by blob ID, which git reads from the commits' folders alone.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -260,9 +259,6 @@ pub struct Index {
     path: PathBuf,
 }
 
-/// An exclusive flock, held until it drops.
-struct Flock(#[allow(dead_code)] std::fs::File);
-
 impl Index {
     /// The index at path, such as `<state>/stores/index.json`; a missing file is an empty index.
     pub fn new(path: impl Into<PathBuf>) -> Index {
@@ -297,7 +293,9 @@ impl Index {
         let dir = self.path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir)?;
         owned(dir)?;
-        let _held = lock(dir)?;
+        // Held until it drops at the end, which every other change waits for.
+        let held = std::fs::File::open(dir)?;
+        held.lock()?;
         let entries = match std::fs::read(&self.path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
@@ -536,22 +534,6 @@ fn owned(folder: &Path) -> std::io::Result<()> {
             folder.display()
         ),
     ))
-}
-
-/// An exclusive flock on folder, waiting for it.
-fn lock(folder: &Path) -> std::io::Result<Flock> {
-    let file = std::fs::File::open(folder)?;
-    loop {
-        // SAFETY: flock on a descriptor this function owns.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(Flock(file));
-        }
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() != Some(libc::EWOULDBLOCK) {
-            return Err(e);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }
 
 /// What a lookup found.

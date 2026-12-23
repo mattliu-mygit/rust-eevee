@@ -14,14 +14,19 @@ use crate::types::EnvironmentId;
 /// wraps each part (its header, padding, and end).
 pub const PUT_PART: usize = 64 * 1024 * 1024 - 64 * 1024;
 
-/// The tar of part `n` of some bytes, `part`, as the file `part-NNNN`, which sorts in order.
+/// The name of part `n`, `part-NNNN`, which sorts in order.
+pub fn part_name(n: usize) -> String {
+    format!("part-{n:04}")
+}
+
+/// The tar of part `n` of some bytes, `part`, as the file [`part_name`]`(n)`.
 pub fn part_tar(n: usize, part: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut header = tar::Header::new_gnu();
     header.set_size(part.len() as u64);
     header.set_mode(0o600);
     header.set_cksum();
     let mut tar = tar::Builder::new(Vec::new());
-    tar.append_data(&mut header, format!("part-{n:04}"), part)?;
+    tar.append_data(&mut header, part_name(n), part)?;
     tar.into_inner()
 }
 
