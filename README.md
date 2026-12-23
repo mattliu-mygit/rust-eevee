@@ -378,7 +378,7 @@ a shared "allow" list would be enforced on some CLIs and ignored on others.
 | CLI | Options |
 | --- | --- |
 | Claude (`ClaudeOptions`) | `tools` (the built-in tools, replacing the level's list), `allowed_tools` and `disallowed_tools` (rules such as `Bash(gh pr view *)` or `mcp__chat__*`), `budget_usd`, `disable_auto_memory`, `disable_project_instructions` (`CLAUDE.md`), `partial_messages`, and, for sessions, `context_budget` |
-| Codex (`CodexOptions`) | `disabled_mcp_servers` (by name, with `settings: user`), `skip_git_repo_check` (`run_once`), and, for sessions, `context_budget` |
+| Codex (`CodexOptions`) | `disabled_mcp_servers` (by name, with `settings: user`), `skip_git_repo_check` (`run_once`), and, for sessions, `approved_mcp_servers` (of `additions.mcp_servers`) and `context_budget` |
 | Devin (`DevinOptions`) | `allow` and `deny` permission rules (such as `Exec(gh pr view)`), `reject` rules (`Exec`, `Write`, and `Read`, below), `answer_file` (the file the prompt asks Devin to write its answer to), `sessions_dir` (where it keeps its sessions) |
 | Cursor (`CursorOptions`) | none yet |
 
@@ -392,8 +392,11 @@ rather than running. The hook checks each command of a compound command (`a && p
 `a | b`, `$(...)`, `sh -c '...'`, and after `sudo -u root`, `env`, `timeout 5`, or `NAME=value`),
 and the path a file tool is given or a patch names, with `~` expanded and links resolved, never a
 shell command's paths. It is a
-`perl` script using only Perl's base modules. A product that starts Devin with a config it writes
-itself adds the same with `eevee::once::add_devin_reject`. Claude Code needs none, since a call its deny rules
+`perl` script using only Perl's base modules, written with the rules as `devin-reject.pl` beside
+the config, and the hook's command is `exec perl '<that file>'`: Devin shows the command in its
+notice when the hook rejects a call, which a chat shows the user. A product that starts Devin with
+a config it writes itself adds the same with `eevee::once::add_devin_reject`, whose hook holds the
+script and the rules in its command, since eevee writes no file there. Claude Code needs none, since a call its deny rules
 refuse comes back to Claude as an error and the turn goes on.
 
 Every CLI's options also hold `extra_args_unchecked`, appended to the command line as given: an
@@ -2169,8 +2172,12 @@ happens, sessions, and transcripts. Each product keeps:
 - its storage: run folders, databases, queues;
 - its interface;
 - which profile each job uses;
-- its own tools, passed to a run as additions: variables, and MCP servers (which ACP and Claude
-  sessions start; `run_once` and Codex sessions refuse them for now). Files are in the spec but
+- its own tools, passed to a run as additions: variables, and MCP servers (which ACP, Claude,
+  and Codex sessions start, Codex's in each thread's config; `run_once` refuses them for now).
+  Real codex-cli 0.162.1 lists a thread-config server's tools and, at `ask` (`untrusted`), asks
+  before each call through `mcpServer/elicitation/request`, which eevee doesn't take yet, so the
+  turn fails; with the server's `default_tools_approval_mode = "approve"`
+  (`CodexOptions::approved_mcp_servers`) it calls them without asking. Files are in the spec but
   not built yet, so a run that names any is refused;
 - any conversation runtime of its own (queues, context budget, compaction, handoff), which calls
   eevee underneath, and any bridge into an async runtime.

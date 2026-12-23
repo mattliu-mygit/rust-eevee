@@ -35,8 +35,10 @@
 //!
 //! With `settings: user` the config is the user's own `~/.config/devin/config.json` (under the
 //! run's `HOME`) with [`DevinOptions::deny`] and [`DevinOptions::reject`] added to its deny rules,
-//! and with `reject`'s hook ([`REJECT_SCRIPT`]) added to its `PreToolUse` hooks, written to the run's
-//! folder, since Devin rewrites the file it is given; a user's config that isn't a JSON object
+//! and with `reject`'s hook added to its `PreToolUse` hooks, written to the run's folder, since
+//! Devin rewrites the file it is given. The hook is `exec perl '<folder>/devin-reject.pl'`:
+//! the file ([`reject_file`]), beside the config wherever it goes, holds the rules and
+//! [`REJECT_SCRIPT`], so the command Devin shows when the hook rejects a call is short; a user's config that isn't a JSON object
 //! is refused rather than dropped. `settings: none` runs in an isolated home holding only
 //! Devin's login; above level `none` (only on a provider, whose home is fresh) its config is in
 //! that home, holding only the run's rules as `settings: user` adds them to an empty config,
@@ -81,6 +83,8 @@ pub(crate) const SESSIONS_DIR: &str = "DEVIN_SESSIONS_DIR";
 /// The hook script of [`DevinOptions::reject`]: the tool call's JSON on stdin and the rules as
 /// arguments; it exits 2, naming the rule, for a call a rule names, and 0 for any other.
 pub(crate) const REJECT_SCRIPT: &str = include_str!("devin_reject.pl");
+/// The file [`DevinOptions::reject`]'s hook runs, beside the config that names it.
+const REJECT_FILE: &str = "devin-reject.pl";
 
 /// How long `devin rm` and `devin list` may take.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -114,10 +118,11 @@ pub(crate) fn tools_home_file(
     spec: &RunSpec,
     options: &DevinOptions,
 ) -> Result<(PathBuf, String), Error> {
-    let config = with_rules(tools_config(), spec, options, &|why| {
+    let path = home.join(NONE_CONFIG);
+    let config = with_rules(tools_config(), spec, options, &path, &|why| {
         failed(format!("can't write Devin's config: {why}"))
     })?;
-    Ok((home.join(NONE_CONFIG), json_text(&config)?))
+    Ok((path, json_text(&config)?))
 }
 
 /// The config of a level with tools with `settings: none`, which runs only on a provider: none
@@ -179,18 +184,20 @@ pub(crate) fn command_line(
         (Settings::None, Level::None) => none_home_file(home)?,
         (Settings::None, _) => tools_home_file(home, spec, options)?,
         (Settings::User, _) => {
-            let config = user_config(&user_home.join(USER_CONFIG), spec, options)?;
+            let path = folder.join(CONFIG_FILE);
+            let config = user_config(&user_home.join(USER_CONFIG), &path, spec, options)?;
             let mut text = serde_json::to_string_pretty(&config)
                 .map_err(|e| failed(format!("can't write Devin's config: {e}")))?;
             text.push('\n');
-            (folder.join(CONFIG_FILE), text)
+            (path, text)
         }
     };
     let prompt_file = folder.join(PROMPT_FILE);
-    let files = vec![
+    let mut files = vec![
         (config.clone(), text.into_bytes()),
         (prompt_file.clone(), prompt_text(spec, prompt).into_bytes()),
     ];
+    files.extend(reject_file(&config, &options.reject).map(|(path, text)| (path, text.into())));
 
     let mode = match profile.level {
         Level::None => "auto",
@@ -249,12 +256,14 @@ fn prompt_text(spec: &RunSpec, prompt: &str) -> String {
     parts.join("\n\n")
 }
 
-/// The user's config at `path` (none when it doesn't exist) with the run's rules: at
-/// `read_only` only [`DevinOptions::allow`] allowed (and fetches with `web`), at `auto` and
-/// `full` those added to the user's; [`DevinOptions::deny`] and [`DevinOptions::reject`] added to
-/// the user's deny rules, and `reject`'s hook to its hooks.
+/// The user's config at `path` (none when it doesn't exist) with the run's rules, to be written
+/// at `written`: at `read_only` only [`DevinOptions::allow`] allowed (and fetches with `web`), at
+/// `auto` and `full` those added to the user's; [`DevinOptions::deny`] and
+/// [`DevinOptions::reject`] added to the user's deny rules, and `reject`'s hook to its hooks, which
+/// runs the [`reject_file`] beside `written`.
 pub(crate) fn user_config(
     path: &Path,
+    written: &Path,
     spec: &RunSpec,
     options: &DevinOptions,
 ) -> Result<Value, Error> {
@@ -274,17 +283,19 @@ pub(crate) fn user_config(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
         Err(e) => return Err(unusable(format!("can't be read ({e})"))),
     };
-    with_rules(config, spec, options, &unusable)
+    with_rules(config, spec, options, written, &unusable)
 }
 
-/// `config` with the run's rules: at `read_only` only [`DevinOptions::allow`] allowed (and
-/// fetches with `web`), at `auto` and `full` those added to the config's own;
-/// [`DevinOptions::deny`] and [`DevinOptions::reject`] added to its deny rules, and `reject`'s
-/// hook to its `PreToolUse` hooks. `unusable` says why a config can't take them.
+/// `config`, to be written at `written`, with the run's rules: at `read_only` only
+/// [`DevinOptions::allow`] allowed (and fetches with `web`), at `auto` and `full` those added to
+/// the config's own; [`DevinOptions::deny`] and [`DevinOptions::reject`] added to its deny rules,
+/// and `reject`'s hook, which runs the [`reject_file`] beside `written`, to its `PreToolUse`
+/// hooks. `unusable` says why a config can't take them.
 fn with_rules(
     mut config: Value,
     spec: &RunSpec,
     options: &DevinOptions,
+    written: &Path,
     unusable: &dyn Fn(String) -> Error,
 ) -> Result<Value, Error> {
     let permissions = config
@@ -315,17 +326,20 @@ fn with_rules(
     deny.extend(options.deny.iter().map(|rule| json!(rule)));
     permissions["allow"] = Value::Array(allow);
     permissions["deny"] = Value::Array(deny);
-    add_reject(&mut config, &options.reject, unusable)?;
+    let hook = written.with_file_name(REJECT_FILE);
+    add_reject(&mut config, &options.reject, Some(&hook), unusable)?;
     Ok(config)
 }
 
 /// Adds [`DevinOptions::reject`]'s `rules` to the JSON object `config`: to its deny rules, and
-/// their hook to its `PreToolUse` hooks. Devin runs hooks first, so the hook rejects their calls
-/// and the turn goes on; as deny rules they still stop a call the hook lets through, such as
-/// every call when `perl` can't run it. `unusable` says why a config can't take them.
+/// their hook to its `PreToolUse` hooks, which runs the [`reject_file`] at `hook`, else the
+/// script and the rules all in its command. Devin runs hooks first, so the hook rejects their
+/// calls and the turn goes on; as deny rules they still stop a call the hook lets through, such
+/// as every call when `perl` can't run it. `unusable` says why a config can't take them.
 pub(crate) fn add_reject(
     config: &mut Value,
     rules: &[String],
+    hook: Option<&Path>,
     unusable: &dyn Fn(String) -> Error,
 ) -> Result<(), Error> {
     if rules.is_empty() {
@@ -359,21 +373,47 @@ pub(crate) fn add_reject(
     else {
         return Err(unusable("has hooks.PreToolUse that isn't a list".into()));
     };
-    pre.push(reject_hook(rules));
+    pre.push(reject_hook(rules, hook));
     Ok(())
 }
 
-/// The `PreToolUse` hook that rejects the calls [`DevinOptions::reject`]'s `rules` name: Perl's
-/// [`REJECT_SCRIPT`] with the rules as its arguments, all in the command, so the hook goes
-/// wherever the config goes, a provider's environment included. Devin shows the command's start
-/// on stderr when it rejects a call.
-fn reject_hook(rules: &[String]) -> Value {
-    let mut command = format!("exec perl -e {} --", sh_quote(REJECT_SCRIPT));
-    for rule in rules {
-        command.push(' ');
-        command.push_str(&sh_quote(rule));
-    }
+/// The `PreToolUse` hook that rejects the calls [`DevinOptions::reject`]'s `rules` name: `perl`
+/// running the [`reject_file`] at `hook`, else Perl's [`REJECT_SCRIPT`] with the rules as its
+/// arguments, all in the command, for a config eevee doesn't write (`add_devin_reject`). Devin
+/// shows the command in its notice when the hook rejects a call, which the agent's chat may
+/// show, so eevee's own configs name a file.
+fn reject_hook(rules: &[String], hook: Option<&Path>) -> Value {
+    let command = match hook {
+        Some(file) => format!("exec perl {}", sh_quote(&file.display().to_string())),
+        None => {
+            let mut command = format!("exec perl -e {} --", sh_quote(REJECT_SCRIPT));
+            for rule in rules {
+                command.push(' ');
+                command.push_str(&sh_quote(rule));
+            }
+            command
+        }
+    };
     json!({"matcher": "", "hooks": [{"type": "command", "command": command}]})
+}
+
+/// The file the hook of [`DevinOptions::reject`]'s `rules` runs, beside the Devin config at
+/// `config`: its path, and [`REJECT_SCRIPT`] after a line that gives it the rules as its
+/// arguments. None without rules.
+pub(crate) fn reject_file(config: &Path, rules: &[String]) -> Option<(PathBuf, String)> {
+    if rules.is_empty() {
+        return None;
+    }
+    // In Perl's single quotes only `\` and `'` need a backslash.
+    let quoted: Vec<String> = (rules.iter())
+        .map(|rule| format!("'{}'", rule.replace('\\', "\\\\").replace('\'', "\\'")))
+        .collect();
+    let text = format!(
+        "# The rules of a Devin run's reject hook, written by eevee, then the hook.\n\
+         @ARGV = ({});\n{REJECT_SCRIPT}",
+        quoted.join(", ")
+    );
+    Some((config.with_file_name(REJECT_FILE), text))
 }
 
 /// `text` as one word of `sh`.

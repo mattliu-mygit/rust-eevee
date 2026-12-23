@@ -17,6 +17,13 @@ on its text:
 
 - "replay NAME": replays the recorded stream tests/fixtures/claude/NAME.jsonl, its session ids
   replaced by this session's.
+- "mcp SERVER TOOL INPUT": starts SERVER of its --mcp-config as Claude does (its command and
+  args, its env on top of this process's), initializes it, lists its tools, and calls TOOL with
+  the JSON INPUT, as the tool call mcp__SERVER__TOOL. When no --allowedTools rule allows it
+  (mcp__SERVER, mcp__SERVER__*, or mcp__SERVER__TOOL) and the permission mode isn't
+  bypassPermissions, it asks first (request-5); a denying answer calls nothing. The reply says
+  "The tool said: TEXT" with the result's text, and the log gets the tools listed and the
+  call's result.
 - "approve": a Write call, then a permission prompt for it (request-1); an allowing answer
   writes, a denying one doesn't; either way the turn ends with a message saying which.
 - "question": AskUserQuestion's permission prompt (request-2) asking one single-select
@@ -42,14 +49,17 @@ on its text:
   holds its turn, reading nothing more; it ignores SIGTERM and its stdin closing, so only
   SIGKILL stops it.
 - "fail": ends the turn with an error result.
-- anything else: a short reply, and a result with its usage and cost.
+- anything else: a short reply, and a result with its usage and cost. The reply's message id
+  is msg-hello the first time in a session and msg-hello-N the Nth time, since Claude's are
+  unique.
 
 With STAND_IN_EXIT_ONCE set, it exits instead of answering initialize the first time it runs
 in a folder (marking the folder with exited-once). "background, then go on" goes on by itself
 1.5 s after its sub-agent finished, logging "went on", if it still runs.
 
 It appends what it saw to agent-log.jsonl in its working folder: its start (argv, the folder,
-the environment, its pid), and every message it read.
+the environment, its pid), every message it read, each plain reply's session, and each MCP
+call's tools and result.
 """
 
 import json
@@ -173,6 +183,90 @@ def replay(name):
             emit(value)
 
 
+def hello_id():
+    """The id of a plain reply: msg-hello for the session's first, msg-hello-N for its Nth, since
+    Claude's message ids are unique and each turn of a resumed session runs a process of its
+    own, which counts the replies before it in the log."""
+    try:
+        with open("agent-log.jsonl") as logged:
+            before = sum(1 for line in logged
+                         if json.loads(line) == {"event": "hello", "session": SESSION})
+    except FileNotFoundError:
+        before = 0
+    log({"event": "hello", "session": SESSION})
+    return "msg-hello" if before == 0 else "msg-hello-%d" % (before + 1)
+
+
+def flags(name):
+    """The values after the flag `name` up to the next flag, as --allowedTools takes them."""
+    if name not in args:
+        return []
+    values = []
+    for arg in args[args.index(name) + 1:]:
+        if arg.startswith("--"):
+            break
+        values.append(arg)
+    return values
+
+
+def call_mcp(words):
+    _, server, tool, given = words.split(" ", 3)
+    arguments = json.loads(given)
+    config = json.loads(flag("--mcp-config") or '{"mcpServers": {}}')["mcpServers"][server]
+    env = dict(os.environ)
+    env.update(config.get("env", {}))
+    child = subprocess.Popen([config["command"]] + config.get("args", []), env=env,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def send(message):
+        child.stdin.write(json.dumps(dict(message, jsonrpc="2.0")) + "\n")
+        child.stdin.flush()
+
+    def request(rid, method, params):
+        send({"id": rid, "method": method, "params": params})
+        while True:
+            reply = json.loads(child.stdout.readline())
+            if reply.get("id") == rid:
+                return reply
+
+    request(0, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                              "clientInfo": {"name": "claude-session", "version": "1"}})
+    send({"method": "notifications/initialized"})
+    listed = [t["name"] for t in request(1, "tools/list", {})["result"]["tools"]]
+    name = "mcp__%s__%s" % (server, tool)
+    use = "toolu-" + os.urandom(4).hex()
+    assistant([{"type": "tool_use", "id": use, "name": name, "input": arguments}],
+              "msg-" + os.urandom(4).hex())
+    rules = flags("--allowedTools")
+    allowed = flag("--permission-mode") == "bypassPermissions" or any(
+        rule in rules for rule in ["mcp__" + server, "mcp__%s__*" % server, name])
+    if not allowed:
+        permission("request-5", name, arguments, use)
+        answer = wait_answer("request-5")
+        if answer is None or answer["behavior"] != "allow":
+            child.stdin.close()
+            child.wait()
+            if answer is None:
+                interrupted("aborted_tools")
+                return
+            tool_result(use, answer["message"], error=True)
+            text("Didn't call it.", "msg-" + os.urandom(4).hex())
+            result(result="done")
+            return
+    called = request(2, "tools/call", {"name": tool, "arguments": arguments})
+    child.stdin.close()
+    child.wait()
+    log({"event": "mcp", "server": server, "tools": listed, "called": called})
+    if "result" in called:
+        said = called["result"]["content"][0]["text"]
+        error = called["result"].get("isError", False)
+    else:
+        said, error = called["error"]["message"], True
+    tool_result(use, said, error=error)
+    text("The tool said: " + said, "msg-" + os.urandom(4).hex())
+    result(result="done")
+
+
 def turn(words):
     global LINGER
     if "linger" in words:
@@ -181,6 +275,9 @@ def turn(words):
         LINGER = True
     if words.startswith("replay "):
         replay(words.split(" ", 1)[1])
+        return
+    if words.startswith("mcp "):
+        call_mcp(words)
         return
     if "crash" in words:
         sys.stderr.write("crashed on purpose\n")
@@ -311,7 +408,7 @@ def turn(words):
     if "fail" in words:
         result(subtype="error_max_turns", is_error=True, result="")
         return
-    text("Hello.", "msg-hello")
+    text("Hello.", hello_id())
     result(result="Hello.", total_cost_usd=0.02,
            usage={"input_tokens": 100, "cache_read_input_tokens": 20,
                   "cache_creation_input_tokens": 10, "output_tokens": 5})

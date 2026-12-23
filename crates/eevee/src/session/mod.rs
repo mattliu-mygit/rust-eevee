@@ -1327,6 +1327,9 @@ fn remote_line(spec: &RunSpec, home: &Path) -> Result<CommandLine, Error> {
         Agent::Devin { model, options } => {
             let (config, text) = devin::tools_home_file(home, spec, options)?;
             line.files.push((config.clone(), text.into_bytes()));
+            if let Some((hook, text)) = devin::reject_file(&config, &options.reject) {
+                line.files.push((hook, text.into_bytes()));
+            }
             line.args.extend([
                 "--config".into(),
                 config.display().to_string(),
@@ -1418,14 +1421,17 @@ fn local_start(
             // The run's rules go in a copy of the user's config, which Devin may rewrite.
             if !options.allow.is_empty() || !options.deny.is_empty() || !options.reject.is_empty() {
                 let user_home = PathBuf::from(env.get("HOME").cloned().unwrap_or_default());
+                let file = folder.join(devin::CONFIG_FILE);
                 let config =
-                    devin::user_config(&user_home.join(devin::USER_CONFIG), spec, options)?;
+                    devin::user_config(&user_home.join(devin::USER_CONFIG), &file, spec, options)?;
                 let mut text = serde_json::to_string_pretty(&config)
                     .map_err(|e| failed(format!("can't write Devin's config: {e}")))?;
                 text.push('\n');
-                let file = folder.join(devin::CONFIG_FILE);
-                std::fs::write(&file, text)
-                    .map_err(|e| failed(format!("can't write {}: {e}", file.display())))?;
+                let hook = devin::reject_file(&file, &options.reject);
+                for (path, text) in [(file.clone(), text)].into_iter().chain(hook) {
+                    std::fs::write(&path, text)
+                        .map_err(|e| failed(format!("can't write {}: {e}", path.display())))?;
+                }
                 args.extend(["--config".into(), file.display().to_string()]);
             }
             args.push("acp".into());

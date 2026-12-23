@@ -123,7 +123,7 @@ pub fn write_none_home(cli: Cli, home: &RunHome, user_home: &Path) -> Result<(),
 /// then hold some of the rules.
 pub fn add_devin_reject(config: &mut serde_json::Value, rules: &[String]) -> Result<(), Error> {
     crate::spec::check_reject(rules)?;
-    devin::add_reject(config, rules, &|why| {
+    devin::add_reject(config, rules, None, &|why| {
         Error::new(
             Kind::Refused,
             format!("devin: the config can't take options.reject: it {why}"),

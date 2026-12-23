@@ -32,7 +32,22 @@
 //! config: the workspace-write sandbox's network (`sandbox_workspace_write.network_access`,
 //! always said at `ask` and `auto`) and writable folders, web search (`web_search="disabled"`
 //! without `web`; `"live"` with `web` and `settings: none`), and
-//! [`CodexOptions::disabled_mcp_servers`]. The thread's policy is per level:
+//! [`CodexOptions::disabled_mcp_servers`]. The product's MCP servers
+//! ([`crate::spec::Additions::mcp_servers`]) go in the thread's `config` instead, with
+//! `thread/start` and `thread/resume`, so each thread on a shared app-server has its own: one key
+//! per server, `mcp_servers.<name>` = `{command, args, env}` (the first word of the server's
+//! command, the rest, and its variables), a dotted path of Codex's config as `-c` takes one, which
+//! replaces a server of the user's by that name whole. A name other than letters, digits, `-`,
+//! and `_`, which a dotted path can't hold unquoted, a server with no command, and one
+//! `disabled_mcp_servers` also names are refused. Codex asks before a server's tool call as its
+//! approval policy says, unless [`CodexOptions::approved_mcp_servers`] names the server, whose
+//! table then has `default_tools_approval_mode = "approve"`, with which Codex calls its tools
+//! without asking (a name not among the spec's servers is refused). At `ask` (`untrusted`)
+//! Codex 0.162.1 asks before an unapproved server's tool call with
+//! `mcpServer/elicitation/request` (`serverName`, a `message` such as `Allow the chat MCP server
+//! to run tool "greet"?`, and `_meta.codex_approval_kind = "mcp_tool_call"` with the tool's
+//! `tool_params`), which eevee doesn't take yet, so the turn fails as below; mapping it to an
+//! approval is a later change. The thread's policy is per level:
 //!
 //! | Level  | `approvalPolicy` | `sandbox`            |
 //! | ------ | ---------------- | -------------------- |
@@ -214,10 +229,34 @@ const RESULT_FIELDS: [&str; 10] = [
 pub(super) fn refuse(spec: &RunSpec) -> Result<(), Error> {
     let profile = &spec.profile;
     // `network: false` at full is RunSpec::check's to refuse (`check_codex`).
-    if !spec.additions.mcp_servers.is_empty() {
-        return Err(refused(
-            "codex: a session doesn't start additions.mcp_servers yet".into(),
-        ));
+    let disabled = match &spec.agent {
+        Agent::Codex { options, .. } => options.disabled_mcp_servers.as_slice(),
+        _ => &[],
+    };
+    for server in &spec.additions.mcp_servers {
+        // The name is a key of the thread's config, a dotted path, as `disabled_mcp_servers`'.
+        if server.name.is_empty()
+            || !(server.name.bytes()).all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(refused(format!(
+                "codex: a session starts only MCP servers named with letters, digits, - and _, \
+                 not {:?}",
+                server.name
+            )));
+        }
+        if disabled.contains(&server.name) {
+            return Err(refused(format!(
+                "codex: the MCP server {} is both in additions.mcp_servers and \
+                 options.disabled_mcp_servers",
+                server.name
+            )));
+        }
+        if server.command.is_empty() {
+            return Err(refused(format!(
+                "codex: the MCP server {} has no command",
+                server.name
+            )));
+        }
     }
     if spec.resume.is_some() && !profile.keep_session {
         return Err(refused(
@@ -343,6 +382,30 @@ pub(super) fn open_on(server: &Arc<CodexServer>, spec: &RunSpec) -> Result<Sessi
     }
 }
 
+/// The thread's `config`, the overrides `thread/start` and `thread/resume` take, each key a
+/// dotted path of Codex's config: the context budget, and each of the spec's MCP servers as
+/// `mcp_servers.<name>`, its whole table (`command`, `args`, `env`), so a server of the user's
+/// by that name is replaced rather than merged, with `default_tools_approval_mode = "approve"`
+/// for those [`CodexOptions::approved_mcp_servers`] names. Empty when there are none.
+fn thread_config(spec: &RunSpec, options: &CodexOptions) -> Map<String, Value> {
+    let mut config = Map::new();
+    if let Some(tokens) = options.context_budget {
+        config.insert("model_auto_compact_token_limit".into(), json!(tokens));
+    }
+    for server in &spec.additions.mcp_servers {
+        let mut table = json!({
+            "command": server.command[0],
+            "args": server.command[1..],
+            "env": server.env,
+        });
+        if options.approved_mcp_servers.contains(&server.name) {
+            table["default_tools_approval_mode"] = json!("approve");
+        }
+        config.insert(format!("mcp_servers.{}", server.name), table);
+    }
+    config
+}
+
 /// Initializes the app-server `conn` has started: its user agent.
 pub(super) fn initialize(conn: &Conn) -> Result<String, Error> {
     let initialized = call(conn, "initialize", initialize_params())?;
@@ -393,12 +456,13 @@ fn open_thread(
     // The folder Codex started in: on a provider, there.
     let cwd = conn.cwd.display().to_string();
     let mut params = json!({"cwd": cwd, "approvalPolicy": approval, "sandbox": sandbox});
+    let config = thread_config(spec, options);
     let opened = match resume {
         Some(id) => {
             params = json!({"threadId": id, "cwd": cwd, "approvalPolicy": approval,
                             "sandbox": sandbox});
-            if let Some(tokens) = options.context_budget {
-                params["config"] = json!({"model_auto_compact_token_limit": tokens});
+            if !config.is_empty() {
+                params["config"] = Value::Object(config);
             }
             call(conn, "thread/resume", params).map_err(|e| {
                 Error::new(
@@ -411,8 +475,8 @@ fn open_thread(
             if !spec.profile.keep_session {
                 params["ephemeral"] = json!(true);
             }
-            if let Some(tokens) = options.context_budget {
-                params["config"] = json!({"model_auto_compact_token_limit": tokens});
+            if !config.is_empty() {
+                params["config"] = Value::Object(config);
             }
             call(conn, "thread/start", params)?
         }

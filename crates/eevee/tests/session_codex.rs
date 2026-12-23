@@ -1637,6 +1637,139 @@ fn each_level_and_setting_maps_to_the_app_server_and_its_thread() {
 }
 
 #[test]
+fn product_mcp_servers_go_in_each_threads_config() {
+    let setup = Setup::new("codex-session-mcp");
+    let mut spec = setup.spec();
+    spec.agent = Agent::Codex {
+        model: None,
+        options: CodexOptions {
+            context_budget: Some(200_000),
+            approved_mcp_servers: vec!["notes".into()],
+            ..CodexOptions::default()
+        },
+    };
+    spec.additions.mcp_servers = vec![
+        McpServer {
+            name: "notes".into(),
+            command: vec!["notes-server".into(), "--stdio".into()],
+            env: BTreeMap::from([("NOTES".into(), "1".into())]),
+        },
+        McpServer {
+            name: "chat-tools".into(),
+            command: vec!["/bin/chat-tools".into()],
+            env: BTreeMap::new(),
+        },
+    ];
+    // Only the approved server's table says its tools run without asking.
+    let notes = json!({"command": "notes-server", "args": ["--stdio"], "env": {"NOTES": "1"},
+                       "default_tools_approval_mode": "approve"});
+    let config = json!({
+        "model_auto_compact_token_limit": 200000,
+        "mcp_servers.notes": notes,
+        "mcp_servers.chat-tools": {"command": "/bin/chat-tools", "args": [], "env": {}},
+    });
+    // A new thread and a resumed one both get them; the command line doesn't.
+    let session = Session::start(&spec).unwrap();
+    until(&session.turn("Hello?").unwrap(), ended);
+    session.stop().unwrap();
+    let resumed = Session::resume(&spec, "thread-1").unwrap();
+    until(&resumed.turn("Again?").unwrap(), ended);
+    resumed.stop().unwrap();
+    let opened: Vec<(Value, Value)> = (setup.read().into_iter())
+        .filter(|m| m["method"] == "thread/start" || m["method"] == "thread/resume")
+        .map(|m| (m["method"].clone(), m["params"]["config"].clone()))
+        .collect();
+    assert_eq!(
+        opened,
+        [
+            (json!("thread/start"), config.clone()),
+            (json!("thread/resume"), config)
+        ]
+    );
+    let (start, _) = setup.last_run();
+    assert_eq!(
+        start["argv"],
+        json!([
+            "app-server",
+            "-c",
+            "sandbox_workspace_write.network_access=true"
+        ])
+    );
+    // The stand-in, as Codex, reads them as servers by name.
+    let servers: Vec<Value> = (setup.log().into_iter())
+        .filter(|e| e["event"] == "mcp_servers")
+        .map(|e| e["servers"]["notes"].clone())
+        .collect();
+    assert_eq!(servers, vec![notes; 2]);
+
+    // On a shared app-server, each session's thread gets its own servers.
+    let setup = Setup::new("codex-session-mcp-shared");
+    let server = CodexServer::start(&setup.spec()).unwrap();
+    let mut first = setup.spec();
+    first.additions.mcp_servers = vec![McpServer {
+        name: "chat".into(),
+        command: vec!["chat-tools".into()],
+        env: BTreeMap::from([("CHAT".into(), "one".into())]),
+    }];
+    let mut second = first.clone();
+    second.additions.mcp_servers[0].env = BTreeMap::from([("CHAT".into(), "two".into())]);
+    let one = Session::start_on(&server, &first).unwrap();
+    let two = Session::start_on(&server, &second).unwrap();
+    let threads: Vec<(Value, Value)> = (setup.log().into_iter())
+        .filter(|e| e["event"] == "mcp_servers")
+        .map(|e| {
+            (
+                e["thread"].clone(),
+                e["servers"]["chat"]["env"]["CHAT"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        threads,
+        [
+            (json!("thread-1"), json!("one")),
+            (json!("thread-2"), json!("two"))
+        ]
+    );
+    // Anything else of its additions is still the server's.
+    let mut other = first.clone();
+    other.additions.env.insert("OTHER".into(), "1".into());
+    let error = Session::start_on(&server, &other).map(|_| ()).unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    assert!(error.message.contains("additions"), "{error}");
+    one.stop().unwrap();
+    two.stop().unwrap();
+    server.stop();
+}
+
+#[test]
+fn an_unapproved_servers_tool_call_at_ask_fails_the_turn() {
+    // At `ask` Codex asks before the tool call with a request eevee doesn't take yet.
+    let setup = Setup::new("codex-session-mcp-ask");
+    let mut spec = setup.spec();
+    spec.profile.level = Level::Ask;
+    spec.additions.mcp_servers = vec![McpServer {
+        name: "chat".into(),
+        command: vec!["chat-tools".into()],
+        env: BTreeMap::new(),
+    }];
+    let session = Session::start(&spec).unwrap();
+    let turn = session.turn(r#"mcp chat greet {"name": "Ada"}"#).unwrap();
+    let events = until(&turn, ended);
+    assert!(
+        matches!(events.last(), Some(Event::TurnEnded { reason: EndReason::Failed, error: Some(e) }) if e.contains("mcpServer/elicitation/request")),
+        "{events:?}"
+    );
+    setup.wait_read(|m| m["method"] == "turn/interrupt");
+    assert_eq!(
+        setup.answers_to(json!("elicit-1")),
+        [json!({"id": "elicit-1",
+                "error": {"code": -32601, "message": "Unsupported server request"}})]
+    );
+    session.stop().unwrap();
+}
+
+#[test]
 fn settings_a_session_cant_keep_are_refused() {
     let setup = Setup::new("codex-session-refused");
     let base = setup.spec();
@@ -1676,15 +1809,48 @@ fn settings_a_session_cant_keep_are_refused() {
         },
         "additions.files",
     );
+    // An MCP server whose name a config key can't hold, with no command, or turned off too.
+    let server = |name: &str, command: &[&str]| McpServer {
+        name: name.into(),
+        command: command.iter().map(|word| word.to_string()).collect(),
+        env: BTreeMap::new(),
+    };
+    for name in ["", "my tools", "a.b", "x\"y"] {
+        refused(
+            &|s| s.additions.mcp_servers = vec![server(name, &["chat-server"])],
+            "letters, digits, - and _",
+        );
+    }
+    refused(
+        &|s| s.additions.mcp_servers = vec![server("chat", &[])],
+        "the MCP server chat has no command",
+    );
     refused(
         &|s| {
-            s.additions.mcp_servers = vec![McpServer {
-                name: "chat".into(),
-                command: vec!["chat-server".into()],
-                env: BTreeMap::new(),
-            }]
+            s.agent = Agent::Codex {
+                model: None,
+                options: CodexOptions {
+                    disabled_mcp_servers: vec!["chat".into()],
+                    ..CodexOptions::default()
+                },
+            };
+            s.additions.mcp_servers = vec![server("chat", &["chat-server"])];
         },
-        "mcp_servers",
+        "both in additions.mcp_servers and options.disabled_mcp_servers",
+    );
+    // Only the spec's own servers can be approved.
+    refused(
+        &|s| {
+            s.agent = Agent::Codex {
+                model: None,
+                options: CodexOptions {
+                    approved_mcp_servers: vec!["notes".into()],
+                    ..CodexOptions::default()
+                },
+            };
+            s.additions.mcp_servers = vec![server("chat", &["chat-server"])];
+        },
+        "options.approved_mcp_servers names \"notes\", which isn't one of additions.mcp_servers",
     );
     refused(
         &|s| {

@@ -21,7 +21,8 @@ client's answers to its own requests. What a turn does depends on its text:
   with "broaden", which can't be read.
 - "question": a user-input request (question-N) with two questions.
 - "slow": a message delta, then holds the turn: a steer adds to it and completes it; an
-  interrupt ends it interrupted. "slow approval" asks for an approval (approval-slow) first.
+  interrupt ends it interrupted. "slow approval" asks for an approval (approval-slow) first;
+  "slow unsteerable" answers each steer with an error, holding on.
 - "early end": an approval request (approval-early), then completes the turn at once.
 - "duplicate": the same request id (dup-1) twice, then holds.
 - "unsupported": a server request the client doesn't offer (item/tool/call), then holds; with
@@ -44,6 +45,14 @@ client's answers to its own requests. What a turn does depends on its text:
   approval (approval-park-N) first, whose answer is only logged; with "deaf", the parked
   turn's interrupt is never answered nor the turn ended. With "late", any turn starts 1 s after
   its `turn/start`.
+- "mcp SERVER TOOL INPUT": starts the MCP server SERVER of its thread's config
+  (`mcp_servers.SERVER` of `thread/start`'s or `thread/resume`'s `config`: its command and args,
+  its env on top of this process's), initializes it, lists its tools, and calls TOOL with the
+  JSON INPUT, without asking, as an mcpToolCall item. The message says "The tool said: TEXT"
+  with the result's text, and the log gets the tools listed and the call's result. As Codex
+  0.162.1 does, a thread whose approvalPolicy is "untrusted" first asks with
+  mcpServer/elicitation/request (elicit-N), unless the server's table has
+  default_tools_approval_mode "approve", and then holds the turn as "slow" does.
 - "crash": writes "crashed on purpose" to stderr and exits 3 mid-turn.
 - "fail": ends the turn failed with an error.
 - anything else: reasoning, a streamed message, a command, a file change, token usage, done.
@@ -63,7 +72,9 @@ when it is unset; "refuse" answers with an error, "number" names the effort 3, a
 names "a b", which isn't an effort's name.
 
 It appends what it saw to agent-log.jsonl in its working folder: its start (argv, the folder,
-the environment, its pid), and every message it read.
+the environment, its pid), every message it read, the MCP servers each thread's config gave it
+(an "mcp_servers" entry naming the thread, its servers by name), and each MCP call's tools and
+result.
 """
 
 import json
@@ -82,6 +93,10 @@ TURNS = 0
 THREADS = 0
 # Parked turns, by thread: (turn, deaf).
 PARKED = {}
+# Each thread's MCP servers, by name, from its `thread/start` or `thread/resume` config.
+SERVERS = {}
+# Each thread's approval policy, from its `thread/start` or `thread/resume`.
+POLICIES = {}
 # The threads' model, as `-c model=` names it.
 MODEL = next((json.loads(value[len("model="):]) for flag, value in zip(args, args[1:])
               if flag == "-c" and value.startswith("model=")), "stand-in-model")
@@ -161,11 +176,15 @@ def approval(rid, item_id, command):
         "reason": "Run it."})
 
 
-def hold():
-    """Holds the turn until it is steered (then completes) or interrupted."""
+def hold(unsteerable=False):
+    """Holds the turn until it is steered (then completes) or interrupted; an unsteerable turn
+    refuses each steer."""
     while True:
         got = wait()
         method = got.get("method")
+        if method == "turn/steer" and unsteerable:
+            emit({"id": got["id"], "error": {"code": -32600, "message": "no steering today"}})
+            continue
         if method == "turn/steer":
             if got["params"].get("expectedTurnId") != TURN:
                 emit({"id": got["id"], "error": {"code": -32600,
@@ -357,6 +376,69 @@ def compact_turn():
     completed()
 
 
+def thread_servers(thread, params):
+    """Keeps and logs the MCP servers the thread's config names (`mcp_servers.NAME` keys)."""
+    servers = {key[len("mcp_servers."):]: value
+               for key, value in (params.get("config") or {}).items()
+               if key.startswith("mcp_servers.")}
+    SERVERS[thread] = servers
+    POLICIES[thread] = params.get("approvalPolicy")
+    log({"event": "mcp_servers", "thread": thread, "servers": servers})
+
+
+def call_mcp(words):
+    _, server, tool, given = words.split(" ", 3)
+    arguments = json.loads(given)
+    config = SERVERS.get(THREAD, {})[server]
+    if (POLICIES.get(THREAD) == "untrusted"
+            and config.get("default_tools_approval_mode") != "approve"):
+        # Codex 0.162.1's request, as recorded.
+        request("elicit-%d" % TURNS, "mcpServer/elicitation/request", {
+            "serverName": server, "mode": "form",
+            "_meta": {"codex_approval_kind": "mcp_tool_call", "persist": ["session", "always"],
+                      "tool_params": arguments},
+            "message": "Allow the %s MCP server to run tool \"%s\"?" % (server, tool),
+            "requestedSchema": {"type": "object", "properties": {}}})
+        hold()
+        return
+    env = dict(os.environ)
+    env.update(config.get("env", {}))
+    child = subprocess.Popen([config["command"]] + config.get("args", []), env=env,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def send(message):
+        child.stdin.write(json.dumps(dict(message, jsonrpc="2.0")) + "\n")
+        child.stdin.flush()
+
+    def ask(rid, method, params):
+        send({"id": rid, "method": method, "params": params})
+        while True:
+            reply = json.loads(child.stdout.readline())
+            if reply.get("id") == rid:
+                return reply
+
+    ask(0, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                          "clientInfo": {"name": "codex-app-server", "version": "1"}})
+    send({"method": "notifications/initialized"})
+    listed = [t["name"] for t in ask(1, "tools/list", {})["result"]["tools"]]
+    call = {"type": "mcpToolCall", "id": "mcp-1", "server": server, "tool": tool,
+            "arguments": arguments, "status": "inProgress"}
+    item("started", call)
+    called = ask(2, "tools/call", {"name": tool, "arguments": arguments})
+    child.stdin.close()
+    child.wait()
+    log({"event": "mcp", "server": server, "tools": listed, "called": called})
+    if "result" in called:
+        said = called["result"]["content"][0]["text"]
+        failed = called["result"].get("isError", False)
+    else:
+        said, failed = called["error"]["message"], True
+    item("completed", dict(call, status="failed" if failed else "completed",
+                           result=called.get("result")))
+    message("msg-mcp", "The tool said: " + said)
+    completed()
+
+
 def turn(start):
     global TURN, TURNS, LINGER, THREAD
     TURNS += 1
@@ -371,6 +453,9 @@ def turn(start):
     notify("turn/started", {"threadId": THREAD, "turn": {"id": TURN, "items": [],
                                                          "status": "inProgress"}})
     answer(start, {"turn": {"id": TURN, "items": [], "status": "inProgress"}})
+    if words.startswith("mcp "):
+        call_mcp(words)
+        return
     if "crash" in words:
         sys.stderr.write("crashed on purpose\n")
         sys.stderr.flush()
@@ -399,7 +484,7 @@ def turn(start):
         hold()
     elif "slow" in words:
         delta("msg-slow", "Work")
-        hold()
+        hold("unsteerable" in words)
     elif "early end" in words:
         approval("approval-early", "cmd-early", "make")
         completed()
@@ -491,6 +576,7 @@ def main():
         elif method == "thread/start":
             THREADS += 1
             THREAD = "thread-%d" % THREADS
+            thread_servers(THREAD, message_in["params"])
             answer(message_in, {"thread": {"id": THREAD, "sessionId": "session-" + THREAD,
                                            "status": {"type": "idle"}, "turns": []},
                                 "model": MODEL, "cwd": os.getcwd()})
@@ -500,6 +586,7 @@ def main():
                 emit({"id": message_in["id"], "error": {
                     "code": -32600, "message": "no rollout found for thread id missing-thread"}})
                 continue
+            thread_servers(THREAD, message_in["params"])
             answer(message_in, {"thread": {"id": THREAD, "sessionId": "session-" + THREAD,
                                            "status": {"type": "idle"}, "turns": []},
                                 "model": MODEL, "cwd": os.getcwd()})

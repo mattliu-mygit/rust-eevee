@@ -9,11 +9,18 @@ session/set_config_option (its mode or its model), session/prompt, and session/c
 prompt does depends on its last block's text:
 
 - "approve": asks permission (request 101) to run a command; an answer selecting an option adds
-  a chunk naming it and ends the turn; a cancelled answer ends it cancelled.
+  a chunk naming it and ends the turn; a cancelled answer ends it cancelled. With "always", it
+  offers Devin's options that allow such calls from then on too (kind allow_always:
+  allow_session, allow_always, switch_bypass) between its allow and reject.
 - "slow": holds its turn until session/cancel; with "stop slowly", ends it 1 s after the cancel;
   with "deaf", never ends it; "remember ... slow" first appends the prompt to its session store,
   as "remember ..." does.
 - "crash": writes "crashed on purpose" to stderr and exits 3 mid-turn.
+- "mcp SERVER TOOL INPUT": starts the MCP server SERVER of the session's `mcpServers`
+  (session/new's or session/load's: its command and args, its env on top of this process's),
+  initializes it, lists its tools, and calls TOOL with the JSON INPUT, without asking, as a tool
+  call; a chunk says "The tool said: TEXT" with the result's text, and the log gets the tools
+  listed and the call's result. It acts so as Devin and as Cursor.
 - "leak": answers with Devin's login file, read where a run on the fake provider put it
   (`$FAKE_PROVIDER_ROOT$HOME/.local/share/devin/credentials.toml`), in a text chunk, and the
   value of the variable `DEVIN_CREDS` (or "unset"), and of `GH_TOKEN` when it is set, then ends
@@ -125,9 +132,53 @@ def modes():
 
 log({"event": "started", "argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ),
      "pid": os.getpid()})
+def call_mcp(text, servers):
+    _, server, tool, given = text.split(" ", 3)
+    arguments = json.loads(given)
+    config = next(s for s in servers if s["name"] == server)
+    env = dict(os.environ)
+    env.update({pair["name"]: pair["value"] for pair in config.get("env", [])})
+    child = subprocess.Popen([config["command"]] + config.get("args", []), env=env,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def tell(message):
+        child.stdin.write(json.dumps(dict(message, jsonrpc="2.0")) + "\n")
+        child.stdin.flush()
+
+    def ask(rid, method, params):
+        tell({"id": rid, "method": method, "params": params})
+        while True:
+            reply = json.loads(child.stdout.readline())
+            if reply.get("id") == rid:
+                return reply
+
+    ask(0, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                          "clientInfo": {"name": "acp-agent", "version": "1"}})
+    tell({"method": "notifications/initialized"})
+    listed = [t["name"] for t in ask(1, "tools/list", {})["result"]["tools"]]
+    name = "mcp__%s__%s" % (server, tool)
+    update({"sessionUpdate": "tool_call", "toolCallId": "call-mcp", "title": name,
+            "kind": "other", "status": "pending", "rawInput": arguments})
+    called = ask(2, "tools/call", {"name": tool, "arguments": arguments})
+    child.stdin.close()
+    child.wait()
+    log({"event": "mcp", "server": server, "tools": listed, "called": called})
+    if "result" in called:
+        said = called["result"]["content"][0]["text"]
+        failed = called["result"].get("isError", False)
+    else:
+        said, failed = called["error"]["message"], True
+    update({"sessionUpdate": "tool_call_update", "toolCallId": "call-mcp",
+            "status": "failed" if failed else "completed",
+            "content": [{"type": "content", "content": {"type": "text", "text": said}}]})
+    chunk("The tool said: " + said)
+
+
 prompt_id = None
 stop_slowly = False
 deaf = False
+# The MCP servers of the session session/new or session/load opened.
+servers = []
 for line in sys.stdin:
     message = json.loads(line)
     method = message.get("method")
@@ -144,6 +195,7 @@ for line in sys.stdin:
         send({"id": message["id"], "result": {}})
     elif method == "session/new":
         log({"event": "new", "params": message["params"]})
+        servers = message["params"].get("mcpServers", [])
         if not signed_in:
             send({"id": message["id"],
                   "error": {"code": -32000, "message": "Authentication required"}})
@@ -151,6 +203,7 @@ for line in sys.stdin:
         send({"id": message["id"], "result": dict(sessionId=SESSION, **modes())})
     elif method == "session/load":
         log({"event": "load", "params": message["params"]})
+        servers = message["params"].get("mcpServers", [])
         SESSION = message["params"]["sessionId"]
         # A loaded session keeps the configuration it was created with.
         model, thought, speed = "old-model", "low", "standard"
@@ -192,6 +245,11 @@ for line in sys.stdin:
             sys.stderr.write("crashed on purpose\n")
             sys.stderr.flush()
             sys.exit(3)
+        if text.startswith("mcp "):
+            call_mcp(text, servers)
+            send({"id": prompt_id, "result": {"stopReason": "end_turn"}})
+            prompt_id = None
+            continue
         if "slow" in text:
             if text.startswith("remember"):
                 store = os.environ.get("FAKE_PROVIDER_ROOT", "") + os.environ.get("HOME", "") + \
@@ -284,11 +342,18 @@ for line in sys.stdin:
             update({"sessionUpdate": "tool_call", "toolCallId": "call-2",
                     "title": "Run make build", "kind": "execute", "status": "pending",
                     "rawInput": {"command": "make build"}})
+            options = [{"optionId": "allow", "name": "Allow once", "kind": "allow_once"}]
+            if "always" in text:
+                options += [
+                    {"optionId": "allow_session", "name": "Allow `make` this session",
+                     "kind": "allow_always"},
+                    {"optionId": "allow_always", "name": "Always allow `make` in work",
+                     "kind": "allow_always"},
+                    {"optionId": "switch_bypass", "name": "Switch to bypass mode",
+                     "kind": "allow_always"}]
+            options.append({"optionId": "reject", "name": "Reject", "kind": "reject_once"})
             send({"id": 101, "method": "session/request_permission", "params": {
-                "sessionId": SESSION,
-                "toolCall": {"toolCallId": "call-2"},
-                "options": [{"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
-                            {"optionId": "reject", "name": "Reject", "kind": "reject_once"}]}})
+                "sessionId": SESSION, "toolCall": {"toolCallId": "call-2"}, "options": options}})
             continue
         update({"sessionUpdate": "agent_thought_chunk",
                 "content": {"type": "text", "text": "Looking "}})

@@ -1413,10 +1413,14 @@ fn devin_rejected_rules_go_in_the_config_the_session_starts_with() {
         config["permissions"]["deny"],
         json!(["Exec(sudo)", "Exec(pkill)"])
     );
+    // The hook runs a file beside the config, which holds the rules and the script, so the
+    // command Devin shows when the hook rejects a call is short.
     let command = config["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap();
-    assert!(command.starts_with("exec perl -e '"), "{command}");
-    assert!(command.ends_with(" -- 'Exec(pkill)'"), "{command}");
+    let hook = Path::new(&argv[at + 1]).with_file_name("devin-reject.pl");
+    assert_eq!(command, format!("exec perl '{}'", hook.display()));
+    let text = std::fs::read_to_string(&hook).unwrap();
+    assert!(text.contains("\n@ARGV = ('Exec(pkill)');\n"), "{text}");
     session.stop().unwrap();
 }

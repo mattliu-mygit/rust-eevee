@@ -6,13 +6,13 @@
 //! home, and environment, as a session's own app-server starts (`session/codex.rs`), and
 //! initializes it once: `initialize`, then `initialized`. [`super::Session::start_on`] opens a
 //! session on it: `thread/start` (or `thread/resume`) with the session spec's own `cwd` (its
-//! workdir), level policy, `ephemeral`, and context budget, as a session's own app-server
-//! opens its thread; the session's turns, requests, steers, and interrupts then go as on its own
-//! app-server. What the app-server's command line and environment fix is the server's: a
-//! session whose spec would start a different app-server (another model, network, writable
-//! folders, web search, MCP servers turned off, extra arguments, settings, login, additions,
-//! or parent environment) is refused, as is one on a provider, where each session runs its
-//! own. A thread another session on the server holds can't be resumed by a second one.
+//! workdir), level policy, `ephemeral`, context budget, and MCP servers, as a session's own
+//! app-server opens its thread, so each session has its own MCP servers; the session's turns,
+//! requests, steers, and interrupts then go as on its own app-server. What the app-server's
+//! command line and environment fix is the server's: a session whose spec would start a
+//! different app-server (another model, network, writable folders, web search, MCP servers
+//! turned off, extra arguments, settings, login, additions but its MCP servers, or parent
+//! environment) is refused, as is one on a provider, where each session runs its own. A thread another session on the server holds can't be resumed by a second one.
 //!
 //! The server routes the app-server's lines to the session they are about: an answer by the id
 //! of the request it answers (each session's ids are its own, renumbered on the way out, and
@@ -64,7 +64,7 @@ use crate::home::RunHome;
 use crate::once::Transcript;
 use crate::process::{GRACE, POLL, run_folder, tail};
 use crate::registry::Cli;
-use crate::spec::{Agent, Placement, RunSpec};
+use crate::spec::{Additions, Agent, Placement, RunSpec};
 use crate::version::Checked;
 
 /// What eevee writes to every other session's stderr when it stops the shared app-server for
@@ -368,14 +368,20 @@ impl CodexServer {
             )));
         }
         let server = &self.spec;
+        // A session's MCP servers go in its own thread's config.
+        let thread_only = |spec: &RunSpec| Additions {
+            mcp_servers: Vec::new(),
+            ..spec.additions.clone()
+        };
         if spec.profile.settings != server.profile.settings
             || spec.login != server.login
-            || spec.additions != server.additions
+            || thread_only(spec) != thread_only(server)
             || spec.parent_env != server.parent_env
         {
             return Err(refused(
                 "codex: a session on a shared app-server can't change its environment: its \
-                 settings, login, additions, and parent environment must be the server's"
+                 settings, login, additions but its MCP servers, and parent environment must be \
+                 the server's"
                     .into(),
             ));
         }

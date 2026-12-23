@@ -1669,10 +1669,16 @@ fn rejected_rules_become_a_hook_and_deny_rules() {
     assert_eq!(pre[1]["matcher"], "");
     let command = pre[1]["hooks"][0]["command"].as_str().unwrap().to_string();
     assert_eq!(pre[1]["hooks"][0]["type"], "command");
-    assert!(command.starts_with("exec perl -e '"), "{command}");
+    // A short command, which Devin shows when the hook rejects a call: a file beside the config
+    // holds the rules and the script.
+    let argv = setup.recorded().argv;
+    let config_file = &argv[argv.iter().position(|a| a == "--config").unwrap() + 1];
+    let hook_file = Path::new(config_file).with_file_name("devin-reject.pl");
+    assert_eq!(command, format!("exec perl '{}'", hook_file.display()));
+    let hook_text = std::fs::read_to_string(&hook_file).unwrap();
     assert!(
-        command.ends_with(" -- 'Exec(pkill)' 'Write(~/it'\\''s/**)'"),
-        "{command}"
+        hook_text.contains("\n@ARGV = ('Exec(pkill)', 'Write(~/it\\'s/**)');\n"),
+        "{hook_text}"
     );
     config["hooks"]["PreToolUse"] = json!([own]);
     config["permissions"]["deny"] = user_deny(&[]);

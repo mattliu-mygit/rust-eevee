@@ -381,8 +381,9 @@ adopting a new version of a CLI, check on a real install, by hand and outside th
 5. The behaviors the stand-ins assume and only a live run confirms: Claude sessions'
    `--permission-mode default` at `ask` and `bypassPermissions` with
    `--allow-dangerously-skip-permissions` at `full`; Codex's app-server asking before workspace
-   edits under `untrusted` with the workspace-write sandbox, honoring `-c` sandbox and web search
-   settings, and ephemeral threads; Devin's `accept-edits`, `smart`, and `bypass` mode ids and
+   edits under `untrusted` with the workspace-write sandbox, and before a thread-config MCP
+   server's tool calls (`mcpServer/elicitation/request`) unless its `default_tools_approval_mode`
+   is `approve`, honoring `-c` sandbox and web search settings, and ephemeral threads; Devin's `accept-edits`, `smart`, and `bypass` mode ids and
    whether accept-edits writes only in its workdir; Cursor's ACP mode ids (`agent`, `plan`, `ask`),
    its `cursor/ask_question` and `cursor/create_plan` shapes, and whether its `-p --mode ask`
    denies web and MCP tools with the deny-all settings.

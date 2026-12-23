@@ -215,6 +215,10 @@ fn check_nul(spec: &RunSpec) -> Result<(), Error> {
                 &options.disabled_mcp_servers,
             ));
             texts.extend(strings(
+                "options.approved_mcp_servers",
+                &options.approved_mcp_servers,
+            ));
+            texts.extend(strings(
                 "options.extra_args_unchecked",
                 &options.extra_args_unchecked,
             ));
@@ -1309,6 +1313,15 @@ fn check_codex(spec: &RunSpec, options: &CodexOptions) -> Result<(), Error> {
             "codex: disabled_mcp_servers names servers, but settings: none loads none".into(),
         ));
     }
+    // Only the spec's own servers' tables in the thread's config can take the approval mode.
+    if let Some(name) = (options.approved_mcp_servers.iter())
+        .find(|name| !spec.additions.mcp_servers.iter().any(|s| &s.name == *name))
+    {
+        return Err(refused(format!(
+            "codex: options.approved_mcp_servers names {name:?}, which isn't one of \
+             additions.mcp_servers"
+        )));
+    }
     // Codex reads `-c mcp_servers."x".enabled` as another server, named with the quotes, so a
     // name a dotted path can't hold unquoted would stay on.
     if let Some(name) = options.disabled_mcp_servers.iter().find(|name| {
@@ -2061,6 +2074,12 @@ pub struct CodexOptions {
     /// Only with `settings: user`, and only names of letters, digits, `-`, and `_`, which Codex
     /// reads as one server; anything else is refused.
     pub disabled_mcp_servers: Vec<String>,
+    /// The product's MCP servers ([`Additions::mcp_servers`]), by name, whose tools Codex calls
+    /// without asking: each one's table in the thread's config gets
+    /// `default_tools_approval_mode = "approve"`. Without it, Codex at `ask` asks before each of
+    /// the server's tool calls with a request eevee doesn't take yet, which fails the turn. A name that isn't one of
+    /// `additions.mcp_servers` is refused, so it is refused in `run_once`, which starts none.
+    pub approved_mcp_servers: Vec<String>,
     /// Lets Codex run outside a Git repository (`--skip-git-repo-check`), as in an empty workdir.
     /// `run_once` only: a session's app-server doesn't check for a repository.
     pub skip_git_repo_check: bool,
@@ -2094,7 +2113,9 @@ pub struct DevinOptions {
     /// Rules whose calls are rejected while the turn goes on: `Exec(prefix)`, `Write(glob)`
     /// (which binds the `write` and `edit` tools), and `Read(glob)`, matched as Devin matches its
     /// deny rules. eevee writes them as a `PreToolUse` hook (`perl`, with its base modules) in the
-    /// run's config, which tells the agent the call isn't allowed, naming the rule, so it skips
+    /// run's config, running a file beside it (`exec perl '<folder>/devin-reject.pl'`, the
+    /// command Devin shows when the hook rejects a call), which tells the agent the call isn't
+    /// allowed, naming the rule, so it skips
     /// the call and goes on, where a deny rule would end the turn. Devin runs hooks before its
     /// deny rules; the rules are added to [`DevinOptions::deny`] too, which stops what the hook
     /// lets through, such as every call when the hook can't run, by ending the turn. A command
