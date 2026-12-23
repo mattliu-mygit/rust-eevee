@@ -29,6 +29,7 @@ use eevee_chat::format::{Asked, Item, Status};
 use eevee_chat::store::{Change, Reply, Steer, Step, Store};
 use eevee_chat::tools::{CHAT_VAR, ToolServer};
 use eevee_chat::{ChatConfig, ChatId, Kind, actions, host};
+use eevee_sandbox::spawn::Spawn;
 use serde_json::{Value, json};
 
 /// Set to a world's folder, it makes `host_process_for_the_crash_test` run a host there.
@@ -624,7 +625,7 @@ fn a_host_killed_mid_turn_leaves_the_turn_for_the_next_to_end() {
             .env(HOST_VAR, &world.root)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn_locked()
             .unwrap(),
     );
     world.trickle(&chat);

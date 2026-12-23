@@ -19,6 +19,7 @@ use eevee_chat::format::{Chat, Item, Status};
 use eevee_chat::store::{Reply, Steer};
 use eevee_chat::tools::{CHAT_VAR, ToolServer};
 use eevee_chat::{ChatConfig, ChatId, Kind, actions};
+use eevee_sandbox::spawn::Spawn;
 use serde_json::{Value, json};
 
 /// The tool call every test's agent makes, and what it says the tool answered.
@@ -166,7 +167,7 @@ fn devin_answers_continues_its_session_and_calls_the_products_tools() {
         .current_dir(world.root.join("work"))
         .stdin(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .spawn()
+        .spawn_locked()
         .unwrap();
     let call = json!({"tool_name": "exec", "tool_input": {"command": "sudo ls"}});
     use std::io::Write;

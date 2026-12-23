@@ -179,6 +179,7 @@ name = "eevee-chat"
 version = "0.1.0"
 dependencies = [
  "eevee",
+ "eevee-sandbox",
  "jsonschema",
  "libc",
  "serde",

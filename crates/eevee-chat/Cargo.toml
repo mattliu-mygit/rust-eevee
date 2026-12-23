@@ -24,3 +24,7 @@ name = "chat-tools"
 path = "tests/bin/chat-tools.rs"
 test = false
 doc = false
+
+[dev-dependencies]
+# eevee's test support (`crates/eevee/tests/support`), which the tests share, spawns under its lock.
+eevee-sandbox = { path = "../eevee-sandbox" }
