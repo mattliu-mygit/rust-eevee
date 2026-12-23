@@ -1,5 +1,5 @@
-// Generated from crates/eevee-chat/src/format.rs by ts-rs; don't edit. Regenerate with
-// `EEVEE_WRITE_CHAT_TYPES=1 cargo test -p eevee-chat --lib`.
+// Generated from crates/eevee-chat/src/format.rs, choices.rs, and choice.rs by ts-rs; don't
+// edit. Regenerate with `EEVEE_WRITE_CHAT_TYPES=1 cargo test -p eevee-chat --lib`.
 
 export type Chat = { 
 /**
@@ -44,3 +44,53 @@ id: string, question: string, options: Array<QuestionOption>, multiple: boolean,
 export type QuestionOption = { option_id: string, label: string, };
 
 export type EndReason = "completed" | "interrupted" | "failed";
+
+export type Ai = "claude" | "codex" | "devin";
+
+export type Choices = { ai: Ai, 
+/**
+ * When the list was read from the CLI, in RFC 3339, UTC, such as `2026-12-24T09:30:00Z`.
+ */
+fetchedAt: string, 
+/**
+ * Whether it is older than [`FRESH_FOR`], so a newer list is being read; the page asks
+ * again with a refresh to wait for it.
+ */
+stale: boolean, families: Array<ModelFamily>, };
+
+export type ModelFamily = { 
+/**
+ * The CLI's own id for it, such as Devin's `claude-opus-5.5`, unique in the list.
+ */
+id: string, label: string, 
+/**
+ * What the user may choose in it, in the CLI's order.
+ */
+options: Array<ModelOption>, };
+
+export type ModelOption = { 
+/**
+ * The model as the CLI's `--model` takes it, such as `claude-opus-5-5-medium-fast`.
+ */
+model: string, 
+/**
+ * Its effort, such as `medium`: the choice's own on Claude and Codex, the id's ending on
+ * Devin; `null` when it names none.
+ */
+effort: string | null, 
+/**
+ * Whether it runs at the fast speed: a Devin id ending `-fast` or `-priority`.
+ */
+fast: boolean, label: string, };
+
+export type Choice = { ai: Ai, 
+/**
+ * The model as the CLI's `--model` takes it ([`crate::choices::ModelOption::model`]);
+ * none is the CLI's default, or the product's.
+ */
+model?: string, 
+/**
+ * The effort, such as `high`, on Claude and Codex; none is the CLI's default. Devin takes
+ * none: its model's id carries it.
+ */
+effort?: string, };

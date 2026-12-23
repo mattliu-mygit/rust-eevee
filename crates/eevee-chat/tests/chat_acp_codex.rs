@@ -18,6 +18,8 @@ use common::{
     Chats, NOT_CONFIRMED, WAIT, World, item, needs_you, notes, option, queue, queued, said,
 };
 use eevee::spec::{Agent, CodexOptions, CursorOptions, DevinOptions, Level, Settings};
+use eevee_chat::choice::Choice;
+use eevee_chat::choices::Ai;
 use eevee_chat::deny::Places;
 use eevee_chat::format::{Chat, Item, Status};
 use eevee_chat::store::{Reply, Steer, Store};
@@ -813,4 +815,61 @@ fn codex_stop_holds_the_queue_and_requests_wait_for_confirmed_answers() {
             json!({"answers": {"colour": {"answers": ["Blue"]}, "name": {"answers": ["Ada"]}}})
         );
     });
+}
+
+#[test]
+fn a_chosen_devin_model_runs_from_the_next_message_on_the_loaded_session() {
+    let world = World::new("chat-devin-choose");
+    let lists = world.root.join("choices");
+    // As a product's `open` does: the chat's choice makes the spec's agent and model.
+    let config = world.config(1, |settings, base| {
+        let agent = Agent::Devin {
+            model: None,
+            options: DevinOptions::default(),
+        };
+        let mut spec = base.spec(agent, Level::Ask, Settings::User);
+        eevee_chat::choice::apply(settings, &mut spec)?;
+        Ok(spec)
+    });
+    let settings = json!({"ai": "devin", "model": "devin-model"});
+    let chat = actions::new_chat(&world.store, settings, None).unwrap();
+    world.with_host(&config, || {
+        actions::send(&world.store, &chat, "Hello?").unwrap();
+        world.ended(&chat, 1);
+        let choice = Choice {
+            ai: Ai::Devin,
+            model: Some("devin-model-high-fast".into()),
+            effort: None,
+        };
+        actions::choose(&world.store, &chat, choice, &lists).unwrap();
+        actions::send(&world.store, &chat, "Again?").unwrap();
+        world.ended(&chat, 2);
+    });
+    // The first Devin closed, and the second loaded its session and switched it to the
+    // variant's model, thought level, and speed.
+    let argvs = world.argvs();
+    assert_eq!(argvs.len(), 2, "{argvs:?}");
+    assert!(
+        argvs[1].contains(&"--model=devin-model-high-fast".to_string()),
+        "{argvs:?}"
+    );
+    let session = world.store.read(&chat).unwrap().head.session_id.unwrap();
+    assert_eq!(world.logged("load")[0]["params"]["sessionId"], session);
+    let prompts: Vec<[Value; 3]> = (world.logged("prompt").iter())
+        .map(|p| {
+            [
+                p["model"].clone(),
+                p["thought_level"].clone(),
+                p["speed"].clone(),
+            ]
+        })
+        .collect();
+    assert_eq!(
+        prompts,
+        [
+            [json!("devin-model"), json!("medium"), json!("standard")],
+            [json!("devin-model"), json!("high"), json!("fast")],
+        ]
+    );
+    assert_eq!(config.closes()[0].1, Closed::Rechosen);
 }

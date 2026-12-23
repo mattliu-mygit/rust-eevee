@@ -30,9 +30,16 @@
 //!   Every session's environment marks the chat's agent ([`AGENT_VAR`]), so a product's
 //!   confirmed action can refuse a run the agent started ([`started_by_agent`]).
 //!
+//! - The user chooses each chat's AI, model, and effort on the page ([`choice`]), from the lists
+//!   [`choices`] reads from each CLI and keeps; [`actions::choices`] returns a list and
+//!   [`actions::choose`] changes a chat's model and effort, which its next message runs with.
+//!   The product's [`Product::open`] makes the spec run the choice with [`choice::apply`].
+//!
 //! Like the rest of eevee, it is blocking and runs no async runtime.
 
 pub mod actions;
+pub mod choice;
+pub mod choices;
 pub mod deny;
 pub mod format;
 pub mod host;
@@ -42,7 +49,7 @@ pub mod tools;
 
 use std::fmt;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -147,7 +154,9 @@ pub trait Product: Send + Sync {
 /// What the host tells [`Product::open`].
 pub struct Opening<'a> {
     pub chat: &'a ChatId,
-    /// The product's settings, as [`actions::new_chat`] got them.
+    /// The product's settings, as [`actions::new_chat`] got them and [`actions::choose`]
+    /// changed them: the chat's choice of AI, model, and effort, which [`choice::apply`] makes
+    /// the spec run, beside the product's own keys.
     pub settings: &'a serde_json::Value,
     /// Whether the host resumes the chat's stored session with the plan, rather than starting
     /// a new one.
@@ -194,6 +203,10 @@ pub struct Plan {
     /// Notes the chat shows the user as the session opens, in order, such as "Started the
     /// browser.": each a note item of the turn, after the user's message.
     pub notes: Vec<String>,
+    /// The folder of the model lists ([`choices`]) the chat's choice ([`choice`]) is made from:
+    /// a turn of the session that fails with an error naming the chosen model drops the AI's
+    /// list there ([`choices::forget`]), so the page's next read lists the models again.
+    pub choices: Option<PathBuf>,
 }
 
 /// How long a chat's session lives once a turn ends ([`Plan::keep`]). However long, it closes
@@ -231,6 +244,9 @@ pub enum Closed {
     HostStopped,
     /// The store no longer has the chat, such as one the product deleted.
     Gone,
+    /// The chat's settings changed since the session opened, such as its model
+    /// ([`actions::choose`]): the next turn opens the session again with them, resuming it.
+    Rechosen,
     /// The session failed: its turn failed or couldn't start, no session opened, or the store
     /// failed.
     Failed,
@@ -277,6 +293,7 @@ impl Plan {
             close_on_stop: false,
             agent_note: None,
             notes: Vec::new(),
+            choices: None,
         }
     }
 

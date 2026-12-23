@@ -26,6 +26,8 @@ use common::{
 };
 use eevee::events::{ApprovalKind, ApprovalOption};
 use eevee::spec::{Agent, ClaudeOptions, Level, RunSpec, Settings};
+use eevee_chat::choice::Choice;
+use eevee_chat::choices::Ai;
 use eevee_chat::deny::{COMMANDS, HOME, Places};
 use eevee_chat::format::{Asked, Item, Status};
 use eevee_chat::store::{Change, Head, Reply, Steer, Step, Store, Stored};
@@ -1161,4 +1163,51 @@ fn a_turn_claude_ends_with_an_error_in_words_fails_with_those_words_alone() {
     // Claude says it as a result whose subtype is `success`, with `is_error`.
     let limit = "You've hit your individual spend limit · resets 5pm";
     assert_eq!(said(&read).last(), Some(&item("ended", "Failed", limit)));
+}
+
+#[test]
+fn a_chosen_model_and_effort_run_from_the_next_message_resuming_the_session() {
+    let world = World::new("chat-claude-choose");
+    let lists = world.root.join("choices");
+    // As a product's `open` does: the chat's choice makes the spec's agent, model, and effort.
+    let config = world.config(1, |settings, base| {
+        let agent = Agent::Claude {
+            model: None,
+            options: ClaudeOptions::default(),
+        };
+        let mut spec = base.spec(agent, Level::Ask, Settings::None);
+        eevee_chat::choice::apply(settings, &mut spec)?;
+        Ok(spec)
+    });
+    let settings = json!({"ai": "claude", "model": "sonnet"});
+    let chat = actions::new_chat(&world.store, settings, None).unwrap();
+    world.with_host(&config, || {
+        actions::send(&world.store, &chat, "Hello?").unwrap();
+        world.ended(&chat, 1);
+        let choice = Choice {
+            ai: Ai::Claude,
+            model: Some("opus".into()),
+            effort: Some("high".into()),
+        };
+        actions::choose(&world.store, &chat, choice, &lists).unwrap();
+        actions::send(&world.store, &chat, "Again?").unwrap();
+        world.ended(&chat, 2);
+    });
+    let session = world.store.read(&chat).unwrap().head.session_id.unwrap();
+    let starts = world.logged("started");
+    let argv =
+        |n: usize| -> Vec<String> { serde_json::from_value(starts[n]["argv"].clone()).unwrap() };
+    assert!(
+        argv(0).contains(&"--model=sonnet".to_string()),
+        "{:?}",
+        argv(0)
+    );
+    assert_eq!(starts[0]["env"].get("CLAUDE_CODE_EFFORT_LEVEL"), None);
+    // The next message resumed the same session on the chosen model and effort.
+    for flag in [format!("--resume={session}"), "--model=opus".to_string()] {
+        assert!(argv(1).contains(&flag), "{:?}", argv(1));
+    }
+    assert_eq!(starts[1]["env"]["CLAUDE_CODE_EFFORT_LEVEL"], "high");
+    let closes: Vec<Closed> = config.closes().into_iter().map(|(_, why)| why).collect();
+    assert_eq!(closes[0], Closed::Rechosen);
 }

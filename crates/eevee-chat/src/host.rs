@@ -26,6 +26,16 @@
 //! fails the message, the stored session kept for the next. A CLI that isn't installed fails
 //! the turn.
 //!
+//! The settings a session opened with stay its own: once the chat's change, as when the user
+//! chooses another model or effort ([`crate::actions::choose`]), the next turn closes the
+//! session ([`Closed::Rechosen`]) and opens it again as the product plans it from the new
+//! settings, resuming the session id the store keeps, so the change applies from that message
+//! on, and a turn running keeps its model: Claude's turn runs `--resume` with the new
+//! `--model` and `CLAUDE_CODE_EFFORT_LEVEL`, Codex's app-server starts with the new model and resumes its
+//! thread, and Devin's session loads and switches to the new model, thought level, and speed.
+//! A turn that fails with an error naming the chosen model drops the AI's model list
+//! ([`crate::Plan::choices`]).
+//!
 //! A turn that runs past its spec's `timeout`, which eevee ends interrupted, as a stop, ends
 //! failed instead, its error saying "timed out after 30 min", so a product doesn't take it for
 //! the user's stop.
@@ -82,6 +92,8 @@ use eevee::events::{ApprovalKind, EndReason, Event};
 use eevee::session::{Answer, Session, Turn};
 use eevee::spec::{Agent, RunSpec};
 
+use crate::choice::Choice;
+use crate::choices;
 use crate::format::{Asked, Item, QueueItem, Status};
 use crate::store::{Change, Head, Reply, STOPPED, Steer, Step, Store, note};
 use crate::{
@@ -250,6 +262,8 @@ struct Chat<'a> {
 struct Life {
     open: Option<Open>,
     planned: bool,
+    /// The folder of the model lists the last plan named ([`Plan::choices`]).
+    choices: Option<PathBuf>,
 }
 
 impl Chat<'_> {
@@ -366,6 +380,7 @@ impl Chat<'_> {
             _ => None,
         });
         let failed = |life: &mut Life, error: String| {
+            forget_refused(life, &stored.head.settings, &error);
             let ended = self.step(Step::End {
                 reason: EndReason::Failed,
                 error: Some(error),
@@ -378,7 +393,17 @@ impl Chat<'_> {
         let Some(text) = text else {
             return failed(life, "no message waits".into());
         };
-        let (mut open, turn, renewed) = match life.open.take() {
+        // A session opened with other settings, such as another model the user chose since,
+        // opens again with the chat's, resuming it.
+        let mut open = life.open.take();
+        if open
+            .as_ref()
+            .is_some_and(|open| open.settings != stored.head.settings)
+        {
+            drop(open.take());
+            self.close(life, Closed::Rechosen);
+        }
+        let (mut open, turn, renewed) = match open {
             Some(open) => match open.session.turn(text) {
                 Ok(turn) => (open, turn, None),
                 Err(error) => {
@@ -425,6 +450,9 @@ impl Chat<'_> {
             head.status == Status::Stopping && !head.steering
         };
         drop(turn);
+        if let Some(error) = error.as_deref().filter(|_| reason == EndReason::Failed) {
+            forget_refused(life, &stored.head.settings, error);
+        }
         self.step(Step::End { reason, error })?;
         if reason == EndReason::Failed {
             drop(open);
@@ -460,6 +488,7 @@ impl Chat<'_> {
             progress,
         })?;
         life.planned = true;
+        life.choices = plan.choices.clone();
         for said in &plan.notes {
             let said = note(said).and_then(|item| self.step(Step::Item(item)));
             said.map_err(|e| e.message)?;
@@ -491,7 +520,7 @@ impl Chat<'_> {
         };
         let Some(id) = &head.session_id else {
             let plan = self.plan(life, head, false, None, &progress)?;
-            let (open, turn) = begin(&plan, self.id, text)?;
+            let (open, turn) = begin(&plan, head, self.id, text)?;
             return Ok((open, turn, None));
         };
         let plan = self.plan(life, head, true, None, &progress)?;
@@ -499,7 +528,7 @@ impl Chat<'_> {
         let elsewhere = head.workdir.as_ref().filter(|was| **was != spec.workdir);
         let line = elsewhere.map(|_| moved(&spec.workdir));
         let resumed = Session::resume(&spec, id)
-            .and_then(|session| opened(&plan, &spec, session, line.as_deref(), text));
+            .and_then(|session| opened(&plan, head, &spec, session, line.as_deref(), text));
         let error = match resumed {
             Ok((open, turn)) => return Ok((open, turn, None)),
             Err(error) if error.kind == eevee::error::Kind::CliMissing => {
@@ -508,7 +537,7 @@ impl Chat<'_> {
             Err(error) => error,
         };
         let plan = self.plan(life, head, false, Some(&error), &progress)?;
-        let (open, turn) = begin(&plan, self.id, text)?;
+        let (open, turn) = begin(&plan, head, self.id, text)?;
         let why = format!(
             "The agent couldn't resume this chat's session ({}), so this message starts a new \
              one, without the earlier messages.",
@@ -768,7 +797,8 @@ impl Chat<'_> {
 
 /// A chat's open session, whether its agent takes a steered message into its running turn
 /// (Codex), rather than stopping it, the working folder it runs in, its turns' time limit, how
-/// its plan keeps it, and when its last turn ended and whether the user stopped it.
+/// its plan keeps it, the chat's settings it opened with, and when its last turn ended and
+/// whether the user stopped it.
 struct Open {
     session: Session,
     steers: bool,
@@ -776,22 +806,31 @@ struct Open {
     timeout: Duration,
     keep: Keep,
     close_on_stop: bool,
+    /// The chat's settings it opened with.
+    settings: serde_json::Value,
     ended: Instant,
     stopped: bool,
 }
 
 /// `plan`'s new session for `chat`, with the turn of `text` started on it.
-fn begin(plan: &Plan, chat: &ChatId, text: &str) -> std::result::Result<(Open, Turn), String> {
+fn begin(
+    plan: &Plan,
+    head: &Head,
+    chat: &ChatId,
+    text: &str,
+) -> std::result::Result<(Open, Turn), String> {
     let spec = plan.session_spec(chat)?;
     Session::start(&spec)
-        .and_then(|session| opened(plan, &spec, session, None, text))
+        .and_then(|session| opened(plan, head, &spec, session, None, text))
         .map_err(|e| e.to_string())
 }
 
-/// `session`, opened with `plan`'s `spec`, with the turn of `text` started on it, which the
-/// agent reads after `line`, when there is one, and the plan's agent note.
+/// `session`, opened with `plan`'s `spec` for the chat whose head is `head`, with the turn of
+/// `text` started on it, which the agent reads after `line`, when there is one, and the plan's
+/// agent note.
 fn opened(
     plan: &Plan,
+    head: &Head,
     spec: &RunSpec,
     session: Session,
     line: Option<&str>,
@@ -805,10 +844,27 @@ fn opened(
         timeout: spec.timeout,
         keep: plan.keep,
         close_on_stop: plan.close_on_stop,
+        settings: head.settings.clone(),
         ended: Instant::now(),
         stopped: false,
     };
     Ok((open, turn))
+}
+
+/// Drops the model list the chat's choice was made from ([`Plan::choices`]) when `error`, a
+/// failed turn's, names the chosen model, as a CLI refusing a model it no longer has does, so
+/// the page's next read lists the models the CLI has now.
+fn forget_refused(life: &Life, settings: &serde_json::Value, error: &str) {
+    let (Some(lists), Ok(Some(choice))) = (&life.choices, Choice::of(settings)) else {
+        return;
+    };
+    if choice
+        .model
+        .as_ref()
+        .is_some_and(|model| error.contains(model.as_str()))
+    {
+        let _ = choices::forget(choice.ai, lists);
+    }
 }
 
 /// `limit` for people: whole minutes as "30 min", any other as seconds, "90 s".

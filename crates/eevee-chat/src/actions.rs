@@ -16,6 +16,10 @@
 use eevee::events::ApprovalKind;
 use sha2::{Digest, Sha256};
 
+use std::path::Path;
+
+use crate::choice::Choice;
+use crate::choices::{self, Ai, Choices};
 use crate::format::{Asked, Chat, FORMAT, Item, Status};
 use crate::store::{Change, Given, Reply, Steer, Store};
 use crate::{ChatId, Error, Result};
@@ -33,6 +37,27 @@ pub fn new_chat(
     context: Option<&str>,
 ) -> Result<ChatId> {
     store.create(settings, context.map(str::to_string))
+}
+
+/// `ai`'s models and efforts, as the page offers them ([`choices`]), kept in the folder
+/// `lists`: the kept list, or, with `refresh`, one read from the CLI now, as the page asks once
+/// a list it got is stale.
+pub fn choices(lists: &Path, ai: Ai, refresh: bool) -> Result<Choices> {
+    match refresh {
+        true => choices::refresh(ai, lists),
+        false => choices::choices(ai, lists),
+    }
+}
+
+/// Chooses the chat's model and effort ([`Change::Choose`]), which its next message runs with.
+/// Refused when the chat runs another AI, for an effort on Devin, and, when `lists` keeps the
+/// AI's list ([`choices::cached`]), for a model or effort it doesn't offer
+/// ([`Choice::unoffered`]).
+pub fn choose(store: &dyn Store, chat: &ChatId, choice: Choice, lists: &Path) -> Result<()> {
+    if let Some(why) = choices::cached(choice.ai, lists).and_then(|list| choice.unoffered(&list)) {
+        return Err(Error::refused(format!("nothing chosen: {why}")));
+    }
+    store.update(chat, Change::Choose(choice))
 }
 
 /// Sends the user's `text` to the chat: an idle chat waits for a host to run it; otherwise it

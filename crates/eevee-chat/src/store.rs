@@ -21,6 +21,8 @@ use eevee::events::EndReason;
 use eevee_os::fs::write_atomic;
 use serde::{Deserialize, Serialize};
 
+use crate::choice::{Choice, DEVIN_EFFORT};
+use crate::choices::Ai;
 use crate::format::{Item, QueueItem, Status};
 use crate::{ChatId, Error, HostId, Result, now_ms, random_hex};
 
@@ -224,6 +226,11 @@ pub enum Change {
         body: String,
         target: String,
     },
+    /// The user chooses the chat's model and effort ([`crate::actions::choose`]): its settings'
+    /// `model` and `effort` become the choice's, each removed when the choice names none, for
+    /// the host to run from the next turn. Refused unless the settings' `ai` is the choice's, as
+    /// a chat keeps its AI, and for an effort on Devin.
+    Choose(Choice),
     /// A host that starts takes the chat from the host that held it, which has stopped: the
     /// claim is released, and a turn left running, waiting on the user, or stopping ends with a
     /// note, the queue held, and its approvals and questions with it. A waiting message stays
@@ -394,6 +401,29 @@ impl Change {
                         Error::refused(format!("nothing answered: no request {request} waits"))
                     })?;
                 waiting.answer = Some(given);
+                Ok(Vec::new())
+            }
+            Change::Choose(choice) => {
+                let ai = head.settings.get("ai").and_then(|ai| ai.as_str());
+                if ai != Some(choice.ai.name()) {
+                    return Err(Error::refused(match ai {
+                        Some(ai) => format!(
+                            "this chat runs {ai}; start a new chat to run {}",
+                            choice.ai.name()
+                        ),
+                        None => "this chat's settings choose no AI to choose a model of".into(),
+                    }));
+                }
+                if choice.ai == Ai::Devin && choice.effort.is_some() {
+                    return Err(Error::refused(DEVIN_EFFORT.into()));
+                }
+                let settings = head.settings.as_object_mut().expect("settings with an ai");
+                for (key, value) in [("model", choice.model), ("effort", choice.effort)] {
+                    match value {
+                        Some(value) => settings.insert(key.into(), value.into()),
+                        None => settings.remove(key),
+                    };
+                }
                 Ok(Vec::new())
             }
             Change::Recover => {
