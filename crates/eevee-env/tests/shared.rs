@@ -359,8 +359,8 @@ fn clones_go_where_stores_clones_says_and_a_deleted_clone_is_made_again() {
         std::fs::read_to_string(&config).unwrap() + &format!("clones = \"{}\"\n", clones.display()),
     )
     .unwrap();
-    let clone = clones.join("example-org-example-repo");
-    let repo_folder = world.0.join("state/stores/repos/example-org-example-repo");
+    let clone = clones.join("example-org/example-repo");
+    let repo_folder = world.0.join("state/stores/repos/example-org/example-repo");
 
     let out = world.eevee_env(&["store", "build", repo]);
     assert!(out.status.success(), "{}", text(&out));
@@ -406,6 +406,57 @@ fn clones_go_where_stores_clones_says_and_a_deleted_clone_is_made_again() {
         "{}",
         text(&out)
     );
+}
+
+#[test]
+fn repos_whose_names_join_alike_get_folders_clones_and_stores_of_their_own() {
+    // Joined with `-`, both are example-org-repo.
+    let repos = ["example-org/repo", "example/org-repo"];
+    for clones in [false, true] {
+        let world = World::new("names");
+        let mut heads = vec![];
+        for repo in repos {
+            heads.push(world.commit(repo, &[("go.sum", &format!("{repo}\n"))]));
+            world.environment(
+                repo,
+                json!({"image": "registry.example.com/tools:1",
+                       "setup": "cd head && cat go.sum",
+                       "store": {"lockfiles": ["go.sum"]}}),
+            );
+        }
+        let clones_folder = world.0.join("cache/clones");
+        if clones {
+            let config = world.0.join("config/config.toml");
+            std::fs::write(
+                &config,
+                std::fs::read_to_string(&config).unwrap()
+                    + &format!("clones = \"{}\"\n", clones_folder.display()),
+            )
+            .unwrap();
+        }
+        for repo in repos {
+            let out = world.eevee_env(&["store", "build", repo]);
+            assert!(out.status.success(), "{repo}: {}", text(&out));
+        }
+        let built = world.stores().index().read();
+        assert_eq!(built.len(), 2, "{built:?}");
+        for (repo, head) in repos.iter().zip(&heads) {
+            let store = built.iter().find(|s| s.repo == *repo).unwrap();
+            assert_eq!(&store.commit, head, "{repo}'s store is of its own commit");
+            assert_eq!(
+                store.setup_output, *repo,
+                "{repo}'s store is of its own files"
+            );
+            let folder = world.0.join("state/stores/repos").join(repo);
+            assert!(folder.join("build.json").is_file(), "{}", folder.display());
+            let clone = match clones {
+                true => clones_folder.join(repo),
+                false => folder.join("clone"),
+            };
+            assert_eq!(git(&clone, &["rev-parse", "origin/HEAD"]), *head);
+        }
+        assert!(!world.0.join("state/stores/repos/example-org-repo").exists());
+    }
 }
 
 /// The fake provider on the world's state, in this process, as a product starts it.

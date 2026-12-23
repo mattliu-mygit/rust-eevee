@@ -4,8 +4,8 @@
 //!
 //! - **The index** is `<state>/stores/index.json` ([`Stores::index`]), where `<state>` is
 //!   `$EEVEE_STATE`, else `$XDG_STATE_HOME/eevee`, else `~/.local/state/eevee` ([`state_dir`]).
-//!   Beside it: `repos/<owner>-<name>/` holds eevee's clone of each repository (`clone`, or
-//!   `<owner>-<name>` in the folder `[stores] clones` names), its last build's record
+//!   Beside it: `repos/<owner>/<name>/` holds eevee's clone of each repository (`clone`, or
+//!   `<owner>/<name>` in the folder `[stores] clones` names), its last build's record
 //!   (`build.json`), lock (`build.lock`), output (`build.log`), and setup log (`setup.log`); `usage/<product>.json` what each product uses and keeps; and
 //!   `requests/<product>.json` the snapshots eviction asks each product to delete.
 //! - **The environment files** are `environments/<owner>/<name>.json` in eevee's config folder
@@ -363,13 +363,14 @@ impl Stores {
     }
 
     /// The folder of repo's build record, lock, and logs, and of its clone unless
-    /// `[stores] clones` names another folder.
+    /// `[stores] clones` names another folder: `repos/<owner>/<name>`, two folders, since an owner
+    /// holds no `/` but either part may hold `-`, so no two repositories share one.
     fn repo_folder(&self, repo: &str) -> Result<PathBuf, String> {
         let (owner, name) = repo_name(repo)?;
-        Ok(self.folder.join("repos").join(format!("{owner}-{name}")))
+        Ok(self.folder.join("repos").join(owner).join(name))
     }
 
-    /// Where eevee's clone of repo is: `<clones>/<owner>-<name>` when `[stores] clones` names a
+    /// Where eevee's clone of repo is: `<clones>/<owner>/<name>` when `[stores] clones` names a
     /// folder, which must be an absolute path, else `clone` in [`Stores::repo_folder`].
     fn clone_path(&self, repo: &str) -> Result<PathBuf, String> {
         let Some(clones) = self
@@ -387,7 +388,7 @@ impl Stores {
             ));
         }
         let (owner, name) = repo_name(repo)?;
-        Ok(clones.join(format!("{owner}-{name}")))
+        Ok(clones.join(owner).join(name))
     }
 
     /// The stores the index records, each last used when the index or any product says.

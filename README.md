@@ -1956,10 +1956,16 @@ what they keep.
 | --- | --- |
 | The index | `<state>/stores/index.json`; `<state>` is `$EEVEE_STATE`, else `$XDG_STATE_HOME/eevee`, else `~/.local/state/eevee` |
 | A repository's environment file | `environments/<owner>/<name>.json` beside eevee's `config.toml` (or the file `$EEVEE_CONFIG` names), one per repository, shared by every product |
-| A repository's last build's record, lock, and logs | `<state>/stores/repos/<owner>-<name>/` |
-| eevee's clone of a repository | `<state>/stores/repos/<owner>-<name>/clone`, or `<owner>-<name>` in the folder `[stores] clones` names |
+| A repository's last build's record, lock, and logs | `<state>/stores/repos/<owner>/<name>/` |
+| eevee's clone of a repository | `<state>/stores/repos/<owner>/<name>/clone`, or `<owner>/<name>` in the folder `[stores] clones` names |
 | What each product uses and keeps | `<state>/stores/usage/<product>.json` |
 | What eviction asks each product to delete | `<state>/stores/requests/<product>.json` |
+
+A repository's folders are its owner and its name, one inside the other. eevee once joined them
+with `-`, as `repos/<owner>-<name>`, so `a-b/c` and `a/b-c` shared one folder and one clone. A
+folder of that form, which holds `build.json` or `clone` itself, is no longer read: eevee clones
+the repository again at the new place, and the index keeps its stores. Delete the old folder, and
+`<owner>-<name>` in `[stores] clones`, to free the space.
 
 eevee's config says where stores are built, how much they and the products' kept snapshots may
 take together, where eevee clones each repository from, and, optionally, where it keeps the
