@@ -48,14 +48,8 @@ fn the_active_chats_are_read_without_reading_the_idle_ones() {
     };
     assert_eq!(listed(&store), only);
 
-    // A store made before the index of active chats gets one, from every chat's head.
-    let index = folder.path().join("chats/.active");
-    std::fs::remove_dir_all(&index).unwrap();
-    let store = FileStore::new(folder.path()).unwrap();
-    assert!(index.is_dir());
-    assert_eq!(listed(&store), only);
-
     // An idle chat's file left by a crash is dropped once seen.
+    let index = folder.path().join("chats/.active");
     std::fs::File::create(index.join(idle.as_str())).unwrap();
     assert_eq!(listed(&store), only);
     assert!(!index.join(idle.as_str()).exists());

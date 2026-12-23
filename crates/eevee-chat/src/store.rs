@@ -22,7 +22,7 @@ use eevee_os::fs::write_atomic;
 use serde::{Deserialize, Serialize};
 
 use crate::format::{Item, QueueItem, Status};
-use crate::{ChatId, Error, HostId, Kind, Result, now_ms, random_hex};
+use crate::{ChatId, Error, HostId, Result, now_ms, random_hex};
 
 /// Storage for chats, shared by the product's actions and its host, which may run in different
 /// processes. Every write is atomic, and every write moves [`Store::changes`].
@@ -554,51 +554,24 @@ fn some_text(text: String) -> Result<String> {
 /// chats `.active/` names, not every chat the store has kept. Each save of a head, under the
 /// lock, adds the chat's file there before writing an active head and removes it after writing
 /// an idle one, so a crash between the two leaves a file too many, never one too few;
-/// [`Store::active`] removes a file whose chat it finds idle and unclaimed. A store made before
-/// `.active/` existed gets it, filled from every chat, the first time [`FileStore::new`] opens it.
+/// [`Store::active`] removes a file whose chat it finds idle and unclaimed.
 #[derive(Clone, Debug)]
 pub struct FileStore {
     chats: PathBuf,
 }
 
 impl FileStore {
-    /// The store in `state`'s `chats/` folder, which it creates, for the user alone.
+    /// The store in `state`'s `chats/` folder, which it creates with `.active/` in it, for the user
+    /// alone.
     pub fn new(state: &Path) -> Result<FileStore> {
         use std::os::unix::fs::PermissionsExt;
         let chats = state.join("chats");
         fs::create_dir_all(&chats).map_err(|e| failed("create", &chats, e))?;
         fs::set_permissions(&chats, fs::Permissions::from_mode(0o700))
             .map_err(|e| failed("protect", &chats, e))?;
-        let store = FileStore { chats };
-        if !store.chats.join(ACTIVE).is_dir() {
-            store.index()?;
-        }
-        Ok(store)
-    }
-
-    /// Makes `.active/` from every chat's head, for a store made before it existed: filled in a
-    /// folder beside it, then renamed into place, under the lock.
-    fn index(&self) -> Result<()> {
-        let _lock = self.lock()?;
-        let active = self.chats.join(ACTIVE);
-        if active.is_dir() {
-            return Ok(());
-        }
-        let filling = self.chats.join(".active.new");
-        let _ = fs::remove_dir_all(&filling);
-        fs::create_dir(&filling).map_err(|e| failed("create", &filling, e))?;
-        for chat in ids(&self.chats)? {
-            // A folder whose chat a crash cut off before its first head has nothing to run.
-            let head = match self.head(&chat) {
-                Err(e) if e.kind == Kind::NotFound => continue,
-                head => head?,
-            };
-            if is_active(&head) {
-                let marker = filling.join(chat.as_str());
-                File::create(&marker).map_err(|e| failed("create", &marker, e))?;
-            }
-        }
-        fs::rename(&filling, &active).map_err(|e| failed("create", &active, e))
+        let active = chats.join(ACTIVE);
+        fs::create_dir_all(&active).map_err(|e| failed("create", &active, e))?;
+        Ok(FileStore { chats })
     }
 
     /// The chat's file in `.active/`.
