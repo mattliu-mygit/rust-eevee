@@ -213,9 +213,15 @@ fn mismatched_login_and_placement_are_refused() {
     spec(&workdir, Level::None, on_provider(), Login::Secret)
         .check()
         .unwrap();
-    spec(&workdir, Level::Full, on_provider(), Login::Secret)
-        .check()
-        .unwrap();
+    // (With settings: none: the user's settings exist only on this machine.)
+    let mut full = spec(&workdir, Level::Full, on_provider(), Login::Secret);
+    full.profile.settings = Settings::None;
+    full.check().unwrap();
+    full.profile.settings = Settings::User;
+    assert!(
+        refusal(&full).contains("can't keep settings: user on a provider"),
+        "{full:?}"
+    );
 
     // A label that breaks the contract's rule is refused, naming it.
     for (key, value) in [("team", "agents-"), ("te am", "agents"), ("team", "")] {

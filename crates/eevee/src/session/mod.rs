@@ -120,6 +120,7 @@ use crate::home::{RunHome, user_home_in};
 use crate::once::devin;
 use crate::once::{CommandLine, Transcript, run_folder};
 use crate::registry::{Cli, which};
+use crate::spec::check::{Usage, check_context_budget};
 use crate::spec::{Agent, Effort, Level, Placement, RunSpec, Settings};
 use eevee_os::process::{GRACE, POLL};
 use process::{AgentProcess, LocalProcess};
@@ -295,18 +296,7 @@ impl Session {
     /// Stopping or dropping the session interrupts its running turn and leaves the app-server
     /// running for the others.
     pub fn start_on(server: &Arc<CodexServer>, spec: &RunSpec) -> Result<Session, Error> {
-        spec.check()?;
-        if refuse(spec)? != Some(Cli::Codex) {
-            return Err(Error::refused(
-                "a shared app-server runs Codex sessions; this spec runs another agent",
-            ));
-        }
-        if !matches!(spec.placement, Placement::Local) {
-            return Err(Error::refused(
-                "codex: a session on a shared app-server runs only on this machine; on a \
-                 provider each session runs its own",
-            ));
-        }
+        spec.check_for(Usage::Shared)?;
         codex::open_on(server, spec)
     }
 
@@ -581,44 +571,34 @@ impl Session {
         if let Placement::Provider(placement) = &spec.placement
             && placement.session.is_some()
         {
-            spec.check()?;
-            refuse(spec)?;
+            spec.check_for(Usage::Session)?;
             return pause::open(spec);
         }
-        let mut session = Session::open_in(spec, None)?;
+        Session::open_in(spec, None)
+    }
+
+    /// Opens `spec`'s session, its transcript going on in `resumed` when given.
+    fn open_in(spec: &RunSpec, resumed: Option<&Transcript>) -> Result<Session, Error> {
+        spec.check_for(Usage::Session)?;
+        let preset = spec.agent.cli();
+        let mut session = match preset {
+            Some(Cli::Claude) => claude::open(spec, resumed)?,
+            Some(Cli::Codex) => codex::open(spec, resumed)?,
+            _ => {
+                let (conn, transcript) = Conn::spawn(spec, preset, None, None, resumed)?;
+                // From here on, dropping the session stops the agent.
+                let mut session = Session::new(Link::Agent(Arc::clone(&conn)), transcript);
+                session
+                    .open_acp(spec, preset, &conn)
+                    .map_err(|error| error.with_transcript(&session.transcript))?;
+                session
+            }
+        };
         session.in_product_environment = matches!(
             &spec.placement,
             Placement::Provider(placement) if placement.environment.is_some()
         );
         Ok(session)
-    }
-
-    /// Opens `spec`'s session, its transcript going on in `resumed` when given.
-    fn open_in(spec: &RunSpec, resumed: Option<&Transcript>) -> Result<Session, Error> {
-        spec.check()?;
-        let preset = refuse(spec)?;
-        if let Placement::Provider(_) = &spec.placement
-            && !matches!(preset, Some(Cli::Devin | Cli::Claude | Cli::Codex))
-        {
-            return Err(Error::refused(format!(
-                "{}: its sessions run only on this machine yet; on a provider, Devin's, \
-                 Claude's, and Codex's do",
-                preset.map_or("a custom ACP agent", Cli::binary)
-            )));
-        }
-        if preset == Some(Cli::Claude) {
-            return claude::open(spec, spec.resume.as_deref(), resumed);
-        }
-        if preset == Some(Cli::Codex) {
-            return codex::open(spec, spec.resume.as_deref(), resumed);
-        }
-        let (conn, transcript) = Conn::spawn(spec, preset, None, None, resumed)?;
-        // From here on, dropping the session stops the agent.
-        let mut session = Session::new(Link::Agent(Arc::clone(&conn)), transcript);
-        match session.open_acp(spec, preset, &conn) {
-            Ok(()) => Ok(session),
-            Err(error) => Err(error.with_transcript(&session.transcript)),
-        }
     }
 
     /// Opens the session on the ACP agent `conn` has started: `initialize`, then `session/new`
@@ -2071,14 +2051,10 @@ fn watch(conn: Weak<Conn>) {
 /// anything starts: what depends only on the options. What depends on the session (Claude's
 /// applied settings, Codex's thread) is checked as the turn starts.
 fn check_options(wire: Wire, name: &str, options: &TurnOptions) -> Result<(), Error> {
-    if let Some(tokens) = options.context_budget
-        && !crate::spec::CONTEXT_BUDGETS.contains(&tokens)
-    {
-        return Err(Error::refused(format!(
-            "{name}: a turn's context_budget must be 200000, 300000, 400000, or 500000 tokens, \
-             not {tokens}"
-        )));
-    }
+    check_context_budget(
+        &format!("{name}: a turn's context_budget"),
+        options.context_budget,
+    )?;
     match wire {
         Wire::Claude => {
             if let Some(effort) = options.effort {
@@ -2111,60 +2087,6 @@ fn wire_of(spec: &RunSpec) -> (Wire, &'static str) {
         Agent::Cursor { .. } => (Wire::Acp, Cli::Cursor.binary()),
         _ => (Wire::Acp, "the ACP agent"),
     }
-}
-
-/// Refuses what a session can't run, before anything starts; the preset CLI it runs, `None` for
-/// a custom ACP command.
-fn refuse(spec: &RunSpec) -> Result<Option<Cli>, Error> {
-    let preset = match &spec.agent {
-        Agent::Devin { options, .. } => {
-            if options.answer_file.is_some() {
-                return Err(Error::refused(
-                    "devin: a session has no answer file; its turns' messages are its answers",
-                ));
-            }
-            Some(Cli::Devin)
-        }
-        Agent::Cursor { .. } => Some(Cli::Cursor),
-        Agent::Acp { command, .. } => {
-            if command
-                .first()
-                .is_none_or(|program| program.trim().is_empty())
-            {
-                return Err(Error::refused("an ACP agent's command must name a program"));
-            }
-            None
-        }
-        // Each turn runs its own Claude, which resumes the session the last turn saved.
-        Agent::Claude { .. } if !spec.profile.keep_session => {
-            return Err(Error::refused(
-                "claude: a session needs keep_session: true: each turn runs a Claude of its own, \
-                 which resumes the session the turn before saved",
-            ));
-        }
-        Agent::Claude { .. } => Some(Cli::Claude),
-        Agent::Codex { .. } => {
-            codex::refuse(spec)?;
-            Some(Cli::Codex)
-        }
-    };
-    if matches!(spec.profile.level, Level::None | Level::ReadOnly) {
-        return Err(Error::refused(format!(
-            "a session runs levels ask, auto, and full; {} has no session yet",
-            spec.profile.level.name()
-        )));
-    }
-    if spec.answer_schema.is_some() {
-        return Err(Error::refused(
-            "a session takes no answer_schema: its turns' messages are its answers",
-        ));
-    }
-    if !spec.additions.files.is_empty() {
-        return Err(Error::refused(
-            "a session doesn't write additions.files yet",
-        ));
-    }
-    Ok(preset)
 }
 
 /// The mode a preset runs `level` in; `None` for a custom command, which runs in its default

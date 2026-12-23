@@ -41,6 +41,7 @@ use crate::events::{AgentInfo, EndReason, Event};
 use crate::home::{RunHome, user_home_in};
 use crate::registry::Cli;
 use crate::session::CodexServer;
+use crate::spec::check;
 use crate::spec::{Agent, Placement, RunSpec, Settings};
 use crate::streams::Stream;
 use crate::streams::claude::ClaudeStream;
@@ -82,6 +83,49 @@ pub(crate) fn write_files(files: &[(PathBuf, Vec<u8>)]) -> Result<(), Error> {
             .map_err(|e| Error::failed(format!("can't write {}: {e}", path.display())))?;
     }
     Ok(())
+}
+
+/// Where a run's command line puts what it names: the run's own folder, the CLI's home, and the
+/// folder the CLI starts in, as the run has them (on a provider, as they are in its
+/// environment); and, on this machine, where the user's own config is.
+pub(crate) struct Dirs<'a> {
+    pub folder: &'a Path,
+    pub home: &'a Path,
+    pub start: &'a Path,
+    /// The `HOME` the run gets on this machine (the user's, or the one `additions.env` names),
+    /// whose Devin config `settings: user` adds the run's rules to; `None` on a provider, whose
+    /// environment holds nothing of the user's.
+    pub run_home: Option<&'a Path>,
+    /// The user's home on this machine, whose own Cursor settings level `none`'s start from in
+    /// its isolated home; `None` on a provider.
+    pub user_home: Option<&'a Path>,
+}
+
+/// The command line of a run of `spec` on `prompt` (Devin's goes in a file), its files where
+/// `dirs` says: Claude's, Codex's, Devin's, or Cursor's, as `once/<cli>.rs` builds it. An ACP
+/// agent runs only as a session, which [`RunSpec::check_for`] refuses here.
+pub(crate) fn command_line(
+    spec: &RunSpec,
+    prompt: &str,
+    dirs: &Dirs,
+) -> Result<CommandLine, Error> {
+    let model = spec.agent.model();
+    match &spec.agent {
+        Agent::Claude { options, .. } => claude::command_line(spec, model, options),
+        Agent::Codex { options, .. } => {
+            codex::command_line(spec, model, options, dirs.folder, dirs.start)
+        }
+        Agent::Devin { options, .. } => devin::command_line(spec, model, options, prompt, dirs),
+        Agent::Cursor { options, .. } => cursor::command_line(
+            model,
+            options,
+            dirs.home,
+            &dirs
+                .user_home
+                .map_or(serde_json::Value::Null, cursor::user_settings),
+        ),
+        Agent::Acp { .. } => unreachable!("run_once refuses an ACP agent"),
+    }
 }
 
 /// The first line of a level `none` prompt, for a CLI whose tools are off only by its settings
@@ -133,7 +177,7 @@ pub fn add_devin_reject(
     rules: &[String],
     script: &Path,
 ) -> Result<(), Error> {
-    crate::spec::check_reject(rules)?;
+    crate::spec::check::check_reject(rules)?;
     devin::add_reject(config, rules, script, &|why| {
         Error::refused(format!(
             "devin: the config can't take options.reject: it {why}"
@@ -360,12 +404,7 @@ pub fn run_once(
     cancel: &AtomicBool,
     events: Option<&mpsc::Sender<Event>>,
 ) -> Result<Outcome, Error> {
-    spec.check()?;
-    if !spec.additions.files.is_empty() || !spec.additions.mcp_servers.is_empty() {
-        return Err(Error::refused(
-            "run_once doesn't write additions.files or start additions.mcp_servers yet",
-        ));
-    }
+    spec.check_for(check::Usage::Once)?;
     let validator = match &spec.answer_schema {
         Some(schema) => Some(jsonschema::validator_for(schema).map_err(|e| {
             Error::refused(format!(
@@ -374,31 +413,7 @@ pub fn run_once(
         })?),
         None => None,
     };
-    // Claude's command line is whole before the run's folder exists; Codex's and Devin's name
-    // files in it, and Cursor's writes its settings into its home.
-    let (cli, claude_line): (Cli, Option<CommandLine>) = match &spec.agent {
-        Agent::Claude { model, options } => (
-            Cli::Claude,
-            Some(claude::command_line(spec, model.as_deref(), options)?),
-        ),
-        Agent::Codex { .. } => {
-            codex::refuse(spec)?;
-            (Cli::Codex, None)
-        }
-        Agent::Devin { .. } => {
-            devin::refuse(spec)?;
-            (Cli::Devin, None)
-        }
-        Agent::Cursor { .. } => {
-            cursor::refuse(spec)?;
-            (Cli::Cursor, None)
-        }
-        Agent::Acp { .. } => {
-            return Err(Error::refused(
-                "run_once runs Claude, Codex, Devin, and Cursor; an ACP agent runs as a session",
-            ));
-        }
-    };
+    let cli = spec.agent.cli().expect("run_once refuses an ACP agent");
     if cancel.load(Ordering::SeqCst) {
         return Err(Error::new(
             Kind::Cancelled,
@@ -409,17 +424,8 @@ pub fn run_once(
     match &spec.placement {
         Placement::Local => {
             let stage = std::cell::Cell::new(Stage::Setup);
-            run_here(
-                spec,
-                prompt,
-                cancel,
-                events,
-                cli,
-                claude_line,
-                validator,
-                &stage,
-            )
-            .map_err(|error| error.or_stage(Some(stage.get())))
+            run_here(spec, prompt, cancel, events, cli, validator, &stage)
+                .map_err(|error| error.or_stage(Some(stage.get())))
         }
         Placement::Provider(placement) => crate::provider::run::run_once(
             spec,
@@ -428,7 +434,6 @@ pub fn run_once(
             cancel,
             events,
             cli,
-            claude_line,
             validator.as_ref(),
         ),
     }
@@ -455,7 +460,7 @@ pub fn run_once_on(
     cancel: &AtomicBool,
     events: Option<&mpsc::Sender<Event>>,
 ) -> Result<Outcome, Error> {
-    spec.check()?;
+    spec.check_for(check::Usage::Once)?;
     let Agent::Codex { model, .. } = &spec.agent else {
         return Err(Error::refused(
             "run_once_on checks a Codex run's effort on a shared app-server; this spec runs \
@@ -468,7 +473,6 @@ pub fn run_once_on(
              effort unchecked",
         ));
     }
-    codex::refuse(spec)?;
     if let Some(effort) = spec.profile.effort {
         let effort = crate::session::codex_effort(effort);
         let Some(model) = model else {
@@ -485,16 +489,13 @@ pub fn run_once_on(
     run_once(spec, prompt, cancel, events)
 }
 
-/// [`run_once`] on this machine, once the spec is checked: `claude_line` is Claude's command
-/// line, built before anything else.
-#[allow(clippy::too_many_arguments)]
+/// [`run_once`] on this machine, once the spec is checked.
 fn run_here(
     spec: &RunSpec,
     prompt: &str,
     cancel: &AtomicBool,
     events: Option<&mpsc::Sender<Event>>,
     cli: Cli,
-    claude_line: Option<CommandLine>,
     validator: Option<jsonschema::Validator>,
     stage: &std::cell::Cell<Stage>,
 ) -> Result<Outcome, Error> {
@@ -515,34 +516,15 @@ fn run_here(
     let binary = cli.check(env.get("PATH").map(String::as_str).unwrap_or("").as_ref())?;
     let checked = crate::version::check_run(cli, &binary, &env, spec.timeout, cancel)?;
     let folder = run_folder(spec, cli.binary())?;
-    let line = match (&spec.agent, claude_line) {
-        (_, Some(line)) => line,
-        (Agent::Codex { model, options }, None) => {
-            codex::command_line(spec, model.as_deref(), options, &folder, &spec.workdir)?
-        }
-        (Agent::Devin { model, options }, None) => {
-            // The user's config is the one in the home the run gets.
-            let user_home = PathBuf::from(env.get("HOME").cloned().unwrap_or_default());
-            devin::command_line(
-                spec,
-                model.as_deref(),
-                options,
-                prompt,
-                &folder,
-                home.path(),
-                &spec.workdir,
-                &user_home,
-            )?
-        }
-        // Its settings are the user's, from the home its login is linked from.
-        (Agent::Cursor { model, options }, None) => cursor::command_line(
-            model.as_deref(),
-            options,
-            home.path(),
-            &cursor::user_settings(&user_home),
-        )?,
-        _ => unreachable!("every other agent was refused above"),
+    let run_home = PathBuf::from(env.get("HOME").cloned().unwrap_or_default());
+    let dirs = Dirs {
+        folder: &folder,
+        home: home.path(),
+        start: &spec.workdir,
+        run_home: Some(&run_home),
+        user_home: Some(&user_home),
     };
+    let line = command_line(spec, prompt, &dirs)?;
     write_files(&line.files)?;
     let (stdin, stream) = stream(spec, cli, prompt, &folder, &line);
     env.extend(line.env);

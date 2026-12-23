@@ -47,7 +47,7 @@ use serde_json::{Map, Value, json};
 
 use super::CommandLine;
 use crate::error::Error;
-use crate::spec::{Agent, CodexOptions, Level, Placement, RunSpec, Settings};
+use crate::spec::{CodexOptions, Level, RunSpec, Settings};
 
 /// Level `none`'s deny-by-default permission profile: commands may read only the workdir and
 /// the minimal OS runtime paths; `CODEX_HOME` is outside what they may read.
@@ -72,28 +72,6 @@ pub(crate) const ANSWER_FILE: &str = "answer.txt";
 /// The schema file Codex reads, in the run's folder.
 pub(crate) const SCHEMA_FILE: &str = "answer-schema.json";
 
-/// Refuses what a one-shot Codex run can't do, before anything is written.
-pub(crate) fn refuse(spec: &RunSpec) -> Result<(), Error> {
-    if let Agent::Codex { options, .. } = &spec.agent
-        && options.context_budget.is_some()
-    {
-        return Err(Error::refused(
-            "codex: run_once takes no context_budget; a thread's auto-compaction limit needs a \
-             session",
-        ));
-    }
-    match spec.profile.level {
-        Level::Ask => Err(Error::refused(
-            "codex: level ask needs someone to answer approvals, which run_once hasn't; use a \
-             session",
-        )),
-        Level::Full if !matches!(spec.placement, Placement::Provider(_)) => Err(Error::refused(
-            "codex: run_once runs level full only on a provider, even with allow_full_locally",
-        )),
-        Level::None | Level::ReadOnly | Level::Auto | Level::Full => Ok(()),
-    }
-}
-
 /// Codex's command line for `spec`, starting in `workdir`, with its answer and schema files in
 /// the run's `folder`: the schema file to write, and the answer file to read.
 pub(crate) fn command_line(
@@ -103,7 +81,6 @@ pub(crate) fn command_line(
     folder: &Path,
     workdir: &Path,
 ) -> Result<CommandLine, Error> {
-    refuse(spec)?;
     let profile = &spec.profile;
     let config = |args: &mut Vec<String>, value: String| args.extend(["-c".into(), value]);
     let mut args: Vec<String> = vec!["exec".into()];
@@ -174,7 +151,7 @@ pub(crate) fn command_line(
         }
         // Its sandbox off: a provider's environment is the sandbox.
         Level::Full => args.push("--dangerously-bypass-approvals-and-sandbox".into()),
-        Level::Ask => unreachable!("refused above"),
+        Level::Ask => unreachable!("run_once refuses level ask"),
     }
     for name in &options.disabled_mcp_servers {
         config(&mut args, format!("mcp_servers.{name}.enabled=false"));

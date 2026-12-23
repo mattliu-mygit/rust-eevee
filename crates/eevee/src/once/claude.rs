@@ -24,20 +24,18 @@
 //! too); at `read_only` it loads only the workdir's project settings
 //! (`--setting-sources project`), so no allow rule of the user's approves a command while a
 //! product can still give the run skills in the workdir's `.claude/skills`; a workdir holding
-//! settings of its own (`.claude/settings.json` or `.claude/settings.local.json`) is refused here,
-//! since this form loads them. At `auto` and `full`, `settings: none` loads those project
+//! settings of its own (`.claude/settings.json` or `.claude/settings.local.json`) is refused
+//! (`spec::check`'s rules for `run_once`), since this form loads them. At `auto` and `full`, `settings: none` loads those project
 //! settings too, and no MCP server (`--strict-mcp-config`): it runs only on a provider, whose
 //! fresh home holds nothing of the user's. `read_only` with `settings: user`, and `auto` with
 //! `settings: none` on this machine, are refused ([`crate::spec::RunSpec::check`]).
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use super::CommandLine;
 use crate::error::Error;
-use crate::spec::{
-    CLAUDE_WEB_TOOLS, ClaudeOptions, Effort, Level, Placement, RunSpec, Settings, project_config,
-};
+use crate::spec::check::CLAUDE_WEB_TOOLS;
+use crate::spec::{ClaudeOptions, Effort, Level, RunSpec, Settings};
 
 pub(crate) fn command_line(
     spec: &RunSpec,
@@ -45,24 +43,6 @@ pub(crate) fn command_line(
     options: &ClaudeOptions,
 ) -> Result<CommandLine, Error> {
     let profile = &spec.profile;
-    let on_provider = matches!(spec.placement, Placement::Provider(_));
-    if options.context_budget.is_some() {
-        return Err(Error::refused(
-            "claude: run_once takes no context_budget; a session's auto-compaction window \
-             needs a session",
-        ));
-    }
-    if options.session_id.is_some() {
-        return Err(Error::refused(
-            "claude: run_once takes no session_id; only a session opens one under its id",
-        ));
-    }
-    if options.report_settings {
-        return Err(Error::refused(
-            "claude: run_once takes no report_settings; only a session's turns read Claude's \
-             settings",
-        ));
-    }
     let mut args: Vec<String> = ["-p", "--output-format", "stream-json", "--verbose"]
         .map(String::from)
         .to_vec();
@@ -111,12 +91,6 @@ pub(crate) fn command_line(
             ]);
         }
         Level::Auto | Level::Full => {
-            if profile.level == Level::Full && !on_provider {
-                return Err(Error::refused(
-                    "claude: run_once runs level full only on a provider, even with \
-                     allow_full_locally",
-                ));
-            }
             if let Some(tools) = &options.tools {
                 args.extend(["--tools".into(), tools.join(",")]);
             } else if !profile.web {
@@ -133,12 +107,7 @@ pub(crate) fn command_line(
                 args.push("--strict-mcp-config".into());
             }
         }
-        Level::Ask => {
-            return Err(Error::refused(
-                "claude: level ask needs someone to answer approvals, which run_once hasn't; \
-                 use a session",
-            ));
-        }
+        Level::Ask => unreachable!("run_once refuses level ask"),
     }
     match (profile.level, profile.settings) {
         (Level::None, Settings::None) => {
@@ -148,7 +117,6 @@ pub(crate) fn command_line(
             args.extend(["--setting-sources", "user"].map(String::from));
         }
         (_, Settings::None) => {
-            refuse_project_settings(&spec.workdir)?;
             args.extend(["--setting-sources", "project"].map(String::from));
         }
         (_, Settings::User) => {}
@@ -197,23 +165,6 @@ pub(crate) fn command_line(
         env,
         ..CommandLine::default()
     })
-}
-
-/// The project settings files Claude reads from a workdir's `.claude`.
-const PROJECT_SETTINGS: [&str; 2] = ["settings.json", "settings.local.json"];
-
-/// Refuses a workdir holding project settings of its own, which `--setting-sources project`
-/// would load: their allow rules would approve commands and their hooks would run.
-fn refuse_project_settings(workdir: &Path) -> Result<(), Error> {
-    for file in PROJECT_SETTINGS {
-        if let Some(found) = project_config(workdir, &format!(".claude/{file}")) {
-            return Err(Error::refused(format!(
-                "claude can't keep settings: none in a workdir with settings of its own: \
-                     {found}, with its allow rules and hooks"
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// The value Claude's `--effort` takes for `effort`; Claude Code 2.1.314 takes all but

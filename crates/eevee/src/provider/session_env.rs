@@ -13,9 +13,7 @@ use eevee_sandbox::types::{EnvironmentId, ExecRequest};
 
 use super::environment::{Notes, OpenEnvironment};
 use super::exec::{Command, run_command};
-use super::prepare::{
-    Layout, Prepared, check_saved_outputs, environment, prepare, redacted_secrets, refuse,
-};
+use super::prepare::{Layout, Prepared, environment, prepare, redacted_secrets, refuse};
 use super::redact::stream_command;
 use super::retry::{GaveUp, Retries};
 use super::session;
@@ -88,13 +86,9 @@ impl SessionEnvironment {
     /// In the product's own environment (`ProviderPlacement::environment`), which a session
     /// without carry may use, nothing is created: it is set up as a run's there is, and its
     /// outputs and after commands come back once, at [`SessionEnvironment::finish`].
-    /// Refused besides what a run refuses: a provider without stdin; the product's environment
-    /// with session carry, since a carried session pauses by deleting its environment; outputs
-    /// and after commands without session carry outside the product's environment, as they run
-    /// at each save, and outputs without a folder to come back into ([`check_saved_outputs`]);
-    /// and session carry without `keep_session`; without carry, `keep_session` is Claude's
-    /// alone, whose turns resume the session the turn before saved there, which ends with the
-    /// environment, or with the run's folder in the product's.
+    /// What a session's spec can't have there was refused before
+    /// ([`crate::spec::RunSpec::check_for`]); this refuses what the provider can't do for it,
+    /// as for a run, and a provider without stdin, where the agent reads its messages.
     pub(crate) fn open(
         spec: &RunSpec,
         placement: &ProviderPlacement,
@@ -103,21 +97,7 @@ impl SessionEnvironment {
         folder: &Path,
         notes: Notes,
     ) -> Result<(SessionEnvironment, CommandLine), Error> {
-        if placement.environment.is_some() && placement.session.is_some() {
-            return Err(Error::refused(format!(
-                "{}: a session that carries its session (ProviderPlacement::session) pauses by \
-                 deleting its environment, so it can't use the product's own \
-                 (ProviderPlacement::environment); one without carry can, and never pauses",
-                cli.binary()
-            )));
-        }
-        if cli == Cli::Claude && spec.profile.keep_session && placement.session.is_none() {
-            let mut kept = spec.clone();
-            kept.profile.keep_session = false;
-            refuse(&kept, placement, cli)?;
-        } else {
-            refuse(spec, placement, cli)?;
-        }
+        refuse(spec, placement, cli)?;
         let name = cli.binary();
         let provider = &placement.provider;
         let capabilities = provider.capabilities();
@@ -127,13 +107,6 @@ impl SessionEnvironment {
                  messages"
             )));
         }
-        if placement.session.is_some() && !spec.profile.keep_session {
-            return Err(Error::refused(format!(
-                "{name}: a session that carries its session (ProviderPlacement::session) must \
-                 keep it (keep_session: true), or there is nothing to resume"
-            )));
-        }
-        check_saved_outputs(spec, placement, name)?;
         let lifetime = capabilities.max_lifetime_seconds;
         let prepared = prepare(spec, placement, cli, lifetime, |layout, _| {
             line(&layout.home(cli))

@@ -1,7 +1,7 @@
 //! Cursor's print-mode command line (`agent -p`) for a run spec.
 //!
 //! The only form is level `none` with `settings: none` ([`crate::spec::RunSpec::check`] refuses
-//! every other but `ask`, which runs only as a session, and [`refuse`] refuses that): Cursor's
+//! every other but `ask`, which runs only as a session, and `run_once` refuses that): Cursor's
 //! tools are off only by its settings, so `none` is four things: its read-only ask mode
 //! (`--mode ask`); an isolated home that links only Cursor's login and holds the user's own
 //! `cli-config.json` with permissions that deny every shell command, read, and write
@@ -22,7 +22,7 @@ use serde_json::{Map, Value, json};
 
 use super::{CommandLine, NO_TOOLS};
 use crate::error::Error;
-use crate::spec::{CursorOptions, Level, RunSpec};
+use crate::spec::{CursorOptions, RunSpec};
 
 /// Cursor's settings, under a home.
 const CONFIG: &str = ".cursor/cli-config.json";
@@ -49,18 +49,6 @@ pub(crate) fn none_home_file(home: &Path, user: &Value) -> Result<(PathBuf, Vec<
     let text = serde_json::to_string(&none_config(user))
         .map_err(|e| Error::failed(format!("can't write Cursor's settings: {e}")))?;
     Ok((home.join(CONFIG), text.into_bytes()))
-}
-
-/// Refuses what a one-shot Cursor run can't do, before anything is written: every level but
-/// `none` ([`crate::spec::RunSpec::check`] allows `ask` for a session).
-pub(crate) fn refuse(spec: &RunSpec) -> Result<(), Error> {
-    match spec.profile.level {
-        Level::None => Ok(()),
-        level => Err(Error::refused(format!(
-            "cursor runs only level none in run_once, not {}; ask runs as a session",
-            level.name()
-        ))),
-    }
 }
 
 /// The user's own Cursor settings under `user_home`; settings that are missing or aren't JSON

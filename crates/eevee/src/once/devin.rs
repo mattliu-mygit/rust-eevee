@@ -61,7 +61,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::{CommandLine, NO_TOOLS};
+use super::{CommandLine, Dirs, NO_TOOLS};
 use crate::error::Error;
 use crate::spec::{DevinOptions, Level, RunSpec, Settings};
 use eevee_os::process::{self, Limits};
@@ -149,45 +149,29 @@ fn tools_config() -> Value {
     })
 }
 
-/// Refuses what a one-shot Devin run can't do, before anything is written.
-pub(crate) fn refuse(spec: &RunSpec) -> Result<(), Error> {
-    match spec.profile.level {
-        Level::Ask => Err(Error::refused(
-            "devin: level ask needs someone to answer approvals, which run_once hasn't; use a \
-             session",
-        )),
-        // Whether full may run here is RunSpec::check's to say.
-        Level::None | Level::ReadOnly | Level::Auto | Level::Full => Ok(()),
-    }
-}
-
-/// Devin's command line for `spec`, starting in `workdir`, with its prompt file and config to
-/// write: the prompt in the run's `folder`, the config in `home` with `settings: none`, else in
-/// `folder` from the user's config under `user_home`. Its outputs are the export, in `folder`,
-/// and the answer file, when the spec names one.
-#[allow(clippy::too_many_arguments)]
+/// Devin's command line for `spec`, starting in `dirs.start`, with its prompt file and config
+/// to write: the prompt in the run's folder, the config in the CLI's home with `settings: none`,
+/// else in the run's folder from the user's config under the `HOME` the run gets. Its outputs are the
+/// export, in the run's folder, and the answer file, when the spec names one.
 pub(crate) fn command_line(
     spec: &RunSpec,
     model: Option<&str>,
     options: &DevinOptions,
     prompt: &str,
-    folder: &Path,
-    home: &Path,
-    workdir: &Path,
-    user_home: &Path,
+    dirs: &Dirs,
 ) -> Result<CommandLine, Error> {
-    refuse(spec)?;
+    let (folder, home) = (dirs.folder, dirs.home);
     let profile = &spec.profile;
-    let (config, text) = match (profile.settings, profile.level) {
-        (Settings::None, Level::None) => none_home_file(home)?,
-        (Settings::None, _) => tools_home_file(home, spec, options)?,
-        (Settings::User, _) => {
-            let path = folder.join(CONFIG_FILE);
-            let config = user_config(&user_home.join(USER_CONFIG), &path, spec, options)?;
-            let mut text = serde_json::to_string_pretty(&config)
-                .map_err(|e| Error::failed(format!("can't write Devin's config: {e}")))?;
-            text.push('\n');
-            (path, text)
+    let (config, text) = match (profile.settings, profile.level, dirs.run_home) {
+        (Settings::None, Level::None, _) => none_home_file(home)?,
+        (Settings::None, _, _) => tools_home_file(home, spec, options)?,
+        (Settings::User, _, Some(user_home)) => user_config_file(user_home, folder, spec, options)?,
+        // A provider's environment holds none of the user's config.
+        (Settings::User, _, None) => {
+            return Err(Error::refused(
+                "devin can't keep settings: user on a provider: the user's config exists only on \
+                 this machine",
+            ));
         }
     };
     let prompt_file = folder.join(PROMPT_FILE);
@@ -202,7 +186,7 @@ pub(crate) fn command_line(
         Level::ReadOnly => "accept-edits",
         Level::Auto => "smart",
         Level::Full => "dangerous",
-        Level::Ask => unreachable!("refused above"),
+        Level::Ask => unreachable!("run_once refuses level ask"),
     };
     let mut args: Vec<String> = vec!["-p".into()];
     if let Some(model) = model {
@@ -228,7 +212,7 @@ pub(crate) fn command_line(
     if let Some(dir) = &options.sessions_dir {
         env.insert(SESSIONS_DIR.into(), dir.display().to_string());
     }
-    let answer_file = options.answer_file.as_ref().map(|f| workdir.join(f));
+    let answer_file = options.answer_file.as_ref().map(|f| dirs.start.join(f));
     let mut outputs = vec![folder.join(EXPORT_FILE)];
     outputs.extend(answer_file.clone());
     Ok(CommandLine {
@@ -252,6 +236,22 @@ fn prompt_text(spec: &RunSpec, prompt: &str) -> String {
     }
     parts.push(prompt);
     parts.join("\n\n")
+}
+
+/// The config of a run with the user's settings: the user's own under `user_home` with the
+/// run's rules ([`user_config`]), to be written in the run's `folder`: its path and text.
+pub(crate) fn user_config_file(
+    user_home: &Path,
+    folder: &Path,
+    spec: &RunSpec,
+    options: &DevinOptions,
+) -> Result<(PathBuf, String), Error> {
+    let path = folder.join(CONFIG_FILE);
+    let config = user_config(&user_home.join(USER_CONFIG), &path, spec, options)?;
+    let mut text = serde_json::to_string_pretty(&config)
+        .map_err(|e| Error::failed(format!("can't write Devin's config: {e}")))?;
+    text.push('\n');
+    Ok((path, text))
 }
 
 /// The user's config at `path` (none when it doesn't exist) with the run's rules, to be written

@@ -172,8 +172,7 @@ use super::{now_seconds, path_text, relative, whole_seconds};
 use crate::error::{Error, Kind, Stage};
 use crate::events::{EndReason, Event};
 use crate::once::{
-    CommandLine, Ended, Outcome, Ran, Shared, codex, cursor, devin, finish, run_folder, stream,
-    transcript,
+    Dirs, Ended, Outcome, Ran, Shared, command_line, finish, run_folder, stream, transcript,
 };
 use crate::registry::Cli;
 use crate::spec::{Agent, Level, ProviderPlacement, RunSpec};
@@ -182,9 +181,7 @@ use crate::spec::{Agent, Level, ProviderPlacement, RunSpec};
 const STDOUT_FILE: &str = "stdout.log";
 const STDERR_FILE: &str = "stderr.log";
 
-/// [`crate::once::run_once`] on `placement`, once the spec is checked; `claude_line` is Claude's
-/// command line, built before anything else.
-#[allow(clippy::too_many_arguments)]
+/// [`crate::once::run_once`] on `placement`, once the spec is checked.
 pub(crate) fn run_once(
     spec: &RunSpec,
     placement: &ProviderPlacement,
@@ -192,20 +189,11 @@ pub(crate) fn run_once(
     cancel: &AtomicBool,
     events: Option<&mpsc::Sender<Event>>,
     cli: Cli,
-    claude_line: Option<CommandLine>,
     validator: Option<&jsonschema::Validator>,
 ) -> Result<Outcome, Error> {
     let stage = Cell::new(None);
     run_staged(
-        spec,
-        placement,
-        prompt,
-        cancel,
-        events,
-        cli,
-        claude_line,
-        validator,
-        &stage,
+        spec, placement, prompt, cancel, events, cli, validator, &stage,
     )
     .map_err(|error| error.or_stage(stage.get()))
 }
@@ -219,50 +207,21 @@ fn run_staged(
     cancel: &AtomicBool,
     events: Option<&mpsc::Sender<Event>>,
     cli: Cli,
-    claude_line: Option<CommandLine>,
     validator: Option<&jsonschema::Validator>,
     stage: &Cell<Option<Stage>>,
 ) -> Result<Outcome, Error> {
     let provider = &placement.provider;
     refuse(spec, placement, cli)?;
-    if placement
-        .session
-        .as_ref()
-        .is_some_and(|s| s.outputs.is_some())
-    {
-        return Err(Error::refused(format!(
-            "{}: SessionCarry::outputs is a session's: a run's outputs come back in \
-             Outcome::outputs",
-            cli.binary()
-        )));
-    }
     let lifetime = lifetime_seconds(spec, placement.setup_timeout);
     let prepared = prepare(spec, placement, cli, lifetime, |layout, start| {
-        match (&spec.agent, claude_line) {
-            (_, Some(line)) => Ok(line),
-            (Agent::Codex { model, options }, None) => {
-                codex::command_line(spec, model.as_deref(), options, &layout.folder(), start)
-            }
-            (Agent::Devin { model, options }, None) => devin::command_line(
-                spec,
-                model.as_deref(),
-                options,
-                prompt,
-                &layout.folder(),
-                &layout.home(cli),
-                start,
-                // Never read: `settings: user` was refused above, as the user's home stays here.
-                &layout.home(cli),
-            ),
-            // The user's own Cursor settings stay on this machine too.
-            (Agent::Cursor { model, options }, None) => cursor::command_line(
-                model.as_deref(),
-                options,
-                &layout.home(cli),
-                &serde_json::Value::Null,
-            ),
-            _ => unreachable!("every other agent was refused before"),
-        }
+        let dirs = Dirs {
+            folder: &layout.folder(),
+            home: &layout.home(cli),
+            start,
+            run_home: None,
+            user_home: None,
+        };
+        command_line(spec, prompt, &dirs)
     })?;
     let Prepared {
         layout,

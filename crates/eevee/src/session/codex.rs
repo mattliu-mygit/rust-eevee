@@ -251,47 +251,6 @@ const RESULT_FIELDS: [&str; 10] = [
     "success",
 ];
 
-/// Refuses what a Codex session can't keep, before anything starts.
-pub(super) fn refuse(spec: &RunSpec) -> Result<(), Error> {
-    let profile = &spec.profile;
-    // `network: false` at full is RunSpec::check's to refuse (`check_codex`).
-    let disabled = match &spec.agent {
-        Agent::Codex { options, .. } => options.disabled_mcp_servers.as_slice(),
-        _ => &[],
-    };
-    for server in &spec.additions.mcp_servers {
-        // The name is a key of the thread's config, a dotted path, as `disabled_mcp_servers`'.
-        if server.name.is_empty()
-            || !(server.name.bytes()).all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Err(Error::refused(format!(
-                "codex: a session starts only MCP servers named with letters, digits, - and _, \
-                 not {:?}",
-                server.name
-            )));
-        }
-        if disabled.contains(&server.name) {
-            return Err(Error::refused(format!(
-                "codex: the MCP server {} is both in additions.mcp_servers and \
-                 options.disabled_mcp_servers",
-                server.name
-            )));
-        }
-        if server.command.is_empty() {
-            return Err(Error::refused(format!(
-                "codex: the MCP server {} has no command",
-                server.name
-            )));
-        }
-    }
-    if spec.resume.is_some() && !profile.keep_session {
-        return Err(Error::refused(
-            "codex can't resume a thread with keep_session: false: a resumed thread is kept",
-        ));
-    }
-    Ok(())
-}
-
 /// The app-server's command line for `spec`.
 pub(super) fn command_line(
     spec: &RunSpec,
@@ -374,17 +333,21 @@ fn call(conn: &Conn, method: &str, params: Value) -> Result<Value, Error> {
     })
 }
 
-/// Starts Codex's app-server for `spec` and opens its thread: a new one, or `resume`.
-pub(super) fn open(
-    spec: &RunSpec,
-    resume: Option<&str>,
-    resumed: Option<&Transcript>,
-) -> Result<Session, Error> {
+/// Starts Codex's app-server for `spec` and opens its thread: a new one, or `spec.resume`, its
+/// transcript going on in `resumed` when given.
+pub(super) fn open(spec: &RunSpec, resumed: Option<&Transcript>) -> Result<Session, Error> {
     let (conn, transcript) = Conn::spawn(spec, Some(Cli::Codex), None, None, resumed)?;
     // From here on, dropping the session stops Codex.
     let mut session = Session::new(Link::Agent(Arc::clone(&conn)), transcript);
-    let opened = initialize(&conn)
-        .and_then(|user_agent| open_thread(&mut session, spec, resume, &conn, &user_agent));
+    let opened = initialize(&conn).and_then(|user_agent| {
+        open_thread(
+            &mut session,
+            spec,
+            spec.resume.as_deref(),
+            &conn,
+            &user_agent,
+        )
+    });
     match opened {
         Ok(()) => Ok(session),
         Err(error) => Err(error.with_transcript(&session.transcript)),

@@ -140,9 +140,11 @@ command line or protocol per level; keep them current with the code.
 ### Fail closed
 
 When a CLI can't enforce what a spec asks for, eevee refuses the run (`Kind::Refused`, naming the
-CLI and the setting) rather than running it with a weaker restriction. `RunSpec::check` holds the
-rules that depend only on the spec and the workdir; `run_once` and `Session` refuse what their
-mode can't do. A new form a product needs is added with its test, not allowed by default. The
+CLI and the setting) rather than running it with a weaker restriction. Every rule for an option
+is written once, in `src/spec/check.rs`: `RunSpec::check` holds those that hold whatever runs
+the spec, and `RunSpec::check_for` adds those of `run_once`, of a session, and of a shared Codex
+app-server; only what depends on a CLI's version, a provider's capabilities, or a running agent
+is refused where that is known. A new form a product needs is added with its test, not allowed by default. The
 same goes elsewhere: a structured answer that doesn't fit its schema is `answer_invalid`; a
 user's config eevee must edit and can't read is refused, not dropped; an approval request left
 unanswered, cancelled, or cut off by a turn's end is denied, never approved; an event an adapter
@@ -163,7 +165,7 @@ Some rules look odd until you see what they close:
   MCP server fails where the environment reaches only the CLI's hosts (a review's); README's
   "Levels on a provider" says what loads. A folder on the way to such
   config that isn't a plain folder, such as a link, is refused too, since the check can't follow
-  it where the CLI would (`spec::project_config`). Devin's prompt file and Cursor's
+  it where the CLI would (`spec::check::project_config`). Devin's prompt file and Cursor's
   run folder must not sit inside the workdir, and an answer file that already exists is refused,
   since an earlier run's answer could become this one's. A provider run that starts in its snapshot
   (`ProviderPlacement::start_in`), which this machine can't see, has the same checks made in the
@@ -384,7 +386,7 @@ adopting a new version of a CLI, check on a real install, by hand and outside th
    fixture when its shape changed, and keep the old one while products may run the old version.
 3. Where it keeps its login, settings, project config, and sessions: the isolated homes
    (`src/home.rs`), the login variables (`src/env.rs`), and the refusals that look for project
-   config (`src/spec.rs`) depend on them.
+   config (`src/spec/check.rs`) depend on them.
 4. Version-specific rules, such as Codex's `context_budget`, which `src/session/codex.rs` sets
    from 0.153.4 through Codex's last tested version: check that the new version's config still
    has `model_auto_compact_token_limit` and that `thread/start` and `thread/resume` still take a

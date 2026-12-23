@@ -29,6 +29,15 @@ impl Cli {
         }
     }
 
+    /// The CLI's name in eevee's messages and a provider's labels: its binary's, but Cursor's,
+    /// whose binary is `agent`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Cli::Cursor => "cursor",
+            cli => cli.binary(),
+        }
+    }
+
     /// The CLI's binary: the first executable file named [`Cli::binary`] in the folders of
     /// `path`, a `PATH` value; `CliMissing` naming the binary when none is.
     pub fn check(self, path: &OsStr) -> Result<PathBuf, Error> {

@@ -919,6 +919,26 @@ fn a_nul_byte_in_a_command_or_path_is_refused_naming_its_field() {
 }
 
 #[test]
+fn a_start_folder_that_isnt_utf8_is_refused_by_name() {
+    // The start folder goes to the environment as text: one that isn't UTF-8 would change on
+    // the way, and the CLI would start somewhere the spec didn't name.
+    use std::os::unix::ffi::OsStringExt;
+    let world = World::new("start-in-not-utf8");
+    let provider = world.provider();
+    let mut spec = world.spec(claude(), Level::None, &provider);
+    placement(&mut spec).from_snapshot = Some("snap".into());
+    placement(&mut spec).start_in = Some(std::path::PathBuf::from(std::ffi::OsString::from_vec(
+        b"/workspace/bad-\xff-name".to_vec(),
+    )));
+    let error = spec.check().unwrap_err();
+    assert_eq!(error.kind, Kind::Refused, "{error}");
+    for word in ["placement.start_in", "UTF-8", "bad-"] {
+        assert!(error.message.contains(word), "{word:?} in {error}");
+    }
+    assert!(world.sent("create").is_empty());
+}
+
+#[test]
 fn a_nul_byte_in_a_variable_names_the_variable_never_its_value() {
     // A variable's value can be a token: the refusal names the map and the variable only.
     let world = World::new("nul-byte-variable");

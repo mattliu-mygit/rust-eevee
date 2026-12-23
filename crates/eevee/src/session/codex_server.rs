@@ -63,7 +63,8 @@ use crate::error::{Error, Kind, tail};
 use crate::home::RunHome;
 use crate::once::{Transcript, run_folder};
 use crate::registry::Cli;
-use crate::spec::{Additions, Agent, Placement, RunSpec};
+use crate::spec::check::Usage;
+use crate::spec::{Additions, Agent, RunSpec};
 use crate::version::Checked;
 use eevee_os::process::{GRACE, POLL};
 
@@ -172,19 +173,10 @@ impl CodexServer {
     /// checked here, since each session's own spec sets them. Refused as a session's spec
     /// would be, and on a provider, or with `resume` set.
     pub fn start(spec: &RunSpec) -> Result<Arc<CodexServer>, Error> {
-        spec.check()?;
+        spec.check_for(Usage::Shared)?;
         let Agent::Codex { model, options } = &spec.agent else {
-            return Err(Error::refused(
-                "a shared app-server runs Codex; this spec runs another agent",
-            ));
+            unreachable!("a shared app-server refuses another agent");
         };
-        if !matches!(spec.placement, Placement::Local) {
-            return Err(Error::refused(
-                "codex: a shared app-server runs only on this machine; on a provider each \
-                 session runs its own",
-            ));
-        }
-        super::refuse(spec)?;
         if spec.resume.is_some() {
             return Err(Error::refused(
                 "codex: a shared app-server opens no thread; resume one with \

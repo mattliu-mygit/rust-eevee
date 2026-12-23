@@ -16,7 +16,7 @@ use crate::error::Error;
 use crate::home::user_home_in;
 use crate::once::CommandLine;
 use crate::registry::Cli;
-use crate::spec::{Placement, ProviderPlacement, RunSpec, SNAPSHOT_FOLDER, Settings};
+use crate::spec::{Placement, ProviderPlacement, RunSpec, SNAPSHOT_FOLDER};
 
 /// Where each run's files go in its environment, followed by a random name.
 pub(crate) const ROOT_PREFIX: &str = "/tmp/eevee-run-";
@@ -93,111 +93,11 @@ pub(super) fn prepare(
     })
 }
 
-/// Refuses a session's after commands and outputs it can't run or bring back: they run at each
-/// save ([`SessionEnvironment::save_session`](super::session_env::SessionEnvironment::save_session)), so only with session carry, or once, at its
-/// finish, in the product's own environment ([`SessionEnvironment::finish`](super::session_env::SessionEnvironment::finish)); and the outputs need
-/// a folder that exists to come back into ([`SessionCarry::outputs`](crate::spec::SessionCarry::outputs)), each under a file name of
-/// its own.
-pub(super) fn check_saved_outputs(
-    spec: &RunSpec,
-    placement: &ProviderPlacement,
-    name: &str,
-) -> Result<(), Error> {
-    let Some(carry) = &placement.session else {
-        // In the product's own environment they come back once, at the session's finish.
-        if placement.environment.is_some() {
-            return Ok(());
-        }
-        if !placement.outputs.is_empty() || !spec.after.is_empty() {
-            return Err(Error::refused(format!(
-                "{name}: a session on a provider runs its after commands and reads back its \
-                 outputs at each save of its session, so they need session carry \
-                 (ProviderPlacement::session), or the product's own environment \
-                 (ProviderPlacement::environment), where they come back at Session::finish"
-            )));
-        }
-        return Ok(());
-    };
-    if placement.outputs.is_empty() {
-        return Ok(());
-    }
-    let Some(folder) = &carry.outputs else {
-        return Err(Error::refused(format!(
-            "{name}: a session's outputs come back at each save into SessionCarry::outputs, \
-             which names no folder"
-        )));
-    };
-    if !folder.is_dir() {
-        return Err(Error::refused(format!(
-            "{name}: the session's outputs can't come back into {}: it isn't a folder",
-            folder.display()
-        )));
-    }
-    // By name in lower case: a folder that ignores case, as macOS's do, holds Notes.md and
-    // notes.md as one file.
-    let mut names = std::collections::BTreeMap::new();
-    for output in &placement.outputs {
-        let Some(file) = output.file_name() else {
-            return Err(Error::refused(format!(
-                "{name}: the session's output {} has no file name to come back under",
-                output.display()
-            )));
-        };
-        let file = file.to_string_lossy();
-        if let Some(earlier) = names.insert(file.to_lowercase(), file.clone()) {
-            let named = if earlier == file {
-                format!("{file}, and each comes back under its file name")
-            } else {
-                format!(
-                    "{earlier} and {file}, and each comes back under its file name, which a \
-                     folder that ignores case holds as one"
-                )
-            };
-            return Err(Error::refused(format!(
-                "{name}: two of the session's outputs are named {named}"
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Refuses what a provider run can't keep, before anything is created.
+/// Refuses what the provider can't do for a run of `cli`, before anything is created: what
+/// depends only on the spec is [`RunSpec::check_for`]'s.
 pub(super) fn refuse(spec: &RunSpec, placement: &ProviderPlacement, cli: Cli) -> Result<(), Error> {
-    let provider = &placement.provider;
-    let name = cli.binary();
-    if spec.profile.settings == Settings::User {
-        return Err(Error::refused(format!(
-            "{name} can't keep settings: user on a provider: the user's settings, rules, MCP \
-             servers, and plugins exist only on this machine; use settings: none"
-        )));
-    }
-    let carried = placement.session.is_some();
-    if spec.profile.keep_session && !carried {
-        return Err(Error::refused(format!(
-            "{name} can't keep_session on a provider without session carry \
-             (ProviderPlacement::session): its environment, and the session in it, is deleted \
-             when the run ends"
-        )));
-    }
-    if spec.resume.is_some() && !carried {
-        return Err(Error::refused(format!(
-            "{name} can't resume on a provider without session carry \
-             (ProviderPlacement::session): a new environment holds no session"
-        )));
-    }
-    if carried && cli.session_paths().is_none() {
-        return Err(Error::refused(format!(
-            "{name} can't carry a session on a provider: eevee doesn't know its session store"
-        )));
-    }
-    if spec.additions.env.contains_key(cli.secret()) {
-        return Err(Error::refused(format!(
-            "additions.env sets {}, which the provider sets from {name}'s login secret",
-            cli.secret()
-        )));
-    }
-    refuse_secrets(spec, placement, cli)?;
-    let capabilities = provider.capabilities();
+    let name = cli.name();
+    let capabilities = placement.provider.capabilities();
     if !capabilities.network_allowlist {
         return Err(Error::refused(format!(
             "the provider has no network allowlist, so it can't keep {name} to its hosts"
@@ -232,41 +132,6 @@ pub(super) fn refuse(spec: &RunSpec, placement: &ProviderPlacement, cli: Cli) ->
     Ok(())
 }
 
-/// Refuses the placement's other secrets (`ProviderPlacement::secrets`) that the provider couldn't
-/// give, or that would take a variable the run sets: a name that isn't a variable's, the CLI's
-/// own login, a name given twice, and one `additions.env` sets. [`secrets_clash`] refuses those
-/// eevee's own variables set, once they are known.
-fn refuse_secrets(spec: &RunSpec, placement: &ProviderPlacement, cli: Cli) -> Result<(), Error> {
-    let name = cli.binary();
-    let mut seen = std::collections::BTreeSet::new();
-    for secret in &placement.secrets {
-        if !variable_name(secret) {
-            return Err(Error::refused(format!(
-                "placement.secrets: {secret:?} isn't a variable name (letters, digits, and `_`, \
-                 not starting with a digit), which the provider gives it as"
-            )));
-        }
-        if secret == cli.secret() {
-            return Err(Error::refused(format!(
-                "placement.secrets names {secret}, {name}'s login secret, which the run names \
-                 already"
-            )));
-        }
-        if !seen.insert(secret.as_str()) {
-            return Err(Error::refused(format!(
-                "placement.secrets names {secret} twice"
-            )));
-        }
-        if spec.additions.env.contains_key(secret) {
-            return Err(Error::refused(format!(
-                "additions.env sets {secret}, which the provider sets from the secret \
-                 placement.secrets names"
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// Refuses a secret of the placement's (`ProviderPlacement::secrets`) that one of the CLI's
 /// variables there, `env`, would set, such as `HOME` or the dead proxy's: the provider refuses a
 /// command's variable that names a secret.
@@ -286,16 +151,6 @@ fn secrets_clash(
         ))),
         None => Ok(()),
     }
-}
-
-/// Whether `name` is a variable's name: ASCII letters, digits, and `_`, not starting with a
-/// digit.
-fn variable_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// The secrets whose values the redaction replaces, as its `<secret>` argument takes them: the
@@ -325,16 +180,6 @@ pub(super) fn reads_stdin(cli: Cli) -> bool {
     cli != Cli::Devin
 }
 
-/// The CLI's name in a label and the run's messages.
-fn job_name(cli: Cli) -> &'static str {
-    match cli {
-        Cli::Claude => "claude",
-        Cli::Codex => "codex",
-        Cli::Devin => "devin",
-        Cli::Cursor => "cursor",
-    }
-}
-
 /// [`crate::once::environment_request`]: the request [`create_request`] makes for a run from a
 /// snapshot, whose workdir is the snapshot's folder whatever the run's layout.
 pub(crate) fn environment_request(
@@ -343,7 +188,6 @@ pub(crate) fn environment_request(
     cli: Cli,
     lifetime: u64,
 ) -> Result<CreateRequest, Error> {
-    refuse_secrets(spec, placement, cli)?;
     create_request(spec, placement, cli, &Layout::new(false)?, lifetime)
 }
 
@@ -367,7 +211,7 @@ fn create_request(
     let mut labels = placement.labels.clone();
     labels
         .entry("job".into())
-        .or_insert_with(|| job_name(cli).into());
+        .or_insert_with(|| cli.name().into());
     // A snapshot is restored into the environment's workdir, so its files keep the paths they
     // had in the setup environment; the CLI starts in the run's own, or in `start_in`.
     let workdir = match placement.from_snapshot {

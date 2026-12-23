@@ -107,7 +107,7 @@ use serde_json::{Map, Value, json};
 use super::remote::Remote;
 use super::{
     Answer, Conn, Done, Link, Pending as Waiting, Reader as AnyReader, Session, State, TurnOptions,
-    Wire, check_options, text_block, transcript_in,
+    Wire, check_options, text_block, transcript_files,
 };
 use crate::env::{parent_of, run_env_from};
 use crate::error::{Error, Kind};
@@ -118,7 +118,8 @@ use crate::home::{RunHome, user_home_in};
 use crate::once::claude::effort_value;
 use crate::once::{CommandLine, Transcript, run_folder};
 use crate::registry::Cli;
-use crate::spec::{Agent, CLAUDE_WEB_TOOLS, ClaudeOptions, Level, Placement, RunSpec, Settings};
+use crate::spec::check::CLAUDE_WEB_TOOLS;
+use crate::spec::{Agent, ClaudeOptions, Level, Placement, RunSpec, Settings};
 use crate::streams::Stream;
 use crate::streams::claude::{AGENT, ClaudeStream, raw, tool_title};
 
@@ -139,13 +140,11 @@ pub(super) enum Opening {
     Resume(String),
 }
 
-/// Opens a Claude session on `spec`, new or resuming `resume`. No Claude runs until a turn:
-/// each turn starts its own ([`Host::turn`]).
-pub(super) fn open(
-    spec: &RunSpec,
-    resume: Option<&str>,
-    resumed: Option<&Transcript>,
-) -> Result<Session, Error> {
+/// Opens a Claude session on `spec`, new or resuming `spec.resume`, its transcript going on in
+/// `resumed` when given. No Claude runs until a turn: each turn starts its own
+/// ([`Host::turn`]).
+pub(super) fn open(spec: &RunSpec, resumed: Option<&Transcript>) -> Result<Session, Error> {
+    let resume = spec.resume.as_deref();
     if spec.placement == Placement::Local {
         // Claude must be there, as a turn would find out.
         let parent = parent_of(spec);
@@ -168,32 +167,17 @@ pub(super) fn open(
         Agent::Claude { options, .. } => options.session_id.as_deref(),
         _ => None,
     };
-    let id = match (resume, chosen) {
-        (Some(_), Some(_)) => {
-            return Err(Error::refused(
-                "claude: session_id names a new session's id; it can't go with resume",
-            ));
-        }
-        (Some(id), None) => id.to_string(),
-        (None, Some(id)) if is_session_id(id) => id.to_string(),
-        (None, Some(id)) => {
-            return Err(Error::refused(format!(
-                "claude: session_id must be a lowercase UUID, not {id:?}"
-            )));
-        }
-        (None, None) => new_session_id()?,
+    // A session_id with resume, or other than a UUID, was refused (`spec::check`).
+    let id = match resume.or(chosen) {
+        Some(id) => id.to_string(),
+        None => new_session_id()?,
     };
     // A session resumed in place goes on in its transcript.
     let (folder, transcript) = match resumed.and_then(|t| Some((t.raw.parent()?, t))) {
         Some((folder, transcript)) => (folder.to_path_buf(), transcript.clone()),
         None => {
             let folder = run_folder(spec, Cli::Claude.binary())?;
-            let transcript = transcript_in(&folder);
-            for path in [&transcript.raw, &transcript.events, &transcript.stderr] {
-                File::create(path)
-                    .map_err(|e| Error::failed(format!("can't write {}: {e}", path.display())))?;
-            }
-            (folder, transcript)
+            (folder.clone(), transcript_files(&folder, false)?.0)
         }
     };
     // On a provider, the session's environment, where each turn's Claude starts.
@@ -840,10 +824,7 @@ pub(super) fn command_line(
             "--allow-dangerously-skip-permissions",
         ],
         Level::None | Level::ReadOnly => {
-            return Err(Error::refused(format!(
-                "claude: a session has no level {} yet",
-                profile.level.name()
-            )));
+            unreachable!("a session refuses levels none and read_only")
         }
     };
     args.extend(mode.iter().map(|a| a.to_string()));
@@ -953,15 +934,6 @@ fn mcp_config(spec: &RunSpec) -> String {
         })
         .collect();
     json!({"mcpServers": servers}).to_string()
-}
-
-/// Whether `id` is a lowercase UUID, as [`ClaudeOptions::session_id`] takes.
-fn is_session_id(id: &str) -> bool {
-    id.len() == 36
-        && id.char_indices().all(|(at, c)| match at {
-            8 | 13 | 18 | 23 => c == '-',
-            _ => c.is_ascii_digit() || ('a'..='f').contains(&c),
-        })
 }
 
 /// A new session id: a random (version 4) UUID, which `--session-id` takes.

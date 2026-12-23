@@ -109,12 +109,12 @@ fn project_names(cli: Cli, level: Level, session: bool) -> Vec<&'static str> {
         Cli::Devin if level == Level::Full => Vec::new(),
         Cli::Devin if level == Level::None => std::iter::once(".devin")
             .chain(
-                (crate::spec::DEVIN_PROJECT_FILES.iter().copied())
+                (crate::spec::check::DEVIN_PROJECT_FILES.iter().copied())
                     .filter(|file| !file.starts_with(".devin/")),
             )
             .collect(),
         Cli::Devin => vec![".devin"],
-        Cli::Cursor => crate::spec::CURSOR_PROJECT_FILES.to_vec(),
+        Cli::Cursor => crate::spec::check::CURSOR_PROJECT_FILES.to_vec(),
     }
 }
 
