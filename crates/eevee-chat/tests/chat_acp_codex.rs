@@ -20,13 +20,14 @@ use eevee_chat::deny::Places;
 use eevee_chat::format::{Chat, Item, Status};
 use eevee_chat::store::{Reply, Steer, Store};
 use eevee_chat::tools::{CHAT_VAR, ToolServer};
-use eevee_chat::{ChatConfig, ChatId, Kind, actions};
+use eevee_chat::{AGENT_VAR, ChatConfig, ChatId, Kind, actions};
 use eevee_sandbox::spawn::Spawn;
 use serde_json::{Value, json};
 
 /// The tool call every test's agent makes, and what it says the tool answered.
 const GREET: &str = r#"mcp chat greet {"name": "Ada"}"#;
-const GREETED: &str = "The tool said: Hello, Ada, from the chat's tool.";
+const GREETED: &str =
+    "The tool said: Hello, Ada, from the chat's tool, which the chat's agent started.";
 
 impl World {
     /// The host's config for chats of `agent` at `ask`, with the tool server `chat`, the reads,
@@ -141,6 +142,11 @@ fn devin_answers_continues_its_session_and_calls_the_products_tools() {
     });
     // One Devin kept the session, at `ask`'s mode, and started the server with the chat's id.
     assert_eq!(world.argvs().len(), 1, "{:?}", world.argvs());
+    // Its environment, which its commands get, as the tool server did, marks the chat's agent.
+    assert_eq!(
+        world.logged("started")[0]["env"][AGENT_VAR],
+        chat.to_string()
+    );
     let new = &world.logged("new")[0]["params"];
     assert_eq!(
         new["mcpServers"],
@@ -422,7 +428,7 @@ fn cursor_asks_a_question_then_its_plan_and_calls_the_products_tools() {
     assert_eq!(world.argvs().len(), 1, "{:?}", world.argvs());
     assert_eq!(
         world.mcp_calls()[0].1,
-        json!("Hello, Ada, from the chat's tool.")
+        json!("Hello, Ada, from the chat's tool, which the chat's agent started.")
     );
 }
 

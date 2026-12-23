@@ -811,7 +811,7 @@ fn the_agent_calls_the_products_tools_without_asking_and_proposes() {
         // ends without waiting on the user called it without asking.
         actions::send(&world.store, &chat, r#"mcp chat greet {"name": "Ada"}"#).unwrap();
         let read = world.ended(&chat, 1);
-        let greeted = "The tool said: Hello, Ada, from the chat's tool.";
+        let greeted = "The tool said: Hello, Ada, from the chat's tool, which the chat's agent started.";
         assert_eq!(
             said(&read),
             [

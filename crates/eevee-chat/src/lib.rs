@@ -25,6 +25,8 @@
 //!   over MCP from the product's binary, with a built-in `propose` that points the user at one
 //!   of the page's buttons. A read-only command preset ([`reads`]) and a base deny list
 //!   ([`deny`]) set what else runs without asking and what never runs, around the chat's level.
+//!   Every session's environment marks the chat's agent ([`AGENT_VAR`]), so a product's
+//!   confirmed action can refuse a run the agent started ([`started_by_agent`]).
 //!
 //! Like the rest of eevee, it is blocking and runs no async runtime.
 
@@ -45,6 +47,27 @@ use std::collections::BTreeMap;
 
 use eevee::spec::{Agent, Level, McpServer, RunSpec};
 use serde::{Deserialize, Serialize};
+
+/// The variable the host sets to the chat's id in every chat session's environment
+/// ([`ChatConfig::session_spec`]), which the agent's CLI passes on to the commands the agent
+/// runs, so a product's command can tell it was started by a chat's agent
+/// ([`started_by_agent`]).
+pub const AGENT_VAR: &str = "EEVEE_CHAT_AGENT";
+
+/// Whether a chat's agent started this process, directly or through its commands: whether
+/// [`AGENT_VAR`] is set. A product's confirmed action (`--print`, then `--expect <fingerprint>`)
+/// refuses `--expect` when it is, since the user confirms such an action on the page, and an
+/// agent whose shell commands run without asking, such as one at `full`, could otherwise run it
+/// from its shell, confirming it itself.
+///
+/// It stops an agent that runs the command by mistake or because a prompt-injected text told it
+/// to, as most would. It isn't a boundary: an agent can unset the variable first, and Codex leaves
+/// it out of its commands when the user's Codex config narrows `shell_environment_policy`
+/// (`inherit = "core"` or `"none"`, or an `include_only` without it). At `full` the boundary is
+/// the deny list ([`ChatConfig::deny`]).
+pub fn started_by_agent() -> bool {
+    std::env::var_os(AGENT_VAR).is_some()
+}
 
 /// A chat's id: 128 random bits as 32 lowercase hex digits. It names the chat's folder in a
 /// [`store::FileStore`], so [`ChatId::from_str`] takes nothing else, such as a path.
@@ -172,7 +195,8 @@ impl ChatConfig {
     /// The tool server gets the chat's id in [`tools::CHAT_VAR`]. Reads a CLI can't take are
     /// left out, which only means it asks more; a deny list a CLI can't take refuses the
     /// session, as does a server name other than letters, digits, `-`, and `_`, or one the
-    /// spec's servers already use. With the deny list, a folder of `profile.folders` that holds,
+    /// spec's servers already use. Every CLI's environment gets the chat's id in [`AGENT_VAR`],
+    /// replacing any the product's spec set. With the deny list, a folder of `profile.folders` that holds,
     /// is, or lies in the product's state folder refuses the session too ([`deny`] says why).
     pub fn session_spec(
         &self,
@@ -180,6 +204,7 @@ impl ChatConfig {
         settings: &serde_json::Value,
     ) -> std::result::Result<RunSpec, String> {
         let mut spec = (self.spec)(chat, settings)?;
+        (spec.additions.env).insert(AGENT_VAR.to_string(), chat.to_string());
         let server = self.tools.as_ref().map(|server| &server.name);
         if let Some(server) = &self.tools {
             let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
@@ -422,6 +447,7 @@ mod tests {
                 env: BTreeMap::from([(tools::CHAT_VAR.into(), chat.to_string())]),
             }]
         );
+        assert_eq!(spec.additions.env[AGENT_VAR], chat.to_string());
     }
 
     #[test]
@@ -613,16 +639,25 @@ mod tests {
     }
 
     #[test]
-    fn without_tools_reads_or_deny_the_spec_is_the_products() {
+    fn without_tools_reads_or_deny_the_spec_is_the_products_but_for_the_agent_variable() {
         let chat = ChatId::new().unwrap();
         let claude = Agent::Claude {
             model: None,
             options: ClaudeOptions::default(),
         };
-        let mut config = config(claude.clone(), Level::Ask);
+        let mut config = with(config(claude.clone(), Level::Ask), |spec| {
+            spec.additions
+                .env
+                .insert(AGENT_VAR.into(), "the product's".into());
+        });
         (config.tools, config.reads, config.deny) = (None, false, None);
         let spec = config.session_spec(&chat, &json!({})).unwrap();
         assert_eq!(spec.agent, claude);
         assert!(spec.additions.mcp_servers.is_empty());
+        // But for the variable marking the agent's environment, the host's.
+        assert_eq!(
+            spec.additions.env,
+            BTreeMap::from([(AGENT_VAR.into(), chat.to_string())])
+        );
     }
 }
