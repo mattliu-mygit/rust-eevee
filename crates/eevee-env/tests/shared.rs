@@ -2,10 +2,12 @@
 //! products report, and `eevee-env store` building, syncing, and evicting on the fake provider.
 
 use std::collections::BTreeMap;
+use std::net::TcpListener;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use eevee_env::runner::{Failure, Hooks, Labels, Role, Runner};
@@ -79,14 +81,31 @@ impl World {
     }
 
     fn eevee_env(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_eevee-env"))
+        self.eevee_env_command(args).output_locked().unwrap()
+    }
+
+    fn eevee_env_command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_eevee-env"));
+        command
             .args(args)
             .env("EEVEE_CONFIG", self.0.join("config/config.toml"))
             .env("EEVEE_STATE", self.0.join("state"))
             .env("FAKE_PROVIDER_STATE", self.0.join("provider"))
-            .env("PATH", "/usr/bin:/bin")
-            .output_locked()
-            .unwrap()
+            .env("PATH", "/usr/bin:/bin");
+        command
+    }
+
+    /// Points `[stores] remote` at a remote that never answers: a socket that takes connections
+    /// and says nothing, until it is dropped.
+    fn silent_remote(&self) -> TcpListener {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = self.0.join("config/config.toml");
+        let text = std::fs::read_to_string(&config).unwrap().replace(
+            &format!("file://{}/origin/", self.0.display()),
+            &format!("git://{}/", listener.local_addr().unwrap()),
+        );
+        std::fs::write(&config, text).unwrap();
+        listener
     }
 }
 
@@ -1031,4 +1050,83 @@ fn a_near_miss_tops_up_a_copy_of_the_store_with_the_changes_dependencies_and_lea
         snapshots
     );
     assert_eq!(tree(&store_files), before);
+}
+
+#[test]
+fn a_clone_from_a_remote_that_never_answers_ends_at_its_limit() {
+    let world = World::new("silent");
+    let remote = world.silent_remote();
+    let stores = world.stores().git_limit(Duration::from_secs(1));
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(stores.init_environment("example-org/example-repo", None));
+    });
+    let said = receive.recv_timeout(Duration::from_secs(15));
+    // A clone still waiting ends with the remote.
+    drop(remote);
+    let why = said.expect("the clone ran past its limit").unwrap_err();
+    assert!(
+        why.starts_with("couldn't clone git://") && why.contains("git clone ran over"),
+        "{why}"
+    );
+    let folder = world.0.join("state/stores/repos/example-org/example-repo");
+    let left = std::fs::read_dir(&folder).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".clone"))
+            .count()
+    });
+    assert_eq!(left, 0, "a partial clone is left in {}", folder.display());
+}
+
+#[test]
+fn a_clone_from_a_remote_that_never_answers_stops_at_a_signal() {
+    let world = World::new("silent-stop");
+    let repo = "example-org/example-repo";
+    world.environment(
+        repo,
+        json!({"image": "registry.example.com/tools:1", "setup": "true",
+               "store": {"lockfiles": ["go.sum"]}}),
+    );
+    let remote = world.silent_remote();
+    remote.set_nonblocking(true).unwrap();
+    let build = world
+        .eevee_env_command(&["store", "build", repo])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn_locked()
+        .unwrap();
+    /// Kills the build's group, whatever happens.
+    struct Group(i32);
+    impl Drop for Group {
+        fn drop(&mut self) {
+            unsafe { libc::killpg(self.0, libc::SIGKILL) };
+        }
+    }
+    let _group = Group(build.id() as i32);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let _asked = loop {
+        match remote.accept() {
+            Ok((asked, _)) => break asked,
+            Err(_) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the clone never reached the remote"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
+    unsafe { libc::kill(build.id() as i32, libc::SIGTERM) };
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(build.wait_with_output());
+    });
+    let out = receive
+        .recv_timeout(Duration::from_secs(15))
+        .expect("the build didn't stop at the signal")
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(text(&out).contains("stopped"), "{}", text(&out));
 }

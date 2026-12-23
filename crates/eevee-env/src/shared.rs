@@ -204,6 +204,7 @@ pub struct Stores {
     config: Config,
     recent: i64,
     build_wait: Duration,
+    git_limit: Duration,
 }
 
 impl Stores {
@@ -227,6 +228,7 @@ impl Stores {
             config,
             recent: stores::RECENT_USE,
             build_wait: BUILD_WAIT,
+            git_limit: stores::GIT_LIMIT,
         }
     }
 
@@ -241,6 +243,12 @@ impl Stores {
     /// ([`Stores::build`]), such as a test's.
     pub fn build_wait(mut self, wait: Duration) -> Stores {
         self.build_wait = wait.min(BUILD_WAIT);
+        self
+    }
+
+    /// Gives each git command at most limit, less than [`stores::GIT_LIMIT`], such as a test's.
+    pub fn git_limit(mut self, limit: Duration) -> Stores {
+        self.git_limit = limit.min(stores::GIT_LIMIT);
         self
     }
 
@@ -614,35 +622,43 @@ impl Stores {
             .map_err(|e| format!("couldn't write {}: {e}", dir.join("build.json").display()))
     }
 
+    /// git on clone, each command within `git_limit` and stopped by a signal ([`stopping`]).
+    fn git(&self, clone: &Path) -> Git {
+        Git::new(clone).limit(self.git_limit).stop_when(stopping)
+    }
+
     /// eevee's clone of repo ([`Stores::clone_path`]), made from `[stores] remote` when there is
-    /// none: blob-less, as lockfiles are compared by blob ID.
+    /// none: blob-less, as lockfiles are compared by blob ID, and within `git_limit` and stopped
+    /// by a signal like every other git command.
     fn clone_of(&self, repo: &str) -> Result<PathBuf, String> {
         let clone = self.clone_path(repo)?;
         if clone.join(".git").is_dir() {
             return Ok(clone);
         }
         let remote = self.remote(repo)?;
-        let making = clone.with_file_name(format!(
+        let name = format!(
             ".{}.{}",
             name_of(&clone).unwrap_or_default(),
             std::process::id()
-        ));
+        );
+        let making = clone.with_file_name(&name);
         let _ = fs::remove_dir_all(&making);
-        fs::create_dir_all(clone.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
-        let out = std::process::Command::new("git")
-            .args(["clone", "--quiet", "--filter=blob:none", "--no-checkout"])
-            .arg(&remote)
-            .arg(&making)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(std::process::Stdio::null())
-            .output_locked()
-            .map_err(|e| format!("git didn't start: {e}"))?;
-        if !out.status.success() {
+        let parent = clone.parent().unwrap_or(Path::new("."));
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let cloned = self.git(parent).run(
+            &[
+                "clone",
+                "--quiet",
+                "--filter=blob:none",
+                "--no-checkout",
+                &remote,
+                &name,
+            ],
+            None,
+        );
+        if let Err(why) = cloned {
             let _ = fs::remove_dir_all(&making);
-            return Err(format!(
-                "couldn't clone {remote}: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+            return Err(format!("couldn't clone {remote}: {why}"));
         }
         fs::rename(&making, &clone).map_err(|e| e.to_string())?;
         Ok(clone)
@@ -716,7 +732,7 @@ impl Stores {
             Ok(clone) => clone,
             Err(why) => return (why, true),
         };
-        let branch = match Git::new(&clone).stop_when(stopping).branch(file) {
+        let branch = match self.git(&clone).branch(file) {
             Some(Ok(branch)) => branch,
             Some(Err(why)) => return (format!("couldn't read its default branch: {why}"), true),
             None => return ("its environment file names no store".into(), false),
@@ -959,7 +975,7 @@ impl Stores {
         record: &mut Value,
     ) -> Result<Store, String> {
         let clone = self.clone_of(repo)?;
-        let git = Git::new(&clone).stop_when(stopping);
+        let git = self.git(&clone);
         let branch = git
             .branch(&env.file)
             .unwrap_or_else(|| Err("its environment file names no store".into()))?;
@@ -1207,7 +1223,7 @@ impl Stores {
             ));
         }
         self.ready()?;
-        let git = Git::new(self.clone_of(repo)?).stop_when(stopping);
+        let git = self.git(&self.clone_of(repo)?);
         let head = git
             .default_head()
             .map_err(|why| format!("{repo}: couldn't read its default branch: {why}"))?;

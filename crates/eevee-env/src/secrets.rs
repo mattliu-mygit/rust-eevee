@@ -30,18 +30,15 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::Read;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use serde_json::{Map, Value};
 
 use crate::file::Error;
-use eevee_os::spawn::Spawn;
+use eevee_os::process::{self, Limits, RunError};
 
 /// The shortest value a secret made on the product's machine may have: shorter text turns up in
 /// output by chance, so it couldn't be replaced safely.
@@ -454,53 +451,26 @@ fn pick(out: &str, field: &str) -> Result<String, String> {
 }
 
 /// Runs argv without a shell, its standard input empty, in a process group of its own, which is
-/// killed if it runs past limit, and returns its standard output, or why not: why never holds
-/// what it printed there. Output a process it left running still holds open is waited for a
-/// second at most.
+/// stopped with what it started if it runs past limit ([`process::run`]), and returns its standard
+/// output, or why not: why never holds what it printed there.
 fn run(argv: &[String], limit: Duration) -> Result<String, String> {
-    let mut command = Command::new(&argv[0]);
-    command
-        .args(&argv[1..])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
-    let mut child = command
-        .spawn_locked()
-        .map_err(|e| format!("couldn't start it: {e}"))?;
-    let read = |from: Box<dyn Read + Send>| {
-        let (send, receive) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = from.take(MOST_BYTES as u64 + 1).read_to_end(&mut bytes);
-            let _ = send.send(bytes);
-        });
-        receive
+    let limits = Limits {
+        limit: Some(limit),
+        stop: None,
     };
-    let out = read(Box::new(child.stdout.take().expect("piped")));
-    let err = read(Box::new(child.stderr.take().expect("piped")));
-    let deadline = Instant::now() + limit;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            _ => break None,
-        }
-    };
-    let Some(status) = status else {
-        // It and whatever it started go, so nothing holds its output open. The child isn't
-        // reaped yet, so its group id is still its own.
-        // SAFETY: killpg with the child's own group id, which process_group(0) made.
-        unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
-        let _ = child.wait();
-        return Err(format!(
-            "it didn't end within {} seconds",
-            limit.as_secs_f64()
-        ));
-    };
-    let wait = Duration::from_secs(1);
-    let out = out.recv_timeout(wait).unwrap_or_default();
-    let err = err.recv_timeout(wait).unwrap_or_default();
+    let ran = process::run(
+        Command::new(&argv[0]).args(&argv[1..]),
+        None,
+        MOST_BYTES + 1,
+        limits,
+    )
+    .map_err(|e| match e {
+        RunError::TimedOut => format!("it didn't end within {} seconds", limit.as_secs_f64()),
+        RunError::Stopped => "it was stopped".into(),
+        RunError::Spawn(e) => format!("couldn't start it: {e}"),
+        RunError::Output(e) => format!("couldn't read its output: {e}"),
+    })?;
+    let (status, out, err) = (ran.status, ran.stdout, ran.stderr);
     if out.len() > MOST_BYTES {
         return Err(format!("it printed more than {MOST_BYTES} bytes"));
     }

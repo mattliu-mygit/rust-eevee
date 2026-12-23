@@ -38,9 +38,7 @@
 //! by blob ID, which git reads from the commits' folders alone.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -51,6 +49,7 @@ use sha2::{Digest, Sha256};
 
 use crate::file::EnvironmentFile;
 use eevee_os::fs::write_atomic;
+use eevee_os::process::{self, Limits, RunError};
 use eevee_os::spawn::Spawn;
 
 /// The most bytes of objects a hit's checkout pack may take by default. The pack goes into every
@@ -822,28 +821,14 @@ impl Git {
         self
     }
 
-    /// git in the clone, with no pager, no prompt, and none of the caller's variables that point
-    /// git elsewhere.
-    fn command(&self) -> Command {
-        let mut command = Command::new("git");
-        command
-            .arg("-C")
-            .arg(&self.clone)
-            .arg("--no-pager")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_EXTERNAL_DIFF")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(Stdio::null());
-        command
-    }
-
     /// Runs git with args, input on its standard input, within the limit, and returns its output,
     /// or why it failed: its last line on standard error, the limit, or a stop.
     pub fn run(&self, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, String> {
         self.run_with(args, input, &[])
     }
 
+    /// [`Git::run`] with env added to git's environment: git in the clone, with no pager, no
+    /// prompt, and none of the caller's variables that point git elsewhere.
     fn run_with(
         &self,
         args: &[&str],
@@ -855,71 +840,39 @@ impl Git {
             .find(|a| !a.starts_with('-') && !a.contains('='))
             .copied()
             .unwrap_or("");
-        let mut command = self.command();
+        let mut command = Command::new("git");
         command
+            .arg("-C")
+            .arg(&self.clone)
+            .arg("--no-pager")
             .args(args)
-            .envs(env.iter().copied())
-            .stdin(match input {
-                Some(_) => Stdio::piped(),
-                None => Stdio::null(),
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0);
-        let mut child = command
-            .spawn_locked()
-            .map_err(|e| format!("git didn't start: {e}"))?;
-        let writer = input.map(|bytes| {
-            let mut stdin = child.stdin.take().expect("piped");
-            let bytes = bytes.to_vec();
-            std::thread::spawn(move || {
-                let _ = stdin.write_all(&bytes);
-            })
-        });
-        let reader = |mut from: Box<dyn Read + Send>| {
-            std::thread::spawn(move || {
-                let mut bytes = Vec::new();
-                let _ = from.read_to_end(&mut bytes);
-                bytes
-            })
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_EXTERNAL_DIFF")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .envs(env.iter().copied());
+        let limits = Limits {
+            limit: Some(self.limit),
+            stop: Some(&self.stop),
         };
-        let out = reader(Box::new(child.stdout.take().expect("piped")));
-        let err = reader(Box::new(child.stderr.take().expect("piped")));
-        let deadline = Instant::now() + self.limit;
-        let ended = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
-                Ok(None) if (self.stop)() => break Err("stopped".to_string()),
-                Ok(None) if Instant::now() >= deadline => {
-                    break Err(format!(
-                        "git {what} ran over {} minutes",
-                        self.limit.as_secs().div_ceil(60)
-                    ));
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                Err(e) => break Err(format!("git {what} couldn't be waited for: {e}")),
-            }
-        };
-        if ended.is_err() {
-            // SAFETY: killpg with the unreaped child's own group id, which process_group(0) made.
-            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
-            let _ = child.wait();
-        }
-        if let Some(writer) = writer {
-            let _ = writer.join();
-        }
-        let out = out.join().unwrap_or_default();
-        let err = String::from_utf8_lossy(&err.join().unwrap_or_default()).into_owned();
-        match ended? {
-            status if status.success() => Ok(out),
-            _ => Err(format!(
+        match process::run(&mut command, input, usize::MAX, limits) {
+            Ok(ran) if ran.status.success() => Ok(ran.stdout),
+            Ok(ran) => Err(format!(
                 "git {what} failed: {}",
-                err.lines()
+                String::from_utf8_lossy(&ran.stderr)
+                    .lines()
                     .rev()
                     .find(|l| !l.trim().is_empty())
                     .unwrap_or("it said nothing")
                     .trim()
             )),
+            Err(RunError::TimedOut) => Err(format!(
+                "git {what} ran over {} minutes",
+                self.limit.as_secs().div_ceil(60)
+            )),
+            Err(RunError::Stopped) => Err("stopped".into()),
+            Err(RunError::Spawn(e)) => Err(format!("git {what} didn't start: {e}")),
+            Err(RunError::Output(e)) => Err(format!("git {what}'s output couldn't be kept: {e}")),
         }
     }
 

@@ -309,3 +309,35 @@ fn a_git_command_past_its_limit_or_stopped_is_killed_saying_so() {
     assert!(e.starts_with("git cat-file failed: "), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_git_command_returns_at_its_exit_though_what_it_left_running_holds_its_output() {
+    let dir = folder("held");
+    git(&dir, &["init", "-q"]);
+    let pid_file = dir.join("held.pid");
+    let alias = format!(
+        "alias.hold=!sleep 30 & echo $! > {}; echo held",
+        pid_file.display()
+    );
+    let started = std::time::Instant::now();
+    let out = Git::new(&dir)
+        .limit(std::time::Duration::from_secs(10))
+        .run(&["-c", &alias, "hold"], None);
+    let took = started.elapsed();
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // What it left running in its group went with it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while unsafe { libc::kill(pid, 0) } == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let running = unsafe { libc::kill(pid, 0) } == 0;
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.unwrap(), b"held\n");
+    assert!(took < std::time::Duration::from_secs(5), "after {took:?}");
+    assert!(!running, "sleep {pid} still runs");
+}
