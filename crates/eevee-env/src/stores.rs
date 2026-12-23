@@ -307,7 +307,7 @@ impl Index {
     }
 
     /// Changes the stores with change and writes them back, whole (a new file renamed over the
-    /// old, [`eevee_os::fs::write_atomic`]), under an exclusive flock on the index's folder, which
+    /// old, every user may read, [`eevee_os::fs::write_atomic`]), under an exclusive flock on the index's folder, which
     /// every change of every product sharing the index waits for. Only the user who owns the
     /// folder changes it: anyone else gets `PermissionDenied`, naming the owner, and asks for
     /// stores and reports what it uses instead ([`crate::shared`]). An entry it can't read, such
@@ -334,7 +334,7 @@ impl Index {
         let text = serde_json::to_string_pretty(&json!({"format": 1, "stores": entries}))
             .expect("JSON values encode")
             + "\n";
-        write_atomic(&self.path, text.as_bytes())?;
+        write_atomic(&self.path, text.as_bytes(), 0o644)?;
         Ok(result)
     }
 

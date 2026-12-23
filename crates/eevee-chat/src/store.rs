@@ -810,9 +810,9 @@ fn unmark(marker: &Path) -> Result<()> {
     }
 }
 
-/// Replaces `path` with `contents` at once ([`write_atomic`]).
+/// Replaces `path` with `contents` at once, its owner's alone ([`write_atomic`]).
 fn replace(path: &Path, contents: &[u8]) -> Result<()> {
-    write_atomic(path, contents).map_err(|e| failed("replace", path, e))
+    write_atomic(path, contents, 0o600).map_err(|e| failed("replace", path, e))
 }
 
 fn failed(what: &str, path: &Path, error: std::io::Error) -> Error {

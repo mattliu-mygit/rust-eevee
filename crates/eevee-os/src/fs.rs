@@ -15,31 +15,27 @@ use std::path::Path;
 
 use tempfile::NamedTempFile;
 
-/// Replaces the file at `path` with `bytes`. The file keeps the mode of the one it replaces (of
-/// the file a link at `path` leads to, though the link itself is replaced); a new file gets
-/// `0o666` less the process's umask, as `open` gives one.
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mode = fs::metadata(path)
-        .ok()
-        .map(|old| old.permissions().mode() & 0o777);
+/// Replaces the file at `path` with `bytes`, a file of `mode`, such as `0o600` for what only its
+/// owner reads or `0o644` for what every user reads. A link at `path` is replaced, not followed.
+pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     let file = filled(path, bytes, mode)?;
     file.persist(path).map_err(|e| e.error)?;
     sync_folder(path)
 }
 
-/// Writes `bytes` to a new file at `path`, mode `0o666` less the process's umask, and fails with
+/// Writes `bytes` to a new file at `path` of `mode`, and fails with
 /// [`io::ErrorKind::AlreadyExists`] when something is there, even something that appeared during
 /// the write: of two writers, only the first succeeds.
-pub fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let file = filled(path, bytes, None)?;
+pub fn write_new(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    let file = filled(path, bytes, mode)?;
     file.persist_noclobber(path).map_err(|e| e.error)?;
     sync_folder(path)
 }
 
-/// A temporary file beside `path`, holding `bytes` on disk. It is made with `mode`, or `0o666`,
-/// less the umask, so it is never readable by more users than the file it replaces, and then set
-/// to `mode` exactly before anything is written to it.
-fn filled(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<NamedTempFile> {
+/// A temporary file beside `path`, holding `bytes` on disk, of `mode` exactly whatever the
+/// umask: made with `mode` less the umask, so it is never readable by more users than `mode`
+/// says, and set to `mode` before anything is written to it.
+fn filled(path: &Path, bytes: &[u8], mode: u32) -> io::Result<NamedTempFile> {
     let name = path.file_name().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -54,12 +50,10 @@ fn filled(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<NamedTempF
     let mut file = tempfile::Builder::new()
         .prefix(&prefix)
         .rand_bytes(RANDOM)
-        .permissions(Permissions::from_mode(mode.unwrap_or(0o666)))
+        .permissions(Permissions::from_mode(mode))
         .tempfile_in(folder)?;
-    if let Some(mode) = mode {
-        file.as_file()
-            .set_permissions(Permissions::from_mode(mode))?;
-    }
+    file.as_file()
+        .set_permissions(Permissions::from_mode(mode))?;
     file.write_all(bytes)?;
     fsync(file.as_file())?;
     Ok(file)

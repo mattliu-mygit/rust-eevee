@@ -176,7 +176,7 @@ impl Stores {
             .unwrap_or_else(|| json!({"format": 1, "product": product}));
         change(&mut value);
         value["written_at"] = json!(stores::now());
-        write_atomic(&path, (pretty(&value) + "\n").as_bytes()).map_err(failed)
+        write_atomic(&path, (pretty(&value) + "\n").as_bytes(), 0o644).map_err(failed)
     }
 
     /// Makes room for a snapshot of about needed bytes on provider, which answered that it has

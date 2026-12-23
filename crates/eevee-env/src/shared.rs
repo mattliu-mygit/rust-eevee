@@ -453,7 +453,7 @@ impl Stores {
         let dir = self.repo_folder(repo)?;
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let text = serde_json::to_string_pretty(record).expect("a build record encodes") + "\n";
-        write_atomic(&dir.join("build.json"), text.as_bytes())
+        write_atomic(&dir.join("build.json"), text.as_bytes(), 0o644)
             .map_err(|e| format!("couldn't write {}: {e}", dir.join("build.json").display()))
     }
 
@@ -1008,7 +1008,7 @@ impl Stores {
             "format": 1, "written_at": stores::now(),
             "snapshots": snapshots.iter().map(Kept::to_json).collect::<Vec<_>>(),
         });
-        write_atomic(&path, (pretty(&value) + "\n").as_bytes())
+        write_atomic(&path, (pretty(&value) + "\n").as_bytes(), 0o644)
             .map_err(|e| format!("couldn't write {}: {e}", path.display()))
     }
 

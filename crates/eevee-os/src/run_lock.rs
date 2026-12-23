@@ -185,6 +185,7 @@ fn make(path: &Path, fill: &mut Option<impl FnOnce(&Path) -> io::Result<()>>) ->
             crate::fs::write_atomic(
                 &path.join("pid"),
                 format!("{}\n", std::process::id()).as_bytes(),
+                0o644,
             )
         });
     if let Err(error) = made {

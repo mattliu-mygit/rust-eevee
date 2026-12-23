@@ -28,47 +28,40 @@ fn names(folder: &Path) -> Vec<String> {
 }
 
 #[test]
-fn a_replaced_file_keeps_its_mode() {
-    let folder = tempdir().unwrap();
-    let path = folder.path().join("settings.toml");
-    fs::write(&path, "old").unwrap();
-    // Wider than a umask of 022 would leave a new file, so the mode is set, not derived.
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o606)).unwrap();
-    write_atomic(&path, b"new").unwrap();
-    assert_eq!(fs::read_to_string(&path).unwrap(), "new");
-    assert_eq!(mode(&path), 0o606);
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    write_atomic(&path, b"newer").unwrap();
-    assert_eq!(mode(&path), 0o600);
-    assert_eq!(names(folder.path()), ["settings.toml"]);
-}
-
-#[test]
-fn a_new_file_takes_its_mode_from_the_umask() {
+fn a_file_gets_the_mode_it_is_written_with_whatever_the_umask_or_the_old_file() {
     let tmp = std::env::temp_dir();
     let vars = [("TMPDIR", tmp.to_str().unwrap())];
-    if !in_child("a_new_file_takes_its_mode_from_the_umask", &vars) {
+    if !in_child(
+        "a_file_gets_the_mode_it_is_written_with_whatever_the_umask_or_the_old_file",
+        &vars,
+    ) {
         return;
     }
     // SAFETY: umask only sets the process's mask; this child process runs this one test alone.
     unsafe { libc::umask(0o027) };
     let folder = tempdir().unwrap();
     let atomic = folder.path().join("atomic");
-    write_atomic(&atomic, b"bytes").unwrap();
-    assert_eq!(mode(&atomic), 0o640);
+    write_atomic(&atomic, b"bytes", 0o644).unwrap();
+    assert_eq!(mode(&atomic), 0o644);
+    // A file that every user could read becomes its owner's alone, and back.
+    write_atomic(&atomic, b"private", 0o600).unwrap();
+    assert_eq!(mode(&atomic), 0o600);
+    write_atomic(&atomic, b"shared", 0o644).unwrap();
+    assert_eq!(mode(&atomic), 0o644);
     let new = folder.path().join("new");
-    write_new(&new, b"bytes").unwrap();
-    assert_eq!(mode(&new), 0o640);
+    write_new(&new, b"bytes", 0o600).unwrap();
+    assert_eq!(mode(&new), 0o600);
+    assert_eq!(names(folder.path()), ["atomic", "new"]);
 }
 
 #[test]
 fn the_folder_is_made() {
     let folder = tempdir().unwrap();
     let atomic = folder.path().join("a/b/atomic.json");
-    write_atomic(&atomic, b"{}").unwrap();
+    write_atomic(&atomic, b"{}", 0o600).unwrap();
     assert_eq!(fs::read_to_string(&atomic).unwrap(), "{}");
     let new = folder.path().join("c/d/new.json");
-    write_new(&new, b"{}").unwrap();
+    write_new(&new, b"{}", 0o600).unwrap();
     assert_eq!(fs::read_to_string(&new).unwrap(), "{}");
 }
 
@@ -78,7 +71,7 @@ fn a_failed_write_leaves_no_temporary_file() {
     // A file can't be moved over a folder, so the write fails after its temporary file is made.
     let path = folder.path().join("taken");
     fs::create_dir(&path).unwrap();
-    write_atomic(&path, b"bytes").unwrap_err();
+    write_atomic(&path, b"bytes", 0o600).unwrap_err();
     assert!(path.is_dir());
     assert_eq!(names(folder.path()), ["taken"]);
 }
@@ -90,11 +83,11 @@ fn a_file_name_as_long_as_the_system_takes_is_written() {
     let folder = tempdir().unwrap();
     for name in ["c".repeat(255), "é".repeat(127)] {
         let atomic = folder.path().join(&name);
-        write_atomic(&atomic, b"old").unwrap();
-        write_atomic(&atomic, b"new").unwrap();
+        write_atomic(&atomic, b"old", 0o600).unwrap();
+        write_atomic(&atomic, b"new", 0o600).unwrap();
         assert_eq!(fs::read_to_string(&atomic).unwrap(), "new");
         fs::remove_file(&atomic).unwrap();
-        write_new(&atomic, b"new").unwrap();
+        write_new(&atomic, b"new", 0o600).unwrap();
         assert_eq!(fs::read_to_string(&atomic).unwrap(), "new");
     }
     assert_eq!(names(folder.path()), ["c".repeat(255), "é".repeat(127)]);
@@ -104,8 +97,8 @@ fn a_file_name_as_long_as_the_system_takes_is_written() {
 fn write_new_never_replaces_a_file() {
     let folder = tempdir().unwrap();
     let path = folder.path().join("environment.json");
-    write_new(&path, b"first").unwrap();
-    let refused = write_new(&path, b"second").unwrap_err();
+    write_new(&path, b"first", 0o600).unwrap();
+    let refused = write_new(&path, b"second", 0o600).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::AlreadyExists);
     assert_eq!(fs::read_to_string(&path).unwrap(), "first");
     assert_eq!(names(folder.path()), ["environment.json"]);
@@ -118,7 +111,7 @@ fn a_reader_never_sees_part_of_a_file() {
     let folder = tempdir().unwrap();
     let path = folder.path().join("index.json");
     let (a, b) = (vec![b'a'; SIZE], vec![b'b'; SIZE]);
-    write_atomic(&path, &a).unwrap();
+    write_atomic(&path, &a, 0o600).unwrap();
     let done = AtomicBool::new(false);
     let (done, path, a, b) = (&done, &path, &a, &b);
     std::thread::scope(|scope| {
@@ -137,7 +130,7 @@ fn a_reader_never_sees_part_of_a_file() {
         // A failed write panics only once the readers are told to stop, so the test can't hang.
         let written = (0..WRITES).try_for_each(|write| {
             let bytes = if write % 2 == 0 { b } else { a };
-            write_atomic(path, bytes)
+            write_atomic(path, bytes, 0o600)
         });
         done.store(true, Ordering::Relaxed);
         written.unwrap();

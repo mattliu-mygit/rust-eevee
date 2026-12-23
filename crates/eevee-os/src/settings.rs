@@ -111,7 +111,8 @@ impl Settings {
     /// folder exists, so two spellings of one file are one file. A lock on the folder, held from
     /// the read to the write, keeps another save, by this program or another, from writing in
     /// between; it is the operating system's, so a program that crashed mid-save holds none. The
-    /// file is written whole ([`crate::fs::write_atomic`]), keeping its mode. The settings then
+    /// file is written whole ([`crate::fs::write_atomic`]), keeping its mode, or its owner's alone
+    /// (`0o600`) when it is new. The settings then
     /// hold what was written, and `path` becomes the file they save their changes to.
     ///
     /// The folders `path` names are made as it names them, so a path through a `..` reads back
@@ -199,7 +200,10 @@ impl Settings {
             }
         };
         check(&current.json()).map_err(refused)?;
-        crate::fs::write_atomic(&path, current.document.to_string().as_bytes())
+        let mode = std::fs::metadata(&path).map_or(0o600, |old| {
+            std::os::unix::fs::PermissionsExt::mode(&old.permissions()) & 0o777
+        });
+        crate::fs::write_atomic(&path, current.document.to_string().as_bytes(), mode)
             .map_err(|error| failed("write", error))?;
         // Resolved now that the file is there, so it matches however it is named next.
         current.origin = Some((given.clone(), same_file_path(&given)));

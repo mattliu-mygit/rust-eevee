@@ -133,7 +133,7 @@ impl Starter {
     /// Writes the file at path whole ([`eevee_os::fs::write_new`]), making its folder, but never
     /// over a file there, even one that appeared meanwhile, which fails saying so.
     pub fn write_new(&self, path: &Path) -> Result<(), String> {
-        match eevee_os::fs::write_new(path, self.text().as_bytes()) {
+        match eevee_os::fs::write_new(path, self.text().as_bytes(), 0o644) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
                 "{} exists already; a starter file is written only where there is none, so move it aside first to start over",
