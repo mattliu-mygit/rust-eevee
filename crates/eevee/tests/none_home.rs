@@ -8,16 +8,12 @@ mod support;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 
 use eevee::error::Kind;
 use eevee::home::RunHome;
 use eevee::once::{run_once, status_env, write_none_home};
 use eevee::registry::Cli;
-use eevee::spec::{
-    Additions, Agent, CursorOptions, DevinOptions, Level, Login, Placement, Profile, RunSpec,
-    Settings,
-};
+use eevee::spec::{Agent, CursorOptions, DevinOptions};
 use support::{Folder, stand_in};
 
 /// The user's own Cursor settings, with a sign-in detail a check needs.
@@ -81,32 +77,9 @@ fn run_none(folder: &Folder, cli: Cli, parent: &BTreeMap<String, String>) -> Vec
         },
         _ => unreachable!(),
     };
-    let spec = RunSpec {
-        agent,
-        profile: Profile {
-            level: Level::None,
-            settings: Settings::None,
-            folders: Vec::new(),
-            network: false,
-            web: false,
-            effort: None,
-            keep_session: false,
-        },
-        workdir,
-        placement: Placement::Local,
-        login: Login::Stored,
-        additions: Additions::default(),
-        system_prompt: None,
-        answer_schema: None,
-        resume: None,
-        timeout: Duration::from_secs(30),
-        transcript_dir: folder.path().join("transcripts"),
-        allow_full_locally: false,
-        parent_env: Some(parent.clone()),
-        before: Vec::new(),
-        services: Vec::new(),
-        after: Vec::new(),
-    };
+    let mut spec = support::spec(agent, folder.path());
+    spec.workdir = workdir;
+    spec.parent_env = Some(parent.clone());
     run_once(&spec, "hi", &AtomicBool::new(false), None).unwrap();
     std::fs::read(folder.path().join("record").join(cli.binary())).unwrap()
 }

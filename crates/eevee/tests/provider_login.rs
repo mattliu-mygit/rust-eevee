@@ -14,8 +14,7 @@ use std::time::Duration;
 use eevee::error::Kind;
 use eevee::registry::Cli;
 use eevee::spec::{
-    Additions, Agent, ClaudeOptions, Level, Login, Placement, Profile, ProviderPlacement, RunSpec,
-    Settings,
+    Agent, ClaudeOptions, Level, Login, Placement, ProviderPlacement, RunSpec, Settings,
 };
 use eevee_os::spawn::Spawn;
 use eevee_sandbox::client::Provider;
@@ -153,38 +152,25 @@ fn placement(provider: &Arc<Provider>, labels: &[(&str, &str)]) -> Placement {
 }
 
 fn spec(workdir: &Path, level: Level, placement: Placement, login: Login) -> RunSpec {
-    RunSpec {
-        agent: Agent::Claude {
+    let mut spec = support::spec(
+        Agent::Claude {
             model: None,
             options: ClaudeOptions::default(),
         },
-        profile: Profile {
-            level,
-            settings: match level {
-                Level::Ask | Level::Auto | Level::Full => Settings::User,
-                _ => Settings::None,
-            },
-            folders: Vec::new(),
-            network: true,
-            web: false,
-            effort: None,
-            keep_session: level == Level::Ask,
-        },
-        workdir: workdir.to_path_buf(),
-        placement,
-        login,
-        additions: Additions::default(),
-        system_prompt: None,
-        answer_schema: None,
-        resume: None,
-        timeout: Duration::from_secs(60),
-        transcript_dir: workdir.with_file_name("transcripts"),
-        allow_full_locally: false,
-        parent_env: None,
-        before: Vec::new(),
-        services: Vec::new(),
-        after: Vec::new(),
-    }
+        workdir.parent().unwrap(),
+    );
+    spec.profile.level = level;
+    spec.profile.settings = match level {
+        Level::Ask | Level::Auto | Level::Full => Settings::User,
+        _ => Settings::None,
+    };
+    spec.profile.network = true;
+    spec.profile.keep_session = level == Level::Ask;
+    spec.workdir = workdir.to_path_buf();
+    spec.placement = placement;
+    spec.login = login;
+    spec.timeout = Duration::from_secs(60);
+    spec
 }
 
 fn refusal(spec: &RunSpec) -> String {

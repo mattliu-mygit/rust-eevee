@@ -21,8 +21,7 @@ use eevee::once::run_once;
 use eevee::registry::Cli;
 use eevee::session::Session;
 use eevee::spec::{
-    Additions, Agent, ClaudeOptions, CodexOptions, CursorOptions, DevinOptions, Level, Login,
-    Placement, Profile, RunSpec, Settings,
+    Agent, ClaudeOptions, CodexOptions, CursorOptions, DevinOptions, Level, RunSpec, Settings,
 };
 use support::{Folder, bare_stand_in, run_with_events};
 
@@ -145,32 +144,14 @@ impl World {
     }
 
     fn spec(&self, agent: Agent, level: Level, settings: Settings) -> RunSpec {
-        RunSpec {
-            agent,
-            profile: Profile {
-                level,
-                settings,
-                folders: Vec::new(),
-                network: level != Level::None,
-                web: level != Level::None,
-                effort: None,
-                keep_session: level != Level::None,
-            },
-            workdir: self.file("work"),
-            placement: Placement::Local,
-            login: Login::Stored,
-            additions: Additions::default(),
-            system_prompt: None,
-            answer_schema: None,
-            resume: None,
-            timeout: Duration::from_secs(30),
-            transcript_dir: self.file("transcripts"),
-            allow_full_locally: false,
-            parent_env: Some(self.parent_env()),
-            before: Vec::new(),
-            services: Vec::new(),
-            after: Vec::new(),
-        }
+        let mut spec = support::spec(agent, self.folder.path());
+        spec.profile.level = level;
+        spec.profile.settings = settings;
+        spec.profile.network = level != Level::None;
+        spec.profile.web = level != Level::None;
+        spec.profile.keep_session = level != Level::None;
+        spec.parent_env = Some(self.parent_env());
+        spec
     }
 
     /// `cli` at level `none`, as `run_once` runs it.

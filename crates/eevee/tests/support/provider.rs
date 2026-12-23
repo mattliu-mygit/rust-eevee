@@ -19,8 +19,8 @@ use eevee::error::Error;
 use eevee::events::Event;
 use eevee::once::{Outcome, run_once};
 use eevee::spec::{
-    Additions, Agent, ClaudeOptions, CodexOptions, DevinOptions, Level, Login, Placement, Profile,
-    ProviderPlacement, RunSpec, SNAPSHOT_FOLDER, Settings,
+    Agent, ClaudeOptions, CodexOptions, DevinOptions, Level, Login, Placement, ProviderPlacement,
+    RunSpec, SNAPSHOT_FOLDER,
 };
 use eevee_sandbox::client::Provider;
 use eevee_sandbox::types::{CreateRequest, EnvironmentDefinition, Network, Resources, SnapshotId};
@@ -225,48 +225,27 @@ impl World {
 
     /// A spec for `agent` at `level` with `settings: none` on `provider`, labelled `team`.
     pub fn spec(&self, agent: Agent, level: Level, provider: &Arc<Provider>) -> RunSpec {
-        RunSpec {
-            agent,
-            profile: Profile {
-                level,
-                settings: Settings::None,
-                folders: Vec::new(),
-                network: false,
-                web: false,
-                effort: None,
-                keep_session: false,
-            },
-            workdir: self.workdir(),
-            placement: Placement::Provider(ProviderPlacement {
-                provider: Arc::clone(provider),
-                image: IMAGE.into(),
-                labels: BTreeMap::from([("team".to_string(), "agents".to_string())]),
-                cpu: "2".into(),
-                memory: "4Gi".into(),
-                read_only: Vec::new(),
-                mounts: Vec::new(),
-                outputs: Vec::new(),
-                from_snapshot: None,
-                environment: None,
-                setup_timeout: eevee::spec::DEFAULT_SETUP_TIMEOUT,
-                start_in: None,
-                session: None,
-                idle: None,
-                secrets: Vec::new(),
-            }),
-            login: Login::Secret,
-            additions: Additions::default(),
-            system_prompt: None,
-            answer_schema: None,
-            resume: None,
-            timeout: Duration::from_secs(30),
-            transcript_dir: self.path().join("transcripts"),
-            allow_full_locally: false,
-            parent_env: None,
-            before: Vec::new(),
-            services: Vec::new(),
-            after: Vec::new(),
-        }
+        let mut spec = crate::support::spec(agent, self.path());
+        spec.profile.level = level;
+        spec.placement = Placement::Provider(ProviderPlacement {
+            provider: Arc::clone(provider),
+            image: IMAGE.into(),
+            labels: BTreeMap::from([("team".to_string(), "agents".to_string())]),
+            cpu: "2".into(),
+            memory: "4Gi".into(),
+            read_only: Vec::new(),
+            mounts: Vec::new(),
+            outputs: Vec::new(),
+            from_snapshot: None,
+            environment: None,
+            setup_timeout: eevee::spec::DEFAULT_SETUP_TIMEOUT,
+            start_in: None,
+            session: None,
+            idle: None,
+            secrets: Vec::new(),
+        });
+        spec.login = Login::Secret;
+        spec
     }
 
     /// Every message the client sent, in order.

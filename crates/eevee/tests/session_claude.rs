@@ -19,10 +19,7 @@ use eevee::events::{
     Question, QuestionOption, StepStatus, ToolCall, ToolKind,
 };
 use eevee::session::{Answer, ClaudeApplied, Session, Turn, TurnOptions};
-use eevee::spec::{
-    Additions, Agent, ClaudeOptions, Effort, Level, Login, McpServer, Placement, Profile, RunSpec,
-    Settings,
-};
+use eevee::spec::{Agent, ClaudeOptions, Effort, Level, McpServer, RunSpec, Settings};
 use eevee_os::spawn::Spawn;
 use serde_json::{Value, json};
 use support::{Folder, stand_in};
@@ -75,44 +72,23 @@ impl Setup {
 
     /// Claude as the session it is ported from runs it: level ask, no settings, partial messages.
     fn spec(&self) -> RunSpec {
-        RunSpec {
-            agent: Agent::Claude {
+        let mut spec = support::spec(
+            Agent::Claude {
                 model: None,
                 options: ClaudeOptions {
                     partial_messages: true,
                     ..ClaudeOptions::default()
                 },
             },
-            profile: Profile {
-                level: Level::Ask,
-                settings: Settings::None,
-                folders: Vec::new(),
-                network: true,
-                web: true,
-                effort: None,
-                keep_session: true,
-            },
-            workdir: self.workdir(),
-            placement: Placement::Local,
-            login: Login::Stored,
-            additions: Additions {
-                env: BTreeMap::from([(
-                    "PATH".to_string(),
-                    format!("{}:/usr/bin:/bin", self.folder.bin().display()),
-                )]),
-                ..Additions::default()
-            },
-            system_prompt: None,
-            answer_schema: None,
-            resume: None,
-            timeout: Duration::from_secs(60),
-            transcript_dir: self.folder.path().join("transcripts"),
-            allow_full_locally: false,
-            parent_env: None,
-            before: Vec::new(),
-            services: Vec::new(),
-            after: Vec::new(),
-        }
+            self.folder.path(),
+        );
+        spec.profile.level = Level::Ask;
+        spec.profile.network = true;
+        spec.profile.web = true;
+        spec.profile.keep_session = true;
+        spec.additions.env = support::path_env(&self.folder.bin());
+        spec.timeout = Duration::from_secs(60);
+        spec
     }
 
     /// What the stand-in logged, in order.

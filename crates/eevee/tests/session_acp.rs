@@ -18,10 +18,7 @@ use eevee::events::{
     StepStatus, ToolCall, ToolKind,
 };
 use eevee::session::{Answer, Session, Turn, TurnOptions};
-use eevee::spec::{
-    Additions, Agent, CursorOptions, DevinOptions, Level, Login, Placement, Profile, RunSpec,
-    Settings,
-};
+use eevee::spec::{Agent, CursorOptions, DevinOptions, Level, RunSpec, Settings};
 use serde_json::{Value, json};
 use support::{Folder, assert_ends_soon, detached_sleeper, sleeper_pid, stand_in};
 
@@ -74,38 +71,15 @@ impl Setup {
 
     /// `agent` at `level` with the user's settings, on this setup's `PATH`.
     fn spec(&self, agent: Agent, level: Level) -> RunSpec {
-        RunSpec {
-            agent,
-            profile: Profile {
-                level,
-                settings: Settings::User,
-                folders: Vec::new(),
-                network: true,
-                web: true,
-                effort: None,
-                keep_session: true,
-            },
-            workdir: self.workdir(),
-            placement: Placement::Local,
-            login: Login::Stored,
-            additions: Additions {
-                env: BTreeMap::from([(
-                    "PATH".to_string(),
-                    format!("{}:/usr/bin:/bin", self.folder.bin().display()),
-                )]),
-                ..Additions::default()
-            },
-            system_prompt: None,
-            answer_schema: None,
-            resume: None,
-            timeout: Duration::from_secs(60),
-            transcript_dir: self.folder.path().join("transcripts"),
-            allow_full_locally: false,
-            parent_env: None,
-            before: Vec::new(),
-            services: Vec::new(),
-            after: Vec::new(),
-        }
+        let mut spec = support::spec(agent, self.folder.path());
+        spec.profile.level = level;
+        spec.profile.settings = Settings::User;
+        spec.profile.network = true;
+        spec.profile.web = true;
+        spec.profile.keep_session = true;
+        spec.additions.env = support::path_env(&self.folder.bin());
+        spec.timeout = Duration::from_secs(60);
+        spec
     }
 
     /// Devin at level `auto` (its smart mode), with the model `devin-model`.

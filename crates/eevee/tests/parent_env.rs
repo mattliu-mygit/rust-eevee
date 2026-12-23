@@ -13,13 +13,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 
 use eevee::once::run_once;
 use eevee::session::Session;
 use eevee::spec::{
-    Additions, Agent, ClaudeOptions, CodexOptions, CursorOptions, DevinOptions, Level, Login,
-    Placement, Profile, RunSpec, Settings,
+    Agent, ClaudeOptions, CodexOptions, CursorOptions, DevinOptions, Level, RunSpec, Settings,
 };
 use eevee_os::spawn::Spawn;
 use support::{Folder, stand_in};
@@ -169,32 +167,13 @@ impl World {
     /// `agent` at `level` with `settings`, on the parent environment and nothing else.
     fn spec(&self, agent: Agent, level: Level, settings: Settings) -> RunSpec {
         let tools = level != Level::None;
-        RunSpec {
-            agent,
-            profile: Profile {
-                level,
-                settings,
-                folders: Vec::new(),
-                network: tools,
-                web: tools,
-                effort: None,
-                keep_session: false,
-            },
-            workdir: self.folder.path().join("work"),
-            placement: Placement::Local,
-            login: Login::Stored,
-            additions: Additions::default(),
-            system_prompt: None,
-            answer_schema: None,
-            resume: None,
-            timeout: Duration::from_secs(30),
-            transcript_dir: self.folder.path().join("transcripts"),
-            allow_full_locally: false,
-            parent_env: Some(self.parent_env()),
-            before: Vec::new(),
-            services: Vec::new(),
-            after: Vec::new(),
-        }
+        let mut spec = support::spec(agent, self.folder.path());
+        spec.profile.level = level;
+        spec.profile.settings = settings;
+        spec.profile.network = tools;
+        spec.profile.web = tools;
+        spec.parent_env = Some(self.parent_env());
+        spec
     }
 
     /// The environment the stand-in recorded as `name`.

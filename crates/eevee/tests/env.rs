@@ -15,8 +15,8 @@ use eevee::error::Kind;
 use eevee::home::RunHome;
 use eevee::registry::Cli;
 use eevee::spec::{
-    Additions, Agent, ClaudeOptions, CodexOptions, CursorOptions, DevinOptions, Level, Login,
-    Placement, Profile, RunSpec, Settings,
+    Additions, Agent, ClaudeOptions, CodexOptions, CursorOptions, DevinOptions, Level, RunSpec,
+    Settings,
 };
 use eevee_os::spawn::Spawn;
 use support::{Folder, Recorded, recording_stand_in};
@@ -410,39 +410,22 @@ fn a_missing_cli_is_cli_missing_naming_it() {
 }
 
 fn spec(level: Level) -> RunSpec {
-    RunSpec {
-        agent: Agent::Claude {
+    let mut spec = support::spec(
+        Agent::Claude {
             model: None,
             options: ClaudeOptions::default(),
         },
-        profile: Profile {
-            level,
-            // Claude keeps settings off only at the levels without auto mode.
-            settings: match level {
-                Level::Ask | Level::Auto => Settings::User,
-                _ => Settings::None,
-            },
-            folders: Vec::new(),
-            network: true,
-            web: false,
-            effort: None,
-            keep_session: false,
-        },
-        workdir: PathBuf::from("/work"),
-        placement: Placement::Local,
-        login: Login::Stored,
-        additions: Additions::default(),
-        system_prompt: None,
-        answer_schema: None,
-        resume: None,
-        timeout: Duration::from_secs(60),
-        transcript_dir: PathBuf::from("/transcripts"),
-        allow_full_locally: false,
-        parent_env: None,
-        before: Vec::new(),
-        services: Vec::new(),
-        after: Vec::new(),
-    }
+        Path::new("/"),
+    );
+    spec.profile.level = level;
+    // Claude keeps settings off only at the levels without auto mode.
+    spec.profile.settings = match level {
+        Level::Ask | Level::Auto => Settings::User,
+        _ => Settings::None,
+    };
+    spec.profile.network = true;
+    spec.timeout = Duration::from_secs(60);
+    spec
 }
 
 #[test]

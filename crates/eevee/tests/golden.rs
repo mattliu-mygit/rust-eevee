@@ -43,13 +43,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 
 use eevee::once::run_once;
-use eevee::spec::{
-    Additions, Agent, ClaudeOptions, CodexOptions, CursorOptions, DevinOptions, Level, Login,
-    Placement, Profile, RunSpec, Settings,
-};
+use eevee::spec::{Agent, ClaudeOptions, CodexOptions, CursorOptions, DevinOptions};
 use eevee_os::spawn::Spawn;
 use serde_json::Value;
 use support::{Folder, assert_same_command_line};
@@ -176,35 +172,12 @@ fn golden_scenario() {
     let scenario = &golden["scenarios"][index.parse::<usize>().unwrap()];
     let text = |key: &str| scenario[key].as_str().unwrap().to_string();
     let tmp = PathBuf::from(tmp);
-    let spec = RunSpec {
-        agent: agent(&text("provider"), &text("model")),
-        profile: Profile {
-            level: Level::None,
-            settings: Settings::None,
-            folders: Vec::new(),
-            network: false,
-            web: false,
-            effort: None,
-            keep_session: false,
-        },
-        workdir: tmp.join("work"),
-        placement: Placement::Local,
-        login: Login::Stored,
-        additions: Additions::default(),
-        system_prompt: Some(text("system_prompt")),
-        answer_schema: scenario["schema"]
-            .as_bool()
-            .unwrap()
-            .then(|| golden["schema"].clone()),
-        resume: None,
-        timeout: Duration::from_secs(30),
-        transcript_dir: tmp.join("transcripts"),
-        allow_full_locally: false,
-        parent_env: None,
-        before: Vec::new(),
-        services: Vec::new(),
-        after: Vec::new(),
-    };
+    let mut spec = support::spec(agent(&text("provider"), &text("model")), &tmp);
+    spec.system_prompt = Some(text("system_prompt"));
+    spec.answer_schema = scenario["schema"]
+        .as_bool()
+        .unwrap()
+        .then(|| golden["schema"].clone());
     // Only what the CLI received matters here, not how the stand-in's answer reads; the result
     // goes to stderr for a failure's message.
     let result = run_once(&spec, &text("prompt"), &AtomicBool::new(false), None);

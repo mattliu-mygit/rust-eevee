@@ -14,7 +14,6 @@
 
 mod support;
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,9 +25,7 @@ use eevee::events::{
     AgentInfo, EndReason, Event, FileChange, FileChangeKind, StepStatus, ToolCall, ToolKind,
 };
 use eevee::once::{Outcome, Usage, run_once};
-use eevee::spec::{
-    Additions, Agent, CursorOptions, Effort, Level, Login, Placement, Profile, RunSpec, Settings,
-};
+use eevee::spec::{Agent, CursorOptions, Effort, Level, RunSpec, Settings};
 use eevee_os::spawn::Spawn;
 use serde_json::{Value, json};
 use support::{Folder, Recorded, assert_same_command_line, stand_in};
@@ -172,41 +169,15 @@ impl Setup {
 
     /// Cursor at level `none` with `settings: none`, on this setup's `PATH`.
     fn spec(&self) -> RunSpec {
-        RunSpec {
-            agent: Agent::Cursor {
+        let mut spec = support::spec(
+            Agent::Cursor {
                 model: Some("cursor-model".into()),
                 options: CursorOptions::default(),
             },
-            profile: Profile {
-                level: Level::None,
-                settings: Settings::None,
-                folders: Vec::new(),
-                network: false,
-                web: false,
-                effort: None,
-                keep_session: false,
-            },
-            workdir: self.workdir(),
-            placement: Placement::Local,
-            login: Login::Stored,
-            additions: Additions {
-                env: BTreeMap::from([(
-                    "PATH".to_string(),
-                    format!("{}:/usr/bin:/bin", self.folder.bin().display()),
-                )]),
-                ..Additions::default()
-            },
-            system_prompt: None,
-            answer_schema: None,
-            resume: None,
-            timeout: Duration::from_secs(30),
-            transcript_dir: self.path().join("transcripts"),
-            allow_full_locally: false,
-            parent_env: None,
-            before: Vec::new(),
-            services: Vec::new(),
-            after: Vec::new(),
-        }
+            self.path(),
+        );
+        spec.additions.env = support::path_env(&self.folder.bin());
+        spec
     }
 }
 

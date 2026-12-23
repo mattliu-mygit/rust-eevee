@@ -20,9 +20,7 @@ use eevee::events::{
 };
 use eevee::once::{Outcome, Usage, run_once, run_once_on};
 use eevee::session::CodexServer;
-use eevee::spec::{
-    Additions, Agent, CodexOptions, Effort, Level, Login, Placement, Profile, RunSpec, Settings,
-};
+use eevee::spec::{Agent, CodexOptions, Effort, Level, Profile, RunSpec, Settings};
 use eevee_os::spawn::Spawn;
 use serde_json::{Value, json};
 use support::{
@@ -112,42 +110,18 @@ impl Setup {
 
     /// Codex at level `none` with `settings: none`, on this setup's `PATH`.
     fn spec(&self) -> RunSpec {
-        let path = format!("{}:/usr/bin:/bin", self.folder.bin().display());
-        RunSpec {
-            agent: Agent::Codex {
+        let mut spec = support::spec(
+            Agent::Codex {
                 model: Some("codex-model".into()),
                 options: CodexOptions {
                     skip_git_repo_check: true,
                     ..CodexOptions::default()
                 },
             },
-            profile: Profile {
-                level: Level::None,
-                settings: Settings::None,
-                folders: Vec::new(),
-                network: false,
-                web: false,
-                effort: None,
-                keep_session: false,
-            },
-            workdir: self.path().join("work"),
-            placement: Placement::Local,
-            login: Login::Stored,
-            additions: Additions {
-                env: BTreeMap::from([("PATH".to_string(), path)]),
-                ..Additions::default()
-            },
-            system_prompt: None,
-            answer_schema: None,
-            resume: None,
-            timeout: Duration::from_secs(30),
-            transcript_dir: self.path().join("transcripts"),
-            allow_full_locally: false,
-            parent_env: None,
-            before: Vec::new(),
-            services: Vec::new(),
-            after: Vec::new(),
-        }
+            self.path(),
+        );
+        spec.additions.env = support::path_env(&self.folder.bin());
+        spec
     }
 }
 

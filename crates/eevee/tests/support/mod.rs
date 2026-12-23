@@ -4,6 +4,10 @@
 
 #![allow(dead_code)]
 
+pub mod spec;
+#[allow(unused_imports)]
+pub use spec::{path_env, spec};
+
 use eevee_os::spawn::Spawn;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
