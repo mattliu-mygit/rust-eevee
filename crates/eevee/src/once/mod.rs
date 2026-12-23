@@ -27,18 +27,18 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::env::{parent_of, run_env_from};
-use crate::error::{Error, Kind, Stage};
+use crate::error::{Error, Kind, Stage, tail};
 use crate::events::{AgentInfo, EndReason, Event};
 use crate::home::{RunHome, user_home_in};
-use crate::process::{GRACE, POLL, exited, kill_tree, run_folder, stop, tail, tree};
 use crate::registry::Cli;
 use crate::session::CodexServer;
 use crate::spec::{Agent, Placement, RunSpec, Settings};
@@ -48,7 +48,7 @@ use crate::streams::codex::CodexStream;
 use crate::streams::cursor::CursorStream;
 use crate::streams::devin::DevinStream;
 use crate::version::Checked;
-use eevee_os::spawn::Spawn;
+use eevee_os::process::{GRACE, POLL, exited, spawn_in_group, stop_tree};
 
 pub(crate) mod claude;
 pub(crate) mod codex;
@@ -254,6 +254,39 @@ pub struct Transcript {
     pub stderr: PathBuf,
     /// Devin's export of the session (ATIF), as Devin wrote it; `None` for the other CLIs.
     pub export: Option<PathBuf>,
+}
+
+/// A new folder for one run's or session's transcript, named after `name` (the CLI), only this
+/// user can read, inside the spec's `transcript_dir` (the workdir's parent when that is empty).
+pub(crate) fn run_folder(spec: &RunSpec, name: &str) -> Result<PathBuf, Error> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let base = if spec.transcript_dir.as_os_str().is_empty() {
+        spec.workdir.parent().unwrap_or(&spec.workdir).to_path_buf()
+    } else {
+        spec.transcript_dir.clone()
+    };
+    std::fs::create_dir_all(&base)
+        .map_err(|e| failed(format!("can't create {}: {e}", base.display())))?;
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for _ in 0..16 {
+        let path = base.join(format!(
+            "{name}-{seconds}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(failed(format!("can't create {}: {e}", path.display()))),
+        }
+    }
+    Err(failed(format!(
+        "can't create a run folder in {}: every name was taken",
+        base.display()
+    )))
 }
 
 /// Tokens a run used, and their cost when the CLI reports it.
@@ -919,16 +952,16 @@ impl Process {
             .unwrap_or_else(|e| e.into_inner())
             .checked(cli, &self.checked);
         let name = cli.binary();
-        let child = Command::new(&self.binary)
-            .args(&self.args)
-            .env_clear()
-            .envs(&self.env)
-            .current_dir(&self.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .spawn_locked();
+        let child = spawn_in_group(
+            Command::new(&self.binary)
+                .args(&self.args)
+                .env_clear()
+                .envs(&self.env)
+                .current_dir(&self.cwd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        );
         let mut child = match child {
             Ok(child) => child,
             Err(e) => {
@@ -985,17 +1018,19 @@ impl Process {
         let ended = loop {
             if exited(pid) {
                 // Whatever the CLI left running in its group, and below it, goes with it.
-                kill_tree(pid);
+                stop_tree(pid, Duration::ZERO);
                 break Ended::Exited(child.wait().map_err(|e| {
                     failed(format!("can't wait for {name}: {e}")).with_transcript(transcript)
                 })?);
             }
             if cancel.load(Ordering::SeqCst) {
-                stop(pid, &mut child, tree(pid));
+                stop_tree(pid, GRACE);
+                let _ = child.wait();
                 break Ended::Cancelled;
             }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                stop(pid, &mut child, tree(pid));
+                stop_tree(pid, GRACE);
+                let _ = child.wait();
                 break Ended::TimedOut;
             }
             std::thread::sleep(POLL);

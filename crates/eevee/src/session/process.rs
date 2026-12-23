@@ -5,13 +5,12 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, MutexGuard, mpsc};
+use std::time::Duration;
 
-use crate::process;
-use eevee_os::spawn::Spawn;
+use eevee_os::process::{GRACE, Tree, exited, spawn_in_group, stop_tree};
 
 /// A running agent, as a session uses it.
 pub(crate) trait AgentProcess: Send + Sync {
@@ -58,7 +57,7 @@ pub(crate) trait AgentProcess: Send + Sync {
 
 /// An agent on this machine: a child process in a process group of its own, which it leads,
 /// reaped only by [`AgentProcess::stop`], so its group stays its own until then
-/// (`crate::process`).
+/// ([`eevee_os::process`]).
 pub(crate) struct LocalProcess {
     pid: u32,
     /// `None` once stopped and reaped.
@@ -78,16 +77,16 @@ impl LocalProcess {
         env: &BTreeMap<String, String>,
         workdir: &Path,
     ) -> std::io::Result<LocalProcess> {
-        let mut child = Command::new(binary)
-            .args(args)
-            .env_clear()
-            .envs(env)
-            .current_dir(workdir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .spawn_locked()?;
+        let mut child = spawn_in_group(
+            Command::new(binary)
+                .args(args)
+                .env_clear()
+                .envs(env)
+                .current_dir(workdir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )?;
         let mut stdin = child.stdin.take().expect("stdin is piped");
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -145,30 +144,31 @@ impl AgentProcess for LocalProcess {
     fn exited(&self) -> bool {
         // Held across the look: a stop reaps the child only once it has it.
         let child = self.child();
-        child.is_none() || process::exited(self.pid)
+        child.is_none() || exited(self.pid)
     }
 
     fn kill(&self) {
         let child = self.child();
         if child.is_some() {
-            process::kill_tree(self.pid);
+            stop_tree(self.pid, Duration::ZERO);
         }
     }
 
     fn end(&self) {
         let child = self.child();
         if child.is_some() {
-            process::end(self.pid, process::tree(self.pid));
+            stop_tree(self.pid, GRACE);
         }
     }
 
     fn stop(&self) {
         let child = self.child().take();
         // What the agent started itself is found before closing its stdin can end it.
-        let groups = child.as_ref().map(|_| process::tree(self.pid));
+        let tree = child.as_ref().map(|_| Tree::of(self.pid));
         self.close_stdin();
-        if let (Some(mut child), Some(groups)) = (child, groups) {
-            process::stop(self.pid, &mut child, groups);
+        if let (Some(mut child), Some(tree)) = (child, tree) {
+            tree.stop(GRACE);
+            let _ = child.wait();
         }
     }
 }

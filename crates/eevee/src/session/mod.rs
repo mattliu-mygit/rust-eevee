@@ -114,14 +114,14 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::env::{acp_env_from, parent_of, run_env_from};
-use crate::error::{Error, Kind};
+use crate::error::{Error, Kind, tail};
 use crate::events::{AgentInfo, EndReason, Event};
 use crate::home::{RunHome, user_home_in};
 use crate::once::devin;
-use crate::once::{CommandLine, Transcript};
-use crate::process::{GRACE, POLL, run_folder, tail};
+use crate::once::{CommandLine, Transcript, run_folder};
 use crate::registry::{Cli, which};
 use crate::spec::{Agent, Effort, Level, Placement, RunSpec, Settings};
+use eevee_os::process::{GRACE, POLL};
 use process::{AgentProcess, LocalProcess};
 use remote::{ProviderProcess, Remote};
 

@@ -178,13 +178,13 @@ use super::session::{self, SessionFile};
 use super::staged::{self, Failed, Steps};
 use super::user;
 use crate::env::parent_of;
-use crate::error::{Error, Kind, Stage};
+use crate::error::{Error, Kind, Stage, tail};
 use crate::events::{EndReason, Event};
 use crate::home::user_home_in;
 use crate::once::{
-    CommandLine, Ended, Outcome, Ran, Shared, codex, cursor, devin, finish, stream, transcript,
+    CommandLine, Ended, Outcome, Ran, Shared, codex, cursor, devin, finish, run_folder, stream,
+    transcript,
 };
-use crate::process::{run_folder, tail};
 use crate::registry::{Cli, SessionPath};
 use crate::spec::{Agent, Level, Placement, ProviderPlacement, RunSpec, SNAPSHOT_FOLDER, Settings};
 

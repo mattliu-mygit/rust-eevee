@@ -22,23 +22,20 @@
 
 use std::cmp::Ordering as Order;
 use std::collections::{BTreeMap, HashMap};
-use std::io::Read;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, mpsc};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use crate::error::{Error, Kind};
-use crate::process::{POLL, exited, kill_tree};
 use crate::registry::Cli;
-use eevee_os::spawn::Spawn;
+use eevee_os::process::{self, Limits, RunError};
 
 /// The longest `--version` may run.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 /// How much of `--version`'s output is read.
-const OUTPUT_LIMIT: u64 = 64 * 1024;
+const OUTPUT_LIMIT: usize = 64 * 1024;
 
 /// A CLI's version, once checked: the version as the CLI printed it, and the warning a run sends
 /// when it is newer than [`Cli::last_tested_version`], which never refuses it.
@@ -194,86 +191,40 @@ fn run(
             format!("can't read {name}'s version: `{name} --version` {why}"),
         )
     };
-    let mut child = Command::new(binary)
-        .arg("--version")
-        .env_clear()
-        .envs(env)
-        .current_dir("/")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn_locked()
-        .map_err(|e| refused(format!("couldn't start: {e}")))?;
-    let pid = child.id();
-    let (out_tx, out_rx) = mpsc::channel();
-    let stdout = child.stdout.take().expect("stdout is piped");
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout.take(OUTPUT_LIMIT).read_to_end(&mut bytes);
-        let _ = out_tx.send(bytes);
-    });
-    let (err_tx, err_rx) = mpsc::channel();
-    let stderr = child.stderr.take().expect("stderr is piped");
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stderr.take(OUTPUT_LIMIT).read_to_end(&mut bytes);
-        let _ = err_tx.send(bytes);
-    });
     // `TIMEOUT`, unless a test process shortened it (`crate::timing`).
     let most = crate::timing::get().version_check;
     let limit = timeout.min(most);
-    let deadline = Instant::now() + limit;
-    let stopped = loop {
-        if exited(pid) {
-            break None;
-        }
-        if cancel.load(Ordering::SeqCst) {
-            break Some(Kind::Cancelled);
-        }
-        if Instant::now() >= deadline {
-            break Some(if limit < most {
-                Kind::Timeout
-            } else {
-                Kind::CliVersion
-            });
-        }
-        std::thread::sleep(POLL);
+    let limits = Limits {
+        limit: Some(limit),
+        stop: Some(&|| cancel.load(Ordering::SeqCst)),
     };
-    // Whatever it left running in its group, and below it, goes with it.
-    kill_tree(pid);
-    let status = child.wait();
-    match stopped {
-        None => {}
-        Some(Kind::Cancelled) => {
-            return Err(Error::new(
-                Kind::Cancelled,
-                format!("{name} was cancelled before it started, reading its version"),
-            ));
-        }
-        Some(Kind::Timeout) => {
-            return Err(Error::new(
-                Kind::Timeout,
-                format!(
-                    "{name} timed out after {}s: `{name} --version` ran past the run's timeout",
-                    limit.as_secs_f64()
-                ),
-            ));
-        }
-        Some(_) => {
-            return Err(refused(format!("ran past {} seconds", most.as_secs_f64())));
-        }
-    }
-    let grace = Duration::from_secs(1);
-    let stdout = out_rx.recv_timeout(grace).unwrap_or_default();
-    let stderr = err_rx.recv_timeout(grace).unwrap_or_default();
-    match status {
-        Ok(status) if status.success() => Ok(String::from_utf8_lossy(&stdout).into_owned()),
-        Ok(status) => Err(refused(format!(
-            "failed ({status}): {:?}",
-            excerpt(&String::from_utf8_lossy(&stderr))
+    let mut command = Command::new(binary);
+    command
+        .arg("--version")
+        .env_clear()
+        .envs(env)
+        .current_dir("/");
+    match process::run(&mut command, None, OUTPUT_LIMIT, limits) {
+        Ok(ran) if ran.status.success() => Ok(String::from_utf8_lossy(&ran.stdout).into_owned()),
+        Ok(ran) => Err(refused(format!(
+            "failed ({}): {:?}",
+            ran.status,
+            excerpt(&String::from_utf8_lossy(&ran.stderr))
         ))),
-        Err(e) => Err(refused(format!("couldn't be waited for: {e}"))),
+        Err(RunError::Stopped) => Err(Error::new(
+            Kind::Cancelled,
+            format!("{name} was cancelled before it started, reading its version"),
+        )),
+        Err(RunError::TimedOut) if limit < most => Err(Error::new(
+            Kind::Timeout,
+            format!(
+                "{name} timed out after {}s: `{name} --version` ran past the run's timeout",
+                limit.as_secs_f64()
+            ),
+        )),
+        Err(RunError::TimedOut) => Err(refused(format!("ran past {} seconds", most.as_secs_f64()))),
+        Err(RunError::Spawn(e)) => Err(refused(format!("couldn't start: {e}"))),
+        Err(RunError::Output(e)) => Err(refused(format!("couldn't be read: {e}"))),
     }
 }
 

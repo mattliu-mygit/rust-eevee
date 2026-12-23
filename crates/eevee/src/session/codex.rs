@@ -173,10 +173,10 @@ use crate::events::{
     Question, StepStatus, ToolCall, ToolKind, labelled,
 };
 use crate::once::Transcript;
-use crate::process::GRACE;
 use crate::registry::Cli;
 use crate::spec::{Agent, CodexOptions, Effort, Level, RunSpec, Settings};
 use crate::streams::result_text;
+use eevee_os::process::GRACE;
 
 /// Codex's name in events.
 const AGENT: &str = "codex";

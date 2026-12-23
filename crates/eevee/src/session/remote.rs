@@ -18,14 +18,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
+use eevee_os::process::{GRACE, POLL};
 use eevee_sandbox::client::Running;
 use eevee_sandbox::error::ErrorKind;
 use eevee_sandbox::types::Stream;
 
 use super::process::AgentProcess;
-use crate::error::{Error, Kind};
+use crate::error::{Error, Kind, tail};
 use crate::once::CommandLine;
-use crate::process::{GRACE, POLL, tail};
 use crate::provider::redact::{STREAM_FAILED, STREAM_LINE_CAP, STREAM_OVER_CAP};
 use crate::provider::run::{Notes, SessionEnvironment};
 use crate::registry::Cli;

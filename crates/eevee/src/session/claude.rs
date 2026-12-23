@@ -116,8 +116,7 @@ use crate::events::{
 };
 use crate::home::{RunHome, user_home_in};
 use crate::once::claude::effort_value;
-use crate::once::{CommandLine, Transcript};
-use crate::process::run_folder;
+use crate::once::{CommandLine, Transcript, run_folder};
 use crate::registry::Cli;
 use crate::spec::{Agent, CLAUDE_WEB_TOOLS, ClaudeOptions, Level, Placement, RunSpec, Settings};
 use crate::streams::Stream;

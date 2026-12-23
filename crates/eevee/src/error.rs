@@ -181,3 +181,19 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// The last part of a CLI's stderr, for an error message.
+pub(crate) fn tail(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let text = text.trim();
+    let start = text
+        .char_indices()
+        .rev()
+        .nth(999)
+        .map_or(0, |(index, _)| index);
+    if text.is_empty() {
+        "no stderr".into()
+    } else {
+        text[start..].to_string()
+    }
+}

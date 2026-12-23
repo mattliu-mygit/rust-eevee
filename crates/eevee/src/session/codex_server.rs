@@ -59,13 +59,13 @@ use serde_json::{Value, json};
 
 use super::process::AgentProcess;
 use super::{Conn, SETUP_TIMEOUT, Started, TranscriptFiles, codex, failed, protocol, refused};
-use crate::error::{Error, Kind};
+use crate::error::{Error, Kind, tail};
 use crate::home::RunHome;
-use crate::once::Transcript;
-use crate::process::{GRACE, POLL, run_folder, tail};
+use crate::once::{Transcript, run_folder};
 use crate::registry::Cli;
 use crate::spec::{Additions, Agent, Placement, RunSpec};
 use crate::version::Checked;
+use eevee_os::process::{GRACE, POLL};
 
 /// What eevee writes to every other session's stderr when it stops the shared app-server for
 /// one session's fault.

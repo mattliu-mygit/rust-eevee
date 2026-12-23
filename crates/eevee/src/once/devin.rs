@@ -55,18 +55,16 @@
 //! eevee doesn't tell Devin the answer schema: the product's prompt must say what to answer.
 
 use std::collections::BTreeMap;
-use std::io::Read;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use super::{CommandLine, NO_TOOLS};
 use crate::error::{Error, Kind};
 use crate::spec::{DevinOptions, Level, RunSpec, Settings};
-use eevee_os::spawn::Spawn;
+use eevee_os::process::{self, Limits};
 
 /// The prompt file, in the run's folder.
 pub(crate) const PROMPT_FILE: &str = "prompt.txt";
@@ -457,40 +455,16 @@ pub(crate) fn quietly(
     env: &BTreeMap<String, String>,
     cwd: &Path,
 ) -> Option<String> {
-    let mut child = Command::new(binary)
-        .args(args)
-        .env_clear()
-        .envs(env)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn_locked()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut out = String::new();
-        let _ = stdout.read_to_string(&mut out);
-        out
-    });
-    let deadline = Instant::now() + CLEANUP_TIMEOUT;
-    // Until it is reaped its id can't be reused, so the signal reaches only its group.
-    let pid = child.id();
-    let in_time = loop {
-        if crate::process::exited(pid) {
-            break true;
-        }
-        if Instant::now() >= deadline {
-            break false;
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    let mut command = Command::new(binary);
+    command.args(args).env_clear().envs(env).current_dir(cwd);
+    let limits = Limits {
+        limit: Some(CLEANUP_TIMEOUT),
+        stop: None,
     };
-    // Whatever it left running goes with it.
-    crate::process::kill_tree(pid);
-    let status = child.wait().ok().filter(|_| in_time);
-    let out = reader.join().unwrap_or_default();
-    status.filter(|s| s.success()).map(|_| out)
+    let ran = process::run(&mut command, None, usize::MAX, limits).ok()?;
+    ran.status
+        .success()
+        .then(|| String::from_utf8_lossy(&ran.stdout).into_owned())
 }
 
 /// The compact JSON of `value`, in its own key order.
