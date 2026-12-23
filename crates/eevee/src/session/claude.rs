@@ -858,7 +858,7 @@ pub(super) fn command_line(
         ]);
     }
     let mut rules = Rules::of(options);
-    rules.tools(&mut args, options, profile);
+    rules.deny_web(profile);
     rules.push(&mut args, profile, options);
     crate::cli::claude::end(&mut args, spec, options);
 

@@ -400,7 +400,7 @@ a shared "allow" list would be enforced on some CLIs and ignored on others.
 
 | CLI | Options |
 | --- | --- |
-| Claude (`ClaudeOptions`) | `tools` (the built-in tools, replacing the level's list), `allowed_tools` and `disallowed_tools` (rules such as `Bash(gh pr view *)` or `mcp__chat__*`), `budget_usd`, `disable_auto_memory`, `disable_project_instructions` (`CLAUDE.md`), `partial_messages`, and, for sessions, `context_budget` |
+| Claude (`ClaudeOptions`) | `allowed_tools` and `disallowed_tools` (rules such as `Bash(gh pr view *)` or `mcp__chat__*`), `budget_usd`, `disable_auto_memory`, `disable_project_instructions` (`CLAUDE.md`), `partial_messages`, and, for sessions, `context_budget` |
 | Codex (`CodexOptions`) | `disabled_mcp_servers` (by name, with `settings: user`), `skip_git_repo_check` (`run_once`), and, for sessions, `approved_mcp_servers` (of `additions.mcp_servers`) and `context_budget` |
 | Devin (`DevinOptions`) | `allow` and `deny` permission rules (such as `Exec(gh pr view)`), `reject` rules (`Exec`, `Write`, and `Read`, below), `answer_file` (the file the prompt asks Devin to write its answer to), `sessions_dir` (where it keeps its sessions) |
 | Cursor (`CursorOptions`) | none yet |

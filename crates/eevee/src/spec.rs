@@ -298,12 +298,6 @@ pub enum Effort {
 /// Claude Code's own options. The default adds nothing to the command line or the environment.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClaudeOptions {
-    /// The built-in tools the run has (`--tools`, the entries joined with commas), replacing
-    /// the level's list. [`RunSpec::check`] reads it as Claude does: split on commas and on
-    /// spaces outside parentheses, and `default` or `preset:default` as Claude's default set,
-    /// shell and web tools included; an empty name between commas, another preset, and
-    /// parentheses that don't balance are refused.
-    pub tools: Option<Vec<String>>,
     /// Tool rules allowed without asking (`--allowedTools`), such as `Bash(my-tool read *)`;
     /// an empty rule, or one with whitespace around it, is refused.
     pub allowed_tools: Vec<String>,
@@ -773,8 +767,6 @@ pub struct Additions {
     /// the CLI keeps its files (`HOME`, `CODEX_HOME`, `DEVIN_SESSIONS_DIR`, `XDG_CONFIG_HOME`,
     /// `XDG_DATA_HOME`) is refused, since it would undo the isolation.
     pub env: BTreeMap<String, String>,
-    /// Files written before the run: path, contents, and Unix mode (such as `0o644`).
-    pub files: Vec<(PathBuf, Vec<u8>, u32)>,
     pub mcp_servers: Vec<McpServer>,
     /// Hosts a provider's environment may reach besides its CLI's own
     /// ([`crate::registry::Cli::hosts`]), such as a package registry: plain host names, such as

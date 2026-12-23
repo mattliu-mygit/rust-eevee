@@ -1,8 +1,6 @@
 //! Claude's command line as `run_once` (`claude -p`, `once/claude.rs`) and a session
 //! (`claude --print --input-format stream-json`, `session/claude.rs`) both end it, after each
-//! one's level and settings flags: the run's tools (`--tools` when
-//! [`ClaudeOptions::tools`] names some; else Claude's default tools, the web ones denied
-//! without `web`), its folders (`--add-dir`), its rules (`--allowedTools`, `--disallowedTools`),
+//! one's level and settings flags: the web tools denied without `web`, its folders (`--add-dir`), its rules (`--allowedTools`, `--disallowedTools`),
 //! its budget (`--max-budget-usd`), its system prompt (`--system-prompt`, Claude's own when it
 //! is empty), and the product's extra arguments; and the variables that turn its auto memory
 //! and project instructions off.
@@ -37,18 +35,10 @@ impl Rules {
         self.allowed.extend(WEB_TOOLS.map(String::from));
     }
 
-    /// The run's tools: `--tools` with those [`ClaudeOptions::tools`] names; without, Claude's
-    /// default tools, the web ones denied when `web` is off.
-    pub(crate) fn tools(
-        &mut self,
-        args: &mut Vec<String>,
-        options: &ClaudeOptions,
-        profile: &Profile,
-    ) {
-        match &options.tools {
-            Some(tools) => args.extend(["--tools".into(), tools.join(",")]),
-            None if !profile.web => self.disallowed.extend(WEB_TOOLS.map(String::from)),
-            None => {}
+    /// Denies the web tools when `web` is off, at the levels that keep Claude's default tools.
+    pub(crate) fn deny_web(&mut self, profile: &Profile) {
+        if !profile.web {
+            self.disallowed.extend(WEB_TOOLS.map(String::from));
         }
     }
 

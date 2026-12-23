@@ -101,9 +101,9 @@ fn check_once(spec: &RunSpec) -> Result<(), Error> {
         ));
     };
     let name = cli.name();
-    if !spec.additions.files.is_empty() || !spec.additions.mcp_servers.is_empty() {
+    if !spec.additions.mcp_servers.is_empty() {
         return Err(Error::refused(
-            "run_once doesn't write additions.files or start additions.mcp_servers yet",
+            "run_once doesn't start additions.mcp_servers yet",
         ));
     }
     match &spec.agent {
@@ -237,11 +237,6 @@ fn check_session(spec: &RunSpec) -> Result<(), Error> {
     if spec.answer_schema.is_some() {
         return Err(Error::refused(
             "a session takes no answer_schema: its turns' messages are its answers",
-        ));
-    }
-    if !spec.additions.files.is_empty() {
-        return Err(Error::refused(
-            "a session doesn't write additions.files yet",
         ));
     }
     if let Placement::Provider(placement) = &spec.placement {
@@ -490,8 +485,7 @@ fn check_kept_on_provider(
 
 /// No command, path, name, or variable eevee passes on holds a NUL byte, which no command
 /// line, path, or environment can carry: one that does is refused, naming its field, before
-/// anything starts, rather than failing as if the provider or the CLI couldn't run. (File
-/// contents in `additions.files` may hold any byte.)
+/// anything starts, rather than failing as if the provider or the CLI couldn't run.
 fn check_nul(spec: &RunSpec) -> Result<(), Error> {
     use std::os::unix::ffi::OsStrExt;
     type Texts<'a> = Vec<(&'static str, &'a [u8])>;
@@ -516,10 +510,6 @@ fn check_nul(spec: &RunSpec) -> Result<(), Error> {
     texts.extend(spec.agent.model().map(|model| ("model", model.as_bytes())));
     match &spec.agent {
         Agent::Claude { options, .. } => {
-            texts.extend(strings(
-                "options.tools",
-                options.tools.as_deref().unwrap_or_default(),
-            ));
             texts.extend(strings("options.allowed_tools", &options.allowed_tools));
             texts.extend(strings(
                 "options.disallowed_tools",
@@ -578,10 +568,6 @@ fn check_nul(spec: &RunSpec) -> Result<(), Error> {
     }
     let additions = &spec.additions;
     maps.push(("additions.env", &additions.env));
-    texts.extend(
-        (additions.files.iter())
-            .map(|(path, _, _)| ("additions.files", path.as_os_str().as_bytes())),
-    );
     for server in &additions.mcp_servers {
         texts.push(("additions.mcp_servers", server.name.as_bytes()));
         texts.extend(strings("additions.mcp_servers", &server.command));
@@ -705,11 +691,6 @@ fn check_cli_values(spec: &RunSpec) -> Result<(), Error> {
     dashed("workdir", &spec.workdir.to_string_lossy())?;
     for folder in &spec.profile.folders {
         dashed("profile.folders", &folder.to_string_lossy())?;
-    }
-    if let Agent::Claude { options, .. } = &spec.agent {
-        for tool in options.tools.iter().flatten() {
-            dashed("claude: options.tools", tool.trim())?;
-        }
     }
     Ok(())
 }
@@ -1358,8 +1339,6 @@ fn check_acp(profile: &Profile) -> Result<(), Error> {
 /// The project settings Claude's `--setting-sources project` loads from a workdir.
 const CLAUDE_PROJECT_SETTINGS: [&str; 2] = [".claude/settings.json", ".claude/settings.local.json"];
 
-/// Claude's built-in tools that run commands.
-const CLAUDE_COMMAND_TOOLS: [&str; 2] = ["Bash", "PowerShell"];
 /// The context windows, in tokens, a session's auto-compaction can keep it within.
 const CONTEXT_BUDGETS: [u32; 4] = [200_000, 300_000, 400_000, 500_000];
 
@@ -1373,73 +1352,6 @@ pub(crate) fn check_context_budget(field: &str, tokens: Option<u32>) -> Result<(
     }
 }
 
-/// Claude's default tool set as `--tools default` names it: what matters to the checks, its
-/// shell and web tools.
-const CLAUDE_DEFAULT_TOOLS: [&str; 4] = ["Bash", "PowerShell", "WebFetch", "WebSearch"];
-
-/// The tool names Claude reads from `tools`, which eevee joins with commas into one `--tools`,
-/// as Claude 2.1.314 parses it: split on commas and on spaces outside parentheses, each name
-/// the part before any `(` (a rule such as `Bash(git *)` names `Bash`), and `default` or
-/// `preset:default` (in any case) as Claude's default set, which holds its shell and web tools.
-/// Fails closed: an empty name between commas, another `preset:`, and parentheses that don't
-/// balance are refused, so nothing the check can't read reaches Claude. A list that is empty
-/// altogether is no tools.
-fn claude_tool_names(tools: &[String]) -> Result<Vec<String>, Error> {
-    let joined = tools.join(",");
-    if joined.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    let unreadable = |why: &str| Error::refused(format!("claude: options.tools {joined:?} {why}"));
-    // The comma-separated parts, then each one's space-separated words, outside parentheses.
-    let mut parts: Vec<Vec<String>> = vec![Vec::new()];
-    let mut word = String::new();
-    let mut depth = 0usize;
-    for c in joined.chars() {
-        match c {
-            '(' => depth += 1,
-            ')' if depth == 0 => return Err(unreadable("has parentheses that don't balance")),
-            ')' => depth -= 1,
-            _ => {}
-        }
-        let parted = depth == 0 && (c == ',' || c.is_whitespace());
-        if !parted {
-            word.push(c);
-            continue;
-        }
-        let part = parts.last_mut().expect("one part at least");
-        if !word.is_empty() {
-            part.push(std::mem::take(&mut word));
-        }
-        if c == ',' {
-            parts.push(Vec::new());
-        }
-    }
-    if depth != 0 {
-        return Err(unreadable("has parentheses that don't balance"));
-    }
-    if !word.is_empty() {
-        parts.last_mut().expect("one part at least").push(word);
-    }
-    if parts.iter().any(Vec::is_empty) {
-        return Err(unreadable("holds an empty name between commas"));
-    }
-    let mut names = Vec::new();
-    for word in parts.into_iter().flatten() {
-        let name = word.split('(').next().unwrap_or_default().to_string();
-        let lower = name.to_ascii_lowercase();
-        match lower.as_str() {
-            "default" | "preset:default" => names.extend(CLAUDE_DEFAULT_TOOLS.map(String::from)),
-            _ if lower.starts_with("preset:") => {
-                return Err(unreadable(&format!(
-                    "names the preset {name}, which eevee can't check; name the tools instead"
-                )));
-            }
-            _ => names.push(name),
-        }
-    }
-    Ok(names)
-}
-
 /// `provider`: whether the run is on a provider, whose environment holds no settings or MCP
 /// servers of the user's.
 fn check_claude(profile: &Profile, options: &ClaudeOptions, provider: bool) -> Result<(), Error> {
@@ -1449,19 +1361,6 @@ fn check_claude(profile: &Profile, options: &ClaudeOptions, provider: bool) -> R
         "options.disallowed_tools",
         &options.disallowed_tools,
     )?;
-    let tools = options.tools.as_deref();
-    let listed = claude_tool_names(tools.unwrap_or_default())?;
-    let names = |set: &[&str]| -> Vec<String> {
-        set.iter()
-            .filter(|tool| listed.iter().any(|name| name.eq_ignore_ascii_case(tool)))
-            .map(|tool| tool.to_string())
-            .collect()
-    };
-    if profile.level == Level::None && tools.is_some() {
-        return Err(Error::refused(
-            "claude: level none has no tools, but options.tools names some",
-        ));
-    }
     if profile.effort == Some(Effort::Minimal) {
         return Err(Error::refused(
             "claude takes no effort minimal; its lowest is low",
@@ -1499,39 +1398,12 @@ fn check_claude(profile: &Profile, options: &ClaudeOptions, provider: bool) -> R
             "claude: budget_usd must be a finite amount of at least 0, not {budget}"
         )));
     }
-    // Without a list of its own, every level but none and read_only has Claude's default
-    // tools, the shell included.
-    let commands = match profile.level {
-        Level::None => false,
-        Level::ReadOnly => !names(&CLAUDE_COMMAND_TOOLS).is_empty(),
-        Level::Ask | Level::Auto | Level::Full => {
-            tools.is_none() || !names(&CLAUDE_COMMAND_TOOLS).is_empty()
-        }
-    };
-    if commands && !profile.network {
+    // Every level but none and read_only has Claude's default tools, the shell included.
+    if matches!(profile.level, Level::Ask | Level::Auto | Level::Full) && !profile.network {
         return Err(Error::refused(format!(
             "claude can't enforce network: false at level {}: its commands can reach the \
              network",
             profile.level.name()
-        )));
-    }
-    // At ask, auto, and full the user's settings load the user's MCP servers (only none and
-    // read_only pass `--strict-mcp-config` with them), and their tools can reach the network.
-    if !profile.network
-        && profile.settings == Settings::User
-        && matches!(profile.level, Level::Ask | Level::Auto | Level::Full)
-    {
-        return Err(Error::refused(format!(
-            "claude can't enforce network: false at level {} with settings: user: the user's \
-             MCP servers would load, and their tools can reach the network",
-            profile.level.name()
-        )));
-    }
-    let web = names(&crate::cli::claude::WEB_TOOLS);
-    if !profile.web && !web.is_empty() {
-        return Err(Error::refused(format!(
-            "claude: web: false, but options.tools names {}",
-            web.join(", ")
         )));
     }
     Ok(())

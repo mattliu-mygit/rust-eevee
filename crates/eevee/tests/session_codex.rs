@@ -1846,12 +1846,6 @@ fn settings_a_session_cant_keep_are_refused() {
         &|s| s.answer_schema = Some(json!({"type": "object"})),
         "answer_schema",
     );
-    refused(
-        &|s| {
-            s.additions.files = vec![(PathBuf::from("a"), Vec::new(), 0o644)];
-        },
-        "additions.files",
-    );
     // An MCP server whose name a config key can't hold, with no command, or turned off too.
     let server = |name: &str, command: &[&str]| McpServer {
         name: name.into(),

@@ -920,7 +920,6 @@ fn each_level_and_setting_maps_to_claudes_command_line() {
         s.agent = Agent::Claude {
             model: Some("opus".into()),
             options: ClaudeOptions {
-                tools: Some(vec!["Read".into(), "Write".into(), "Bash".into()]),
                 allowed_tools: vec!["Bash(make *)".into()],
                 disallowed_tools: vec!["mcp__chat__*".into()],
                 budget_usd: Some(2.5),
@@ -957,8 +956,6 @@ fn each_level_and_setting_maps_to_claudes_command_line() {
             "--model=opus",
             "--settings",
             r#"{"autoCompactEnabled":true,"autoCompactWindow":300000,"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"","DISABLE_AUTO_COMPACT":"0","DISABLE_COMPACT":"0"}}"#,
-            "--tools",
-            "Read,Write,Bash",
             "--add-dir",
             "/elsewhere",
             "--allowedTools",

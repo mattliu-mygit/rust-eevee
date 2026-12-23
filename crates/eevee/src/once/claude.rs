@@ -6,7 +6,7 @@
 //! - `none`: no tools (`--tools ""`), no MCP servers (`--strict-mcp-config`), no skills or
 //!   commands (`--disable-slash-commands`).
 //! - `read_only`: the reading tools (`Read,Grep,Glob`, and `WebFetch,WebSearch` when `web` is
-//!   on), or the list in [`ClaudeOptions::tools`]; no MCP servers; `dontAsk`, which refuses any
+//!   on); no MCP servers; `dontAsk`, which refuses any
 //!   call that would wait for an approval, so the shell runs only what
 //!   [`ClaudeOptions::allowed_tools`] names (and the web tools, allowed by name when `web` is on)
 //!   and Claude Code's own read-only commands.
@@ -75,20 +75,16 @@ pub(crate) fn command_line(
                 default.extend(WEB_TOOLS);
                 rules.allow_web();
             }
-            let tools = match &options.tools {
-                Some(tools) => tools.join(","),
-                None => default.join(","),
-            };
             args.extend([
                 "--strict-mcp-config".into(),
                 "--tools".into(),
-                tools,
+                default.join(","),
                 "--permission-mode".into(),
                 "dontAsk".into(),
             ]);
         }
         Level::Auto | Level::Full => {
-            rules.tools(&mut args, options, profile);
+            rules.deny_web(profile);
             match profile.level {
                 Level::Auto => args.extend(
                     ["--permission-mode", "auto", "--permission-prompts", "none"].map(String::from),

@@ -348,48 +348,26 @@ fn forms(setup: &Setup) -> Vec<Form> {
         "--verbose",
     ]);
 
-    // A read: read-only with only the workdir's project settings, its own tool list, reads
-    // allowed by name, git and a connector denied, web tools on, partial messages.
+    // A read: read-only with only the workdir's project settings, Claude's reading tools and,
+    // with web on, its web tools, allowed by name; git and a connector denied, partial messages.
     let mut read = base.clone();
     set_model(&mut read, "read-model");
     read.profile = Profile {
         level: Level::ReadOnly,
         settings: Settings::None,
-        folders: vec![
-            "/runs/r1".into(),
-            "/home/user/.claude/skills".into(),
-            "/trees".into(),
-        ],
+        folders: vec!["/runs/r1".into(), "/trees".into()],
         network: true,
         web: true,
         effort: Some(Effort::High),
         keep_session: false,
     };
-    let reads = [
-        "Bash(my-tool view *)",
-        "Bash(my-tool diff *)",
-        "Bash(my-tool list *)",
-        "Bash(my-tool checks *)",
-        "Bash(helper read *)",
-        "Bash(/opt/helper/bin/helper read *)",
-    ];
     *options(&mut read) = ClaudeOptions {
-        tools: Some(strings(&[
-            "Read",
-            "Grep",
-            "Glob",
-            "Skill",
-            "Bash",
-            "WebFetch",
-            "WebSearch",
-        ])),
-        allowed_tools: strings(&reads),
         disallowed_tools: strings(&["Bash(git *)", chat]),
         partial_messages: true,
         disable_auto_memory: true,
         ..ClaudeOptions::default()
     };
-    let mut read_argv = strings(&[
+    let read_argv = strings(&[
         "--effort",
         "high",
         "-p",
@@ -399,11 +377,8 @@ fn forms(setup: &Setup) -> Vec<Form> {
         "project",
         "--strict-mcp-config",
         "--tools",
-        "Read,Grep,Glob,Skill,Bash,WebFetch,WebSearch",
+        "Read,Grep,Glob,WebFetch,WebSearch",
         "--allowedTools",
-    ]);
-    read_argv.extend(strings(&reads));
-    read_argv.extend(strings(&[
         "WebFetch",
         "WebSearch",
         "--disallowedTools",
@@ -413,63 +388,13 @@ fn forms(setup: &Setup) -> Vec<Form> {
         "dontAsk",
         "--add-dir",
         "/runs/r1",
-        "/home/user/.claude/skills",
         "/trees",
         "--no-session-persistence",
         "--output-format",
         "stream-json",
         "--include-partial-messages",
         "--verbose",
-    ]));
-
-    // A resolution: read-only with only the shell, which runs the reads allowed by name.
-    let mut resolution = base.clone();
-    set_model(&mut resolution, "review-model");
-    resolution.profile = Profile {
-        level: Level::ReadOnly,
-        settings: Settings::None,
-        folders: Vec::new(),
-        network: true,
-        web: false,
-        effort: Some(Effort::High),
-        keep_session: false,
-    };
-    let resolution_reads = [
-        "Bash(my-tool list:*)",
-        "Bash(my-tool view:*)",
-        "Bash(my-tool search:*)",
-    ];
-    *options(&mut resolution) = ClaudeOptions {
-        tools: Some(strings(&["Bash"])),
-        allowed_tools: strings(&resolution_reads),
-        disallowed_tools: strings(&[chat]),
-        disable_auto_memory: true,
-        ..ClaudeOptions::default()
-    };
-    let mut resolution_argv = strings(&[
-        "--effort",
-        "high",
-        "-p",
-        "--model",
-        "review-model",
-        "--setting-sources",
-        "project",
-        "--strict-mcp-config",
-        "--tools",
-        "Bash",
-        "--allowedTools",
     ]);
-    resolution_argv.extend(strings(&resolution_reads));
-    resolution_argv.extend(strings(&[
-        "--permission-mode",
-        "dontAsk",
-        "--disallowedTools",
-        chat,
-        "--no-session-persistence",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-    ]));
 
     let memory_off = vars(&[("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")]);
     vec![
@@ -498,12 +423,6 @@ fn forms(setup: &Setup) -> Vec<Form> {
             name: "read",
             spec: read,
             argv: read_argv,
-            vars: memory_off.clone(),
-        },
-        Form {
-            name: "resolution",
-            spec: resolution,
-            argv: resolution_argv,
             vars: memory_off,
         },
     ]
@@ -522,84 +441,6 @@ fn each_source_form_keeps_its_command_line() {
         assert_eq!(claude_vars(&seen), form.vars, "{}", form.name);
         assert_eq!(seen.stdin, "What changed?", "{}", form.name);
     }
-}
-
-#[test]
-fn a_tools_entry_that_hides_commands_or_the_web_is_refused() {
-    // Claude's `--tools` splits on commas and on spaces outside parentheses, and reads `default`
-    // and `preset:default` as its default set, which holds the shell and the web tools: a list
-    // eevee joins can't hide either from the check.
-    let setup = Setup::replaying("claude-tools-hidden", "resumed.jsonl");
-    let base = setup.spec();
-    let mut cases: Vec<(String, RunSpec, &str)> = Vec::new();
-    for tools in [
-        &["Read,Bash"][..],
-        &["default"],
-        &[" Read , Bash "],
-        &["Read", "Default"],
-        &["Read Bash"],
-        &["Read,preset:default"],
-        &["Read Bash(git log *)"],
-    ] {
-        for level in [Level::ReadOnly, Level::Auto] {
-            let mut spec = base.clone();
-            spec.profile.level = level;
-            if level == Level::Auto {
-                spec.profile.settings = Settings::User;
-            }
-            spec.profile.web = true;
-            options(&mut spec).tools = Some(strings(tools));
-            cases.push((format!("{tools:?} at {level:?}"), spec, "network: false"));
-        }
-    }
-    for tools in [
-        &["Read,WebFetch"][..],
-        &["default"],
-        &["Read WebFetch"],
-        &["Read,preset:default"],
-    ] {
-        for level in [Level::ReadOnly, Level::Auto] {
-            let mut spec = base.clone();
-            spec.profile.level = level;
-            spec.profile.network = true;
-            if level == Level::Auto {
-                spec.profile.settings = Settings::User;
-            }
-            options(&mut spec).tools = Some(strings(tools));
-            cases.push((
-                format!("{tools:?} at {level:?}, web off"),
-                spec,
-                "web: false",
-            ));
-        }
-    }
-    // An empty name in a comma list, a preset other than the default, and a list that can't be
-    // split.
-    for (tools, word) in [
-        (&["Read,,Grep"][..], "empty"),
-        (&["Read,"], "empty"),
-        (&["", "Read"], "empty"),
-        (&["preset:minimal"], "preset"),
-        (&["Read Bash(git"], "parenthes"),
-    ] {
-        let mut spec = base.clone();
-        spec.profile.level = Level::ReadOnly;
-        options(&mut spec).tools = Some(strings(tools));
-        cases.push((format!("{tools:?}"), spec, word));
-    }
-    for (name, spec, word) in cases {
-        let error = spec.check().unwrap_err();
-        assert_eq!(error.kind, Kind::Refused, "{name}: {error}");
-        assert!(error.message.contains(word), "{name}: {word:?} in {error}");
-        let error = run(&spec, "Go.").unwrap_err();
-        assert_eq!(error.kind, Kind::Refused, "{name}: {error}");
-        assert!(!setup.ran(), "{name}: claude ran");
-    }
-    // A list without them still runs.
-    let mut spec = base.clone();
-    spec.profile.level = Level::ReadOnly;
-    options(&mut spec).tools = Some(strings(&["Read,Grep", "Glob LS", " Read(src/**) "]));
-    assert_eq!(spec.check(), Ok(()));
 }
 
 #[test]
@@ -632,38 +473,6 @@ fn a_padded_or_empty_tool_rule_is_refused_by_name() {
 }
 
 #[test]
-fn network_false_with_the_users_mcp_servers_is_refused() {
-    // At auto with the user's settings Claude loads the user's MCP servers, whose tools can reach
-    // the network whatever its own tools are.
-    let setup = Setup::replaying("claude-user-mcp", "resumed.jsonl");
-    let mut spec = setup.spec();
-    spec.profile.level = Level::Auto;
-    spec.profile.settings = Settings::User;
-    options(&mut spec).tools = Some(strings(&["Read", "Edit"]));
-    let error = spec.check().unwrap_err();
-    assert_eq!(error.kind, Kind::Refused, "{error}");
-    for word in ["claude", "network: false", "settings: user", "MCP"] {
-        assert!(error.message.contains(word), "{word:?} in {error}");
-    }
-    assert_eq!(run(&spec, "Go.").unwrap_err().kind, Kind::Refused);
-    assert!(!setup.ran());
-    // With the network on, or the user's settings off on a provider's fresh home, it runs.
-    spec.profile.network = true;
-    assert_eq!(spec.check(), Ok(()));
-    // A session at ask, and a run at full, load them too.
-    for level in [Level::Ask, Level::Full] {
-        let mut spec = setup.spec();
-        spec.profile.level = level;
-        spec.profile.settings = Settings::User;
-        spec.allow_full_locally = true;
-        options(&mut spec).tools = Some(strings(&["Read", "Edit"]));
-        let error = spec.check().unwrap_err();
-        assert_eq!(error.kind, Kind::Refused, "{level:?}: {error}");
-        assert!(error.message.contains("MCP"), "{level:?}: {error}");
-    }
-}
-
-#[test]
 fn a_setting_claude_cant_enforce_is_refused() {
     let setup = Setup::replaying("claude-refused", "resumed.jsonl");
     let base = setup.spec();
@@ -681,13 +490,6 @@ fn a_setting_claude_cant_enforce_is_refused() {
             }),
             &["claude", "network: false"],
         ),
-        (
-            with(&|s| {
-                s.profile.level = Level::ReadOnly;
-                options(s).tools = Some(strings(&["Read", "Bash"]));
-            }),
-            &["claude", "network: false"],
-        ),
         // The user's allow rules would approve more than reads.
         (
             with(&|s| {
@@ -695,19 +497,6 @@ fn a_setting_claude_cant_enforce_is_refused() {
                 s.profile.settings = Settings::User;
             }),
             &["claude", "read_only", "settings: user"],
-        ),
-        // Web tools named while web is off.
-        (
-            with(&|s| {
-                s.profile.level = Level::ReadOnly;
-                options(s).tools = Some(strings(&["Read", "WebFetch"]));
-            }),
-            &["claude", "web: false", "WebFetch"],
-        ),
-        // Level none has no tools.
-        (
-            with(&|s| options(s).tools = Some(strings(&["Read"]))),
-            &["claude", "none", "tools"],
         ),
         // Nobody answers an approval in a one-shot run.
         (
@@ -1524,7 +1313,6 @@ fn a_flag_shaped_or_blank_id_or_model_is_refused() {
     for rules in [
         |o: &mut ClaudeOptions| o.allowed_tools = strings(&["--dangerously-skip-permissions"]),
         |o: &mut ClaudeOptions| o.disallowed_tools = strings(&["-x"]),
-        |o: &mut ClaudeOptions| o.tools = Some(strings(&["-Read"])),
     ] {
         let mut spec = base.clone();
         spec.profile.level = Level::ReadOnly;

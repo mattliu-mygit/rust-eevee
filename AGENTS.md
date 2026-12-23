@@ -119,7 +119,7 @@ Where each mapping came from, and what pins it:
 | --- | --- | --- |
 | Level `none` on Claude, Codex, Devin, and Cursor (`run_once`) | tool-disabled experiment calls that draft and judge answers | `tests/fixtures/cli-golden.json` through `tests/golden.rs`; `tests/once_*.rs` |
 | Claude `none` with `settings: user` | a PR review tool's polls | `tests/once_claude.rs` |
-| `read_only` (`run_once`) | the review tool's code-reading runs and finding resolutions, and its polls on Codex and Devin | `tests/once_claude.rs`, `once_codex.rs`, `once_devin.rs` |
+| `read_only` (`run_once`) | the review tool's code-reading runs and finding resolutions, and its polls, on Codex and Devin | `tests/once_codex.rs`, `once_devin.rs`; Claude's, `tests/once_claude.rs` |
 | `auto` (`run_once`), Devin's `full`, structured answers outside the golden record (Codex's `-o` and `--output-schema`, Devin's answer file), and `resume` | the review tool's PR review jobs and its ask conversations, which continue one message at a time | the same `tests/once_*.rs` |
 | `full` on a provider (`run_once`), with read-only inputs | Devin: the experiment calls' tool-using steps on a provider (dangerous mode, output to files read back redacted, read-only folders by tar modes); Claude's and Codex's everything-allowed flags are the CLIs' own | `tests/provider_full.rs` |
 | `run_once` on a provider: secret logins, hosts, redaction, retries, and cleanup | the experiment calls' secret mode, login preambles, and in-environment redaction | `tests/provider_login.rs`, `tests/provider_run.rs`, and `src/provider/redact.rs`'s unit tests |
