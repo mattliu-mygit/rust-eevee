@@ -1,4 +1,4 @@
-//! Where a program keeps its state on this machine.
+//! Where a program keeps its state, and what it can make again, on this machine.
 
 use std::io;
 use std::path::PathBuf;
@@ -35,4 +35,22 @@ pub fn state_dir(name: &str, override_var: Option<&str>) -> io::Result<PathBuf> 
         .state_dir()
         .ok_or_else(|| unknown("this system has no XDG state folder"))?;
     Ok(state.join(name))
+}
+
+/// The cache folder of the program `name`, for what it can make again: `$XDG_CACHE_HOME/<name>`,
+/// when that is an absolute path; else `~/.cache/<name>`, on macOS too. A relative
+/// `XDG_CACHE_HOME` is ignored, as the XDG specification says. When `HOME` is unset or empty, it
+/// fails rather than guess a home, as [`state_dir`] does.
+pub fn cache_dir(name: &str) -> io::Result<PathBuf> {
+    let unknown = |why: &str| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{why}, so {name}'s cache folder can't be found"),
+        )
+    };
+    if std::env::var_os("HOME").is_none_or(|home| home.is_empty()) {
+        return Err(unknown("HOME is not set"));
+    }
+    let base = etcetera::choose_base_strategy().map_err(|e| unknown(&e.to_string()))?;
+    Ok(base.cache_dir().join(name))
 }

@@ -1,12 +1,13 @@
 [package]
 name = "eevee-os"
-description = "The operating-system plumbing eevee's crates and the products share: the spawn lock, a time-limited runner, signals, the run lock, whole-file writes, settings files, state folders, and the mark of an agent's environment"
+description = "The operating-system plumbing eevee's crates and the products share: the spawn lock, a time-limited runner, signals, the run lock, whole-file writes, settings files, state and cache folders, and the mark of an agent's environment"
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
 
 [dependencies]
-# The XDG state folder (`dirs::state_dir`), on macOS too, where the `dirs` crate gives none.
+# The XDG state and cache folders (`dirs::state_dir`, `dirs::cache_dir`), on macOS too, where the
+# `dirs` crate gives none.
 etcetera = "0.11.0"
 # The temporary file `fs` writes beside its target and moves over it, and `process::run`'s
 # files for a command's input and output.

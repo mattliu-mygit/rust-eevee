@@ -31,7 +31,7 @@ or in a provider's environment (`Placement::Provider`, see
   `SIGTERM`, and `SIGHUP` set (`eevee_os::signals`), the lock one running copy of a program holds,
   which Prompting Time reads (`eevee_os::run_lock`), whole-file writes (`eevee_os::fs`), settings
   files changed from JSON values while keeping their comments (`eevee_os::settings`, which
-  eevee's own config is edited through), state folders (`eevee_os::dirs`), and the variable
+  eevee's own config is edited through), state and cache folders (`eevee_os::dirs`), and the variable
   every agent's environment holds, by which a product's confirmed action refuses a run an agent
   started (`eevee_os::agent`).
 - `crates/eevee-sandbox`: the sandbox layer.
