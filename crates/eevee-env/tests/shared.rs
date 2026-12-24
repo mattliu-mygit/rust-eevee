@@ -395,6 +395,48 @@ fn a_sync_with_an_index_it_cant_read_says_so_and_builds_nothing() {
 }
 
 #[test]
+fn status_and_sync_name_each_entry_they_cant_read_and_a_change_keeps_it() {
+    let world = World::new("odd-entry");
+    let stores = world.stores();
+    std::fs::create_dir_all(stores.folder()).unwrap();
+    let good = store("snap-1", 1);
+    let odd = json!({"repo": "example-org/odd", "snapshot": "snap-odd", "built_at": "soon"});
+    let index = stores.index();
+    let entries = json!({"format": 1, "stores": [good.to_json(), odd.clone(), {}]});
+    std::fs::write(index.path(), entries.to_string()).unwrap();
+    let named = [
+        format!(
+            "{}: an entry it can't read as a store (repo example-org/odd, snapshot snap-odd) is left out, so eviction never deletes its snapshot; correct or remove the entry",
+            index.path().display()
+        ),
+        format!(
+            "{}: an entry it can't read as a store (repo unknown, snapshot unknown) is left out, so eviction never deletes its snapshot; correct or remove the entry",
+            index.path().display()
+        ),
+    ];
+
+    let status = stores.status();
+    assert_eq!(status[..2], named, "{status:?}");
+    assert!(
+        status[2..]
+            .iter()
+            .any(|line| line.contains("snapshot snap-1")),
+        "{status:?}"
+    );
+    assert_eq!(stores.status_json()["unread"], json!(named));
+    // Quiet still says them: nothing else would.
+    let out = world.eevee_env(&["store", "status"]);
+    assert!(text(&out).contains(&named[0]), "{}", text(&out));
+    let out = world.eevee_env(&["store", "sync", "--quiet"]);
+    assert!(text(&out).contains(&named[1]), "{}", text(&out));
+
+    // A change of the index, such as the sync's eviction of the store no file names, writes
+    // them back as they were.
+    let written: Value = serde_json::from_slice(&std::fs::read(index.path()).unwrap()).unwrap();
+    assert_eq!(written["stores"], json!([odd, {}]), "{}", text(&out));
+}
+
+#[test]
 fn clones_go_where_stores_clones_says_and_a_deleted_clone_is_made_again() {
     let world = World::new("clones");
     let repo = "example-org/example-repo";

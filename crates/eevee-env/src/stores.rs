@@ -270,13 +270,46 @@ impl Index {
     /// The stores it records; none when there is no file. An index that exists but isn't one it
     /// can read, as one cut short or of another format, is an error, `InvalidData`, as
     /// [`Index::change`] refuses it: read as no stores, it would make every repository's build
-    /// due, and each build would end refused by the index.
+    /// due, and each build would end refused by the index. An entry it can't read as a store is
+    /// left out, which [`Index::unread`] names.
     pub fn read(&self) -> std::io::Result<Vec<Store>> {
+        Ok(self.read_all()?.0)
+    }
+
+    /// A line for each entry it can't read as a store, such as one edited by hand or cut short:
+    /// eviction and every lookup skip that entry, so its snapshot stays on its provider until
+    /// someone corrects or removes the entry. `eevee-env store status` and `store sync` print
+    /// these lines.
+    pub fn unread(&self) -> std::io::Result<Vec<String>> {
+        let field = |entry: &Value, key: &str| match &entry[key] {
+            Value::String(text) => text.clone(),
+            _ => "unknown".into(),
+        };
         Ok(self
-            .entries()?
+            .read_all()?
+            .1
             .iter()
-            .filter_map(Store::from_json)
+            .map(|entry| {
+                format!(
+                    "{}: an entry it can't read as a store (repo {}, snapshot {}) is left out, so eviction never deletes its snapshot; correct or remove the entry",
+                    self.path.display(),
+                    field(entry, "repo"),
+                    field(entry, "snapshot")
+                )
+            })
             .collect())
+    }
+
+    /// The stores it records, and each entry it can't read as a store, as written.
+    fn read_all(&self) -> std::io::Result<(Vec<Store>, Vec<Value>)> {
+        let (mut stores, mut unread) = (Vec::new(), Vec::new());
+        for entry in self.entries()? {
+            match Store::from_json(&entry) {
+                Some(store) => stores.push(store),
+                None => unread.push(entry),
+            }
+        }
+        Ok((stores, unread))
     }
 
     /// The index's entries, each store as written, or an error naming the index.
@@ -321,13 +354,7 @@ impl Index {
         // Held until it drops at the end, which every other change waits for.
         let held = std::fs::File::open(dir)?;
         held.lock()?;
-        let (mut stores, mut unread) = (Vec::new(), Vec::new());
-        for entry in self.entries()? {
-            match Store::from_json(&entry) {
-                Some(store) => stores.push(store),
-                None => unread.push(entry),
-            }
-        }
+        let (mut stores, mut unread) = self.read_all()?;
         let result = change(&mut stores);
         let mut entries: Vec<Value> = stores.iter().map(Store::to_json).collect();
         entries.append(&mut unread);

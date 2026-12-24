@@ -1919,7 +1919,9 @@ change's code: everything started from the store would run what the change insta
   because not every provider can list snapshots by label. An index file it can't read, as one cut
   short or of another format, is an error to every call, never read as an index with no stores,
   which would make every repository's build due: a lookup misses saying so, and a sync builds
-  nothing.
+  nothing. An entry it can't read as a store is left out of every read and kept as written by
+  every change; `eevee-env store status` and `store sync` print a line naming each
+  (`Index::unread`), since eviction never deletes its snapshot.
 - `Git::new(clone)` reads the product's clone, a blob-less one or not: `branch` gives the default
   branch's head with its lockfiles' blob IDs, none under a skipped folder (above) that the
   lockfile glob doesn't name, so a glob such as `**/uv.lock` takes no fixture's or example's lockfile

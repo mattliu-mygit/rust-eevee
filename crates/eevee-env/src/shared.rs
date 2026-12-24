@@ -546,13 +546,13 @@ impl Stores {
     /// command that runs this program, such as `["eevee-env"]`) and `store build <repo>`, in a
     /// session of its own, when a store is due on the default branch; then evicts. A line per
     /// repository, with quiet only for one where it started a build or something failed. An index
-    /// it can't read ([`Index::read`]) is an error, and nothing builds.
+    /// it can't read ([`Index::read`]) is an error, and nothing builds; each entry of it that
+    /// isn't a store it can read gets a line, quiet or not ([`Index::unread`]).
     pub fn sync(&self, me: &[String], quiet: bool) -> Result<Vec<String>, String> {
         self.ready()?;
         // Not as an empty index, which would make every repository's build due.
-        self.index().read().map_err(|e| e.to_string())?;
+        let mut lines = self.index().unread().map_err(|e| e.to_string())?;
         let now = stores::now();
-        let mut lines = vec![];
         let mut say = |repo: &str, (line, loud): (String, bool)| {
             if !quiet || loud {
                 lines.push(format!("{repo}: {line}"));
@@ -1178,15 +1178,20 @@ impl Stores {
         ])
     }
 
-    /// The lines `eevee-env store status` prints: each repository with stores or a recipe, its
-    /// stores, and its last build.
+    /// The lines `eevee-env store status` prints: each entry of the index it can't read as a
+    /// store ([`Index::unread`]), then each repository with stores or a recipe, its stores, and
+    /// its last build.
     pub fn status(&self) -> Vec<String> {
         let now = stores::now();
         let stores = match self.read() {
             Ok(stores) => stores,
             Err(why) => return vec![why],
         };
-        let mut lines = vec![];
+        let mut lines = self
+            .index()
+            .unread()
+            .unwrap_or_else(|e| vec![e.to_string()]);
+        let unread = lines.len();
         for repo in self.status_repos(&stores) {
             lines.push(format!("{repo}:"));
             let mut mine: Vec<&Store> = stores.iter().filter(|s| s.repo == repo).collect();
@@ -1232,7 +1237,7 @@ impl Stores {
                 ));
             }
         }
-        if lines.is_empty() {
+        if lines.len() == unread {
             lines.push(
                 "No repository's environment file names a store, and no store is left.".into(),
             );
@@ -1240,7 +1245,8 @@ impl Stores {
         lines
     }
 
-    /// What status says, as JSON: the folders, and each repository's stores and last build.
+    /// What status says, as JSON: the folders, each repository's stores and last build, and
+    /// the lines naming each entry of the index it can't read as a store (`unread`).
     pub fn status_json(&self) -> Value {
         let stores = match self.read() {
             Ok(stores) => stores,
@@ -1268,6 +1274,7 @@ impl Stores {
             "index": self.index().path(),
             "environments": self.environments,
             "repos": repos,
+            "unread": self.index().unread().unwrap_or_else(|e| vec![e.to_string()]),
         })
     }
 
