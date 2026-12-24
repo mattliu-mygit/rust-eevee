@@ -1,5 +1,6 @@
 //! Format 1: the chat as [`crate::actions::read`] returns it and the product's page renders it,
-//! and the list of chats [`crate::actions::list`] returns ([`ChatList`]).
+//! a window of its items as [`crate::actions::read_window`] returns it ([`ChatWindow`]), and the
+//! list of chats [`crate::actions::list`] returns ([`ChatList`]).
 //! `bindings/chat-format.ts` holds its TypeScript types, with those of the model lists
 //! ([`crate::choices::Choices`]), a chat's choice ([`crate::choice::Choice`]), and a job's
 //! request ([`crate::approvals::Pending`]), generated with
@@ -34,6 +35,31 @@ pub struct Chat {
     /// ([`ContextTokens`]); `null` until a turn's agent has said either. A page shows it as how
     /// far the chat is from its next compaction.
     pub context: Option<ContextTokens>,
+}
+
+/// A window of a chat ([`crate::actions::read_window`]): the chat as [`Chat`] holds it, its
+/// queue, status, and context whole, but its items only some of them, oldest first, as a long
+/// chat's page shows its newest items first and older ones as the user asks. Its JSON is a
+/// [`Chat`]'s with four fields more, so a page that renders a chat renders a window.
+///
+/// An item's seq is its place in the chat's items, from 0, which it keeps as it changes
+/// ([`crate::store::Window`]): `items[i]`'s is `first_seq + i`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+pub struct ChatWindow {
+    #[serde(flatten)]
+    pub chat: Chat,
+    /// The seq of the window's first item, `items[0]`; for an empty window, the seq its first
+    /// item would have had. A page passes it as `before` to read the window before this one.
+    #[ts(type = "number")]
+    pub first_seq: u64,
+    /// Whether the chat has items before this window's: `first_seq` is above 0.
+    pub has_older: bool,
+    /// Whether the chat has items after this window's last: an older window has, and so has
+    /// one read `after` a seq that stopped at its limit.
+    pub has_newer: bool,
+    /// How many items the chat has in all, which is the seq of the next item it gets.
+    #[ts(type = "number")]
+    pub total: u64,
 }
 
 /// How many tokens a chat's context holds, as its agent says after each model call or turn
@@ -282,6 +308,7 @@ mod tests {
         let mut fresh = HEADER.to_string();
         for declaration in [
             Chat::decl(&config),
+            ChatWindow::decl(&config),
             ChatList::decl(&config),
             ChatSummary::decl(&config),
             Status::decl(&config),

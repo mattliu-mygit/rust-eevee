@@ -12,8 +12,10 @@
 //!   and the queue, [`actions::answer_text`] and [`actions::answer_apply`] answer the agent's
 //!   approvals and questions once the user has confirmed the answer, [`actions::read`]
 //!   returns the chat in the format its page renders ([`format::Chat`],
-//!   `bindings/chat-format.ts`), and [`actions::list`] returns a page of the product's chats,
-//!   newest activity first ([`format::ChatList`]).
+//!   `bindings/chat-format.ts`), [`actions::read_window`] returns it with only a window of its
+//!   items, the newest first and older ones as the page asks ([`format::ChatWindow`]), and
+//!   [`actions::list`] returns a page of the product's chats, newest activity first
+//!   ([`format::ChatList`]).
 //! - A [`store::Store`] keeps every chat. [`store::FileStore`] keeps them as files in the
 //!   product's state folder; a product with its own database implements the trait over its
 //!   tables. The store is the only place a chat lives: actions and the host share nothing else.

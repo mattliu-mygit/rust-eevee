@@ -19,8 +19,8 @@ use std::path::Path;
 use crate::approvals::{Asker, shown};
 use crate::choice::Choice;
 use crate::choices::{self, Ai, Choices};
-use crate::format::{Asked, Chat, ChatList, ChatSummary, FORMAT, Item, Status};
-use crate::store::{Change, Fingerprint, Given, Head, Reply, Steer, Store};
+use crate::format::{Asked, Chat, ChatList, ChatSummary, ChatWindow, FORMAT, Item, Status};
+use crate::store::{Change, Fingerprint, Given, Head, Reply, Steer, Store, Window};
 use crate::{ChatId, Error, Result};
 
 /// Makes an idle chat holding the product's `settings`, which [`crate::Product::open`] turns
@@ -183,14 +183,58 @@ pub fn fingerprint(text: &str) -> String {
     Fingerprint::of(text).into()
 }
 
-/// The chat in format 1, as the product's page renders it; `NotFound` for an unknown chat.
+/// The chat in format 1, as the product's page renders it; `NotFound` for an unknown chat. It
+/// holds every item; [`read_window`] holds only some, for a long chat.
 pub fn read(store: &dyn Store, chat: &ChatId) -> Result<Chat> {
     let stored = store.read(chat)?;
-    let mut items = stored.items;
+    Ok(chat_of(chat, stored.head, stored.items))
+}
+
+/// A window of the chat ([`ChatWindow`]): the chat as [`read`] returns it, its head whole, as a
+/// page draws the chat's state from it, but its items only those of `window` ([`Window`]),
+/// oldest first, with the seq of the first and whether items come before or after them.
+/// Refused for a limit of 0, or for both `before` and `after`; `NotFound` for an unknown chat.
+///
+/// A page reads the newest window first, `--limit` alone, and an older one as the user asks,
+/// passing the oldest item's seq it holds, [`ChatWindow::first_seq`], as `before`. An item keeps
+/// its seq as it changes, such as a message the agent is still writing, a step whose status
+/// moves, or an approval the user answered, so on each change a page reads again the newest
+/// window and each older one it holds by the `before` it read it with, as Prompting Time's own
+/// timeline does, and takes the items it gets for those it had with the same seqs. A window
+/// read `after` the last seq the page holds brings only the items added since, not the changes
+/// to items it holds.
+///
+/// [`crate::store::FileStore`] reads the chat's whole items file for a window, but decodes only
+/// the window's items ([`crate::store::FileStore`]'s docs).
+pub fn read_window(store: &dyn Store, chat: &ChatId, window: Window) -> Result<ChatWindow> {
+    if window.limit == 0 {
+        return Err(Error::refused(
+            "a window of a chat holds at least 1 item".into(),
+        ));
+    }
+    if window.before.is_some() && window.after.is_some() {
+        return Err(Error::refused(
+            "a window of a chat is read before a seq or after one, not both".into(),
+        ));
+    }
+    let stored = store.read_window(chat, &window)?;
+    let end = stored.first_seq + stored.items.len() as u64;
+    Ok(ChatWindow {
+        chat: chat_of(chat, stored.head, stored.items),
+        first_seq: stored.first_seq,
+        has_older: stored.first_seq > 0,
+        has_newer: end < stored.total,
+        total: stored.total,
+    })
+}
+
+/// The chat in format 1 from its head and `items`, all its items or a window of them, as they
+/// read once no turn writes them.
+fn chat_of(chat: &ChatId, head: Head, mut items: Vec<Item>) -> Chat {
     // A host that crashed mid-turn left its agent's last message streaming; nothing streams
     // once no turn runs. A tool step keeps the last status its CLI reported, as the host
     // writes it when a turn ends.
-    if !stored.head.status.is_live() {
+    if !head.status.is_live() {
         for item in &mut items {
             if let Item::Assistant { streaming, .. } = item {
                 *streaming = false;
@@ -203,20 +247,20 @@ pub fn read(store: &dyn Store, chat: &ChatId) -> Result<Chat> {
         let id = item.id().to_string();
         if let Item::Approval { status, .. } | Item::Question { status, .. } = item
             && *status == Asked::Waiting
-            && !stored.head.waiting.iter().any(|waiting| waiting.id == id)
+            && !head.waiting.iter().any(|waiting| waiting.id == id)
         {
             *status = Asked::Cancelled;
         }
     }
-    Ok(Chat {
+    Chat {
         format: FORMAT,
         id: chat.clone(),
-        status: stored.head.status,
+        status: head.status,
         items,
-        queue: stored.head.queue,
-        queue_held: stored.head.queue_held,
-        context: stored.head.context_tokens,
-    })
+        queue: head.queue,
+        queue_held: head.queue_held,
+        context: head.context_tokens,
+    }
 }
 
 /// The most chats one page of [`list`] holds.
@@ -571,5 +615,147 @@ mod tests {
             }
         ));
         assert_eq!(items[2], running[1]);
+    }
+
+    #[test]
+    fn a_window_reads_as_the_chat_with_some_of_its_items_and_where_they_stand() {
+        let temp = Temp::new("window");
+        let store = FileStore::new(&temp.0).unwrap();
+        let chat = new_chat(&store, json!({}), None).unwrap();
+        send(&store, &chat, "Go").unwrap();
+        let host = HostId::new().unwrap();
+        assert!(store.claim(&chat, &host).unwrap());
+        let step = |step| Change::Host {
+            host: host.clone(),
+            step,
+        };
+        store.update(&chat, step(Step::Start)).unwrap();
+        for n in 0..3 {
+            let item = Item::Note {
+                id: format!("n{n}"),
+                text: format!("Note {n}"),
+            };
+            store.update(&chat, step(Step::Item(item))).unwrap();
+        }
+        let approval = Item::Approval {
+            id: "a".into(),
+            title: "Run make".into(),
+            detail: None,
+            options: Vec::new(),
+            status: Asked::Waiting,
+            answer: None,
+        };
+        store.update(&chat, step(Step::Ask(approval))).unwrap();
+        send(&store, &chat, "Next").unwrap();
+        let ids = |window: &ChatWindow| -> Vec<String> {
+            (window.chat.items.iter())
+                .map(|item| item.id().to_string())
+                .collect()
+        };
+
+        // The newest window: the newest items, oldest first, with the head whole.
+        let newest = read_window(&store, &chat, Window::newest(2)).unwrap();
+        assert_eq!(ids(&newest), ["n2", "a"]);
+        assert_eq!(
+            (
+                newest.first_seq,
+                newest.has_older,
+                newest.has_newer,
+                newest.total
+            ),
+            (3, true, false, 5)
+        );
+        assert_eq!(newest.chat.status, Status::NeedsYou);
+        assert_eq!(newest.chat.queue.len(), 1);
+        let whole = read(&store, &chat).unwrap();
+        assert_eq!(newest.chat.queue, whole.queue);
+
+        // The window before it, by its first seq, and the items after a seq.
+        let older = Window {
+            before: Some(newest.first_seq),
+            after: None,
+            limit: 2,
+        };
+        let older = read_window(&store, &chat, older).unwrap();
+        assert_eq!(ids(&older), ["n0", "n1"]);
+        assert_eq!(
+            (older.first_seq, older.has_older, older.has_newer),
+            (1, true, true)
+        );
+        let after = Window {
+            before: None,
+            after: Some(0),
+            limit: 2,
+        };
+        let after = read_window(&store, &chat, after).unwrap();
+        assert_eq!(ids(&after), ["n0", "n1"]);
+        assert_eq!((after.has_older, after.has_newer), (true, true));
+        let first = Window {
+            before: Some(1),
+            after: None,
+            limit: 10,
+        };
+        let first = read_window(&store, &chat, first).unwrap();
+        assert_eq!(
+            (first.first_seq, first.has_older, first.has_newer),
+            (0, false, true)
+        );
+
+        // A window's items read as a whole read's do: once the turn ends, the approval it
+        // waited on reads as cancelled.
+        store.update(&chat, Change::Stop).unwrap();
+        store
+            .update(
+                &chat,
+                step(Step::End {
+                    reason: eevee::events::EndReason::Interrupted,
+                    error: None,
+                }),
+            )
+            .unwrap();
+        let ended = read_window(&store, &chat, Window::newest(3)).unwrap();
+        let whole = read(&store, &chat).unwrap();
+        let start = ended.first_seq as usize;
+        assert_eq!(ended.chat.items, whole.items[start..]);
+        assert!((ended.chat.items.iter()).any(|item| matches!(
+            item,
+            Item::Approval {
+                status: Asked::Cancelled,
+                ..
+            }
+        )));
+
+        // Its JSON is the chat's with where the window stands.
+        let json = serde_json::to_value(&ended).unwrap();
+        let mut chat_json = serde_json::to_value(&ended.chat).unwrap();
+        for (key, value) in [
+            ("first_seq", json!(ended.first_seq)),
+            ("has_older", json!(true)),
+            ("has_newer", json!(false)),
+            ("total", json!(ended.total)),
+        ] {
+            chat_json[key] = value;
+        }
+        assert_eq!(json, chat_json);
+        assert_eq!(serde_json::from_value::<ChatWindow>(json).unwrap(), ended);
+
+        // Refused: no items, or both sides; an unknown chat isn't found.
+        for (window, kind) in [
+            (Window::newest(0), crate::Kind::Refused),
+            (
+                Window {
+                    before: Some(2),
+                    after: Some(1),
+                    limit: 2,
+                },
+                crate::Kind::Refused,
+            ),
+        ] {
+            let error = read_window(&store, &chat, window).unwrap_err();
+            assert_eq!(error.kind, kind, "{window:?}");
+        }
+        let unknown: ChatId = "f".repeat(32).parse().unwrap();
+        let error = read_window(&store, &unknown, Window::newest(1)).unwrap_err();
+        assert_eq!(error.kind, crate::Kind::NotFound);
     }
 }

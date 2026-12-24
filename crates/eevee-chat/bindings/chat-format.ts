@@ -23,6 +23,46 @@ queue_held: boolean,
  */
 context: ContextTokens | null, };
 
+export type ChatWindow = { 
+/**
+ * The seq of the window's first item, `items[0]`; for an empty window, the seq its first
+ * item would have had. A page passes it as `before` to read the window before this one.
+ */
+first_seq: number, 
+/**
+ * Whether the chat has items before this window's: `first_seq` is above 0.
+ */
+has_older: boolean, 
+/**
+ * Whether the chat has items after this window's last: an older window has, and so has
+ * one read `after` a seq that stopped at its limit.
+ */
+has_newer: boolean, 
+/**
+ * How many items the chat has in all, which is the seq of the next item it gets.
+ */
+total: number, 
+/**
+ * The format's number, [`FORMAT`]: 1.
+ */
+format: number, id: string, status: Status, items: Array<Item>, 
+/**
+ * The messages the user sent while a turn waited or ran, front first: the front one is
+ * the next turn's once the turn ends, unless the queue is held.
+ */
+queue: Array<QueueItem>, 
+/**
+ * Whether the queue waits for the user: after a stop, or a turn that ended any way but
+ * completed or steered, until the user resumes it or steers.
+ */
+queue_held: boolean, 
+/**
+ * How full the session's context is, as its agent last said, and the tokens its turns used
+ * ([`ContextTokens`]); `null` until a turn's agent has said either. A page shows it as how
+ * far the chat is from its next compaction.
+ */
+context: ContextTokens | null, };
+
 export type ChatList = { chats: Array<ChatSummary>, 
 /**
  * The cursor to pass as `before` for the next page; `null` on the last page.

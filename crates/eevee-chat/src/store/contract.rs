@@ -7,7 +7,9 @@ use eevee::events::EndReason;
 use serde_json::json;
 
 use crate::format::{Asked, ContextTokens, Item, Status, Tokens};
-use crate::store::{CONTEXT_MAX, Change, Fingerprint, Given, Reply, Steer, Step, Store};
+use crate::store::{
+    CONTEXT_MAX, Change, Fingerprint, Given, Reply, Steer, Step, Store, WINDOW_MAX, Window,
+};
 use crate::{ChatId, HostId, Kind};
 
 /// Checks `store`, which holds no chats, keeps the contract.
@@ -257,6 +259,7 @@ pub fn suite(store: &dyn Store) {
     stop_rules(store);
     recovery_rules(store);
     request_rules(store);
+    window_rules(store);
 }
 
 /// The active chats' ids, statuses, and claims.
@@ -827,4 +830,93 @@ fn request_rules(store: &dyn Store) {
             ),
         ]
     );
+}
+
+/// A window holds the items a whole read holds at its seqs, each at its latest, an item keeping
+/// its seq as it changes: the newest `limit`, those before a seq, or those after one, the limit
+/// held to [`WINDOW_MAX`].
+fn window_rules(store: &dyn Store) {
+    let (chat, host) = running(store);
+    let assistant = |id: &str, text: &str| Item::Assistant {
+        id: id.into(),
+        text: text.into(),
+        streaming: false,
+    };
+    for n in 0..5 {
+        let item = assistant(&format!("a{n}"), &format!("Part {n}"));
+        store.update(&chat, by(&host, Step::Item(item))).unwrap();
+    }
+    // An item that changes keeps its place.
+    let changed = assistant("a1", "Part 1, rewritten");
+    store.update(&chat, by(&host, Step::Item(changed))).unwrap();
+    let all = store.read(&chat).unwrap();
+    assert_eq!(all.items.len(), 6, "{:?}", all.items);
+    assert_eq!(all.items[2], assistant("a1", "Part 1, rewritten"));
+
+    let window = |before, after, limit| {
+        let read = store
+            .read_window(
+                &chat,
+                &Window {
+                    before,
+                    after,
+                    limit,
+                },
+            )
+            .unwrap();
+        assert_eq!(read.head, all.head, "a window's head is the chat's");
+        assert_eq!(read.total, 6);
+        let start = read.first_seq as usize;
+        assert_eq!(
+            read.items,
+            all.items[start..start + read.items.len()],
+            "a window's items are the whole read's at their seqs"
+        );
+        (read.first_seq, read.items.len())
+    };
+    assert_eq!(window(None, None, 2), (4, 2), "the newest 2");
+    assert_eq!(window(None, None, 100), (0, 6), "the whole chat");
+    assert_eq!(window(Some(4), None, 2), (2, 2), "the 2 before seq 4");
+    assert_eq!(
+        window(Some(1), None, 2),
+        (0, 1),
+        "only seq 0 is before seq 1"
+    );
+    assert_eq!(window(Some(0), None, 2), (0, 0), "nothing is before seq 0");
+    assert_eq!(
+        window(Some(99), None, 2),
+        (4, 2),
+        "a seq past the end is the end"
+    );
+    assert_eq!(window(None, Some(2), 100), (3, 3), "everything after seq 2");
+    assert_eq!(window(None, Some(0), 2), (1, 2), "the oldest 2 after seq 0");
+    assert_eq!(
+        window(None, Some(5), 2),
+        (6, 0),
+        "nothing is after the last item"
+    );
+    assert_eq!(
+        window(None, Some(99), 2),
+        (6, 0),
+        "nothing is after a seq past the end"
+    );
+
+    // A limit past the most reads as the most.
+    let (chat, host) = running(store);
+    for n in 0..WINDOW_MAX + 1 {
+        let item = Item::Note {
+            id: format!("n{n}"),
+            text: "x".into(),
+        };
+        store.update(&chat, by(&host, Step::Item(item))).unwrap();
+    }
+    let most = store
+        .read_window(&chat, &Window::newest(WINDOW_MAX + 10))
+        .unwrap();
+    assert_eq!((most.first_seq, most.items.len()), (2, WINDOW_MAX));
+
+    // An unknown chat is NotFound.
+    let unknown = ChatId::new().unwrap();
+    let error = store.read_window(&unknown, &Window::newest(1)).unwrap_err();
+    assert_eq!(error.kind, Kind::NotFound);
 }

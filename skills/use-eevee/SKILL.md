@@ -118,6 +118,22 @@ host::run(&store, &product, &Host::default(), Until::Idle, &stop)?;   // Hosted:
 the session's `Plan` (`Plan::new(spec)`, then `tools`, `reads`, `deny`, `keep`), and `closed`
 hears why it closed. The page reads `actions::read` (format in `bindings/chat-format.ts`).
 
+A long chat's page reads a window of it instead: `actions::read_window(&store, &chat, window)`
+gives a `ChatWindow`, the `Chat` JSON (status, queue, context, so the page draws the chat's
+state) with `items` holding only the window's, oldest first, plus `first_seq`, `has_older`,
+`has_newer`, and `total`. An item's seq is its place in the chat, from 0, and never changes, as
+an item that changes keeps its place; `items[i]` is seq `first_seq + i`. Expose it as
+`chat-read <chat> [--limit N] [--before <seq>] [--after <seq>]`, filling
+`store::Window { before, after, limit }` (`store::WINDOW_DEFAULT`, 80, when `--limit` is absent;
+more than `WINDOW_MAX`, 500, reads as 500; `--before` with `--after` is refused), and keep
+`chat-read <chat>` without them for the whole chat. The page reads the newest window first,
+then older ones as the user asks with `--before <first_seq>` while `has_older`; on each change it
+reads the newest window again, and each older one it holds by its `--before`, and replaces the
+items it holds with the same seqs, since a streaming message, a step, or an answered approval
+changes in place. `--after <seq>` gives only the items added after `seq`, the oldest `limit`
+of them (`has_newer` when more follow). `FileStore` reads the whole `items.jsonl` for a window
+but decodes only the window's items.
+
 Answers to approvals are confirmed: `actions::answer_text` gives the text the user confirms,
 `actions::fingerprint(text)` its SHA-256, and `actions::answer_apply(.., fingerprint)` records
 it. A job that isn't a chat waits for answers the same way through `eevee_chat::approvals`.

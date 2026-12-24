@@ -39,6 +39,25 @@ pub trait Store: Send + Sync {
     fn create(&self, settings: serde_json::Value, context: Option<String>) -> Result<ChatId>;
     /// The chat's head and its items, each item at its latest; `NotFound` for an unknown chat.
     fn read(&self, chat: &ChatId) -> Result<Stored>;
+    /// The chat's head and the items of `window` ([`Window::range`]), each at its latest;
+    /// `NotFound` for an unknown chat. The default reads the whole chat ([`Store::read`]) and
+    /// keeps the window's items; a store that can read fewer items overrides it, returning the
+    /// same.
+    fn read_window(&self, chat: &ChatId, window: &Window) -> Result<StoredWindow> {
+        let Stored { head, items } = self.read(chat)?;
+        let total = items.len() as u64;
+        let range = window.range(total);
+        let items = (items.into_iter())
+            .skip(range.start as usize)
+            .take((range.end - range.start) as usize)
+            .collect();
+        Ok(StoredWindow {
+            head,
+            items,
+            first_seq: range.start,
+            total,
+        })
+    }
     /// The chat's head alone, without its items, which the host reads at every step of a turn;
     /// `NotFound` for an unknown chat.
     fn head(&self, chat: &ChatId) -> Result<Head>;
@@ -351,6 +370,75 @@ pub(crate) fn note(text: &str) -> Result<Item> {
 pub struct Stored {
     pub head: Head,
     pub items: Vec<Item>,
+}
+
+/// The most items a window holds ([`Window::range`]); a larger limit reads as this.
+pub const WINDOW_MAX: usize = 500;
+
+/// The limit a product's `chat-read` takes when the page names none: the newest 80 items, as
+/// Prompting Time's own timeline first shows.
+pub const WINDOW_DEFAULT: usize = 80;
+
+/// Which of a chat's items a windowed read returns ([`Store::read_window`],
+/// [`crate::actions::read_window`]), by their seqs.
+///
+/// An item's seq is its place in the chat's items, from 0: the chat's first item is 0, the next
+/// 1, and so on. Items only grow, and an item that changes keeps its place, as it keeps its id
+/// ([`crate::store`]), so an item's seq never changes, and every seq below the chat's count of
+/// items names one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    /// Only items before this seq, the newest `limit` of them; with neither this nor `after`,
+    /// the newest `limit` items of the chat.
+    pub before: Option<u64>,
+    /// Only items after this seq, the oldest `limit` of them, for a page that has the items up
+    /// to this one and wants those added since.
+    pub after: Option<u64>,
+    /// The most items the window holds, from 1; more than [`WINDOW_MAX`] reads as
+    /// [`WINDOW_MAX`].
+    pub limit: usize,
+}
+
+impl Window {
+    /// The newest `limit` items of the chat.
+    pub fn newest(limit: usize) -> Window {
+        Window {
+            before: None,
+            after: None,
+            limit,
+        }
+    }
+
+    /// The seqs of the window's items in a chat of `total` items: with `after`, the oldest
+    /// `limit` after it; else the newest `limit` before `before`, or before the end. A `before`
+    /// past the end reads as the end, and an `after` at or past the last item gives an empty
+    /// window at the end. With both, `after` wins; [`crate::actions::read_window`] refuses both.
+    pub fn range(&self, total: u64) -> std::ops::Range<u64> {
+        let limit = self.limit.min(WINDOW_MAX) as u64;
+        match self.after {
+            Some(after) => {
+                let start = after.saturating_add(1).min(total);
+                start..start.saturating_add(limit).min(total)
+            }
+            None => {
+                let end = self.before.unwrap_or(total).min(total);
+                end.saturating_sub(limit)..end
+            }
+        }
+    }
+}
+
+/// A window of a chat as [`Store::read_window`] returns it: the head, the window's items, oldest
+/// first, the seq of the first ([`Window`]), and how many items the chat has in all.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredWindow {
+    pub head: Head,
+    pub items: Vec<Item>,
+    /// The seq of `items[0]`, each item after it one more; for an empty window, the seq its
+    /// first item would have had.
+    pub first_seq: u64,
+    /// The chat's count of items, which is the seq of the next item it gets.
+    pub total: u64,
 }
 
 /// One step of a chat's rules ([`Store::update`]). A step about a queued message names it by
@@ -774,6 +862,15 @@ fn some_text(text: String) -> Result<String> {
 /// Each holds it for a few small reads and writes, so a page re-reading a long chat delays the
 /// host's next write by that read. Lock per chat if that delay ever shows.
 ///
+/// A read of a window ([`Store::read_window`]) reads all of `items.jsonl`, as an item's seq is the
+/// place of its first line, and any later line may replace any item, so neither which items a
+/// window holds nor their seqs are known before every line is seen; it can't start from the
+/// end. It decodes only each line's id, skipping the rest without keeping it, then decodes
+/// only the window's items, each from its latest line. So a window of a long chat costs one
+/// read of the file and a pass over its bytes, not decoding, holding, or sending every item;
+/// [`Store::read`] makes the same pass and decodes every item. An index of each item's lines
+/// beside the file would let a window read only its own lines, if the pass ever shows.
+///
 /// [`Store::active`], which the host calls at each poll that finds a change, reads only the
 /// chats `.active/` names, not every chat the store has kept. Each save of a head, under the
 /// lock, adds the chat's file there before writing an active head and removes it after writing
@@ -884,26 +981,40 @@ impl FileStore {
             .map_err(|e| failed("write", &path, e))
     }
 
-    fn items(&self, chat: &ChatId) -> Result<Vec<Item>> {
+    /// The chat's items in `window`, each decoded from its latest line, the seq of the first,
+    /// and the chat's count of items, under a lock the caller holds. Every line's id is
+    /// decoded, to place each item; only the window's latest lines are decoded whole.
+    fn items(&self, chat: &ChatId, window: Option<&Window>) -> Result<(Vec<Item>, u64, u64)> {
         let path = self.folder(chat).join("items.jsonl");
         let text = match fs::read_to_string(&path) {
             Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
             read => read.map_err(|e| failed("read", &path, e))?,
         };
-        let mut items: Vec<Item> = Vec::new();
-        let mut at: HashMap<String, usize> = HashMap::new();
+        let bad = |n: usize, e: serde_json::Error| {
+            Error::failed(format!("{} line {}: {e}", path.display(), n + 1))
+        };
+        // Each item's latest line, with its number, by seq.
+        let mut latest: Vec<(usize, &str)> = Vec::new();
+        let mut at: HashMap<std::borrow::Cow<'_, str>, usize> = HashMap::new();
         for (n, line) in text.lines().enumerate() {
-            let item: Item = serde_json::from_str(line)
-                .map_err(|e| Error::failed(format!("{} line {}: {e}", path.display(), n + 1)))?;
-            match at.get(item.id()) {
-                Some(&index) => items[index] = item,
+            let id = serde_json::from_str::<Line<'_>>(line)
+                .map_err(|e| bad(n, e))?
+                .id;
+            match at.get(id.as_ref()) {
+                Some(&seq) => latest[seq] = (n, line),
                 None => {
-                    at.insert(item.id().to_string(), items.len());
-                    items.push(item);
+                    at.insert(id, latest.len());
+                    latest.push((n, line));
                 }
             }
         }
-        Ok(items)
+        let total = latest.len() as u64;
+        let range = window.map_or(0..total, |window| window.range(total));
+        let items = latest[range.start as usize..range.end as usize]
+            .iter()
+            .map(|&(n, line)| serde_json::from_str(line).map_err(|e| bad(n, e)))
+            .collect::<Result<Vec<Item>>>()?;
+        Ok((items, range.start, total))
     }
 
     /// Moves the change counter on, under the lock.
@@ -927,9 +1038,21 @@ impl Store for FileStore {
 
     fn read(&self, chat: &ChatId) -> Result<Stored> {
         let _lock = self.lock()?;
-        Ok(Stored {
-            head: self.read_head(chat)?,
-            items: self.items(chat)?,
+        let head = self.read_head(chat)?;
+        let (items, _, _) = self.items(chat, None)?;
+        Ok(Stored { head, items })
+    }
+
+    /// Reads all of `items.jsonl`, decoding only the window's items whole ([`FileStore`]).
+    fn read_window(&self, chat: &ChatId, window: &Window) -> Result<StoredWindow> {
+        let _lock = self.lock()?;
+        let head = self.read_head(chat)?;
+        let (items, first_seq, total) = self.items(chat, Some(window))?;
+        Ok(StoredWindow {
+            head,
+            items,
+            first_seq,
+            total,
         })
     }
 
@@ -1008,6 +1131,14 @@ impl Store for FileStore {
     fn host_lock(&self) -> PathBuf {
         self.chats.join(".host")
     }
+}
+
+/// A line of `items.jsonl` as a window's pass reads it: its item's id alone, borrowed from the
+/// line when it holds no escape, the rest of the line skipped unkept.
+#[derive(Deserialize)]
+struct Line<'a> {
+    #[serde(borrow)]
+    id: std::borrow::Cow<'a, str>,
 }
 
 /// The folder in `chats/` holding a file for each chat that is claimed or not idle.

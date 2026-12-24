@@ -3,8 +3,9 @@
 #[path = "../../eevee/tests/support/mod.rs"]
 mod support;
 
+use eevee_chat::format::Item;
 use eevee_chat::store::contract::suite;
-use eevee_chat::store::{Change, FileStore, Fingerprint, Store};
+use eevee_chat::store::{Change, FileStore, Fingerprint, Store, Window};
 use eevee_chat::{ChatId, Kind};
 use serde_json::json;
 use support::Folder;
@@ -111,6 +112,46 @@ fn a_head_is_read_without_the_items() {
     std::fs::write(store.folder(&chat).join("items.jsonl"), "not an item\n").unwrap();
     assert_eq!(store.read(&chat).unwrap_err().kind, Kind::Failed);
     assert_eq!(store.head(&chat).unwrap(), head);
+}
+
+#[test]
+fn a_window_decodes_only_its_own_items_each_from_its_latest_line() {
+    let folder = Folder::new("chat-store-window");
+    let store = FileStore::new(folder.path()).unwrap();
+    let chat = store.create(json!({}), None).unwrap();
+    let items = store.folder(&chat).join("items.jsonl");
+    // An oldest item no line of which decodes as an item, an item whose first line doesn't
+    // decode but whose latest does, and two more; the ids are those a CLI could give, one with
+    // an escape.
+    let lines = [
+        r#"{"kind":"from_a_later_eevee","id":"old"}"#,
+        r#"{"kind":"note","id":"n\"1","text":5}"#,
+        r#"{"kind":"note","id":"n2","text":"Two"}"#,
+        r#"{"kind":"note","id":"n\"1","text":"One"}"#,
+        r#"{"kind":"note","id":"n3","text":"Three"}"#,
+    ];
+    std::fs::write(&items, lines.join("\n") + "\n").unwrap();
+    let note = |id: &str, text: &str| Item::Note {
+        id: id.into(),
+        text: text.into(),
+    };
+
+    let newest = store.read_window(&chat, &Window::newest(3)).unwrap();
+    assert_eq!(
+        newest.items,
+        [note("n\"1", "One"), note("n2", "Two"), note("n3", "Three")]
+    );
+    assert_eq!((newest.first_seq, newest.total), (1, 4));
+    // The whole read, and a window holding the oldest item, decode it, and fail.
+    assert_eq!(store.read(&chat).unwrap_err().kind, Kind::Failed);
+    let error = store.read_window(&chat, &Window::newest(4)).unwrap_err();
+    assert_eq!(error.kind, Kind::Failed);
+    assert!(error.to_string().contains("line 1"), "{error}");
+
+    // A line with no id can't be placed, so it fails every window.
+    std::fs::write(&items, lines.join("\n") + "\nnot an item\n").unwrap();
+    let error = store.read_window(&chat, &Window::newest(1)).unwrap_err();
+    assert!(error.to_string().contains("line 6"), "{error}");
 }
 
 #[test]
