@@ -45,6 +45,14 @@ or in a provider's environment (`Placement::Provider`, see
   (`events-v1.json`).
 - `page-types/events.ts`: TypeScript types of the events, for products' pages.
 - `scripts/build-release`: builds a provider's release archive.
+- `examples/`: scrubbed examples of the files a person writes, each read by the tests
+  ([`examples/README.md`](examples/README.md) explains the JSON files' keys):
+  - [`config.example.toml`](examples/config.example.toml): eevee's config, which provider runs
+    each product's job, and where dependency stores are built.
+  - [`environments/example-org/app.json`](examples/environments/example-org/app.json): an
+    environment file with setup steps, setup secrets, databases, and a store.
+  - [`environments/example-org/rust-app.json`](examples/environments/example-org/rust-app.json):
+    an environment file with a shell setup and a store.
 
 ## Running an agent
 

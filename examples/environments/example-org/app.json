@@ -1,0 +1,48 @@
+{
+  "image": "registry.example.com/example-org/agent-tools:1",
+  "setup": {"steps": [
+    {"uses": "bun", "token": "NPM_TOKEN"},
+    {"uses": "go", "where": ["services/api", "services/worker"]},
+    {"uses": "uv", "where": "all", "timeout": 600, "token": "UV_INDEX_INTERNAL_PASSWORD"},
+    {"run": "make -C head/services/api db-setup", "timeout": 600}
+  ]},
+  "setup_secrets": [
+    "BUILD_CACHE_TOKEN",
+    {"name": "NPM_TOKEN", "from": "command",
+     "command": ["example-cli", "registry", "token", "--expiry", "3600"],
+     "json_field": "access_token", "fix": "sign in with: example-cli login"},
+    {"name": "UV_INDEX_INTERNAL_PASSWORD", "from": "keychain",
+     "service": "example-python-index", "account": "read",
+     "fix": "add it with: security add-generic-password -s example-python-index -a read -w"}
+  ],
+  "setup_network": {"mode": "allow", "hosts": [
+    "registry.npmjs.org",
+    "npm.registry.example.com",
+    "proxy.golang.org",
+    "sum.golang.org",
+    "storage.googleapis.com",
+    "pypi.org",
+    "files.pythonhosted.org",
+    "python.registry.example.com",
+    "github.com",
+    "codeload.github.com"
+  ]},
+  "start": "if [ -x /workspace/.db/start ]; then /workspace/.db/start; fi",
+  "teardown": "if [ -x /workspace/.db/stop ]; then /workspace/.db/stop; fi",
+  "work_network": {"mode": "off"},
+  "resources": {"cpu": "8", "memory": "16Gi"},
+  "work_resources": {"cpu": "16", "memory": "32Gi"},
+  "store": {
+    "setup": {"steps": [
+      {"uses": "bun", "where": "all", "token": "NPM_TOKEN"},
+      {"uses": "go", "where": "all"},
+      {"uses": "uv", "where": "all", "token": "UV_INDEX_INTERNAL_PASSWORD"},
+      {"run": "make -C head/services/api db-setup", "timeout": 600}
+    ]},
+    "lockfiles": ["**/bun.lock", "services/*/go.sum", "**/uv.lock"],
+    "keep": 2,
+    "invalidate": ["services/api/migrations/**"],
+    "archive": [".cache", "head/web/node_modules", "head/services/ml/.venv"],
+    "prune": true
+  }
+}

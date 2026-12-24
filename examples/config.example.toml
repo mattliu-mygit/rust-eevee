@@ -1,0 +1,48 @@
+# eevee's config: which provider runs each product's jobs, and where dependency stores are built.
+# eevee reads ~/.config/eevee/config.toml, or the file $EEVEE_CONFIG names. A missing file runs
+# every job on this machine. Lines starting with `# key =` are optional settings, shown with their
+# defaults; remove the `#` to set one.
+
+# The provider every job uses unless its product's table names another. "local" runs the job
+# through the product's own code path on this machine, as when the key is left out.
+# default = "local"
+
+# One table per provider, named as jobs name it; `local` is reserved and can't be one.
+[providers.coreweave]
+# The program a job starts as `<command> serve`: a path, or an array of the program and its leading
+# arguments. A leading `~/` is your home folder. A product installs providers into
+# ~/.local/share/eevee/<name>/, or $EEVEE_PROVIDERS_HOME/<name>/.
+command = ["~/.local/share/eevee/coreweave/bin/coreweave-provider"]
+# Every other key is an option the provider reads when it starts; its provider.json lists them.
+# This provider's one option is the team whose sandboxes and secrets it uses, the API key's
+# default team when left out. API keys never go in this file: the provider's README says where.
+# team = "example-team"
+
+# One table per product, named after it, such as `golem` or `whooper`. Each key is one of the
+# product's jobs, set to a provider's name or "local"; the product's README lists its jobs. A
+# job's own key wins, then the product's `default`, then the top-level `default`.
+[example-product]
+# This product's jobs that have no key below; the top-level `default` when left out.
+# default = "local"
+# The product's `review` job runs on the provider above.
+review = "coreweave"
+# The product's `fix` job runs on this machine.
+fix = "local"
+# A product may read other strings from its table, such as the image a job's environment starts
+# from; each product documents its own.
+tools_image = "registry.example.com/example-org/agent-tools:1"
+
+# Dependency stores, which every product on this machine shares: snapshots of each repository's
+# default branch with its dependencies installed, made from the `store` of its environment file
+# (environments/<owner>/<name>.json beside this file).
+[stores]
+# The provider stores are built on. Left out, the top-level `default`; when that is "local" or
+# left out too, no store is built.
+build = "coreweave"
+# How many GB the stores and the products' kept snapshots may take together.
+# budget_gb = 50
+# Where eevee clones each repository from; `{repo}` is its owner/name.
+# remote = "https://github.com/{repo}.git"
+# An absolute folder for eevee's clones, such as a cache folder; left out, they stay in eevee's
+# state folder (~/.local/state/eevee/stores/repos/<owner>/<name>/clone).
+# clones = "/var/cache/eevee-clones"
