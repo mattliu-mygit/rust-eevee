@@ -1,6 +1,11 @@
-//! `run_lock`: taking, refusing, and taking over a lock, and reading its holder, with other
-//! takers in child processes of this test binary, whose command line names the binary as the
-//! program.
+//! `run_lock`: taking, refusing, and taking over a lock, and reading its holder, in a Seatbelt
+//! sandbox too, with other takers in child processes of this test binary, whose command line
+//! names the binary as the program.
+
+// Only `in_child_under` is used here.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,6 +22,9 @@ const NAME: &str = "run.lock";
 const CONTROL: &str = "EEVEE_OS_TAKER";
 /// The variable naming a child taker's state folder.
 const STATE: &str = "EEVEE_OS_TAKER_STATE";
+/// The variable naming the holder's process ID, for the reader in a sandbox.
+#[cfg(target_os = "macos")]
+const HOLDER: &str = "EEVEE_OS_HOLDER";
 /// How long a test waits for a child taker before failing.
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -233,6 +241,48 @@ fn a_lock_another_live_process_holds_is_refused() {
     other.finish();
     assert!(!state.path().join(NAME).exists());
     assert_eq!(holder(state.path(), NAME, &program()), None);
+}
+
+/// macOS refuses a process in a Seatbelt sandbox every setuid program, `/bin/ps` among them, which
+/// the profile refuses by name too; a reader in the sandbox still finds the live holder, and a
+/// taker there is refused. The reader is a child test process inside the sandbox, the holder a
+/// taker outside it.
+#[cfg(target_os = "macos")]
+#[test]
+fn in_a_sandbox_a_live_holder_is_found() {
+    const PROFILE: &str = "(version 1)(allow default)(deny process-exec (literal \"/bin/ps\"))";
+    // In the child test process `in_child_under` starts in the sandbox.
+    if let (Some(state), Some(pid)) = (std::env::var_os(STATE), std::env::var_os(HOLDER)) {
+        assert!(
+            Command::new("/bin/ps")
+                .stdout(Stdio::null())
+                .status_locked()
+                .is_err(),
+            "the sandbox should refuse /bin/ps"
+        );
+        let (state, pid) = (PathBuf::from(state), pid.to_str().unwrap().parse().unwrap());
+        assert_eq!(holder(&state, NAME, &program()), Some(pid));
+        let refused = take(&state, NAME, &program(), |_| Ok(())).unwrap_err();
+        assert!(
+            matches!(refused, Taken::Held { pid: held } if held == pid),
+            "{refused:?}"
+        );
+        return;
+    }
+    let state = tempdir().unwrap();
+    let control = tempdir().unwrap();
+    let taker = Taker::start(state.path(), control.path());
+    taker.go();
+    assert_eq!(taker.result(), "taken");
+    support::in_child_under(
+        &["/usr/bin/sandbox-exec", "-p", PROFILE],
+        "in_a_sandbox_a_live_holder_is_found",
+        &[
+            (STATE, state.path().to_str().unwrap()),
+            (HOLDER, &taker.pid().to_string()),
+        ],
+    );
+    taker.finish();
 }
 
 #[test]

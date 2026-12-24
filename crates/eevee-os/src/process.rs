@@ -212,7 +212,7 @@ fn processes() -> Vec<Row> {
 #[cfg(target_os = "macos")]
 fn processes() -> Vec<Row> {
     use std::ffi::{c_int, c_void};
-    use std::mem::{MaybeUninit, size_of};
+    use std::mem::size_of;
 
     // SAFETY: a null buffer asks only how many there are.
     let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
@@ -228,20 +228,7 @@ fn processes() -> Vec<Row> {
     pids.into_iter()
         .filter(|&pid| pid > 0)
         .filter_map(|pid| {
-            let mut info = MaybeUninit::<libc::proc_bsdshortinfo>::zeroed();
-            let size = size_of::<libc::proc_bsdshortinfo>() as c_int;
-            // SAFETY: the kernel writes at most `size` bytes into `info`.
-            let got = unsafe {
-                libc::proc_pidinfo(
-                    pid,
-                    libc::PROC_PIDT_SHORTBSDINFO,
-                    0,
-                    info.as_mut_ptr().cast(),
-                    size,
-                )
-            };
-            // SAFETY: zeroed, then filled whole when `got == size`.
-            let info = (got == size).then(|| unsafe { info.assume_init() })?;
+            let info = short_info(pid)?;
             Some(Row {
                 pid,
                 parent: info.pbsi_ppid as i32,
@@ -250,6 +237,28 @@ fn processes() -> Vec<Row> {
             })
         })
         .collect()
+}
+
+/// The process `pid`'s short BSD info, the one record the kernel gives for every user's processes;
+/// `None` for a zombie and once the process has ended.
+#[cfg(target_os = "macos")]
+pub(crate) fn short_info(pid: i32) -> Option<libc::proc_bsdshortinfo> {
+    use std::mem::{MaybeUninit, size_of};
+
+    let mut info = MaybeUninit::<libc::proc_bsdshortinfo>::zeroed();
+    let size = size_of::<libc::proc_bsdshortinfo>() as std::ffi::c_int;
+    // SAFETY: the kernel writes at most `size` bytes into `info`.
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    // SAFETY: zeroed, then filled whole when `got == size`.
+    (got == size).then(|| unsafe { info.assume_init() })
 }
 
 /// What stops [`run`]'s command before it exits.

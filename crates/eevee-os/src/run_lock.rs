@@ -16,11 +16,8 @@
 
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 use std::{fmt, io};
-
-use crate::spawn::Spawn;
 
 /// The folder under the state folder whose lock guards making, taking over, and reading a lock.
 const GUARD: &str = "locks";
@@ -198,11 +195,88 @@ fn make(path: &Path, fill: &mut Option<impl FnOnce(&Path) -> io::Result<()>>) ->
 /// [`holder`] of the lock folder `path`, read without the guard.
 fn live_holder(path: &Path, program: &str) -> Option<u32> {
     let pid = pid_in(path).filter(|&pid| pid > 1)?;
-    let output = Command::new("/bin/ps")
-        .args(["-o", "command=", "-p", &pid.to_string()])
-        .output_locked()
-        .ok()?;
-    runs_program(String::from_utf8_lossy(&output.stdout).trim(), program).then_some(pid)
+    runs_program(command_line(pid)?.trim(), program).then_some(pid)
+}
+
+/// The process `pid`'s arguments joined by spaces, as `ps -o command=` prints them, from `/proc`,
+/// which shows them for every user's processes as `ps` does. Empty for a zombie, which `ps` shows
+/// as `[name] <defunct>`; neither runs a program.
+#[cfg(target_os = "linux")]
+fn command_line(pid: u32) -> Option<String> {
+    let arguments = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    Some(String::from_utf8_lossy(&arguments).replace('\0', " "))
+}
+
+/// The process `pid`'s arguments joined by spaces, as `ps -o command=` prints them, read from the
+/// kernel in this process: `ps` would cost a process start, and in a Seatbelt sandbox, which
+/// refuses setuid programs such as `/bin/ps`, it can't start at all. The kernel gives another
+/// user's arguments only to root, which `ps` runs as, so for a process this one can't read but
+/// that lives, such as another user's, `ps` answers as before; a zombie, which it shows as
+/// `<defunct>`, and an ended process have none.
+#[cfg(target_os = "macos")]
+fn command_line(pid: u32) -> Option<String> {
+    use crate::spawn::Spawn;
+    use std::process::Command;
+
+    arguments(pid).or_else(|| {
+        crate::process::short_info(pid as i32)?;
+        let output = Command::new("/bin/ps")
+            .args(["-o", "command=", "-p", &pid.to_string()])
+            .output_locked()
+            .ok()?;
+        Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    })
+}
+
+/// The process `pid`'s arguments joined by spaces, from `sysctl`'s `KERN_PROCARGS2`, which the
+/// kernel gives for this user's live processes: the argument count, the executable's path, `NUL`s
+/// up to an aligned start, then each argument ended by a `NUL`, then the environment.
+#[cfg(target_os = "macos")]
+fn arguments(pid: u32) -> Option<String> {
+    use std::ffi::c_int;
+    use std::ptr::null_mut;
+
+    let sysctl = |mib: &mut [c_int], buffer: *mut libc::c_void, size: &mut usize| {
+        // SAFETY: `buffer`, when not null, holds `size` bytes, and the kernel writes at most that.
+        unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as u32,
+                buffer,
+                size,
+                null_mut(),
+                0,
+            )
+        }
+    };
+    // The longest arguments and environment the kernel takes, which `ps` reads them into too.
+    let mut most: c_int = 0;
+    let mut size = size_of_val(&most);
+    if sysctl(
+        &mut [libc::CTL_KERN, libc::KERN_ARGMAX],
+        (&raw mut most).cast(),
+        &mut size,
+    ) != 0
+    {
+        return None;
+    }
+    let mut buffer = vec![0u8; usize::try_from(most).ok()?];
+    let mut size = buffer.len();
+    let mib = &mut [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as c_int];
+    if sysctl(mib, buffer.as_mut_ptr().cast(), &mut size) != 0 {
+        return None;
+    }
+    buffer.truncate(size);
+    let count = c_int::from_ne_bytes(buffer.get(..size_of::<c_int>())?.try_into().ok()?);
+    let rest = &buffer[size_of::<c_int>()..];
+    let rest = &rest[rest.iter().position(|&byte| byte == 0)?..];
+    let rest = &rest[rest.iter().position(|&byte| byte != 0)?..];
+    let arguments: Vec<_> = rest
+        .split(|&byte| byte == 0)
+        .take(usize::try_from(count).ok()?)
+        .map(String::from_utf8_lossy)
+        .collect();
+    Some(arguments.join(" "))
 }
 
 /// The process ID in the lock folder `path`'s pid file, while it has one.
@@ -238,5 +312,52 @@ mod tests {
         ] {
             assert_eq!(runs_program(command, "fake-run"), runs, "{command:?}");
         }
+    }
+
+    /// The command line read in this process is the one `ps -o command=` prints: for this
+    /// process, a child whose arguments hold spaces and an empty one, a zombie, an ended
+    /// process, and process 1, which is root's, so on macOS this reads it through `ps`.
+    #[test]
+    fn a_command_line_is_the_one_ps_prints() {
+        use crate::spawn::Spawn;
+        use std::process::Command;
+
+        let ps = |pid: u32| {
+            let output = Command::new("/bin/ps")
+                .args(["-o", "command=", "-p", &pid.to_string()])
+                .output_locked()
+                .unwrap();
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        let read = |pid: u32| command_line(pid).unwrap_or_default().trim().to_string();
+        // `:` last, so the shell doesn't replace itself with `sleep`.
+        let mut sleeping = Command::new("/bin/sh")
+            .args(["-c", "sleep 30; :", "two words", "", "last"])
+            .spawn_locked()
+            .unwrap();
+        let mut ended = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn_locked()
+            .unwrap();
+        // Unreaped until after the comparison, so its ID stays a zombie's.
+        while !crate::process::exited(ended.id()) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        for pid in [std::process::id(), sleeping.id(), 1] {
+            let command = read(pid);
+            assert!(!command.is_empty(), "{pid}");
+            assert_eq!(command, ps(pid), "{pid}");
+        }
+        #[cfg(target_os = "macos")]
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(arguments(1), None, "only root reads root's arguments");
+        }
+        assert!(!runs_program(&read(ended.id()), "sh"));
+        assert!(!runs_program(&ps(ended.id()), "sh"));
+        ended.wait().unwrap();
+        assert_eq!(read(ended.id()), "");
+        assert_eq!(ps(ended.id()), "");
+        let _ = sleeping.kill();
+        let _ = sleeping.wait();
     }
 }
