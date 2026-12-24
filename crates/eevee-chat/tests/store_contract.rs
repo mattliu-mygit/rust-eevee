@@ -27,6 +27,39 @@ fn the_file_store_keeps_the_contract() {
 }
 
 #[test]
+fn opening_a_store_changes_nothing_once_its_folder_is_the_users_alone() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let folder = Folder::new("chat-store-open");
+    let chats = folder.path().join("chats");
+    let changed = || {
+        let meta = std::fs::metadata(&chats).unwrap();
+        (meta.mode() & 0o7777, meta.ctime(), meta.ctime_nsec())
+    };
+    FileStore::new(folder.path()).unwrap();
+    let opened = changed();
+    assert_eq!(opened.0, 0o700);
+    // A page that re-reads on every change to the state folder opens the store at every read:
+    // opening it again must not change the folder, not even its change time, or each read
+    // would ask for another. The pause outlasts a coarse clock's tick.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let store = FileStore::new(folder.path()).unwrap();
+    let chat = store.create(json!({}), None).unwrap();
+    let after_create = changed();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    FileStore::new(folder.path()).unwrap();
+    store.read(&chat).unwrap();
+    assert_eq!(changed(), after_create);
+    assert_eq!(after_create.0, 0o700);
+
+    // A folder anyone else may open, or with a special bit, is the user's alone again.
+    for wider in [0o755, 0o777, 0o1700] {
+        std::fs::set_permissions(&chats, std::fs::Permissions::from_mode(wider)).unwrap();
+        FileStore::new(folder.path()).unwrap();
+        assert_eq!(changed().0, 0o700, "{wider:o}");
+    }
+}
+
+#[test]
 fn the_active_chats_are_read_without_reading_the_idle_ones() {
     let folder = Folder::new("chat-store-active");
     let store = FileStore::new(folder.path()).unwrap();

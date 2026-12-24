@@ -787,12 +787,20 @@ pub struct FileStore {
 impl FileStore {
     /// The store in `state`'s `chats/` folder, which it creates with `.active/` in it, for the user
     /// alone.
+    ///
+    /// Opening a store that is there writes nothing: the folder's mode is set only when it isn't
+    /// already 0700, as a change of mode is a change to the folder, which a product's page that
+    /// re-reads on every change to the state folder, as Prompting Time's does, would read as one
+    /// more reason to read again, opening the store again.
     pub fn new(state: &Path) -> Result<FileStore> {
         use std::os::unix::fs::PermissionsExt;
         let chats = state.join("chats");
         fs::create_dir_all(&chats).map_err(|e| failed("create", &chats, e))?;
-        fs::set_permissions(&chats, fs::Permissions::from_mode(0o700))
-            .map_err(|e| failed("protect", &chats, e))?;
+        let found = fs::metadata(&chats).map_err(|e| failed("read", &chats, e))?;
+        if found.permissions().mode() & 0o7777 != 0o700 {
+            fs::set_permissions(&chats, fs::Permissions::from_mode(0o700))
+                .map_err(|e| failed("protect", &chats, e))?;
+        }
         let active = chats.join(ACTIVE);
         fs::create_dir_all(&active).map_err(|e| failed("create", &active, e))?;
         Ok(FileStore { chats })
