@@ -124,22 +124,70 @@ fn alive(groups: &BTreeSet<i32>) -> bool {
         .copied()
         .filter(|&group| unsafe { libc::killpg(group, 0) } == 0)
         .collect();
-    if answering.is_empty() || !cfg!(target_os = "linux") {
-        return !answering.is_empty();
+    #[cfg(target_os = "linux")]
+    if !answering.is_empty() {
+        let rows = processes();
+        return rows.is_empty()
+            || rows
+                .iter()
+                .any(|row| !row.zombie && answering.contains(&row.group));
     }
-    let rows = processes();
-    rows.is_empty()
-        || rows
-            .iter()
-            .any(|row| !row.zombie && answering.contains(&row.group))
+    !answering.is_empty()
 }
 
 /// The process groups below `groups`: the group of each process in them and of each process
 /// those started, however deep, by parent process id, leaving out the groups of this process
 /// and its ancestors, which a child in this process's session could join. Empty when the process
 /// table can't be read.
+#[cfg(target_os = "linux")]
 fn below(groups: &BTreeSet<i32>) -> BTreeSet<i32> {
-    let rows = processes();
+    below_in(&processes(), groups)
+}
+
+/// [`below`], asking the kernel through libproc only for what it needs: each group's members, each
+/// one's children and theirs, however deep, and the parent and group of each of those and of this
+/// process and its ancestors. Reading the whole table instead ([`below_in`]) costs a record for each
+/// of the machine's processes, about 1000 on a desktop Mac, where a command's tree is a handful.
+/// The lists hold zombies, which have no record ([`short_info`]) and so no group here, as in the
+/// whole table.
+#[cfg(target_os = "macos")]
+fn below(groups: &BTreeSet<i32>) -> BTreeSet<i32> {
+    let mut under: BTreeSet<i32> = groups
+        .iter()
+        // SAFETY: `listed` gives a buffer of `size` bytes.
+        .flat_map(|&group| {
+            listed(|buffer, size| unsafe { libc::proc_listpgrppids(group, buffer, size) })
+        })
+        .collect();
+    let mut next: Vec<i32> = under.iter().copied().collect();
+    while let Some(pid) = next.pop() {
+        // SAFETY: `listed` gives a buffer of `size` bytes.
+        for child in listed(|buffer, size| unsafe { libc::proc_listchildpids(pid, buffer, size) }) {
+            if under.insert(child) {
+                next.push(child);
+            }
+        }
+    }
+    let mut mine = BTreeSet::new();
+    let mut pid = std::process::id() as i32;
+    while pid > 1 {
+        let Some(info) = short_info(pid) else {
+            break;
+        };
+        mine.insert(info.pbsi_pgid as i32);
+        pid = info.pbsi_ppid as i32;
+    }
+    under
+        .into_iter()
+        .filter_map(short_info)
+        .map(|info| info.pbsi_pgid as i32)
+        .filter(|group| !mine.contains(group) && *group > 1)
+        .collect()
+}
+
+/// [`below`] from the whole process table, `rows`.
+#[cfg(any(target_os = "linux", test))]
+fn below_in(rows: &[Row], groups: &BTreeSet<i32>) -> BTreeSet<i32> {
     let mut under: BTreeSet<i32> = rows
         .iter()
         .filter(|row| groups.contains(&row.group))
@@ -172,10 +220,12 @@ fn below(groups: &BTreeSet<i32>) -> BTreeSet<i32> {
 }
 
 /// One process in the process table.
+#[cfg(any(target_os = "linux", test))]
 struct Row {
     pid: i32,
     parent: i32,
     group: i32,
+    #[cfg(target_os = "linux")]
     zombie: bool,
 }
 
@@ -204,27 +254,12 @@ fn processes() -> Vec<Row> {
         .collect()
 }
 
-/// Every process, from the kernel through libproc, in this process: `ps` would cost a process
-/// start each call, and in a Seatbelt sandbox, which refuses setuid programs such as `/bin/ps`, it
-/// can't start at all. The short BSD info is the one record the kernel gives for every user's
-/// processes, as `ps` lists them; the full one it refuses for another user's. A process that ends
-/// between the list and its record is left out.
-#[cfg(target_os = "macos")]
+/// Every process but zombies, from the kernel through libproc, in this process: what [`below`]'s
+/// test checks the kernel's narrower lists against.
+#[cfg(all(target_os = "macos", test))]
 fn processes() -> Vec<Row> {
-    use std::ffi::{c_int, c_void};
-    use std::mem::size_of;
-
-    // SAFETY: a null buffer asks only how many there are.
-    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    if count <= 0 {
-        return Vec::new();
-    }
-    // Room for processes started since.
-    let mut pids = vec![0 as c_int; count as usize + 64];
-    let bytes = (pids.len() * size_of::<c_int>()) as c_int;
-    // SAFETY: the buffer holds `bytes` bytes, and the kernel writes `got` pids into it.
-    let got = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast::<c_void>(), bytes) };
-    pids.truncate(got.max(0) as usize);
+    // SAFETY: `listed` gives a buffer of `size` bytes.
+    let pids = listed(|buffer, size| unsafe { libc::proc_listallpids(buffer, size) });
     pids.into_iter()
         .filter(|&pid| pid > 0)
         .filter_map(|pid| {
@@ -233,14 +268,32 @@ fn processes() -> Vec<Row> {
                 pid,
                 parent: info.pbsi_ppid as i32,
                 group: info.pbsi_pgid as i32,
-                zombie: info.pbsi_status == libc::SZOMB,
             })
         })
         .collect()
 }
 
-/// The process `pid`'s short BSD info, the one record the kernel gives for every user's processes;
-/// `None` for a zombie and once the process has ended.
+/// The process IDs `list` writes, one of libproc's lists, such as `proc_listallpids`: called first
+/// with a null buffer, it says how many there may be; then with a buffer of `size` bytes, it
+/// writes up to that many and says how many it wrote.
+#[cfg(target_os = "macos")]
+fn listed(list: impl Fn(*mut std::ffi::c_void, std::ffi::c_int) -> std::ffi::c_int) -> Vec<i32> {
+    let count = list(std::ptr::null_mut(), 0);
+    if count <= 0 {
+        return Vec::new();
+    }
+    // Room for processes started since.
+    let mut pids = vec![0; count as usize + 64];
+    let size = std::mem::size_of_val(pids.as_slice()) as std::ffi::c_int;
+    let got = list(pids.as_mut_ptr().cast(), size);
+    pids.truncate(got.max(0) as usize);
+    pids
+}
+
+/// The process `pid`'s short BSD info, read in this process: `ps` would cost a process start, and
+/// in a Seatbelt sandbox, which refuses setuid programs such as `/bin/ps`, it can't start at all.
+/// It is the one record the kernel gives for every user's processes, as `ps` lists them; the full
+/// one it refuses for another user's. `None` for a zombie and once the process has ended.
 #[cfg(target_os = "macos")]
 pub(crate) fn short_info(pid: i32) -> Option<libc::proc_bsdshortinfo> {
     use std::mem::{MaybeUninit, size_of};
@@ -588,4 +641,79 @@ fn drain(
         }
     }
     *pipe = None;
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    /// The kernel's lists find the groups the whole table does, for a tree of a child, a
+    /// grandchild in its group, and great-grandchildren: one in a session of its own, one in this
+    /// process's group, which neither counts, and a zombie in a session of its own, which the
+    /// grandchild hasn't reaped and neither counts either.
+    #[test]
+    fn below_finds_what_the_whole_table_does() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("pids");
+        let own_group = unsafe { libc::getpgrp() };
+        let perl = r#"use POSIX;
+            my $zombie = fork; if ($zombie == 0) { POSIX::setsid(); exit 0 }
+            my $session = fork; if ($session == 0) { POSIX::setsid(); sleep 30; exit 0 }
+            my $ours = fork; if ($ours == 0) { POSIX::setpgid(0, $ARGV[1]); sleep 30; exit 0 }
+            open my $f, ">", "$ARGV[0].new"; print $f "$$ $zombie $session $ours\n"; close $f;
+            rename "$ARGV[0].new", $ARGV[0]; sleep 30"#;
+        let mut child = spawn_in_group(
+            Command::new("/bin/sh")
+                .args(["-c", "perl -e \"$0\" \"$1\" \"$2\" & wait"])
+                .args([perl, file.to_str().unwrap(), &own_group.to_string()]),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let pids: Vec<i32> = loop {
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            if !text.is_empty() {
+                break text
+                    .split_whitespace()
+                    .map(|pid| pid.parse().unwrap())
+                    .collect();
+            }
+            assert!(Instant::now() < deadline, "no pids");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let [grandchild, zombie, session, ours] = pids[..] else {
+            panic!("{pids:?}")
+        };
+        // Killed by pid rather than with `stop_tree`, which would reach this process's group
+        // were `below` to count it.
+        struct Killed(i32);
+        impl Drop for Killed {
+            fn drop(&mut self) {
+                unsafe { libc::kill(self.0, libc::SIGKILL) };
+            }
+        }
+        let _killed = [grandchild, session, ours].map(Killed);
+        while short_info(ours).is_none_or(|info| info.pbsi_pgid as i32 != own_group) {
+            assert!(
+                Instant::now() < deadline,
+                "{ours} didn't join this process's group"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // A zombie has no record, but its parent's children still list it.
+        while short_info(zombie).is_some() {
+            assert!(Instant::now() < deadline, "{zombie} didn't exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // SAFETY: `listed` gives a buffer of `size` bytes.
+        let children =
+            listed(|buffer, size| unsafe { libc::proc_listchildpids(grandchild, buffer, size) });
+        let groups = BTreeSet::from([child.id() as i32]);
+        let looked_up = below(&groups);
+        let read = below_in(&processes(), &groups);
+        assert!(children.contains(&zombie), "{children:?}");
+        assert_eq!(looked_up, read);
+        assert_eq!(looked_up, BTreeSet::from([child.id() as i32, session]));
+        let _ = child.kill();
+        child.wait().unwrap();
+    }
 }
