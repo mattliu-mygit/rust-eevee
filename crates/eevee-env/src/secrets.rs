@@ -38,7 +38,7 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 
 use crate::file::Error;
-use eevee_os::process::{self, Limits, RunError};
+use eevee_os::process::{self, Capture, Limits, RunError};
 
 /// The shortest value a secret made on the product's machine may have: shorter text turns up in
 /// output by chance, so it couldn't be replaced safely.
@@ -451,18 +451,20 @@ fn pick(out: &str, field: &str) -> Result<String, String> {
 }
 
 /// Runs argv without a shell, its standard input empty, in a process group of its own, which is
-/// stopped with what it started if it runs past limit ([`process::run`]), and returns its standard
-/// output, or why not: why never holds what it printed there.
+/// stopped with what it started if it runs past limit ([`process::run_with`]), and returns its
+/// standard output, or why not: why never holds what it printed there. Its output comes through
+/// pipes, so the value is never on disk ([`Capture::Pipes`]).
 fn run(argv: &[String], limit: Duration) -> Result<String, String> {
     let limits = Limits {
         limit: Some(limit),
         stop: None,
     };
-    let ran = process::run(
+    let ran = process::run_with(
         Command::new(&argv[0]).args(&argv[1..]),
         None,
         MOST_BYTES + 1,
         limits,
+        Capture::Pipes,
     )
     .map_err(|e| match e {
         RunError::TimedOut => format!("it didn't end within {} seconds", limit.as_secs_f64()),

@@ -3,11 +3,13 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use eevee_env::secrets::MintFailure;
 use eevee_env::{EnvironmentFile, Format, Minter};
+use eevee_os::spawn::Spawn;
 
 struct Folder(PathBuf);
 
@@ -191,4 +193,38 @@ fn a_command_past_its_limit_is_killed_with_what_it_started() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "sleep {pid} still runs");
+}
+
+/// A command's value never touches the disk: with `$TMPDIR` a folder that doesn't exist, where no
+/// temporary file can be made, a command source still makes its value. Run in a child test
+/// process, since `$TMPDIR` is the whole process's.
+#[test]
+fn a_commands_value_never_touches_the_disk() {
+    const NAME: &str = "a_commands_value_never_touches_the_disk";
+    const CHILD: &str = "EEVEE_ENV_TEST";
+    if std::env::var(CHILD).as_deref() != Ok(NAME) {
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads", "1"])
+            .env_clear()
+            .env("TMPDIR", "/nonexistent/eevee-env-test")
+            .env(CHILD, NAME)
+            .output_locked()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains(" 1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+    let env = file(r#"[{"name": "CMD", "command": ["/bin/echo", "command-value-1"]}]"#);
+    let minter = Minter {
+        limit: Duration::from_secs(2),
+        variables: Some(BTreeMap::new()),
+        ..Minter::default()
+    };
+    let minting = minter.mint(&env.setup_secrets);
+    assert_eq!(minting.failures, []);
+    assert_eq!(minting.minted.0[0].1.expose(), "command-value-1");
 }

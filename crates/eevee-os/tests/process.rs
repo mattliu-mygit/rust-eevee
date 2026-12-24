@@ -1,12 +1,20 @@
-//! `process`: `run`'s output, input, limit, and stop; what a child left running; `stop_tree`
-//! reaching a group the child's tree started; and `exited` leaving the child to be reaped.
+//! `process`: `run`'s output, input, limit, and stop, in files and in pipes; what a child left
+//! running, in its tree and outside it; `stop_tree` reaching a group the child's tree started; and
+//! `exited` leaving the child to be reaped.
+
+mod support;
 
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use eevee_os::process::{GRACE, Limits, RunError, Tree, exited, run, spawn_in_group, stop_tree};
+use eevee_os::process::{
+    Capture, GRACE, Limits, RunError, Tree, exited, run, run_with, spawn_in_group, stop_tree,
+};
+use support::in_child;
 use tempfile::tempdir;
+
+const CAPTURES: [Capture; 2] = [Capture::Files, Capture::Pipes];
 
 const NONE: Limits = Limits {
     limit: Some(Duration::from_secs(30)),
@@ -55,75 +63,179 @@ impl Drop for Left {
 
 #[test]
 fn run_gives_the_exit_status_and_output_and_takes_input() {
-    let ran = run(
-        &mut sh("cat; echo said >&2; exit 3"),
-        Some(b"input"),
-        1024,
-        NONE,
-    )
-    .unwrap();
-    assert_eq!(ran.status.code(), Some(3));
-    assert_eq!(ran.stdout, b"input");
-    assert_eq!(ran.stderr, b"said\n");
-    let ran = run(&mut sh("printf 0123456789"), None, 4, NONE).unwrap();
-    assert_eq!(ran.stdout, b"0123");
-    assert!(matches!(
-        run(&mut Command::new("/nonexistent/program"), None, 4, NONE),
-        Err(RunError::Spawn(_))
-    ));
+    for capture in CAPTURES {
+        let ran = run_with(
+            &mut sh("cat; echo said >&2; exit 3"),
+            Some(b"input"),
+            1024,
+            NONE,
+            capture,
+        )
+        .unwrap();
+        assert_eq!(ran.status.code(), Some(3), "{capture:?}");
+        assert_eq!(ran.stdout, b"input", "{capture:?}");
+        assert_eq!(ran.stderr, b"said\n", "{capture:?}");
+        let ran = run_with(&mut sh("printf 0123456789"), None, 4, NONE, capture).unwrap();
+        assert_eq!(ran.stdout, b"0123", "{capture:?}");
+        assert!(
+            matches!(
+                run_with(
+                    &mut Command::new("/nonexistent/program"),
+                    None,
+                    4,
+                    NONE,
+                    capture
+                ),
+                Err(RunError::Spawn(_))
+            ),
+            "{capture:?}"
+        );
+    }
 }
 
 #[test]
 fn run_returns_at_the_exit_though_what_was_left_running_holds_the_output() {
-    let folder = tempdir().unwrap();
-    let file = folder.path().join("pid");
-    let started = Instant::now();
-    let script = format!("sleep 30 & echo $! > {}; echo out", file.display());
-    let ran = run(&mut sh(&script), None, 1024, NONE).unwrap();
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "{:?}",
-        started.elapsed()
-    );
-    assert_eq!(ran.stdout, b"out\n");
-    // What it left in its group went with it.
-    assert!(Left::read(&file).gone());
+    for capture in CAPTURES {
+        let folder = tempdir().unwrap();
+        let file = folder.path().join("pid");
+        let started = Instant::now();
+        let script = format!("sleep 30 & echo $! > {}; echo out", file.display());
+        let ran = run_with(&mut sh(&script), None, 1024, NONE, capture).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{capture:?}: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(ran.stdout, b"out\n", "{capture:?}");
+        // What it left in its group went with it.
+        assert!(Left::read(&file).gone(), "{capture:?}");
+    }
+}
+
+/// What a command started in a session of its own, which outlived the command before the runner
+/// looked for its tree, so nothing stops it: it holds the output's pipes until it ends, in 30 s,
+/// and the runner doesn't wait for that.
+#[test]
+fn run_returns_at_the_exit_though_a_process_outside_its_tree_holds_the_output() {
+    for capture in CAPTURES {
+        let folder = tempdir().unwrap();
+        let file = folder.path().join("pid");
+        let script = format!(
+            "perl -e 'use POSIX; POSIX::setsid(); open my $f, \">\", \"$ARGV[0].new\"; print $f $$; \
+             close $f; rename \"$ARGV[0].new\", $ARGV[0]; sleep 30' {file} &
+             while [ ! -s {file} ]; do sleep 0.01; done; echo out",
+            file = file.display()
+        );
+        let started = Instant::now();
+        let ran = run_with(&mut sh(&script), None, 1024, NONE, capture).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{capture:?}: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(ran.stdout, b"out\n", "{capture:?}");
+        let left = Left::read(&file);
+        assert_eq!(
+            unsafe { libc::kill(left.0, 0) },
+            0,
+            "{capture:?}: it should have outlived the run, holding the output"
+        );
+    }
 }
 
 #[test]
 fn run_stops_the_tree_at_its_limit_and_at_a_stop() {
-    let folder = tempdir().unwrap();
-    let file = folder.path().join("pid");
-    let script = format!("sleep 30 & echo $! > {}; wait", file.display());
-    let started = Instant::now();
-    let limits = Limits {
-        limit: Some(Duration::from_millis(300)),
-        stop: None,
-    };
-    let ran = run(&mut sh(&script), None, 1024, limits);
-    assert!(matches!(ran, Err(RunError::TimedOut)), "{ran:?}");
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "{:?}",
-        started.elapsed()
-    );
-    assert!(Left::read(&file).gone());
+    for capture in CAPTURES {
+        let folder = tempdir().unwrap();
+        let file = folder.path().join("pid");
+        let script = format!("sleep 30 & echo $! > {}; wait", file.display());
+        let started = Instant::now();
+        let limits = Limits {
+            limit: Some(Duration::from_millis(300)),
+            stop: None,
+        };
+        let ran = run_with(&mut sh(&script), None, 1024, limits, capture);
+        assert!(
+            matches!(ran, Err(RunError::TimedOut)),
+            "{capture:?}: {ran:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{capture:?}: {:?}",
+            started.elapsed()
+        );
+        assert!(Left::read(&file).gone(), "{capture:?}");
 
-    std::fs::remove_file(&file).unwrap();
-    let started = Instant::now();
-    let stop = || started.elapsed() > Duration::from_millis(300);
-    let limits = Limits {
-        limit: None,
-        stop: Some(&stop),
-    };
-    let ran = run(&mut sh(&script), None, 1024, limits);
-    assert!(matches!(ran, Err(RunError::Stopped)), "{ran:?}");
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "{:?}",
-        started.elapsed()
-    );
-    assert!(Left::read(&file).gone());
+        std::fs::remove_file(&file).unwrap();
+        let started = Instant::now();
+        let stop = || started.elapsed() > Duration::from_millis(300);
+        let limits = Limits {
+            limit: None,
+            stop: Some(&stop),
+        };
+        let ran = run_with(&mut sh(&script), None, 1024, limits, capture);
+        assert!(
+            matches!(ran, Err(RunError::Stopped)),
+            "{capture:?}: {ran:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{capture:?}: {:?}",
+            started.elapsed()
+        );
+        assert!(Left::read(&file).gone(), "{capture:?}");
+    }
+}
+
+/// Pipes hold far less than a mebibyte: the command neither waits on a full one nor dies when it
+/// leaves its input unread, and only `most` bytes are kept.
+#[test]
+fn pipes_take_and_give_more_than_they_hold() {
+    let mebibyte = vec![b'x'; 1 << 20];
+    let ran = run_with(
+        &mut sh("cat; echo done >&2"),
+        Some(&mebibyte),
+        2 << 20,
+        NONE,
+        Capture::Pipes,
+    )
+    .unwrap();
+    assert!(ran.status.success());
+    assert!(ran.stdout == mebibyte, "{} bytes", ran.stdout.len());
+    assert_eq!(ran.stderr, b"done\n");
+
+    let ran = run_with(
+        &mut sh("head -c 1048576 /dev/zero; echo done >&2"),
+        None,
+        10,
+        NONE,
+        Capture::Pipes,
+    )
+    .unwrap();
+    assert!(ran.status.success());
+    assert_eq!(ran.stdout, [0; 10]);
+    assert_eq!(ran.stderr, b"done\n");
+
+    let ran = run_with(&mut sh("exit 0"), Some(&mebibyte), 10, NONE, Capture::Pipes).unwrap();
+    assert!(ran.status.success());
+}
+
+/// With `$TMPDIR` a folder that doesn't exist, files can't be made, and pipes need none.
+#[test]
+fn pipes_need_no_temporary_folder() {
+    if !in_child(
+        "pipes_need_no_temporary_folder",
+        &[
+            ("TMPDIR", "/nonexistent/eevee-os-test"),
+            ("PATH", "/usr/bin:/bin"),
+        ],
+    ) {
+        return;
+    }
+    let ran = run_with(&mut sh("cat"), Some(b"input"), 1024, NONE, Capture::Pipes).unwrap();
+    assert_eq!(ran.stdout, b"input");
+    let ran = run(&mut sh("cat"), Some(b"input"), 1024, NONE);
+    assert!(matches!(ran, Err(RunError::Output(_))), "{ran:?}");
 }
 
 /// A shell that starts a sleep in a process group of its own, writes the sleep's pid to `file`,

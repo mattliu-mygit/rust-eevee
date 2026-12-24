@@ -9,14 +9,16 @@
 //! with `setsid`, isn't in that group. Stopping a child stops those too: every process group
 //! holding a process below the child's group, found by walking parent process ids ([`Tree`]).
 //!
-//! [`run`] does all of it for a command whose output is read once it ends. A caller that streams
-//! a child's output, or talks to it, uses the parts.
+//! [`run`] does all of it for a command whose output is read once it ends, keeping its stdin and
+//! output in temporary files; [`run_with`] can keep them in pipes instead ([`Capture`]). A caller
+//! that streams a child's output, or talks to it, uses the parts.
 
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::spawn::Spawn;
@@ -255,8 +257,31 @@ pub enum RunError {
     Stopped,
     /// It couldn't be started or waited for.
     Spawn(io::Error),
-    /// Its stdin or output couldn't be kept in a temporary file, or read back.
+    /// Its stdin or output couldn't be kept in a temporary file or a pipe, or read back.
     Output(io::Error),
+}
+
+/// Where [`run_with`] keeps its command's stdin and output while it runs. Either way a process the
+/// command left running that holds them can't keep the runner waiting, and the runner keeps at
+/// most `most` bytes of each output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Capture {
+    /// Unnamed temporary files in `$TMPDIR`, read back once the command ends: what [`run`] does,
+    /// and the choice unless one of [`Capture::Pipes`]' reasons applies. The command writes as
+    /// fast as it likes whatever this process does meanwhile, and what it left running outside
+    /// its tree ([`Tree`]) may go on writing to them harmlessly; but its output is on disk, if
+    /// briefly and unnamed, and a run fails when `$TMPDIR` can't be written.
+    #[default]
+    Files,
+    /// Pipes, which this process reads as the command runs: for output that must never touch the
+    /// disk, such as a secret a command prints, and for a process that may not write `$TMPDIR`,
+    /// such as one in a sandbox that allows writing only where it works. Once the command exits
+    /// and its tree is stopped, the runner reads what the pipes hold and returns, without waiting
+    /// for their end, so a process outside the tree that holds them can't keep it waiting; that
+    /// process gets `EPIPE` when it writes to them after. Output past `most` is read and dropped,
+    /// so the command never waits on a full pipe. Writing stdin relies on `SIGPIPE` being ignored,
+    /// as Rust's runtime sets it, when the command exits without reading all of it.
+    Pipes,
 }
 
 /// Runs `command` in a process group of its own ([`spawn_in_group`]), with `stdin` as its
@@ -264,8 +289,33 @@ pub enum RunError {
 /// then stops what is left of its tree ([`stop_tree`]: at once after its exit, else with
 /// [`GRACE`]) and reaps it. Its stdout and stderr go to temporary files rather than pipes, so a
 /// process it left running that holds them can't keep `run` waiting, and each is read back up to
-/// `most` bytes. Replaces the command's stdin, stdout, and stderr.
+/// `most` bytes. Replaces the command's stdin, stdout, and stderr. [`run_with`] with
+/// [`Capture::Files`].
 pub fn run(
+    command: &mut Command,
+    stdin: Option<&[u8]>,
+    most: usize,
+    limits: Limits,
+) -> Result<Ran, RunError> {
+    run_with(command, stdin, most, limits, Capture::Files)
+}
+
+/// [`run`], keeping the command's stdin and output where `capture` says.
+pub fn run_with(
+    command: &mut Command,
+    stdin: Option<&[u8]>,
+    most: usize,
+    limits: Limits,
+    capture: Capture,
+) -> Result<Ran, RunError> {
+    match capture {
+        Capture::Files => run_in_files(command, stdin, most, limits),
+        Capture::Pipes => run_in_pipes(command, stdin.unwrap_or_default(), most, limits),
+    }
+}
+
+/// [`run`] with [`Capture::Files`].
+fn run_in_files(
     command: &mut Command,
     stdin: Option<&[u8]>,
     most: usize,
@@ -288,6 +338,67 @@ pub fn run(
         .stdout(out.try_clone().map_err(RunError::Output)?)
         .stderr(err.try_clone().map_err(RunError::Output)?);
     let mut child = spawn_in_group(command).map_err(RunError::Spawn)?;
+    let status = wait(&mut child, limits, || std::thread::sleep(POLL))?;
+    let read = |mut file: File| -> io::Result<Vec<u8>> {
+        file.rewind()?;
+        let mut bytes = Vec::new();
+        file.take(most as u64).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    Ok(Ran {
+        status,
+        stdout: read(out).map_err(RunError::Output)?,
+        stderr: read(err).map_err(RunError::Output)?,
+    })
+}
+
+/// [`run`] with [`Capture::Pipes`]; an empty `stdin` is none.
+fn run_in_pipes(
+    command: &mut Command,
+    stdin: &[u8],
+    most: usize,
+    limits: Limits,
+) -> Result<Ran, RunError> {
+    command
+        .stdin(if stdin.is_empty() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = spawn_in_group(command).map_err(RunError::Spawn)?;
+    let mut pipes = Pipes {
+        stdin: child.stdin.take().map(|pipe| (pipe, stdin)),
+        stdout: child.stdout.take(),
+        stderr: child.stderr.take(),
+        out: Vec::new(),
+        err: Vec::new(),
+        most,
+        failed: None,
+    };
+    if let Err(error) = pipes.unblock() {
+        stop_tree(child.id(), Duration::ZERO);
+        let _ = child.wait();
+        return Err(RunError::Output(error));
+    }
+    let status = wait(&mut child, limits, || pipes.pump(POLL))?;
+    // What the tree wrote before it was stopped is in the pipes now; whatever else holds them
+    // isn't waited for.
+    pipes.pump(Duration::ZERO);
+    if let Some(error) = pipes.failed {
+        return Err(RunError::Output(error));
+    }
+    Ok(Ran {
+        status,
+        stdout: pipes.out,
+        stderr: pipes.err,
+    })
+}
+
+/// Waits for the started `child` as [`run`] does, calling `pump` between looks, which waits about
+/// [`POLL`]; then stops what is left of its tree and reaps it.
+fn wait(child: &mut Child, limits: Limits, mut pump: impl FnMut()) -> Result<ExitStatus, RunError> {
     let pid = child.id();
     let deadline = limits
         .limit
@@ -302,7 +413,7 @@ pub fn run(
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             break Some(RunError::TimedOut);
         }
-        std::thread::sleep(POLL);
+        pump();
     };
     stop_tree(
         pid,
@@ -313,18 +424,123 @@ pub fn run(
         },
     );
     let status = child.wait().map_err(RunError::Spawn)?;
-    if let Some(stopped) = stopped {
-        return Err(stopped);
+    match stopped {
+        Some(stopped) => Err(stopped),
+        None => Ok(status),
     }
-    let read = |mut file: File| -> io::Result<Vec<u8>> {
-        file.rewind()?;
-        let mut bytes = Vec::new();
-        file.take(most as u64).read_to_end(&mut bytes)?;
-        Ok(bytes)
+}
+
+/// [`Capture::Pipes`]' ends: the stdin still to write, and the output kept so far.
+struct Pipes<'a> {
+    stdin: Option<(ChildStdin, &'a [u8])>,
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
+    out: Vec<u8>,
+    err: Vec<u8>,
+    most: usize,
+    /// The first read that failed, other than for want of anything to read.
+    failed: Option<io::Error>,
+}
+
+impl Pipes<'_> {
+    /// Makes this process's ends non-blocking, so a pump never waits on one.
+    fn unblock(&self) -> io::Result<()> {
+        let fds = [
+            self.stdin.as_ref().map(|(pipe, _)| pipe.as_raw_fd()),
+            self.stdout.as_ref().map(AsRawFd::as_raw_fd),
+            self.stderr.as_ref().map(AsRawFd::as_raw_fd),
+        ];
+        for fd in fds.into_iter().flatten() {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags == -1
+                || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits up to `longest` for any end to be ready, then writes what stdin takes and reads
+    /// what each output holds, closing an end once it is done.
+    fn pump(&mut self, longest: Duration) {
+        let mut ready: Vec<libc::pollfd> = Vec::with_capacity(3);
+        if let Some((pipe, _)) = &self.stdin {
+            ready.push(pollfd(pipe.as_raw_fd(), libc::POLLOUT));
+        }
+        for fd in [
+            self.stdout.as_ref().map(AsRawFd::as_raw_fd),
+            self.stderr.as_ref().map(AsRawFd::as_raw_fd),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            ready.push(pollfd(fd, libc::POLLIN));
+        }
+        if ready.is_empty() {
+            std::thread::sleep(longest);
+        } else {
+            // Which end is ready doesn't matter: each is tried below, and one that isn't says so.
+            let millis = longest.as_millis().min(i32::MAX as u128) as i32;
+            unsafe { libc::poll(ready.as_mut_ptr(), ready.len() as libc::nfds_t, millis) };
+        }
+        if let Some((mut pipe, mut left)) = self.stdin.take() {
+            // An error other than a full pipe, such as `EPIPE` once the command closed its end,
+            // ends the input, as with a file the command doesn't read to its end.
+            let open = loop {
+                match pipe.write(left) {
+                    Ok(0) => break false,
+                    Ok(written) if written < left.len() => left = &left[written..],
+                    Ok(_) => break false,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => break e.kind() == io::ErrorKind::WouldBlock,
+                }
+            };
+            if open {
+                self.stdin = Some((pipe, left));
+            }
+        }
+        let most = self.most;
+        let failed = &mut self.failed;
+        drain(&mut self.stdout, &mut self.out, most, failed);
+        drain(&mut self.stderr, &mut self.err, most, failed);
+    }
+}
+
+fn pollfd(fd: i32, events: i16) -> libc::pollfd {
+    libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    }
+}
+
+/// Reads what `pipe` holds now, keeping up to `most` bytes in `kept` and dropping the rest;
+/// closes it at its end or on an error, which goes in `failed` unless one is there.
+fn drain(
+    pipe: &mut Option<impl Read>,
+    kept: &mut Vec<u8>,
+    most: usize,
+    failed: &mut Option<io::Error>,
+) {
+    let Some(reading) = pipe else {
+        return;
     };
-    Ok(Ran {
-        status,
-        stdout: read(out).map_err(RunError::Output)?,
-        stderr: read(err).map_err(RunError::Output)?,
-    })
+    let mut chunk = [0; 64 * 1024];
+    loop {
+        match reading.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                let room = most.saturating_sub(kept.len());
+                kept.extend_from_slice(&chunk[..read.min(room)]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+            Err(e) => {
+                failed.get_or_insert(e);
+                break;
+            }
+        }
+    }
+    *pipe = None;
 }
