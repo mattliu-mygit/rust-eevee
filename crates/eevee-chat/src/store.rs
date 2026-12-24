@@ -50,9 +50,8 @@ pub trait Store: Send + Sync {
     /// status isn't [`Status::Idle`].
     fn active(&self) -> Result<Vec<(ChatId, Head)>>;
     /// Every chat, each with its head, in no particular order, for a list of chats
-    /// ([`crate::actions::list`]); a head saved before heads kept a [`Summary`] comes with one
-    /// made from its items. A chat whose head can't be read is left out rather than failing
-    /// the list.
+    /// ([`crate::actions::list`]). A chat whose head can't be read is left out rather than
+    /// failing the list.
     fn list(&self) -> Result<Vec<(ChatId, Head)>>;
     /// Claims the chat for `host` if no host holds it, and says whether it did.
     fn claim(&self, chat: &ChatId, host: &HostId) -> Result<bool>;
@@ -89,14 +88,10 @@ pub struct Head {
     /// queue's front is the steered message, which an agent that takes a message into its running
     /// turn takes instead of stopping ([`Step::Steered`]).
     pub steering: bool,
-    /// What a list of chats shows of it, kept as items are added ([`Change::apply`]). `None`
-    /// only in a head saved before heads kept one: [`FileStore`] makes it from the chat's items
-    /// at the chat's next update, and [`Store::list`] makes one meanwhile.
-    #[serde(default)]
-    pub summary: Option<Summary>,
+    /// What a list of chats shows of it, kept as items are added ([`Change::apply`]).
+    pub summary: Summary,
     /// How full the session's context is, as its agent last said ([`Step::Context`]); `None`
     /// until it has said.
-    #[serde(default)]
     pub context_tokens: Option<ContextTokens>,
 }
 
@@ -263,7 +258,7 @@ impl Head {
             queue_held: false,
             waiting: Vec::new(),
             steering: false,
-            summary: Some(Summary::new(now_ms())),
+            summary: Summary::new(now_ms()),
             context_tokens: None,
         })
     }
@@ -474,9 +469,7 @@ impl Change {
     /// [`Summary`]; refused when the chat's rules don't allow it now, with `head` unchanged.
     pub fn apply(self, head: &mut Head) -> Result<Vec<Item>> {
         let items = self.rules(head)?;
-        if let Some(summary) = &mut head.summary {
-            summary.add(&items, now_ms());
-        }
+        head.summary.add(&items, now_ms());
         Ok(items)
     }
 
@@ -899,30 +892,6 @@ impl FileStore {
         Ok(items)
     }
 
-    /// The summary of a chat whose head was saved before heads kept one, made from its items
-    /// and files: its title and messages from the user's items, made when its first message
-    /// was sent (else when its head was last saved), last active when its items were last
-    /// written (else when its head was). Fails when its items can't be read.
-    fn old_summary(&self, chat: &ChatId) -> Result<Summary> {
-        let folder = self.folder(chat);
-        let modified = |name: &str| {
-            let at = fs::metadata(folder.join(name))
-                .and_then(|meta| meta.modified())
-                .ok()?;
-            let since = at.duration_since(std::time::UNIX_EPOCH).ok()?;
-            Some(since.as_millis() as u64)
-        };
-        let saved = modified("chat.json").unwrap_or(0);
-        let items = self.items(chat)?;
-        let first = items.iter().find_map(|item| match item {
-            Item::User { at, .. } => Some(*at),
-            _ => None,
-        });
-        let mut summary = Summary::new(first.unwrap_or(saved));
-        summary.add(&items, modified("items.jsonl").unwrap_or(saved));
-        Ok(summary)
-    }
-
     /// Moves the change counter on, under the lock.
     fn bump(&self) -> Result<()> {
         let next = self.changes()? + 1;
@@ -958,10 +927,6 @@ impl Store for FileStore {
     fn update(&self, chat: &ChatId, change: Change) -> Result<()> {
         let _lock = self.lock()?;
         let mut head = self.read_head(chat)?;
-        if head.summary.is_none() {
-            // Items that can't be read leave it for a later update, rather than failing this one.
-            head.summary = self.old_summary(chat).ok();
-        }
         let items = change.apply(&mut head)?;
         // Items first: a crash before the head is saved leaves an item the head doesn't know
         // of yet, rather than a head that names a message no item holds.
@@ -987,23 +952,16 @@ impl Store for FileStore {
     }
 
     /// Reads every chat's head, each a small file, under the lock: a list of N chats delays the
-    /// host's next write by N such reads. Only a head saved before heads kept a summary has its
-    /// items read too, once per list until the chat's next update saves one.
+    /// host's next write by N such reads.
     fn list(&self) -> Result<Vec<(ChatId, Head)>> {
         let _lock = self.lock()?;
         let mut chats = Vec::new();
         for chat in ids(&self.chats)? {
             // A folder whose head is missing (a crash during create) or can't be read is left
-            // out, as is an old chat whose items can't be read, which no page could open.
-            let Ok(mut head) = self.read_head(&chat) else {
+            // out.
+            let Ok(head) = self.read_head(&chat) else {
                 continue;
             };
-            if head.summary.is_none() {
-                let Ok(summary) = self.old_summary(&chat) else {
-                    continue;
-                };
-                head.summary = Some(summary);
-            }
             chats.push((chat, head));
         }
         Ok(chats)

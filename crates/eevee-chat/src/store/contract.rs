@@ -99,7 +99,7 @@ pub fn suite(store: &dyn Store) {
     ];
     expected.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(listed, expected);
-    let summary = |chat: &ChatId| store.head(chat).unwrap().summary.unwrap();
+    let summary = |chat: &ChatId| store.head(chat).unwrap().summary;
     let (sent, idle) = (summary(&chat), summary(&made));
     assert_eq!((sent.title.as_deref(), sent.messages), (Some("Hello?"), 1));
     assert_eq!((idle.title, idle.messages), (None, 0));

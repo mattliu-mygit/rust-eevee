@@ -205,24 +205,19 @@ fn a_chat_keeps_its_last_turns_tokens_and_its_total_across_hosts() {
         assert_eq!(again.ended(&chat, 2).context, Some(after(2)));
     });
 
-    // A head saved before heads kept the tokens reads as none for the last turn and a total of
-    // zeros, and the next turn adds to those.
+    // A head whose tokens lack the turns' total, as one saved before heads kept it, is refused.
     let path = world.store.folder(&chat).join("chat.json");
     let mut head: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    let saved = head["context_tokens"].as_object_mut().unwrap();
-    saved.remove("last_turn");
-    saved.remove("turns_total");
+    head["context_tokens"]
+        .as_object_mut()
+        .unwrap()
+        .remove("turns_total");
     std::fs::write(&path, head.to_string()).unwrap();
-    let old = ContextTokens {
-        last_turn: None,
-        turns_total: Tokens::default(),
-        ..after(0)
-    };
-    assert_eq!(world.store.head(&chat).unwrap().context_tokens, Some(old));
-    world.with_host(&config, || {
-        actions::send(&world.store, &chat, "Still there?").unwrap();
-        assert_eq!(world.ended(&chat, 3).context, Some(after(1)));
-    });
+    let error = world.store.head(&chat).unwrap_err();
+    assert!(
+        error.to_string().contains("missing field `turns_total`"),
+        "{error}"
+    );
 }
 
 #[test]

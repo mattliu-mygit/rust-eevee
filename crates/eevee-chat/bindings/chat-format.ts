@@ -86,8 +86,7 @@ compacts_at: number | null,
  */
 last_turn: Tokens | null, 
 /**
- * The tokens of every turn of the chat that said its usage, added up; zeros in a chat whose
- * head was saved before heads kept them.
+ * The tokens of every turn of the chat that said its usage, added up.
  */
 turns_total: Tokens, };
 

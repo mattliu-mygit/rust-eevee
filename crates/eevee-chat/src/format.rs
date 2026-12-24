@@ -56,11 +56,8 @@ pub struct ContextTokens {
     /// The tokens of the last turn whose agent said its usage ([`eevee::events::Event::Usage`]):
     /// the latest the turn said, as each says the turn's usage so far; `null` until a turn has
     /// said. A turn that said none leaves the one before.
-    #[serde(default)]
     pub last_turn: Option<Tokens>,
-    /// The tokens of every turn of the chat that said its usage, added up; zeros in a chat whose
-    /// head was saved before heads kept them.
-    #[serde(default)]
+    /// The tokens of every turn of the chat that said its usage, added up.
     pub turns_total: Tokens,
 }
 

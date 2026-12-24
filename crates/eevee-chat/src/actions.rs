@@ -259,7 +259,7 @@ pub fn list(
 
 /// The chat as a list shows it.
 fn summary(id: ChatId, head: Head) -> ChatSummary {
-    let summary = head.summary.unwrap_or_default();
+    let summary = head.summary;
     let setting = |key: &str| {
         (head.settings.get(key))
             .and_then(|value| value.as_str())
@@ -356,12 +356,12 @@ mod tests {
     /// A chat titled `title`, last active at `last_at`, with the id `n` repeated.
     fn chat(n: char, title: &str, last_at: u64) -> (ChatId, Head) {
         let mut head = Head::new(json!({"ai": "codex", "model": "m"}), None).unwrap();
-        head.summary = Some(Summary {
+        head.summary = Summary {
             started_at: 1,
             last_at,
             title: Some(title.into()),
             messages: 1,
-        });
+        };
         (n.to_string().repeat(32).parse().unwrap(), head)
     }
 
@@ -471,35 +471,26 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_saved_before_summaries_lists_from_its_items_and_keeps_one_once_updated() {
-        let temp = Temp::new("list-old");
+    fn a_head_without_a_summary_is_refused_and_left_out_of_the_list() {
+        let temp = Temp::new("list-unsummarized");
         let store = FileStore::new(&temp.0).unwrap();
         let chat = new_chat(&store, json!({}), Some("Example request")).unwrap();
-        send(&store, &chat, "First\nsecond line").unwrap();
-        let stored = store.read(&chat).unwrap();
-        let Item::User { at, .. } = stored.items[0] else {
-            panic!("{:?}", stored.items);
-        };
-        // The head as eevee-chat wrote it before heads kept a summary.
+        let other = new_chat(&store, json!({}), None).unwrap();
+        // A head as eevee-chat wrote it before heads kept a summary, which the cut-over that
+        // took a product to this eevee gave one.
         let path = store.folder(&chat).join("chat.json");
         let mut old: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         old.as_object_mut().unwrap().remove("summary");
         std::fs::write(&path, old.to_string()).unwrap();
-        assert_eq!(store.head(&chat).unwrap().summary, None);
 
-        let listed = list(&store, 1, None, None).unwrap().chats.remove(0);
-        assert_eq!(listed.title.as_deref(), Some("First"));
-        assert_eq!((listed.messages, listed.started_at), (1, at));
-        assert!(listed.last_at >= at);
-
-        // Its next update saves the summary, and the list reads it from the head.
-        stop(&store, &chat).unwrap();
-        let kept = store.head(&chat).unwrap().summary.unwrap();
-        assert_eq!(
-            (kept.title.as_deref(), kept.messages, kept.started_at),
-            (Some("First"), 1, at)
+        let error = store.head(&chat).unwrap_err();
+        assert!(
+            error.to_string().contains("missing field `summary`"),
+            "{error}"
         );
+        let listed = list(&store, 10, None, None).unwrap().chats;
+        assert_eq!(listed.iter().map(|c| &c.id).collect::<Vec<_>>(), [&other]);
     }
 
     #[test]
