@@ -61,6 +61,12 @@ pub const PACK_MOST: usize = 48 * 1024 * 1024;
 /// How recently a store was used for eviction to leave it by default: a product records the store
 /// in its own work's records moments after it picks it.
 pub const RECENT_USE: i64 = 10 * 60;
+/// How long a change of the index waits for another change to let go of the index's folder
+/// ([`Index::change`]). A change holds it for a read and a write of one small file, so a wait
+/// this long means the holder is stuck, such as a process stopped mid-change.
+pub const INDEX_WAIT: Duration = Duration::from_secs(30);
+/// How often a change waiting for the index's folder tries its lock again.
+const INDEX_STEP: Duration = Duration::from_millis(50);
 /// How long a git command may take by default.
 pub const GIT_LIMIT: Duration = Duration::from_secs(5 * 60);
 /// How long the first clone of a repository may take by default: a large repository's, even
@@ -255,12 +261,23 @@ pub fn glob(pattern: &str) -> Regex {
 #[derive(Clone, Debug)]
 pub struct Index {
     path: PathBuf,
+    lock_wait: Duration,
 }
 
 impl Index {
     /// The index at path, such as `<state>/stores/index.json`; a missing file is an empty index.
     pub fn new(path: impl Into<PathBuf>) -> Index {
-        Index { path: path.into() }
+        Index {
+            path: path.into(),
+            lock_wait: INDEX_WAIT,
+        }
+    }
+
+    /// Waits at most wait, less than [`INDEX_WAIT`], for another change to let go of the index
+    /// ([`Index::change`]), such as a test's.
+    pub fn lock_wait(mut self, wait: Duration) -> Index {
+        self.lock_wait = wait.min(INDEX_WAIT);
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -340,8 +357,10 @@ impl Index {
     }
 
     /// Changes the stores with change and writes them back, whole (a new file renamed over the
-    /// old, every user may read, [`eevee_os::fs::write_atomic`]), under an exclusive flock on the index's folder, which
-    /// every change of every product sharing the index waits for. Only the user who owns the
+    /// old, every user may read, [`eevee_os::fs::write_atomic`]), under an exclusive flock on the
+    /// index's folder, which every change of every product sharing the index waits for, at most
+    /// [`INDEX_WAIT`]: past it, or at a signal ([`eevee_os::signals::stopping`]), the change is
+    /// `TimedOut` or `Interrupted`, with nothing written. Only the user who owns the
     /// folder changes it: anyone else gets `PermissionDenied`, naming the owner, and asks for
     /// stores and reports what it uses instead ([`crate::shared`]). An entry it can't read, such
     /// as one a newer product wrote, is written back as it was; an index it can't read
@@ -353,7 +372,36 @@ impl Index {
         owned(dir)?;
         // Held until it drops at the end, which every other change waits for.
         let held = std::fs::File::open(dir)?;
-        held.lock()?;
+        let deadline = std::time::Instant::now() + self.lock_wait;
+        loop {
+            match held.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            }
+            if eevee_os::signals::stopping() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    format!(
+                        "a signal stopped the wait for another change of {} to end",
+                        self.path.display()
+                    ),
+                ));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "another process has held {} for {} s, longer than any change of {} takes, so this change is left unwritten; that process may be stuck (`lsof {}` names it)",
+                        dir.display(),
+                        self.lock_wait.as_secs_f64(),
+                        self.path.display(),
+                        dir.display()
+                    ),
+                ));
+            }
+            std::thread::sleep(INDEX_STEP);
+        }
         let (mut stores, mut unread) = self.read_all()?;
         let result = change(&mut stores);
         let mut entries: Vec<Value> = stores.iter().map(Store::to_json).collect();
@@ -1693,6 +1741,42 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn a_change_waits_for_the_indexs_lock_only_so_long() {
+        let dir = std::env::temp_dir().join(format!("eevee-env-index-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let wait = Duration::from_millis(200);
+        let index = Index::new(dir.join("index.json")).lock_wait(wait);
+        index.change(|stores| stores.push(store(&[]))).unwrap();
+        let before = std::fs::read(index.path()).unwrap();
+        // Another change holds the folder, as a process stopped mid-change would.
+        let held = std::fs::File::open(&dir).unwrap();
+        held.lock().unwrap();
+        let started = std::time::Instant::now();
+        let e = index.change(|stores| stores.clear()).unwrap_err();
+        assert!(started.elapsed() >= wait, "{:?}", started.elapsed());
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "another process has held {0} for 0.2 s, longer than any change of {1} takes, so this change is left unwritten; that process may be stuck (`lsof {0}` names it)",
+                dir.display(),
+                index.path().display()
+            )
+        );
+        assert_eq!(std::fs::read(index.path()).unwrap(), before);
+        // Once it lets go, the next change goes ahead.
+        drop(held);
+        index.change(|stores| stores.clear()).unwrap();
+        assert!(index.read().unwrap().is_empty());
+        // No wait is longer than the production one.
+        assert_eq!(
+            Index::new(index.path()).lock_wait(INDEX_WAIT * 2).lock_wait,
+            INDEX_WAIT
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn kept(provider: &str, bytes: Option<u64>, in_use: bool, counts: bool) -> Kept {
         Kept {
             provider: provider.into(),

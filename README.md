@@ -1915,7 +1915,8 @@ change's code: everything started from the store would run what the change insta
 `eevee_env::stores` keeps the rest:
 
 - `Index::new(path)` is the index, a JSON file at a path the product picks, so products on one
-  machine can share it; every change holds an exclusive `flock` on its folder. It is a local file
+  machine can share it; every change holds an exclusive `flock` on its folder, waiting at most
+  `INDEX_WAIT` (30 s) for another change to let go of it. It is a local file
   because not every provider can list snapshots by label. An index file it can't read, as one cut
   short or of another format, is an error to every call, never read as an index with no stores,
   which would make every repository's build due: a lookup misses saying so, and a sync builds
