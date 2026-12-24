@@ -45,6 +45,10 @@ or in a provider's environment (`Placement::Provider`, see
   (`events-v1.json`).
 - `page-types/events.ts`: TypeScript types of the events, for products' pages.
 - `scripts/build-release`: builds a provider's release archive.
+- `skills/`: skills for agents that use eevee, each a `SKILL.md` that can be linked into
+  `~/.agents/skills` or `~/.claude/skills`: `use-eevee` (running agent CLIs from a product:
+  runs, sessions, levels, providers, eevee-chat, eevee-os, stand-in CLIs, taking a new eevee)
+  and `eevee-env` (environment files, setup secrets, the `eevee-env` command, and stores).
 - `examples/`: scrubbed examples of the files a person writes, each read by the tests
   ([`examples/README.md`](examples/README.md) explains the JSON files' keys):
   - [`config.example.toml`](examples/config.example.toml): eevee's config, which provider runs
