@@ -105,7 +105,9 @@ pub enum Keep {
     /// Closes once no turn has run for this long.
     UntilIdle(Duration),
     /// Stays open between turns, so an agent that runs one process for its session (Devin's,
-    /// Cursor's) isn't started and loaded again for each message.
+    /// Cursor's) isn't started and loaded again for each message. A host serving until the
+    /// store is idle ([`Until::Idle`](crate::host::Until::Idle)) closes it once nothing else
+    /// keeps the host.
     WhileHostRuns,
 }
 
@@ -123,7 +125,9 @@ pub enum Closed {
     Idle,
     /// The host gave the chat's place to another chat waiting ([`Host::concurrency`](crate::Host::concurrency)).
     Displaced,
-    /// The host stopped, or another host took the chat.
+    /// The host stopped, as when its `stop` was set or the store had no other work for a host
+    /// serving until idle ([`Until::Idle`](crate::host::Until::Idle)), or another host took
+    /// the chat.
     HostStopped,
     /// The store no longer has the chat, such as one the product deleted.
     Gone,

@@ -351,6 +351,9 @@ mod tests {
         fn changes(&self) -> Result<u64> {
             unreachable!()
         }
+        fn host_lock(&self) -> std::path::PathBuf {
+            unreachable!()
+        }
     }
 
     /// A chat titled `title`, last active at `last_at`, with the id `n` repeated.

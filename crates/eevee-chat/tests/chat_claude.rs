@@ -1192,6 +1192,10 @@ impl Store for Forgetting {
     fn changes(&self) -> eevee_chat::Result<u64> {
         Ok(self.store.changes()? + self.forgot.load(Ordering::SeqCst))
     }
+
+    fn host_lock(&self) -> PathBuf {
+        self.store.host_lock()
+    }
 }
 
 #[test]

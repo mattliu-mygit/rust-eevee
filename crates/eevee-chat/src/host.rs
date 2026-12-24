@@ -1,4 +1,30 @@
-//! The host: runs chats' turns on eevee sessions, inside the product's long-lived process.
+//! The host: runs chats' turns on eevee sessions, in whichever of the product's processes
+//! serves the store.
+//!
+//! # Who hosts a store
+//!
+//! One process at a time serves a store: the one holding an exclusive lock (flock) on the file
+//! the store names ([`Store::host_lock`]), which the OS lets go when that process exits or dies.
+//! Every process that wants the store's chats served calls [`run`], and eevee-chat decides
+//! whether it hosts, so the product doesn't:
+//!
+//! ```text
+//! the product's long-lived process   run(.., Until::Stopped, &stop)  waits for the lock, serves until stop
+//! a command that has sent a message  run(.., Until::Idle, &stop)     serves only if no host does, until idle
+//! ```
+//!
+//! A command, such as one sending a message from a terminal while the long-lived process is
+//! down, sends first, then calls [`run`] with [`Until::Idle`]. If a host already serves the
+//! store, it returns [`Hosted::Elsewhere`] at once: that host sees the message at its next
+//! poll. Otherwise it serves every chat of the store, not only the caller's, until the store
+//! has no work ([`Until::Idle`] says what that is), and returns [`Hosted::Served`]. The
+//! long-lived process, started meanwhile, waits for the lock and serves from then on.
+//!
+//! Handing over can't lose a message. A host ending idle lets the lock go and then reads the
+//! store once more: a message sent after it found the store idle, whose sender's [`run`] found
+//! the lock still held and returned, shows there, and the host takes the lock again and serves
+//! it, unless the lock has another host by then, which serves it. A message sent after that last
+//! read finds the lock free, so its sender serves it.
 //!
 //! [`run`] polls the store's change counter every [`Host::poll`]. When it moves, the host
 //! lists the active chats ([`Store::active`]). Of the chats with a message waiting, it wakes the
@@ -88,9 +114,12 @@
 //! ([`choice::default_budget`]).
 //!
 //! A turn the host's stop interrupted ends with a note saying so, its queue held. A host stopped
-//! any other way, such as a crash, leaves its chats claimed, and the next host to start takes
-//! them back ([`run`]).
+//! any other way, such as a crash, leaves its chats claimed, and the next host to take the lock
+//! takes them back ([`run`]). A message sent while the long-lived host is stopping, whose
+//! [`run`] found the lock still held, waits for the next host: the long-lived process's next
+//! start, or the next command's [`run`].
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -112,27 +141,94 @@ use crate::{
     random_hex,
 };
 
-/// Runs the store's chats as [`crate::host`] describes, each session as `product` plans it,
-/// until `stop` is set, then interrupts every running turn, waits for each to end, gives up
-/// every claim, and returns `Ok`. A store that fails while the host polls it ends the host the
-/// same way, returning the store's error.
+/// Serves the store's chats as [`crate::host`] describes, each session as `product` plans it, if
+/// no other host serves the store, for as long as `until` says, and says whether it served.
 ///
-/// A store has one host at a time, as each product runs one in its long-lived process. So a
-/// host that starts takes every chat another host claimed as left by a host that died
-/// ([`Change::Recover`]): a turn left running ends with a note, and a waiting message runs
-/// here. A second host on the same store would take the first one's chats from under it, so
-/// a product that ever runs two needs a lock that keeps the second from starting.
+/// The host holds an exclusive lock on the store's [`Store::host_lock`] file while it serves, so
+/// two hosts never serve one store. With [`Until::Idle`], a store another host serves returns
+/// [`Hosted::Elsewhere`] at once: that host picks up the caller's message, as it polls the
+/// store. Otherwise it serves until the store has no work, then lets the lock go, and looks at
+/// the store once more: work that came meanwhile, whose sender found the lock still held, it
+/// serves again, unless another host has taken the lock since. So a caller writes its message
+/// before it calls `run`. With [`Until::Stopped`], it waits for the lock while another host
+/// holds it, then serves until `stop` is set.
+///
+/// Once `stop` is set, the host interrupts every running turn, waits for each to end, gives up
+/// every claim, lets the lock go, and returns `Ok`. A store that fails while the host polls it
+/// ends the host the same way, returning the store's error.
+///
+/// A host that takes the lock takes every chat another host claimed as left by a host that
+/// died, since none can run while it holds the lock ([`Change::Recover`]): a turn left running
+/// ends with a note, and a waiting message runs here.
 pub fn run(
     store: &dyn Store,
     product: &dyn Product,
     config: &Host,
+    until: Until,
     stop: &AtomicBool,
-) -> Result<()> {
+) -> Result<Hosted> {
     if config.concurrency == 0 {
         return Err(Error::refused(
             "a host runs at least one chat at a time".into(),
         ));
     }
+    let path = store.host_lock();
+    let mut hosted = Hosted::Elsewhere;
+    loop {
+        let taken = match until {
+            Until::Idle => try_lock(&path)?,
+            Until::Stopped => wait_lock(&path, config.poll, stop)?,
+        };
+        // Dropped, which lets the lock go, once every chat's thread has ended.
+        let Some(lock) = taken else {
+            return Ok(hosted);
+        };
+        hosted = Hosted::Served;
+        serve(store, product, config, until, stop)?;
+        drop(lock);
+        // A message sent after the host found the store idle, by a caller that found the lock
+        // still held, waits for this look.
+        if until == Until::Stopped || stop.load(Ordering::SeqCst) || !has_work(store)? {
+            return Ok(hosted);
+        }
+    }
+}
+
+/// How long [`run`] serves a store once it holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Until {
+    /// Until the store has no work, for a process that wants its chats served now, such as a
+    /// command that has just sent a message while the product's long-lived process may be
+    /// down. The store has no work once no chat has a message waiting or a turn running (a turn
+    /// waiting on the user's answer runs), and no session is open but those its plan keeps only
+    /// while the host runs ([`Keep::WhileHostRuns`]), which close then: a session kept for an
+    /// idle time ([`Keep::UntilIdle`]) keeps the host until that time passes, so a follow-up
+    /// within it reuses the session. A command that must not wait that long calls [`run`] from
+    /// a process of its own. Returns once `stop` is set too.
+    Idle,
+    /// Until `stop` is set, waiting first for the lock while another host holds it: for the
+    /// product's long-lived process, which serves while it runs.
+    Stopped,
+}
+
+/// Whether [`run`] served the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hosted {
+    /// This call held the lock and served the store, for at least a while.
+    Served,
+    /// Another host held the lock throughout, and serves the store; or, with [`Until::Stopped`],
+    /// `stop` was set before the lock came free.
+    Elsewhere,
+}
+
+/// Serves the store while this process holds its host lock, as [`run`] says.
+fn serve(
+    store: &dyn Store,
+    product: &dyn Product,
+    config: &Host,
+    until: Until,
+    stop: &AtomicBool,
+) -> Result<()> {
     for (chat, _) in store.active()? {
         store.update(&chat, Change::Recover)?;
     }
@@ -145,10 +241,50 @@ pub fn run(
         halt: AtomicBool::new(false),
     };
     std::thread::scope(|scope| {
-        let result = poll(scope, &shared, stop);
+        let result = poll(scope, &shared, until, stop);
         shared.halt.store(true, Ordering::SeqCst);
         result
     })
+}
+
+/// Whether a chat in the store has a message waiting or a turn running, which a host serves.
+fn has_work(store: &dyn Store) -> Result<bool> {
+    let active = store.active()?;
+    Ok(active.iter().any(|(_, head)| head.status != Status::Idle))
+}
+
+/// The lock on the file at `path`, created for the user alone when missing, taken without
+/// waiting: `None` while another host holds it. The OS lets it go once the file closes, also
+/// when the process dies; the file closes on exec, so no agent the host starts holds it.
+fn try_lock(path: &Path) -> Result<Option<File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let failed = |what: &str, e: std::io::Error| {
+        Error::failed(format!("can't {what} {}: {e}", path.display()))
+    };
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| failed("open", e))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(failed("lock", e)),
+    }
+}
+
+/// The lock on the file at `path` ([`try_lock`]), trying again every `poll` while another host
+/// holds it: `None` once `stop` is set first.
+fn wait_lock(path: &Path, poll: Duration, stop: &AtomicBool) -> Result<Option<File>> {
+    while !stop.load(Ordering::SeqCst) {
+        if let Some(lock) = try_lock(path)? {
+            return Ok(Some(lock));
+        }
+        std::thread::sleep(poll);
+    }
+    Ok(None)
 }
 
 /// What the polling loop and every chat's thread share.
@@ -174,6 +310,9 @@ struct Held<'scope> {
 struct Signals {
     /// Set by the thread while no turn runs.
     idle: AtomicBool,
+    /// Set by the thread while no turn runs and its session stays open only while the host
+    /// runs ([`Keep::WhileHostRuns`]), so a host serving [`Until::Idle`] may end.
+    parked: AtomicBool,
     /// Set by the polling loop: give up the chat once idle.
     release: AtomicBool,
     /// Set by the polling loop when the store says the chat's turn is stopping.
@@ -185,11 +324,14 @@ struct Signals {
 fn poll<'scope, 'env>(
     scope: &'scope Scope<'scope, 'env>,
     shared: &'env Shared<'env>,
+    until: Until,
     stop: &AtomicBool,
 ) -> Result<()> {
     let store = shared.store;
     let mut held: Vec<Held<'scope>> = Vec::new();
     let mut seen = None;
+    // Whether the last listing found a chat with a message waiting or a turn running.
+    let mut busy = true;
     while !stop.load(Ordering::SeqCst) {
         let before = held.len();
         held.retain(|chat| !chat.thread.is_finished());
@@ -199,7 +341,9 @@ fn poll<'scope, 'env>(
         let changes = store.changes()?;
         if seen != Some(changes) || held.len() < before {
             seen = Some(changes);
-            for (chat, head) in store.active()? {
+            let active = store.active()?;
+            busy = active.iter().any(|(_, head)| head.status != Status::Idle);
+            for (chat, head) in active {
                 match (head.status, held.iter().find(|h| h.chat == chat)) {
                     (Status::Stopping, Some(holding)) => {
                         holding.signals.stop.store(true, Ordering::SeqCst);
@@ -229,6 +373,13 @@ fn poll<'scope, 'env>(
                     _ => {}
                 }
             }
+        }
+        // Idle: nothing waits or runs, every session left is kept only while the host runs,
+        // and nothing was written since the listing that said so.
+        let parked = (held.iter())
+            .all(|h| h.thread.is_finished() || h.signals.parked.load(Ordering::SeqCst));
+        if until == Until::Idle && !busy && parked && store.changes()? == changes {
+            break;
         }
         std::thread::sleep(shared.config.poll);
     }
@@ -335,6 +486,7 @@ impl Chat<'_> {
             }
             if head.status == Status::Waiting {
                 signals.idle.store(false, Ordering::SeqCst);
+                signals.parked.store(false, Ordering::SeqCst);
                 self.take_turn(life, signals)?;
                 continue;
             }
@@ -354,6 +506,7 @@ impl Chat<'_> {
                 Keep::WhileHostRuns => None,
             };
             signals.idle.store(true, Ordering::SeqCst);
+            signals.parked.store(deadline.is_none(), Ordering::SeqCst);
             loop {
                 match woken.recv_timeout(self.shared.config.tick) {
                     Ok(()) => break,

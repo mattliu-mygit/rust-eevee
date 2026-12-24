@@ -57,6 +57,11 @@ pub trait Store: Send + Sync {
     fn claim(&self, chat: &ChatId, host: &HostId) -> Result<bool>;
     /// A number that changes on every write to any chat, which the host polls.
     fn changes(&self) -> Result<u64>;
+    /// The file whose exclusive lock the host serving this store holds ([`crate::host::run`]),
+    /// so two hosts never serve it: the same path in every process that opens the store, on
+    /// this machine's disk, such as one beside the store's database. The host creates it, for
+    /// the user alone, when it is missing.
+    fn host_lock(&self) -> PathBuf;
 }
 
 /// Everything a store keeps of a chat but its items.
@@ -754,6 +759,7 @@ fn some_text(text: String) -> Result<String> {
 /// ```text
 /// <state>/chats/     # only the user may open it (0700)
 /// ├── .lock          # every operation holds an exclusive flock on it
+/// ├── .host          # the host serving the store holds an exclusive flock on it
 /// ├── .changes       # the change counter, a decimal number, replaced whole on each write
 /// ├── .active/       # an empty file named by each chat that is claimed or not idle
 /// └── <chat-id>/
@@ -989,6 +995,10 @@ impl Store for FileStore {
                 .parse()
                 .map_err(|e| Error::failed(format!("{}: {e}", path.display()))),
         }
+    }
+
+    fn host_lock(&self) -> PathBuf {
+        self.chats.join(".host")
     }
 }
 

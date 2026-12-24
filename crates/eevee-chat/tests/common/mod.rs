@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use eevee::spec::{Additions, Agent, Level, Login, Placement, Profile, RunSpec, Settings};
 use eevee_chat::format::{Asked, Chat, Item, Status};
+use eevee_chat::host::{Hosted, Until};
 use eevee_chat::store::{FileStore, Reply, Store};
 use eevee_chat::{ChatId, Closed, Host, Opening, Plan, Product, actions, host};
 use serde_json::Value;
@@ -231,9 +232,19 @@ impl Chats {
         }
     }
 
-    /// Runs the host on `store` until `stop` is set.
+    /// Runs the host on `store` until `stop` is set, the product's long-lived process's way.
     pub fn run(&self, store: &dyn Store, stop: &AtomicBool) -> eevee_chat::Result<()> {
-        host::run(store, &self.product, &self.host, stop)
+        self.run_until(store, Until::Stopped, stop).map(|_| ())
+    }
+
+    /// Runs the host on `store` as `until` says.
+    pub fn run_until(
+        &self,
+        store: &dyn Store,
+        until: Until,
+        stop: &AtomicBool,
+    ) -> eevee_chat::Result<Hosted> {
+        host::run(store, &self.product, &self.host, until, stop)
     }
 
     /// Each close the product was told of, in order.

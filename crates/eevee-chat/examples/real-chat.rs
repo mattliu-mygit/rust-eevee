@@ -30,6 +30,7 @@ use eevee::spec::{
 };
 use eevee_chat::deny::Places;
 use eevee_chat::format::{Asked, Item, Status};
+use eevee_chat::host::Until;
 use eevee_chat::store::{FileStore, Reply};
 use eevee_chat::tools::ToolServer;
 use eevee_chat::{ChatId, Host, Opening, Plan, Product, actions, host};
@@ -141,7 +142,8 @@ fn main() {
     );
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let running = scope.spawn(|| host::run(&store, &product, &Host::default(), &stop));
+        let running =
+            scope.spawn(|| host::run(&store, &product, &Host::default(), Until::Stopped, &stop));
         talk(&store, &chat);
         stop.store(true, Ordering::SeqCst);
         running.join().unwrap().unwrap();

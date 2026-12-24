@@ -21,6 +21,12 @@ pub fn suite(store: &dyn Store) {
         last = now;
     };
 
+    // The host lock is one file, in a folder that is there, where the host can make it.
+    let lock = store.host_lock();
+    assert_eq!(store.host_lock(), lock, "the host lock moved");
+    let folder = lock.parent().expect("the host lock is a file in a folder");
+    assert!(folder.is_dir(), "{} isn't a folder", folder.display());
+
     // A new chat is idle, unclaimed, with no session and no items, and keeps its settings and
     // context.
     let settings = json!({"agent": "claude", "nested": {"list": [1, 2]}});

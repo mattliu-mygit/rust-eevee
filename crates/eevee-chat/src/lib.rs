@@ -17,9 +17,12 @@
 //! - A [`store::Store`] keeps every chat. [`store::FileStore`] keeps them as files in the
 //!   product's state folder; a product with its own database implements the trait over its
 //!   tables. The store is the only place a chat lives: actions and the host share nothing else.
-//! - [`host::run`], on a thread of the product's long-lived process, polls the store, claims each
-//!   chat with a message waiting, and runs it on a thread of its own, which keeps the chat's
-//!   eevee session between messages and writes what the agent says back to the store. The host
+//! - [`host::run`] polls the store, claims each chat with a message waiting, and runs it on a
+//!   thread of its own, which keeps the chat's eevee session between messages and writes what
+//!   the agent says back to the store. One process at a time hosts a store, the one holding its
+//!   host lock ([`store::Store::host_lock`]): the product's long-lived process calls it to serve
+//!   while it runs ([`host::Until::Stopped`]), and a command that has sent a message calls it to
+//!   serve until the store is idle, if no host does ([`host::Until::Idle`]). The host
 //!   takes only what holds for every chat ([`Host`]: how many run at once, how often it polls);
 //!   the product's [`Product`] gives each chat's session its own [`Plan`] as it opens (its spec,
 //!   tools, how long it lives, what it says) and hears when it closes.
@@ -106,8 +109,8 @@ impl fmt::Display for ChatId {
     }
 }
 
-/// One run of [`host::run`]: 128 random bits as hex, new each run. A chat's claim names the host
-/// run that holds it, and the store refuses another run's writes to the chat's turn
+/// One host's hold on a store ([`host::run`]): 128 random bits as hex, new each time a host takes
+/// the store's host lock. A chat's claim names the host that holds it, and the store refuses another run's writes to the chat's turn
 /// ([`store::Change::Host`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
