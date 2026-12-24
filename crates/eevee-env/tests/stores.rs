@@ -359,6 +359,25 @@ fn a_git_command_past_its_limit_or_stopped_is_killed_saying_so() {
 }
 
 #[test]
+fn a_git_command_runs_without_the_variables_named_and_with_the_rest() {
+    let dir = folder("without");
+    git(&dir, &["init", "-q"]);
+    let probe = ["-c", "alias.probe=!env", "probe"];
+    let names = |git: Git| -> Vec<String> {
+        let out = String::from_utf8(git.run(&probe, None).unwrap()).unwrap();
+        out.lines()
+            .filter_map(|l| l.split_once('=').map(|(name, _)| name.to_string()))
+            .collect()
+    };
+    let all = names(Git::new(&dir));
+    assert!(all.iter().any(|n| n == "HOME") && all.iter().any(|n| n == "PATH"));
+    let left = names(Git::new(&dir).without(&["HOME"]));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!left.iter().any(|n| n == "HOME"), "{left:?}");
+    assert!(left.iter().any(|n| n == "PATH"), "{left:?}");
+}
+
+#[test]
 fn a_git_command_returns_at_its_exit_though_what_it_left_running_holds_its_output() {
     let dir = folder("held");
     git(&dir, &["init", "-q"]);

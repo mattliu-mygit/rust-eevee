@@ -196,6 +196,8 @@ pub struct Stores {
     retry_after: i64,
     git_limit: Duration,
     clone_limit: Duration,
+    /// The variables git runs without ([`Stores::git_without`]).
+    git_without: Vec<String>,
 }
 
 impl Stores {
@@ -222,6 +224,7 @@ impl Stores {
             retry_after: RETRY_AFTER,
             git_limit: stores::GIT_LIMIT,
             clone_limit: stores::CLONE_LIMIT,
+            git_without: Vec::new(),
         }
     }
 
@@ -251,6 +254,13 @@ impl Stores {
     pub fn git_limit(mut self, limit: Duration) -> Stores {
         self.git_limit = limit.min(stores::GIT_LIMIT);
         self.clone_limit = limit.min(stores::CLONE_LIMIT);
+        self
+    }
+
+    /// Runs each git command, its clones, syncs, and builds' among them, without the variables in
+    /// names ([`Git::without`]), such as secrets the product's process holds.
+    pub fn git_without(mut self, names: &[impl AsRef<str>]) -> Stores {
+        self.git_without = names.iter().map(|n| n.as_ref().to_string()).collect();
         self
     }
 
@@ -497,14 +507,18 @@ impl Stores {
             .map_err(|e| format!("couldn't write {}: {e}", dir.join("build.json").display()))
     }
 
-    /// git on clone, each command within `git_limit` and stopped by a signal ([`stopping`]).
+    /// git on clone, each command within `git_limit`, stopped by a signal ([`stopping`]), and
+    /// without the variables `git_without` names.
     fn git(&self, clone: &Path) -> Git {
-        Git::new(clone).limit(self.git_limit).stop_when(stopping)
+        Git::new(clone)
+            .limit(self.git_limit)
+            .stop_when(stopping)
+            .without(&self.git_without)
     }
 
     /// eevee's clone of repo ([`Stores::clone_path`]), made from `[stores] remote` when there is
-    /// none: blob-less, as lockfiles are compared by blob ID, within `clone_limit` and stopped by
-    /// a signal like every other git command.
+    /// none: blob-less, as lockfiles are compared by blob ID, within `clone_limit`, and otherwise
+    /// like every other git command ([`Stores::git`]).
     fn clone_of(&self, repo: &str) -> Result<PathBuf, String> {
         let clone = self.clone_path(repo)?;
         if clone.join(".git").is_dir() {
@@ -520,20 +534,17 @@ impl Stores {
         let _ = fs::remove_dir_all(&making);
         let parent = clone.parent().unwrap_or(Path::new("."));
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        let cloned = Git::new(parent)
-            .limit(self.clone_limit)
-            .stop_when(stopping)
-            .run(
-                &[
-                    "clone",
-                    "--quiet",
-                    "--filter=blob:none",
-                    "--no-checkout",
-                    &remote,
-                    &name,
-                ],
-                None,
-            );
+        let cloned = self.git(parent).limit(self.clone_limit).run(
+            &[
+                "clone",
+                "--quiet",
+                "--filter=blob:none",
+                "--no-checkout",
+                &remote,
+                &name,
+            ],
+            None,
+        );
         if let Err(why) = cloned {
             let _ = fs::remove_dir_all(&making);
             return Err(format!("couldn't clone {remote}: {why}"));
@@ -1874,6 +1885,23 @@ mod tests {
         assert_eq!(ago(30), "30 seconds ago");
         assert_eq!(ago(3600), "60 minutes ago");
         assert_eq!(ago(86400), "24 hours ago");
+    }
+
+    #[test]
+    fn the_stores_git_runs_without_the_variables_named() {
+        let dir =
+            std::env::temp_dir().join(format!("eevee-env-git-without-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let config = Config::load_from(&dir.join("config.toml")).unwrap();
+        let stores = Stores::new(&dir, config).git_without(&["HOME"]);
+        let git = stores.git(&dir);
+        git.run(&["init", "-q"], None).unwrap();
+        let out = git.run(&["-c", "alias.probe=!env", "probe"], None);
+        let _ = fs::remove_dir_all(&dir);
+        let out = String::from_utf8(out.unwrap()).unwrap();
+        assert!(!out.lines().any(|l| l.starts_with("HOME=")), "{out}");
+        assert!(out.lines().any(|l| l.starts_with("PATH=")), "{out}");
     }
 
     #[test]

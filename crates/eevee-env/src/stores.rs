@@ -867,6 +867,7 @@ pub struct Git {
     clone: PathBuf,
     limit: Duration,
     stop: fn() -> bool,
+    without: Vec<String>,
 }
 
 impl Git {
@@ -876,6 +877,7 @@ impl Git {
             clone: clone.into(),
             limit: GIT_LIMIT,
             stop: || false,
+            without: Vec::new(),
         }
     }
 
@@ -892,6 +894,14 @@ impl Git {
         self
     }
 
+    /// Runs each command without the variables in names, such as secrets the product's process
+    /// holds that git and the credential helpers and hooks it runs mustn't see. Variables it
+    /// doesn't name, such as `GH_TOKEN` for a credential helper, stay.
+    pub fn without(mut self, names: &[impl AsRef<str>]) -> Git {
+        self.without = names.iter().map(|n| n.as_ref().to_string()).collect();
+        self
+    }
+
     /// Runs git with args, input on its standard input, within the limit, and returns its output,
     /// or why it failed: its last line on standard error, the limit, or a stop.
     pub fn run(&self, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, String> {
@@ -899,7 +909,8 @@ impl Git {
     }
 
     /// [`Git::run`] with env added to git's environment: git in the clone, with no pager, no
-    /// prompt, and none of the caller's variables that point git elsewhere.
+    /// prompt, none of the caller's variables that point git elsewhere, and none of those
+    /// [`Git::without`] names.
     fn run_with(
         &self,
         args: &[&str],
@@ -920,8 +931,11 @@ impl Git {
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_EXTERNAL_DIFF")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .envs(env.iter().copied());
+            .env("GIT_TERMINAL_PROMPT", "0");
+        for name in &self.without {
+            command.env_remove(name);
+        }
+        command.envs(env.iter().copied());
         let limits = Limits {
             limit: Some(self.limit),
             stop: Some(&self.stop),

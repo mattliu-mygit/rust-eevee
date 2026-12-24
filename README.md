@@ -1923,8 +1923,12 @@ change's code: everything started from the store would run what the change insta
   nothing. An entry it can't read as a store is left out of every read and kept as written by
   every change; `eevee-env store status` and `store sync` print a line naming each
   (`Index::unread`), since eviction never deletes its snapshot.
-- `Git::new(clone)` reads the product's clone, a blob-less one or not: `branch` gives the default
-  branch's head with its lockfiles' blob IDs, none under a skipped folder (above) that the
+- `Git::new(clone)` runs git in the product's clone, each command within `limit` (`GIT_LIMIT` unless
+  set) and stopped once `stop_when` says to, without `GIT_DIR`, `GIT_WORK_TREE`, or a prompt, and
+  without the variables `without(names)` names, such as secrets the product's process holds, which
+  neither git nor a credential helper or hook it runs then sees; it keeps every variable not
+  named, such as `GH_TOKEN` for a credential helper. It reads a clone, blob-less or not: `branch`
+  gives the default branch's head with its lockfiles' blob IDs, none under a skipped folder (above) that the
   lockfile glob doesn't name, so a glob such as `**/uv.lock` takes no fixture's or example's lockfile
   and a change to one neither makes a store due nor rules one out; `Index::sync` says whether a store
   of it is due and why, and `recipe_key` names the recipe (the image, the store's setup, the lockfile globs, and
@@ -2025,7 +2029,11 @@ in `/workspace/.eevee-store`; the index records those two names with the store. 
 carry the labels `product=eevee-env`, `job=store`, the repository, and the run, and a build first
 deletes what an earlier build of the repository left. A product that ships eevee-env as a library
 runs the same commands with `eevee_env::cli::run(args, stores, me)`, where `me` is its own
-command line for them, which a sync starts builds with.
+command line for them, which a sync starts builds with. A product whose process holds secrets
+that git mustn't see, such as a server's tokens, names them with `Stores::git_without(names)`:
+every git command the stores run, their clones, syncs, `env init`, and builds, runs without them,
+as with `Git::without` (above). A sync starts each build as `me`, a process of its own whose
+`Stores` must name them again.
 
 Eviction keeps `store.keep` stores per repository and the budget across them, never one in use or
 used in the last 10 minutes, a repository's last good store, or the stores of a repository whose
