@@ -1,6 +1,6 @@
 //! `process`: `run`'s output, input, limit, and stop, in files and in pipes; what a child left
-//! running, in its tree and outside it; `stop_tree` reaching a group the child's tree started; and
-//! `exited` leaving the child to be reaped.
+//! running, in its tree and outside it; `stop_tree` reaching a group the child's tree started, in
+//! a Seatbelt sandbox too; and `exited` leaving the child to be reaped.
 
 mod support;
 
@@ -262,6 +262,47 @@ fn stop_tree_stops_a_group_below_the_child() {
     stop_tree(child.id(), GRACE);
     child.wait().unwrap();
     assert!(left.gone());
+}
+
+/// macOS refuses a process in a Seatbelt sandbox every setuid program, `/bin/ps` among them, which
+/// the profile refuses by name too; the runner still finds and stops, at the limit, a process the
+/// command started in a session of its own. In a child test process inside the sandbox.
+#[cfg(target_os = "macos")]
+#[test]
+fn in_a_sandbox_the_limit_stops_a_session_the_command_started() {
+    use eevee_os::spawn::Spawn;
+    use support::in_child_under;
+
+    const PROFILE: &str = "(version 1)(allow default)(deny process-exec (literal \"/bin/ps\"))";
+    if !in_child_under(
+        &["/usr/bin/sandbox-exec", "-p", PROFILE],
+        "in_a_sandbox_the_limit_stops_a_session_the_command_started",
+        &[("PATH", "/usr/bin:/bin")],
+    ) {
+        return;
+    }
+    assert!(
+        Command::new("/bin/ps")
+            .stdout(Stdio::null())
+            .status_locked()
+            .is_err(),
+        "the sandbox should refuse /bin/ps"
+    );
+    let folder = tempdir().unwrap();
+    let file = folder.path().join("pid");
+    let script = format!(
+        "perl -e 'use POSIX; POSIX::setsid(); open my $f, \">\", \"$ARGV[0].new\"; print $f $$; \
+         close $f; rename \"$ARGV[0].new\", $ARGV[0]; sleep 30' {file} &
+         while [ ! -s {file} ]; do sleep 0.01; done; wait",
+        file = file.display()
+    );
+    let limits = Limits {
+        limit: Some(Duration::from_millis(500)),
+        stop: None,
+    };
+    let ran = run_with(&mut sh(&script), None, 1024, limits, Capture::Pipes);
+    assert!(matches!(ran, Err(RunError::TimedOut)), "{ran:?}");
+    assert!(Left::read(&file).gone());
 }
 
 #[test]

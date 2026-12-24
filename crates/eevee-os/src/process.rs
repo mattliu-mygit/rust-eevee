@@ -25,8 +25,12 @@ use crate::spawn::Spawn;
 
 /// How long a stopped child's group gets between `SIGTERM` and `SIGKILL` when [`run`] stops it.
 pub const GRACE: Duration = Duration::from_secs(2);
-/// How often a runner looks at the child, the clock, and its stop.
+/// The longest a runner waits between looks at the child, the clock, and its stop.
 pub const POLL: Duration = Duration::from_millis(20);
+/// How soon [`run`] first looks again at a child that hasn't exited, and again after its pipes
+/// moved, as they do when it exits; each look after waits twice as long, up to [`POLL`], so a short
+/// command, such as a `git` call of a few milliseconds, isn't kept a whole [`POLL`] past its exit.
+const FIRST_POLL: Duration = Duration::from_millis(1);
 
 /// Starts `command` in a process group of its own, which it leads, under the spawn lock.
 pub fn spawn_in_group(command: &mut Command) -> io::Result<Child> {
@@ -200,32 +204,49 @@ fn processes() -> Vec<Row> {
         .collect()
 }
 
-/// Every process, from `ps`.
-#[cfg(not(target_os = "linux"))]
+/// Every process, from the kernel through libproc, in this process: `ps` would cost a process
+/// start each call, and in a Seatbelt sandbox, which refuses setuid programs such as `/bin/ps`, it
+/// can't start at all. The short BSD info is the one record the kernel gives for every user's
+/// processes, as `ps` lists them; the full one it refuses for another user's. A process that ends
+/// between the list and its record is left out.
+#[cfg(target_os = "macos")]
 fn processes() -> Vec<Row> {
-    let Ok(out) = Command::new("/bin/ps")
-        .args([
-            "-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "stat=",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn_locked()
-        .and_then(Child::wait_with_output)
-    else {
+    use std::ffi::{c_int, c_void};
+    use std::mem::{MaybeUninit, size_of};
+
+    // SAFETY: a null buffer asks only how many there are.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if count <= 0 {
         return Vec::new();
-    };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let mut number = || fields.next()?.parse().ok();
-            let (pid, parent, group) = (number()?, number()?, number()?);
+    }
+    // Room for processes started since.
+    let mut pids = vec![0 as c_int; count as usize + 64];
+    let bytes = (pids.len() * size_of::<c_int>()) as c_int;
+    // SAFETY: the buffer holds `bytes` bytes, and the kernel writes `got` pids into it.
+    let got = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast::<c_void>(), bytes) };
+    pids.truncate(got.max(0) as usize);
+    pids.into_iter()
+        .filter(|&pid| pid > 0)
+        .filter_map(|pid| {
+            let mut info = MaybeUninit::<libc::proc_bsdshortinfo>::zeroed();
+            let size = size_of::<libc::proc_bsdshortinfo>() as c_int;
+            // SAFETY: the kernel writes at most `size` bytes into `info`.
+            let got = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDT_SHORTBSDINFO,
+                    0,
+                    info.as_mut_ptr().cast(),
+                    size,
+                )
+            };
+            // SAFETY: zeroed, then filled whole when `got == size`.
+            let info = (got == size).then(|| unsafe { info.assume_init() })?;
             Some(Row {
                 pid,
-                parent,
-                group,
-                zombie: fields.next()?.starts_with('Z'),
+                parent: info.pbsi_ppid as i32,
+                group: info.pbsi_pgid as i32,
+                zombie: info.pbsi_status == libc::SZOMB,
             })
         })
         .collect()
@@ -338,7 +359,10 @@ fn run_in_files(
         .stdout(out.try_clone().map_err(RunError::Output)?)
         .stderr(err.try_clone().map_err(RunError::Output)?);
     let mut child = spawn_in_group(command).map_err(RunError::Spawn)?;
-    let status = wait(&mut child, limits, || std::thread::sleep(POLL))?;
+    let status = wait(&mut child, limits, |longest| {
+        std::thread::sleep(longest);
+        false
+    })?;
     let read = |mut file: File| -> io::Result<Vec<u8>> {
         file.rewind()?;
         let mut bytes = Vec::new();
@@ -382,7 +406,7 @@ fn run_in_pipes(
         let _ = child.wait();
         return Err(RunError::Output(error));
     }
-    let status = wait(&mut child, limits, || pipes.pump(POLL))?;
+    let status = wait(&mut child, limits, |longest| pipes.pump(longest))?;
     // What the tree wrote before it was stopped is in the pipes now; whatever else holds them
     // isn't waited for.
     pipes.pump(Duration::ZERO);
@@ -396,10 +420,16 @@ fn run_in_pipes(
     })
 }
 
-/// Waits for the started `child` as [`run`] does, calling `pump` between looks, which waits about
-/// [`POLL`]; then stops what is left of its tree and reaps it.
-fn wait(child: &mut Child, limits: Limits, mut pump: impl FnMut()) -> Result<ExitStatus, RunError> {
+/// Waits for the started `child` as [`run`] does, calling `pump` between looks with how long it
+/// may wait, from [`FIRST_POLL`] doubling up to [`POLL`], and back to [`FIRST_POLL`] when it says
+/// a pipe moved; then stops what is left of its tree and reaps it.
+fn wait(
+    child: &mut Child,
+    limits: Limits,
+    mut pump: impl FnMut(Duration) -> bool,
+) -> Result<ExitStatus, RunError> {
     let pid = child.id();
+    let mut longest = FIRST_POLL;
     let deadline = limits
         .limit
         .and_then(|limit| Instant::now().checked_add(limit));
@@ -413,7 +443,11 @@ fn wait(child: &mut Child, limits: Limits, mut pump: impl FnMut()) -> Result<Exi
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             break Some(RunError::TimedOut);
         }
-        pump();
+        longest = if pump(longest) {
+            FIRST_POLL
+        } else {
+            (longest * 2).min(POLL)
+        };
     };
     stop_tree(
         pid,
@@ -462,8 +496,8 @@ impl Pipes<'_> {
     }
 
     /// Waits up to `longest` for any end to be ready, then writes what stdin takes and reads
-    /// what each output holds, closing an end once it is done.
-    fn pump(&mut self, longest: Duration) {
+    /// what each output holds, closing an end once it is done. Whether an end was ready.
+    fn pump(&mut self, longest: Duration) -> bool {
         let mut ready: Vec<libc::pollfd> = Vec::with_capacity(3);
         if let Some((pipe, _)) = &self.stdin {
             ready.push(pollfd(pipe.as_raw_fd(), libc::POLLOUT));
@@ -477,13 +511,14 @@ impl Pipes<'_> {
         {
             ready.push(pollfd(fd, libc::POLLIN));
         }
-        if ready.is_empty() {
+        let moved = if ready.is_empty() {
             std::thread::sleep(longest);
+            false
         } else {
             // Which end is ready doesn't matter: each is tried below, and one that isn't says so.
             let millis = longest.as_millis().min(i32::MAX as u128) as i32;
-            unsafe { libc::poll(ready.as_mut_ptr(), ready.len() as libc::nfds_t, millis) };
-        }
+            unsafe { libc::poll(ready.as_mut_ptr(), ready.len() as libc::nfds_t, millis) > 0 }
+        };
         if let Some((mut pipe, mut left)) = self.stdin.take() {
             // An error other than a full pipe, such as `EPIPE` once the command closed its end,
             // ends the input, as with a file the command doesn't read to its end.
@@ -504,6 +539,7 @@ impl Pipes<'_> {
         let failed = &mut self.failed;
         drain(&mut self.stdout, &mut self.out, most, failed);
         drain(&mut self.stderr, &mut self.err, most, failed);
+        moved
     }
 }
 

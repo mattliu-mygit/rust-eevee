@@ -13,7 +13,8 @@ etcetera = "0.11.0"
 # files for a command's input and output.
 tempfile = "3.27.0"
 # `fs`'s fsync: plain `fsync(2)`, which std's `sync_all` replaces with `F_FULLFSYNC` on macOS;
-# `process`'s signals to process groups and its wait that doesn't reap; `signals`' mask.
+# `process`'s signals to process groups, its wait that doesn't reap, and its read of macOS's
+# process table (libproc); `signals`' mask.
 libc = "0.2.191"
 # `signals`: a stop flag set from a signal handler, safely.
 signal-hook = { version = "0.4.6", default-features = false }
