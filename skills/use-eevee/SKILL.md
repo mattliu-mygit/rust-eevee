@@ -131,8 +131,14 @@ it. A job that isn't a chat waits for answers the same way through `eevee_chat::
   on macOS a child can inherit an agent's pipes and hang its reader.
 - `process::run(&mut command, stdin, most, Limits { limit, stop })` runs with a time limit and
   stops the whole tree; `run_with(.., Capture::Pipes)` keeps output off disk (secrets).
-- `signals::catch()` on the main thread first; poll `signals::stopping()` and clean up.
-- `run_lock::take(state, "run.lock", program, fill)` for one running copy; `holder` reads it.
+- A child the product starts itself: `process::spawn_in_session` (no terminal, default stop
+  signals) or `spawn_in_group`, then `process::wait(&mut child, limits, grace, tick)`, or
+  `wait_pid` for a child known by pid after an in-place `exec`; `stop_tree(pid, grace)` stops a
+  tree, process by process for a child in the caller's group.
+- `signals::catch()` on the main thread first; poll `signals::stopping()` and clean up;
+  `signals::ignore()` for cleanup that must finish, `signals::clear()` to forget a stop.
+- `run_lock::take(state, "run.lock", program, fill)` for one running copy; `holder` reads it;
+  `reading(state)` and `pid_in(lock)` read several locks at one moment.
 - `fs::write_atomic(path, bytes, 0o600)`; `fs::write_new` fails if the file exists.
 - `settings::Settings::read(path)`, `set(&["key"], &json)`, `save(path, check)` keep comments.
 - `dirs::state_dir("name", Some("NAME_STATE"))`, `dirs::cache_dir("name")`.

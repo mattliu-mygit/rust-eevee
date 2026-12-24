@@ -8,7 +8,7 @@
 //! it, runs the program ([`runs_program`]); any other lock is stale, and the next taker takes it
 //! over. Every taker holds an exclusive lock on the folder `<state>/locks` while it makes a lock
 //! or takes one over, so two takers that find one stale lock can't both take it, and a reader
-//! ([`holder`]) holds a shared one, so it never reads a lock still being made.
+//! ([`holder`], [`reading`]) holds a shared one, so it never reads a lock still being made.
 //!
 //! The folder outlives an in-place `exec`, which an open file's lock doesn't: std opens files
 //! close-on-exec. A program that restarts itself that way takes its lock again, and keeps it
@@ -136,21 +136,33 @@ pub fn take(
 
 /// The process holding the lock `<state>/<name>`: the one its pid names, when that ID is above 1
 /// and the process lives and runs `program` ([`runs_program`]); `None` for a stale lock or none.
-/// It waits up to 2 s for a lock being made, then reads it as it is.
+/// It waits up to 2 s for a lock being made, then reads it as it is ([`reading`]).
 pub fn holder(state: &Path, name: &str, program: &str) -> Option<u32> {
-    let _reading = File::open(state.join(GUARD)).ok().filter(|guard| {
-        let until = Instant::now() + READ_WAIT;
-        loop {
-            match guard.try_lock_shared() {
-                Ok(()) => return true,
-                Err(TryLockError::WouldBlock) if Instant::now() < until => {
-                    std::thread::sleep(READ_POLL)
-                }
-                Err(_) => return false,
-            }
-        }
-    });
+    let _reading = reading(state);
     live_holder(&state.join(name), program)
+}
+
+/// A shared lock on the guard `<state>/locks`, held while the value lives ([`reading`]).
+pub struct Reading(#[allow(dead_code)] File);
+
+/// Holds a shared lock on the guard `<state>/locks` while the returned value lives, so no lock is
+/// made or taken over meanwhile: each lock read under it ([`pid_in`]) holds all of its files and
+/// its pid, or is stale. For a reader of several locks, or of a lock and the files that go with
+/// it, at one moment; [`holder`] takes it for one lock. It waits up to 2 s for a lock being made,
+/// which takes milliseconds, then gives `None`, as when the taker was stopped mid-way, and the
+/// reader reads without it; `None` too without the guard's folder.
+pub fn reading(state: &Path) -> Option<Reading> {
+    let guard = File::open(state.join(GUARD)).ok()?;
+    let until = Instant::now() + READ_WAIT;
+    loop {
+        match guard.try_lock_shared() {
+            Ok(()) => return Some(Reading(guard)),
+            Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                std::thread::sleep(READ_POLL)
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 /// Whether `command`, a command line as `ps` prints it, runs `program`: whether it holds
@@ -279,8 +291,10 @@ fn arguments(pid: u32) -> Option<String> {
     Some(arguments.join(" "))
 }
 
-/// The process ID in the lock folder `path`'s pid file, while it has one.
-fn pid_in(path: &Path) -> Option<u32> {
+/// The process ID in the lock folder `path`'s pid file, while it has one, live or not: [`holder`]
+/// says whether it holds the lock. A reader that checks several locks' processes at once reads
+/// them under [`reading`].
+pub fn pid_in(path: &Path) -> Option<u32> {
     fs::read_to_string(path.join("pid"))
         .ok()?
         .trim()

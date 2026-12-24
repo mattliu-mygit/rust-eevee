@@ -1,23 +1,28 @@
 //! Running a child process with a time limit, and stopping it with everything it started.
 //!
-//! A child runs in a process group of its own, which it leads ([`spawn_in_group`]), so its group
-//! id is its pid. Until the child is reaped its pid can't be reused, so signalling the group can't
-//! reach another process: a runner checks whether the child exited without reaping it
-//! ([`exited`]), stops what is left of its tree ([`stop_tree`]), and only then reaps it.
+//! A child runs in a process group of its own, which it leads ([`spawn_in_group`]), or in a
+//! session of its own, which it leads too, so it has no terminal ([`spawn_in_session`]); either
+//! way its group id is its pid. Until the child is reaped its pid can't be reused, so signalling
+//! the group can't reach another process: a runner checks whether the child exited without
+//! reaping it ([`exited`]), stops what is left of its tree ([`stop_tree`]), and only then reaps it.
 //!
 //! What the child starts in a session or group of its own, such as a dev server an agent started
 //! with `setsid`, isn't in that group. Stopping a child stops those too: every process group
-//! holding a process below the child's group, found by walking parent process ids ([`Tree`]).
+//! holding a process below the child's group, found by walking parent process ids ([`Tree`]). A
+//! child that shares this process's group, which signalling the group would stop too, is stopped
+//! process by process instead.
 //!
 //! [`run`] does all of it for a command whose output is read once it ends, keeping its stdin and
 //! output in temporary files; [`run_with`] can keep them in pipes instead ([`Capture`]). A caller
-//! that streams a child's output, or talks to it, uses the parts.
+//! that starts the child itself waits for it with [`wait`], or [`wait_pid`] when it knows only
+//! its pid, as after an in-place `exec` of its own program; one that streams a child's output, or
+//! talks to it, uses the parts.
 
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -37,6 +42,27 @@ pub fn spawn_in_group(command: &mut Command) -> io::Result<Child> {
     command.process_group(0).spawn_locked()
 }
 
+/// Starts `command` in a session of its own, which it leads, under the spawn lock: like
+/// [`spawn_in_group`]'s child it leads a process group of its own, and it has no controlling
+/// terminal, so nothing in its tree reads the terminal, such as `ssh` asking for a password, or
+/// gets the terminal's signals, such as a Ctrl-C meant for this program. It starts with the
+/// default actions for `SIGINT`, `SIGTERM`, and `SIGHUP`, even after this process ignored them
+/// ([`crate::signals::ignore`]), so a stop still ends it.
+pub fn spawn_in_session(command: &mut Command) -> io::Result<Child> {
+    // SAFETY: between fork and exec the closure calls only `setsid` and `sigaction`, which are
+    // async-signal-safe, and allocates nothing.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            crate::signals::default_actions();
+            Ok(())
+        });
+    }
+    command.spawn_locked()
+}
+
 /// Whether the child `pid` has exited, without reaping it, so its group id stays its own until
 /// it is reaped. True too when it was reaped already or isn't this process's child.
 pub fn exited(pid: u32) -> bool {
@@ -48,6 +74,24 @@ pub fn exited(pid: u32) -> bool {
     info.si_signo != 0
 }
 
+/// Whether `pid` is a child of this process that isn't reaped yet, running or exited. A child
+/// stays this process's across an in-place `exec` of its program, which loses its [`Child`], so
+/// the new program can wait for it by pid ([`wait_pid`]).
+pub fn is_child(pid: u32) -> bool {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) == 0 }
+}
+
+/// The processes whose parent is `pid`, as they stand, zombies among them; none when the process
+/// table can't be read.
+pub fn children(pid: u32) -> Vec<u32> {
+    children_of(pid as i32)
+        .into_iter()
+        .filter_map(|child| u32::try_from(child).ok())
+        .collect()
+}
+
 /// Stops the child `pid` and everything it started ([`Tree::stop`]); only while it is unreaped.
 /// With no `grace` it kills them at once, as after a child's exit, so nothing it left running
 /// outlives it.
@@ -55,63 +99,199 @@ pub fn stop_tree(pid: u32, grace: Duration) {
     Tree::of(pid).stop(grace);
 }
 
-/// The process groups of a child's tree: the group the child leads and every group below it.
-/// What the child started itself has a new parent once the child exits, so a tree found while
-/// the child still runs, before anything that can end it, reaches further than one found after.
+/// A child's tree. For a child that leads a process group other than this process's, as
+/// [`spawn_in_group`]'s and [`spawn_in_session`]'s do, the group it leads and every group below
+/// it; for any other, such as one started in this process's group, which signalling the group
+/// would stop too, the child and every process below it, by parent process id. What the child
+/// started itself has a new parent once the child exits, so a tree found while the child still
+/// runs, before anything that can end it, reaches further than one found after.
 pub struct Tree {
     leader: u32,
-    groups: BTreeSet<i32>,
+    members: Members,
+}
+
+/// What [`Tree::stop`] signals.
+enum Members {
+    /// Process groups, the leader's among them.
+    Groups(BTreeSet<i32>),
+    /// Processes, by pid, the leader among them.
+    Processes(BTreeSet<i32>),
 }
 
 impl Tree {
-    /// The tree of the child `pid`, as it stands; only while the child is unreaped.
+    /// The tree of the child `pid`, as it stands; only while the child is unreaped. A pid of 0 or
+    /// 1, which names no child, has an empty tree.
     pub fn of(pid: u32) -> Tree {
-        let mut groups = BTreeSet::from([pid as i32]);
-        groups.extend(below(&groups));
+        let leader = pid as i32;
+        let members = if leader <= 1 {
+            Members::Processes(BTreeSet::new())
+        } else if leads_another_group(leader) {
+            let mut groups = BTreeSet::from([leader]);
+            groups.extend(below(&groups));
+            Members::Groups(groups)
+        } else {
+            let processes = BTreeSet::from([leader]);
+            Members::Processes(live_below(&processes))
+        };
         Tree {
             leader: pid,
-            groups,
+            members,
         }
     }
 
-    /// `SIGTERM`s the child's group and waits up to `grace` for it to end, unless `grace` is
-    /// zero, then, when anything of the tree is left, freezes it with `SIGSTOP`, and what appears below it until nothing new
-    /// does, so nothing in it can start another group meanwhile, `SIGKILL`s all of it, and waits
-    /// up to [`GRACE`] for it to end. Only while the child is unreaped. A group other than the
-    /// child's could, in principle, have ended and had its id reused by the time it is
+    /// Stops the tree, and what appears below it meanwhile; only while the child is unreaped.
+    ///
+    /// Groups: `SIGTERM`s the child's group and waits up to `grace` for it to end, unless `grace`
+    /// is zero, then, when anything of the tree is left, freezes it with `SIGSTOP`, and what
+    /// appears below it until nothing new does, so nothing in it can start another group
+    /// meanwhile, `SIGKILL`s all of it, and waits up to [`GRACE`] for it to end. A group other
+    /// than the child's could, in principle, have ended and had its id reused by the time it is
     /// signalled; that takes the system wrapping its process ids within the stop.
+    ///
+    /// Processes: freezes them, and what appears below them until nothing new does, then, unless
+    /// `grace` is zero, `SIGTERM`s each, lets them go on, and waits up to `grace` for all of them
+    /// to end; then freezes and `SIGKILL`s what is left, and waits up to [`GRACE`] for it to end.
+    /// Each signal goes to the processes as they stand once frozen, so none starts another that
+    /// would miss it. A zombie counts as ended.
     pub fn stop(self, grace: Duration) {
-        let Tree { leader, mut groups } = self;
-        if !grace.is_zero() {
-            let own = BTreeSet::from([leader as i32]);
-            unsafe { libc::killpg(leader as i32, libc::SIGTERM) };
-            let since = Instant::now();
-            while since.elapsed() < grace && alive(&own) {
-                std::thread::sleep(POLL);
-            }
+        match self.members {
+            Members::Groups(groups) => stop_groups(self.leader, groups, grace),
+            Members::Processes(processes) => stop_processes(processes, grace),
         }
-        if !alive(&groups) {
-            return;
-        }
-        loop {
-            for &group in &groups {
-                unsafe { libc::killpg(group, libc::SIGSTOP) };
-            }
-            let mut found = below(&groups);
-            found.extend(groups.iter().copied());
-            if found == groups {
-                break;
-            }
-            groups = found;
-        }
-        for &group in &groups {
-            unsafe { libc::killpg(group, libc::SIGKILL) };
-        }
+    }
+}
+
+/// [`Tree::stop`] for a child that leads its group, `leader`.
+fn stop_groups(leader: u32, mut groups: BTreeSet<i32>, grace: Duration) {
+    if !grace.is_zero() {
+        let own = BTreeSet::from([leader as i32]);
+        unsafe { libc::killpg(leader as i32, libc::SIGTERM) };
         let since = Instant::now();
-        while since.elapsed() < GRACE && alive(&groups) {
+        while since.elapsed() < grace && alive(&own) {
             std::thread::sleep(POLL);
         }
     }
+    if !alive(&groups) {
+        return;
+    }
+    loop {
+        for &group in &groups {
+            unsafe { libc::killpg(group, libc::SIGSTOP) };
+        }
+        let mut found = below(&groups);
+        found.extend(groups.iter().copied());
+        if found == groups {
+            break;
+        }
+        groups = found;
+    }
+    for &group in &groups {
+        unsafe { libc::killpg(group, libc::SIGKILL) };
+    }
+    let since = Instant::now();
+    while since.elapsed() < GRACE && alive(&groups) {
+        std::thread::sleep(POLL);
+    }
+}
+
+/// [`Tree::stop`] for a child that doesn't lead its group, with `processes` found before.
+fn stop_processes(mut processes: BTreeSet<i32>, grace: Duration) {
+    let running = freeze(&mut processes);
+    if running.is_empty() {
+        return;
+    }
+    if !grace.is_zero() {
+        for &pid in &running {
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+        for &pid in &running {
+            unsafe { libc::kill(pid, libc::SIGCONT) };
+        }
+        let since = Instant::now();
+        while since.elapsed() < grace && !live_below(&processes).is_empty() {
+            std::thread::sleep(POLL);
+        }
+    }
+    let running = freeze(&mut processes);
+    for &pid in &running {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    let since = Instant::now();
+    while since.elapsed() < GRACE && !live_below(&running).is_empty() {
+        std::thread::sleep(POLL);
+    }
+}
+
+/// `SIGSTOP`s the live processes at or below `processes`, and what appears below them until
+/// nothing new does, adding each to `processes`; the processes it stopped.
+fn freeze(processes: &mut BTreeSet<i32>) -> BTreeSet<i32> {
+    let mut frozen = BTreeSet::new();
+    loop {
+        let found = live_below(processes);
+        let new: Vec<i32> = found.difference(&frozen).copied().collect();
+        if new.is_empty() {
+            return frozen;
+        }
+        for pid in new {
+            unsafe { libc::kill(pid, libc::SIGSTOP) };
+            frozen.insert(pid);
+        }
+        processes.extend(found);
+    }
+}
+
+/// Whether `pid` leads a process group other than this process's, which signalling the group
+/// can't reach this process through. A process whose group can't be read, such as a zombie on
+/// macOS, counts as leading its own, as [`spawn_in_group`]'s children all do.
+fn leads_another_group(pid: i32) -> bool {
+    let group = unsafe { libc::getpgid(pid) };
+    group == -1 || (group == pid && group != unsafe { libc::getpgrp() })
+}
+
+/// The live processes among `roots` and every process below them, by parent process id,
+/// however deep; zombies don't count as live, but their children, if any are left, are looked
+/// at.
+fn live_below(roots: &BTreeSet<i32>) -> BTreeSet<i32> {
+    let mut under = roots.clone();
+    let mut next: Vec<i32> = under.iter().copied().collect();
+    #[cfg(target_os = "linux")]
+    let rows = processes();
+    while let Some(pid) = next.pop() {
+        #[cfg(target_os = "linux")]
+        let found = rows
+            .iter()
+            .filter(|row| row.parent == pid)
+            .map(|row| row.pid);
+        #[cfg(target_os = "macos")]
+        let found = children_of(pid).into_iter();
+        for child in found {
+            if child > 1 && under.insert(child) {
+                next.push(child);
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    under.retain(|pid| rows.iter().any(|row| row.pid == *pid && !row.zombie));
+    #[cfg(target_os = "macos")]
+    under.retain(|&pid| short_info(pid).is_some());
+    under
+}
+
+/// The processes whose parent is `pid`, zombies among them.
+#[cfg(target_os = "linux")]
+fn children_of(pid: i32) -> Vec<i32> {
+    processes()
+        .into_iter()
+        .filter(|row| row.parent == pid)
+        .map(|row| row.pid)
+        .collect()
+}
+
+/// The processes whose parent is `pid`, zombies among them.
+#[cfg(target_os = "macos")]
+fn children_of(pid: i32) -> Vec<i32> {
+    // SAFETY: `listed` gives a buffer of `size` bytes.
+    listed(|buffer, size| unsafe { libc::proc_listchildpids(pid, buffer, size) })
 }
 
 /// Whether a process of any of `groups` still runs. A signal reaches only a group's live processes
@@ -161,8 +341,7 @@ fn below(groups: &BTreeSet<i32>) -> BTreeSet<i32> {
         .collect();
     let mut next: Vec<i32> = under.iter().copied().collect();
     while let Some(pid) = next.pop() {
-        // SAFETY: `listed` gives a buffer of `size` bytes.
-        for child in listed(|buffer, size| unsafe { libc::proc_listchildpids(pid, buffer, size) }) {
+        for child in children_of(pid) {
             if under.insert(child) {
                 next.push(child);
             }
@@ -314,7 +493,7 @@ pub(crate) fn short_info(pid: i32) -> Option<libc::proc_bsdshortinfo> {
     (got == size).then(|| unsafe { info.assume_init() })
 }
 
-/// What stops [`run`]'s command before it exits.
+/// What stops [`run`]'s command, or the child [`wait`] waits for, before it exits.
 #[derive(Clone, Copy)]
 pub struct Limits<'a> {
     /// How long it may run; none for no limit.
@@ -331,7 +510,7 @@ pub struct Ran {
     pub stderr: Vec<u8>,
 }
 
-/// Why [`run`]'s command has no [`Ran`].
+/// Why [`run`]'s command has no [`Ran`], or [`wait`]'s child no exit status.
 #[derive(Debug)]
 pub enum RunError {
     /// It ran past [`Limits::limit`].
@@ -421,7 +600,7 @@ fn run_in_files(
         .stdout(out.try_clone().map_err(RunError::Output)?)
         .stderr(err.try_clone().map_err(RunError::Output)?);
     let mut child = spawn_in_group(command).map_err(RunError::Spawn)?;
-    let status = wait(&mut child, limits, |longest| {
+    let status = wait_run(&mut child, limits, |longest| {
         std::thread::sleep(longest);
         false
     })?;
@@ -468,7 +647,7 @@ fn run_in_pipes(
         let _ = child.wait();
         return Err(RunError::Output(error));
     }
-    let status = wait(&mut child, limits, |longest| pipes.pump(longest))?;
+    let status = wait_run(&mut child, limits, |longest| pipes.pump(longest))?;
     // What the tree wrote before it was stopped is in the pipes now; whatever else holds them
     // isn't waited for.
     pipes.pump(Duration::ZERO);
@@ -482,35 +661,65 @@ fn run_in_pipes(
     })
 }
 
-/// Waits for the started `child` as [`run`] does, calling `pump` between looks with how long it
-/// may wait, from [`FIRST_POLL`] doubling up to [`POLL`], and back to [`FIRST_POLL`] when it says
-/// a pipe moved; then stops what is left of its tree and reaps it.
-fn wait(
+/// Waits for the started `child` until it exits, runs past `limits.limit`, or `limits.stop` says
+/// to, calling `tick` between looks, which come at most [`POLL`] apart; then stops what is left of
+/// its tree with `grace` ([`stop_tree`]) and reaps it. Unlike [`run`], which kills at once what a
+/// command that exited left behind, it gives `grace` after an exit too: what the child left in its
+/// group gets `SIGTERM` and up to `grace` to end before the tree's `SIGKILL`. A `tick` that sets
+/// what `limits.stop` reads stops the child at the next look. Only for a child that this process
+/// hasn't reaped, as [`spawn_in_group`] and [`spawn_in_session`] start it, or one in this process's
+/// group ([`Tree`]).
+pub fn wait(
     child: &mut Child,
     limits: Limits,
-    mut pump: impl FnMut(Duration) -> bool,
+    grace: Duration,
+    mut tick: impl FnMut(),
+) -> Result<ExitStatus, RunError> {
+    let stopped = watch(child.id(), limits, |longest| {
+        tick();
+        std::thread::sleep(longest);
+        false
+    });
+    stop_tree(child.id(), grace);
+    let status = child.wait().map_err(RunError::Spawn)?;
+    stopped.map_or(Ok(status), Err)
+}
+
+/// [`wait`] for the child `pid`, which this process knows by its pid only, as a program that
+/// restarted itself in place knows a child it started before the `exec` ([`is_child`]). Fails
+/// with [`RunError::Spawn`] when `pid` is no child of this process's to reap.
+pub fn wait_pid(
+    pid: u32,
+    limits: Limits,
+    grace: Duration,
+    mut tick: impl FnMut(),
+) -> Result<ExitStatus, RunError> {
+    let stopped = watch(pid, limits, |longest| {
+        tick();
+        std::thread::sleep(longest);
+        false
+    });
+    stop_tree(pid, grace);
+    let mut status = 0;
+    while unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) } == -1 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(RunError::Spawn(error));
+        }
+    }
+    stopped.map_or(Ok(ExitStatus::from_raw(status)), Err)
+}
+
+/// Waits for the started `child` as [`run`] does, calling `pump` between looks ([`watch`]); then
+/// stops what is left of its tree, with [`GRACE`] when it was stopped and at once after its exit,
+/// and reaps it.
+fn wait_run(
+    child: &mut Child,
+    limits: Limits,
+    pump: impl FnMut(Duration) -> bool,
 ) -> Result<ExitStatus, RunError> {
     let pid = child.id();
-    let mut longest = FIRST_POLL;
-    let deadline = limits
-        .limit
-        .and_then(|limit| Instant::now().checked_add(limit));
-    let stopped = loop {
-        if exited(pid) {
-            break None;
-        }
-        if limits.stop.is_some_and(|stop| stop()) {
-            break Some(RunError::Stopped);
-        }
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            break Some(RunError::TimedOut);
-        }
-        longest = if pump(longest) {
-            FIRST_POLL
-        } else {
-            (longest * 2).min(POLL)
-        };
-    };
+    let stopped = watch(pid, limits, pump);
     stop_tree(
         pid,
         if stopped.is_some() {
@@ -520,9 +729,33 @@ fn wait(
         },
     );
     let status = child.wait().map_err(RunError::Spawn)?;
-    match stopped {
-        Some(stopped) => Err(stopped),
-        None => Ok(status),
+    stopped.map_or(Ok(status), Err)
+}
+
+/// Looks at the child `pid` until it exits, runs past `limits.limit`, or `limits.stop` says to,
+/// calling `pump` between looks with how long it may wait, from [`FIRST_POLL`] doubling up to
+/// [`POLL`], and back to [`FIRST_POLL`] when it says a pipe moved. Why it ended the wait, or
+/// `None` once the child exited; the child is neither stopped nor reaped.
+fn watch(pid: u32, limits: Limits, mut pump: impl FnMut(Duration) -> bool) -> Option<RunError> {
+    let mut longest = FIRST_POLL;
+    let deadline = limits
+        .limit
+        .and_then(|limit| Instant::now().checked_add(limit));
+    loop {
+        if exited(pid) {
+            return None;
+        }
+        if limits.stop.is_some_and(|stop| stop()) {
+            return Some(RunError::Stopped);
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Some(RunError::TimedOut);
+        }
+        longest = if pump(longest) {
+            FIRST_POLL
+        } else {
+            (longest * 2).min(POLL)
+        };
     }
 }
 

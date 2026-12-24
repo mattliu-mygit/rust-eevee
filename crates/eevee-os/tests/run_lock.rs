@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use eevee_os::run_lock::{Taken, holder, take};
+use eevee_os::run_lock::{Taken, holder, pid_in, reading, take};
 use eevee_os::spawn::Spawn;
 use tempfile::tempdir;
 
@@ -324,4 +324,32 @@ fn the_holder_of_a_lock_being_made_is_read_once_it_is_made() {
     assert_eq!(reading.join().unwrap(), Some(taker.pid()));
     assert_eq!(taker.result(), "taken");
     taker.finish();
+}
+
+/// A reader of the lock's files under `reading` waits for a lock being made, then reads its pid,
+/// which `pid_in` reads whether or not its process lives.
+#[test]
+fn a_lock_read_under_reading_is_whole() {
+    let state = tempdir().unwrap();
+    assert!(reading(state.path()).is_none(), "no guard folder yet");
+    assert_eq!(pid_in(&state.path().join(NAME)), None);
+    let control = tempdir().unwrap();
+    let taker = Taker::start(state.path(), control.path());
+    wait_for(&taker.file("filling"));
+    let path = state.path().to_path_buf();
+    let read = std::thread::spawn(move || {
+        let _reading = reading(&path).expect("the guard, once the lock is made");
+        let note = fs::read_to_string(path.join(NAME).join("note")).unwrap();
+        (pid_in(&path.join(NAME)), note)
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    taker.go();
+    assert_eq!(
+        read.join().unwrap(),
+        (Some(taker.pid()), "made by the taker".to_string())
+    );
+    assert_eq!(taker.result(), "taken");
+    taker.finish();
+    // Its process ended, and the lock went with it.
+    assert_eq!(pid_in(&state.path().join(NAME)), None);
 }

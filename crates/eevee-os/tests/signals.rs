@@ -6,7 +6,7 @@ mod support;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
-use eevee_os::signals::{blocked, catch, stopping};
+use eevee_os::signals::{blocked, catch, clear, ignore, stopping};
 use support::in_child;
 
 /// The variable a child sets before it executes itself again, for the second half of a case.
@@ -113,4 +113,28 @@ fn dropping_the_block_puts_the_mask_back() {
     drop(block);
     assert!(blocked_now().is_empty());
     assert!(until_stopping());
+}
+
+/// Once ignored, a stop signal neither ends the process nor sets the flag, which keeps what it
+/// held until `clear` forgets it.
+#[test]
+fn ignore_keeps_the_flag_and_clear_forgets_it() {
+    if !in_child("ignore_keeps_the_flag_and_clear_forgets_it", &[]) {
+        return;
+    }
+    clear();
+    assert!(!stopping(), "nothing to forget before catch");
+    catch();
+    send(libc::SIGTERM);
+    assert!(until_stopping());
+    ignore();
+    send(libc::SIGTERM);
+    send(libc::SIGINT);
+    send(libc::SIGHUP);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(stopping(), "the flag stays set");
+    clear();
+    assert!(!stopping());
+    send(libc::SIGTERM);
+    assert!(!until_stopping(), "an ignored signal sets nothing");
 }

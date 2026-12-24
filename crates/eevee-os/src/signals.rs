@@ -2,6 +2,10 @@
 //! waits look at ([`stopping`]), so it stops in its own control flow and cleans up on the way out,
 //! such as deleting an environment or removing its run lock, rather than ending where it stands.
 //!
+//! Cleanup that must not be cut short, such as removing a lock, ignores the three ([`ignore`]); a
+//! program that goes on after a stop, such as to run a cleanup's own commands, forgets it
+//! ([`clear`]).
+//!
 //! A program that restarts itself in place, by an `exec` of its own binary, blocks the three
 //! across the exec ([`blocked`]): one sent meanwhile then waits, pending, for the new program's
 //! [`catch`], rather than ending it before its handler is in place.
@@ -36,6 +40,44 @@ pub fn catch() -> &'static AtomicBool {
 /// Whether a signal, or this program, set the stop flag since [`catch`]; never before it.
 pub fn stopping() -> bool {
     STOP.get().is_some_and(|flag| flag.load(Ordering::SeqCst))
+}
+
+/// Forgets a stop: clears the stop flag, so the waits that follow, such as a cleanup's, stop only
+/// at a new signal. Nothing to forget before [`catch`].
+pub fn clear() {
+    if let Some(flag) = STOP.get() {
+        flag.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Ignores `SIGINT`, `SIGTERM`, and `SIGHUP` from now on, for cleanup that must not be cut short,
+/// such as removing a lock; the stop flag keeps what it holds. A child inherits ignored signals,
+/// so one started meanwhile ignores them too, unless it starts with their default actions, as
+/// [`crate::process::spawn_in_session`]'s does.
+pub fn ignore() {
+    for signal in SIGNALS {
+        set_action(signal, libc::SIG_IGN);
+    }
+}
+
+/// Gives `SIGINT`, `SIGTERM`, and `SIGHUP` their default actions, which end the process; for a
+/// child between `fork` and `exec`, so it ends on a stop though its parent ignores them. It only
+/// calls `sigaction`, which is async-signal-safe.
+pub(crate) fn default_actions() {
+    for signal in SIGNALS {
+        set_action(signal, libc::SIG_DFL);
+    }
+}
+
+/// Sets `signal`'s action to `action`, `SIG_IGN` or `SIG_DFL`.
+fn set_action(signal: libc::c_int, action: libc::sighandler_t) {
+    // SAFETY: a zeroed `sigaction` with an empty mask and no flags is valid for `sigaction`.
+    unsafe {
+        let mut new: libc::sigaction = std::mem::zeroed();
+        new.sa_sigaction = action;
+        libc::sigemptyset(&mut new.sa_mask);
+        libc::sigaction(signal, &new, std::ptr::null_mut());
+    }
 }
 
 /// Blocks `SIGINT`, `SIGTERM`, and `SIGHUP` on this thread until the returned value drops, for an
