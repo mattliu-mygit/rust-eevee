@@ -9,8 +9,8 @@ contract in `docs/contract.md`).
 
 ## Why
 
-Golem, Whooper, and Prompting Time each run coding-agent CLIs (Claude Code, Codex CLI, Devin, and
-Cursor's `agent`), and each has its own code for it: Prompting Time's chat adapters, Whooper's job
+Golem, Wooper, and Prompting Time each run coding-agent CLIs (Claude Code, Codex CLI, Devin, and
+Cursor's `agent`), and each has its own code for it: Prompting Time's chat adapters, Wooper's job
 adapters, Golem's chat (ACP) and Golem's experiment calls. A new CLI, a login fix, an isolation fix,
 or a CLI upgrade is made up to four times. Running agents in cloud sandboxes would add a fifth copy.
 The chat interface is already shared (`solid-ditto/chat`); running the agents should be too.
@@ -20,8 +20,8 @@ many forms, as one library adapts to many agent CLIs and many places to run them
 
 ## Scope
 
-Version 1 covers both one-shot jobs (Whooper reviews and polls, Golem's experiment calls) and
-interactive chats (Prompting Time chats, Golem's chat, Whooper's Ask). One-shot jobs run locally or
+Version 1 covers both one-shot jobs (Wooper reviews and polls, Golem's experiment calls) and
+interactive chats (Prompting Time chats, Golem's chat, Wooper's Ask). One-shot jobs run locally or
 on a provider; chats run locally only.
 
 Not in version 1: chats on a provider (a CLI's session would have to survive across environments), a
@@ -69,13 +69,13 @@ Each product keeps:
 - Its storage: run folders, databases, queues.
 - Its interface.
 - Which profile each job uses.
-- Its own tools, passed to a run as additions: Whooper's read-only GitHub broker, for example.
+- Its own tools, passed to a run as additions: Wooper's read-only GitHub broker, for example.
 - Prompting Time's conversation runtime (queues, context budget, compaction, handoff), which calls
   eevee underneath.
 
 ## Interface
 
-Blocking calls with event channels, like `eevee-sandbox`'s client: Whooper and Golem use threads, and
+Blocking calls with event channels, like `eevee-sandbox`'s client: Wooper and Golem use threads, and
 Prompting Time bridges into tokio with one small module of its own.
 
 A run is described by:
@@ -113,7 +113,7 @@ Sessions:
 `run_once` uses each CLI's print mode, as every product does today, so moving a product over keeps
 its exact command lines: `claude -p` (stream-json, with `--json-schema` for a structured answer),
 `codex exec --json`, `devin -p --export`, and Cursor's `agent -p`. A spec may name a CLI session to
-resume (`--resume`, `codex exec resume`), which is how Whooper's Ask continues a conversation one
+resume (`--resume`, `codex exec resume`), which is how Wooper's Ask continues a conversation one
 message at a time.
 
 Sessions use each CLI's long-lived protocol: Claude's `--print --input-format stream-json`, Codex's
@@ -141,10 +141,10 @@ restriction.
 
 | Level | Meaning | Used by today |
 | --- | --- | --- |
-| `none` | No tools: deny-all configs, Devin's tool-blocking hook, an empty workspace, a prompt that opens by saying there are no tools | Golem's draft and judge calls, Whooper's polls on Claude |
-| `read_only` | Reading tools, plus anything the CLI's own options allow by name; everything else is refused without asking (Claude's `dontAsk`, Codex's read-only sandbox, Devin's deny rules). Devin also writes in its workdir (its accept-edits mode, so it can write its answer file), so Devin's `read_only` requires an empty workdir of the run's own | Whooper's Read runs and resolutions; its polls on Codex and Devin |
+| `none` | No tools: deny-all configs, Devin's tool-blocking hook, an empty workspace, a prompt that opens by saying there are no tools | Golem's draft and judge calls, Wooper's polls on Claude |
+| `read_only` | Reading tools, plus anything the CLI's own options allow by name; everything else is refused without asking (Claude's `dontAsk`, Codex's read-only sandbox, Devin's deny rules). Devin also writes in its workdir (its accept-edits mode, so it can write its answer file), so Devin's `read_only` requires an empty workdir of the run's own | Wooper's Read runs and resolutions; its polls on Codex and Devin |
 | `ask` | A person approves what the agent's default mode doesn't run on its own: commands and anything outside the workspace always; Claude and Codex also ask before workspace edits, while Devin's (`accept-edits`) and Cursor's (`agent`) default modes edit the workspace without asking, as no mode of theirs asks for edits. Sessions only (`run_once` has nobody to answer) | Prompting Time chats, Golem's chat |
-| `auto` | The CLI's own safe mode: Claude's auto mode, Devin's smart mode, Codex's workspace-write sandbox; anything the mode doesn't allow becomes an approval request, or is refused when nobody can answer (`run_once`) | Whooper's reviews and asks |
+| `auto` | The CLI's own safe mode: Claude's auto mode, Devin's smart mode, Codex's workspace-write sandbox; anything the mode doesn't allow becomes an approval request, or is refused when nobody can answer (`run_once`) | Wooper's reviews and asks |
 | `full` | Everything allowed; refused on the Mac unless the spec sets `allow_full_locally`, which a product sets only from an explicit user setting | Golem's tool-using calls on a provider |
 
 **Shared settings**, which every CLI supports in some form:
@@ -179,9 +179,9 @@ escape hatch for a flag a CLI added before eevee supports it. Nothing uses it in
 review should question any use.
 
 Each level's mapping onto each CLI is ported from the product that does it today and pinned by that
-product's tests: `none` from Golem's experiment calls (with its golden fixtures) and Whooper's Claude polls,
-`read_only` from Whooper's Read runs and resolutions, `ask` from Prompting Time and Golem's chat, `auto` from
-Whooper's reviews and asks. When a source's command line has a flag the three
+product's tests: `none` from Golem's experiment calls (with its golden fixtures) and Wooper's Claude polls,
+`read_only` from Wooper's Read runs and resolutions, `ask` from Prompting Time and Golem's chat, `auto` from
+Wooper's reviews and asks. When a source's command line has a flag the three
 layers don't express, it becomes a typed option of that CLI, not an `extra_args_unchecked` entry.
 
 Every run starts from a minimal environment (platform essentials and the login's location); products
@@ -236,15 +236,15 @@ run's error names its transcript once the transcript's files exist.
 
 1. Rename to eevee: crates, config file, Keychain item, docs.
 2. The eevee core: events schema, sessions, local runs, profiles, `run_once`. The ACP adapter starts
-   from Golem's chat client; Claude and Codex from Prompting Time's adapters, plus Whooper's
+   from Golem's chat client; Claude and Codex from Prompting Time's adapters, plus Wooper's
    structured answers; `none` from Golem's experiment calls.
 3. Provider runs in eevee: Golem's provider code moves in.
 4. Golem moves over: experiment calls, then its chat; then the execution providers plan's last Golem
    tasks (the leftover sweep and the live CoreWeave run).
-5. Whooper moves over: reviews, polls, asks; then reviews on a provider.
+5. Wooper moves over: reviews, polls, asks; then reviews on a provider.
 6. Prompting Time moves over through its tokio bridge; then its providers settings screen.
 
-The execution providers plans for Whooper and Prompting Time are rewritten on top of eevee before
+The execution providers plans for Wooper and Prompting Time are rewritten on top of eevee before
 their work starts.
 
 ## Testing

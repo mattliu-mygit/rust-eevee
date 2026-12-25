@@ -514,7 +514,7 @@ pub fn snapshot_of(provider: &Provider, install: &str) -> String {
 }
 
 /// The create request a product makes for its own environment from `spec`'s snapshot
-/// (`ProviderPlacement::environment`), as Whooper builds it: the placement's image and
+/// (`ProviderPlacement::environment`), as Wooper builds it: the placement's image and
 /// resources, the snapshot's folder as its workdir, the CLI's hosts and the spec's, the CLI's
 /// login secret and the placement's others, and its labels, living `lifetime_seconds`.
 pub fn products_request(spec: &RunSpec, lifetime_seconds: u64) -> CreateRequest {

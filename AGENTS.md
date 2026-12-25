@@ -82,7 +82,7 @@ skipping a tool that isn't installed; install `shellcheck` before changing a scr
 - Nothing is pushed or published without the owner's say-so.
 - The repository holds no internal or work details, in files or in history: no employer or work
   internals, organizations, hostnames, or people; no personal paths such as `/Users/<name>`; no
-  secrets or tokens; no real IDs; and no private repository names. Golem, Whooper, and Prompting
+  secrets or tokens; no real IDs; and no private repository names. Golem, Wooper, and Prompting
   Time are the owner's public open-source products, so their names may appear anywhere, history
   included, and the design records in `docs/superpowers/` may name home-relative checkout paths
   such as `~/golem-ep`. Fixtures and examples still use neutral names
@@ -428,7 +428,7 @@ update the latter when `last_tested_version` changes).
 
 ## Taking a new eevee
 
-The products (Prompting Time, Golem, Rotom, Whooper, and Trubbish) depend on eevee's crates by
+The products (Prompting Time, Golem, Rotom, Wooper, and Trubbish) depend on eevee's crates by
 git rev, and all of them move to the same commit in one pass, as soon as a change one of them
 uses lands. For each product:
 

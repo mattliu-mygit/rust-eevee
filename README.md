@@ -2079,7 +2079,7 @@ budget, it asks the products to delete the snapshots they keep, least recently u
   reaches a session this way when `pack_most` is up to that; a near miss is topped up first
   (below).
 - `Stores::prepare(product, runner, TopUp { from, base, git, key, lifetime, deadline, mint,
-  noted, logged })` tops up a near miss for the product's work, as Whooper's reviews do, with the
+  noted, logged })` tops up a near miss for the product's work, as Wooper's reviews do, with the
   product's runner (its provider, the repository's file, the root `/workspace`, and its hooks,
   which label and record the setup environment). A setup environment of its own, from the
   store's snapshot, gets the pack in parts, checks the change out over the store's checkout,
@@ -2172,7 +2172,7 @@ image lacks `zstd`. The folders share one tar so a file hardlinked into two of t
 its store's files into `node_modules`, is stored and unpacked once.
 
 Measured on CoreWeave in an environment from a Rust repository's store (4 CPUs), with the
-`whooper-review-oss:2` image, which has gzip but no `zstd` CLI (libzstd measured through a small
+`wooper-review-oss:2` image, which has gzip but no `zstd` CLI (libzstd measured through a small
 program):
 
 | Archived | Plain | zstd -3 --long | gzip -6 | Unpack into memory (plain, zstd, gzip) |

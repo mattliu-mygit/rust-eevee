@@ -538,17 +538,17 @@ fn a_save_keeps_what_another_document_saved_since_it_was_loaded() {
     let folder = Folder::new();
     let path = folder.file(HAND_EDITED);
     let mut golem = Document::load(&path).unwrap();
-    let mut whooper = Document::load(&path).unwrap();
+    let mut wooper = Document::load(&path).unwrap();
     golem
         .set_job("golem", "experiments", Some("coreweave"))
         .unwrap();
     golem.save(&path).unwrap();
-    whooper
-        .set_job("whooper", "review", Some("coreweave"))
+    wooper
+        .set_job("wooper", "review", Some("coreweave"))
         .unwrap();
-    whooper.set_default(Some("coreweave")).unwrap();
-    whooper.save(&path).unwrap();
-    // Golem's next save keeps Whooper's default, which it never set.
+    wooper.set_default(Some("coreweave")).unwrap();
+    wooper.save(&path).unwrap();
+    // Golem's next save keeps Wooper's default, which it never set.
     golem
         .set_setting("golem", "image", Some("ghcr.io/example/golem:1"))
         .unwrap();
@@ -566,7 +566,7 @@ fn a_save_keeps_what_another_document_saved_since_it_was_loaded() {
         "{text}"
     );
     assert_eq!(
-        config.setting("whooper", "review").unwrap().as_deref(),
+        config.setting("wooper", "review").unwrap().as_deref(),
         Some("coreweave"),
         "{text}"
     );
@@ -577,7 +577,7 @@ fn a_save_keeps_what_another_document_saved_since_it_was_loaded() {
     assert!(text.contains("# installed by hand"), "{text}");
     // A document shows what its save wrote, others' changes included.
     assert_eq!(golem.default_provider().as_deref(), Some("coreweave"));
-    assert_eq!(golem.job("whooper", "review").as_deref(), Some("coreweave"));
+    assert_eq!(golem.job("wooper", "review").as_deref(), Some("coreweave"));
     assert_eq!(golem.to_string(), text);
     assert_eq!(files(&folder.0), ["config.toml"]);
 }

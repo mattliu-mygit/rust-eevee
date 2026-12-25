@@ -1,6 +1,6 @@
 //! The base deny list: what a chat's agent is refused without asking, at every level
 //! ([`crate::Plan::deny`]). At `full`, where nothing asks, these rules are all that stops
-//! the agent. It is Whooper's list (`src/agent/deny.rs`) with Golem's additions (`chat/deny.rs`),
+//! the agent. It is Wooper's list (`src/agent/deny.rs`) with Golem's additions (`chat/deny.rs`),
 //! less what is either product's own: the product names its state folder, and the entries of it
 //! the agent may write ([`Places`]).
 //!
@@ -389,7 +389,7 @@ mod tests {
         let (_temp, places, workdir) = places();
         let s = places.plugin_state.display();
         let rules = devin(&places, &workdir).unwrap();
-        // Whooper's tests' rules, and Golem's.
+        // Wooper's tests' rules, and Golem's.
         for rule in [
             "Exec(sudo)".to_string(),
             "Exec(git push)".into(),

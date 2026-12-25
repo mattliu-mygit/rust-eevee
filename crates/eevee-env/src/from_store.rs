@@ -467,7 +467,7 @@ impl Topped {
 }
 
 /// Tops up a near miss's store with runner, the product's, whose file is the repository's
-/// environment file and whose root is [`ROOT`], as Whooper's reviews do: a setup environment
+/// environment file and whose root is [`ROOT`], as Wooper's reviews do: a setup environment
 /// from the store's snapshot (a copy; the store itself is never written) gets the pack in parts
 /// and checks the head, and the second commit, out over the store's checkout, without memory, as
 /// it is snapshotted after; unpacks the store's archives; runs the file's `setup` (not the

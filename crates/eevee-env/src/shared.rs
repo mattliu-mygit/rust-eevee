@@ -1881,7 +1881,7 @@ mod tests {
             assert!(repo_name(bad).is_err(), "{bad}");
         }
         assert!(check_product("prompting-time").is_ok());
-        assert!(check_product("Whooper").is_err() && check_product("a/b").is_err());
+        assert!(check_product("Wooper").is_err() && check_product("a/b").is_err());
         assert_eq!(ago(30), "30 seconds ago");
         assert_eq!(ago(3600), "60 minutes ago");
         assert_eq!(ago(86400), "24 hours ago");

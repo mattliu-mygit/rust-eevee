@@ -167,7 +167,7 @@ pub fn reading(state: &Path) -> Option<Reading> {
 
 /// Whether `command`, a command line as `ps` prints it, runs `program`: whether it holds
 /// `program` as a whole word or as the last part of a path, such as `/bin/sh
-/// /plugins/x/bin/whooper-run` for a script whose interpreter is the first word. `ps` joins the
+/// /plugins/x/bin/wooper-run` for a script whose interpreter is the first word. `ps` joins the
 /// arguments with spaces, so a path that holds a space can't be told from two words: this
 /// matches it anyway, and also matches a command that names the program's path as an argument,
 /// such as an editor open on it.

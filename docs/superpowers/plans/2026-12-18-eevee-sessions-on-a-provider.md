@@ -6,11 +6,11 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** `eevee::session::Session` runs on a provider with the same API as locally, pausing to a session-carry archive when idle, and Whooper's asks use it.
+**Goal:** `eevee::session::Session` runs on a provider with the same API as locally, pausing to a session-carry archive when idle, and Wooper's asks use it.
 
 **Architecture:** Session protocol code talks to an `AgentProcess` (local child, or a long-running provider exec whose output passes an in-environment line redactor); provider setup and teardown move into one environment type shared with `run_once`; pause and resume reuse session carry.
 
-**Tech Stack:** Rust (`crates/eevee`), eevee-sandbox's fake provider, the stand-in ACP agent `tests/fixtures/acp-agent`, the Claude and Codex session fixtures; Whooper for Task 6.
+**Tech Stack:** Rust (`crates/eevee`), eevee-sandbox's fake provider, the stand-in ACP agent `tests/fixtures/acp-agent`, the Claude and Codex session fixtures; Wooper for Task 6.
 
 **Spec:** `docs/superpowers/specs/2026-12-18-eevee-sessions-on-a-provider-design.md`.
 
@@ -21,14 +21,14 @@
 - No async runtime; no new dependency.
 - Line cap for the redactor: 16 MiB; a longer line ends the session with an error naming only the cap.
 - Idle pause default: 15 minutes (`ProviderPlacement::idle`); pause also before the environment's lifetime ends, between turns.
-- Whooper asks on a provider run at level `full`.
-- Before each push: eevee's gates (`cargo fmt --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo test --workspace --all-features` through `scripts/test-leaves-nothing`, `cargo test --doc -p eevee`) and a Whooper review on CoreWeave (`review-local --swarm 2`, temporary `EEVEE_CONFIG` with `[whooper] review = "coreweave"`).
+- Wooper asks on a provider run at level `full`.
+- Before each push: eevee's gates (`cargo fmt --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo test --workspace --all-features` through `scripts/test-leaves-nothing`, `cargo test --doc -p eevee`) and a Wooper review on CoreWeave (`review-local --swarm 2`, temporary `EEVEE_CONFIG` with `[wooper] review = "coreweave"`).
 
 ## Review Focus
 
 1. The secret's value inside a protocol message (an agent echoing its token in a tool result): the line comes back replaced and still parses as the protocol's JSON. Test in Task 2.
 2. The tunnel's exec ending mid-turn (provider restart, network drop): the turn fails with a provider error and the next `send` resumes from the last checkpoint, saying so. Test in Task 4.
-3. `stop` or a product crash while paused or mid-resume: no environment is left (labels + `whooper clean` find it). Test in Task 4.
+3. `stop` or a product crash while paused or mid-resume: no environment is left (labels + `wooper clean` find it). Test in Task 4.
 4. An approval or interrupt sent while the session is paused: it is refused with a clear message, not queued into a dead pipe. Test in Task 4.
 5. Two `send`s racing a pause: the second waits for the resume, never writes to a deleted environment. Test in Task 4.
 
@@ -99,17 +99,17 @@
 - [ ] **Step 4:** Gates pass. Live check: a Devin session paused (idle set to 1 minute for the check) and resumed on CoreWeave, remembering a word.
 - [ ] **Step 5:** Commit `feat(eevee): provider sessions pause to their carry and resume`; review on CoreWeave; push.
 
-### Task 5: Whooper asks on provider sessions
+### Task 5: Wooper asks on provider sessions
 
-**Files (Whooper):**
+**Files (Wooper):**
 - Modify: `src/ask.rs`, `src/agent/session.rs` (an ask conversation on a provider is a `Session` with `Placement::Provider`, level `full`, from the review's snapshot, `start_in` `/workspace/head`, session carry at `<run>/asks/<thread>.state.tar.gz`; the workspace patch packed on pause by an after-pause command and reapplied by a before command on resume), the per-message provider path removed, README, AGENTS.md
 - Test: `tests/blackbox/ask_provider.rs` (rewritten for sessions)
 
 **Interfaces:**
-- Consumes: Tasks 2–4; Whooper's existing placement rules (follow the review; fix and capture on the Mac; fallback to the Mac when the snapshot is gone).
+- Consumes: Tasks 2–4; Wooper's existing placement rules (follow the review; fix and capture on the Mac; fallback to the Mac when the snapshot is gone).
 
 - [ ] **Step 1:** Tests: the existing `ask_provider` behaviors, plus `a_follow_up_reuses_the_live_environment`, `an_idle_conversation_pauses_and_resumes_with_its_edits`, `stop_on_an_ask_deletes_its_environment`.
 - [ ] **Step 2:** Run; expect FAIL.
 - [ ] **Step 3:** Implement; bump eevee.
 - [ ] **Step 4:** Gates pass. Live check: three messages on CoreWeave (follow-ups fast), then idle pause and a fourth message.
-- [ ] **Step 5:** Commit; review on CoreWeave with `--swarm 2`; merge `origin/master`; push; update `~/whooper-public-contract`.
+- [ ] **Step 5:** Commit; review on CoreWeave with `--swarm 2`; merge `origin/master`; push; update `~/wooper-public-contract`.

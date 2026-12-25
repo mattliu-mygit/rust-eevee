@@ -18,7 +18,7 @@ command = ["~/.local/share/eevee/coreweave/bin/coreweave-provider"]
 # default team when left out. API keys never go in this file: the provider's README says where.
 # team = "example-team"
 
-# One table per product, named after it, such as `golem` or `whooper`. Each key is one of the
+# One table per product, named after it, such as `golem` or `wooper`. Each key is one of the
 # product's jobs, set to a provider's name or "local"; the product's README lists its jobs. A
 # job's own key wins, then the product's `default`, then the top-level `default`.
 [example-product]

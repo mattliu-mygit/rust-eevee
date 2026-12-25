@@ -45,7 +45,7 @@ pub struct Starter {
 }
 
 /// The starter environment file of repo (`owner/name`), whose default branch holds files (paths
-/// relative to its top), naming image, written by writer, such as `Whooper`, which its
+/// relative to its top), naming image, written by writer, such as `Wooper`, which its
 /// `generated` note names.
 pub fn starter(files: &[String], image: &str, repo: &str, writer: &str) -> Starter {
     let mut tools: BTreeSet<Tool> = BTreeSet::new();

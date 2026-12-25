@@ -20,7 +20,7 @@ approvals, and gives the product one code path for both places.
 - **`Session` itself runs on a provider.** `Session::start`, `resume`, `send`, `approve`,
   `interrupt`, and `stop` are unchanged; a spec's `Placement::Provider` is what moves it. No second
   session type, no product-side protocol code.
-- **Products pick the level; Whooper's asks use `full` there**, the environment being the boundary,
+- **Products pick the level; Wooper's asks use `full` there**, the environment being the boundary,
   as reviews do. Smart and auto modes work too, their approval requests reaching the product as
   they do locally.
 - **`run_once` and `Session` stay two APIs**, sharing everything provider-side (below). Experiment
@@ -78,14 +78,14 @@ before commands, services, socket bridges, start checks, session carry, delete
 
 ## Reuse by products
 
-- **Whooper asks:** a conversation is a `Session` placed where its review ran, at `full`, from
+- **Wooper asks:** a conversation is a `Session` placed where its review ran, at `full`, from
   the review's snapshot, with session carry; follow-ups `send` to it. The per-message path
   (archives per message, patches) is replaced by the session's own pause and resume; the
   workspace patch moves into the pause (an after-pause command packs the checkout's changes; a
   before command reapplies them on resume).
 - **Golem's chat:** the same, plus **product commands over bridges**: a product names commands
   (such as `golem experiment-new`) that run on the user's machine when the agent calls them in the
-  environment, through a socket bridge and a small shim in the environment, as Whooper's GitHub
+  environment, through a socket bridge and a small shim in the environment, as Wooper's GitHub
   read broker already does. That is a general eevee feature (`ProviderPlacement::host_commands`),
   designed with Golem's chat.
 - **Prompting Time's chats** would also need the user's project folder in the environment; out of
@@ -94,11 +94,11 @@ before commands, services, socket bridges, start checks, session carry, delete
 ## Phases
 
 1. `AgentProcess` and `Environment` refactor, no behavior change (all tests pass unchanged).
-2. Provider sessions for ACP (Devin first, Whooper's agent), with the line redactor, at `full`.
+2. Provider sessions for ACP (Devin first, Wooper's agent), with the line redactor, at `full`.
 3. Claude and Codex session protocols on a provider (the same seam; their per-turn processes and
    app-server reuse one environment).
 4. Pause, resume, and per-turn checkpoints with session carry.
-5. Whooper's asks move onto provider sessions; the per-message path is removed.
+5. Wooper's asks move onto provider sessions; the per-message path is removed.
 6. Later, with Golem's chat: product commands over bridges.
 
 ## Tests

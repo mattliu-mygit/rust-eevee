@@ -67,7 +67,7 @@
 //! Before the turn's message, when [`ClaudeOptions::report_settings`] asks or the turn has its
 //! own options ([`super::TurnOptions`]), Claude's settings are read (`get_settings`). The source
 //! reads them before every message; eevee reads them only then, on purpose, since a session
-//! that neither reports them nor sets a turn's options (Golem's, Whooper's) has no use for
+//! that neither reports them nor sets a turn's options (Golem's, Wooper's) has no use for
 //! them and would wait for one more answer from Claude each turn. They give the model and effort
 //! it applied, with the efforts that model supports from
 //! `initialize`'s `models` ([`super::Session::claude_settings`]), and whether its effective

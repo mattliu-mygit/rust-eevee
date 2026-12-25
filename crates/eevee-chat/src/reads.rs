@@ -7,7 +7,7 @@
 //! Each command matches any arguments, so it is here only when no option of it writes a file,
 //! runs another command, or changes anything: that is why `git log`, `git show`, and
 //! `git diff` aren't (`--output=<file>` writes a file), and `git branch` is only in its listing
-//! forms, matched whole (it creates and deletes branches otherwise), as Whooper's review allow
+//! forms, matched whole (it creates and deletes branches otherwise), as Wooper's review allow
 //! list keeps them out for the same reasons.
 
 /// The commands allowed with any arguments, by the words they start with.
