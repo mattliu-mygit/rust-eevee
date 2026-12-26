@@ -335,6 +335,31 @@ fn a_check_that_doesnt_say_is_unknown() {
         check(&folder, Cli::Codex, "head -c 16384 /dev/zero | tr '\\0' x").unwrap(),
         SignedIn::Yes
     );
+    // Devin's `devin models` is its model list, which runs past 16 KiB (about 94 KB for
+    // Devin 3000.11's 30 families): up to 1 MiB is read, and more is unknown.
+    assert_eq!(
+        check(&folder, Cli::Devin, "head -c 96000 /dev/zero | tr '\\0' x").unwrap(),
+        SignedIn::Yes
+    );
+    assert_eq!(
+        check(
+            &folder,
+            Cli::Devin,
+            "head -c 1048576 /dev/zero | tr '\\0' x"
+        )
+        .unwrap(),
+        SignedIn::Yes
+    );
+    let big = "head -c 1048577 /dev/zero | tr '\\0' x";
+    for body in [big.to_string(), format!("{big} >&2")] {
+        assert_eq!(
+            check(&folder, Cli::Devin, &body).unwrap(),
+            SignedIn::Unknown {
+                why: "`devin models` printed more than 1 MiB".into()
+            },
+            "{body}"
+        );
+    }
     // Ended by a signal.
     let SignedIn::Unknown { why } = check(&folder, Cli::Devin, "kill -9 $$").unwrap() else {
         panic!("a killed check said something")

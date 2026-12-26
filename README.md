@@ -471,7 +471,8 @@ settings, the user's own with every tool denied), from the same code `run_once` 
 the user's home. `once::signed_in(cli, &env)` then runs the CLI's own status command with that
 environment, plus anything the product adds to its runs, while the product keeps the home:
 `claude auth status --json`, `codex login status`, `devin models`, or `agent status`, from an
-empty folder, for at most 15 s and 16 KiB of output, with no model call. It returns
+empty folder, for at most 15 s and 16 KiB of output (1 MiB for `devin models`, Devin's whole
+model list), with no model call. It returns
 `SignedIn::Yes`, `SignedIn::No { why }` with the CLI's own words, or `SignedIn::Unknown { why }`
 when the command didn't say (it timed out, printed too much, or Claude's JSON had no `loggedIn`),
 and fails with `Kind::CliMissing` or `Kind::CliVersion` for a CLI no run would start. Codex's

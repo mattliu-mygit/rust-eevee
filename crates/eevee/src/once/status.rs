@@ -17,9 +17,12 @@
 //! The command runs with the check's environment, from an empty folder of its own, with no stdin,
 //! in a process group of its own, for at most 15 s (`crate::timing`'s `login_check`; Claude, a
 //! Node program, can take over 5 s to start on a loaded machine), and stopped with everything it
-//! started when it ends. It may print at most 16 KiB on each of stdout and stderr; more
+//! started when it ends. It may print at most [`output_limit`] on each of stdout and stderr; more
 //! is [`SignedIn::Unknown`], as is a command that doesn't answer in time, can't start, or is ended
-//! by a signal.
+//! by a signal. The cap, 16 KiB, comes from a desktop chat app's output cap for these commands.
+//! Devin's is 1 MiB: its status command is `devin models`, the whole model list, which ran past
+//! 16 KiB as Devin's families grew (about 94 KB for Devin 3000.11's 30), so a signed-in Devin
+//! read as unknown. 1 MiB is ten times that, and still bounded.
 
 use std::collections::BTreeMap;
 use std::process::Command;
@@ -34,6 +37,27 @@ use super::{cursor, devin, write_files};
 
 /// The most a CLI's status command may print on each of stdout and stderr: 16 KiB.
 const OUTPUT_LIMIT: usize = 16 * 1024;
+
+/// The most `devin models`, Devin's status command and its model list, may print: 1 MiB.
+const DEVIN_OUTPUT_LIMIT: usize = 1024 * 1024;
+
+/// The most `cli`'s status command may print on each of stdout and stderr: [`OUTPUT_LIMIT`],
+/// or [`DEVIN_OUTPUT_LIMIT`] for Devin's model list.
+fn output_limit(cli: Cli) -> usize {
+    match cli {
+        Cli::Devin => DEVIN_OUTPUT_LIMIT,
+        Cli::Claude | Cli::Codex | Cli::Cursor => OUTPUT_LIMIT,
+    }
+}
+
+/// `bytes` for people: whole MiB as "1 MiB", else whole KiB as "16 KiB".
+fn size(bytes: usize) -> String {
+    if bytes.is_multiple_of(1024 * 1024) {
+        format!("{} MiB", bytes / (1024 * 1024))
+    } else {
+        format!("{} KiB", bytes / 1024)
+    }
+}
 
 /// What Claude says when it isn't signed in, which `--json` doesn't.
 const CLAUDE_SIGNED_OUT: &str = "Not logged in. Run claude auth login to authenticate.";
@@ -131,7 +155,8 @@ pub fn signed_in(cli: Cli, env: &BTreeMap<String, String>) -> Result<SignedIn, E
         limit: Some(limit),
         stop: None,
     };
-    let ran = match process::run(&mut command, None, OUTPUT_LIMIT + 1, limits) {
+    let output_limit = output_limit(cli);
+    let ran = match process::run(&mut command, None, output_limit + 1, limits) {
         Ok(ran) => ran,
         Err(RunError::TimedOut) => {
             return Ok(unknown(format!(
@@ -149,10 +174,10 @@ pub fn signed_in(cli: Cli, env: &BTreeMap<String, String>) -> Result<SignedIn, E
         }
         Err(RunError::Stopped) => unreachable!("the check has no stop"),
     };
-    if ran.stdout.len() > OUTPUT_LIMIT || ran.stderr.len() > OUTPUT_LIMIT {
+    if ran.stdout.len() > output_limit || ran.stderr.len() > output_limit {
         return Ok(unknown(format!(
-            "{command_text} printed more than {} KiB",
-            OUTPUT_LIMIT / 1024
+            "{command_text} printed more than {}",
+            size(output_limit)
         )));
     }
     let Some(code) = ran.status.code() else {
