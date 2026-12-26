@@ -5,7 +5,9 @@
 //!
 //! The page makes a chat with a choice in its settings ([`crate::actions::new_chat`]), and
 //! changes its model and effort with [`crate::actions::choose`]; a chat keeps its AI, so another
-//! AI is a new chat. The host opens the chat's session again, resuming it, at the first turn
+//! AI is a new chat. A chat made before choices, whose settings have no `ai` (the product
+//! recorded its AI elsewhere, such as the agent it started the chat on), takes its first
+//! choice's `ai` with the rest, so the product names the AI the chat runs in that choice. The host opens the chat's session again, resuming it, at the first turn
 //! after a change, so the change applies from the next message, and a turn running keeps its
 //! model ([`crate::host`]). The product's [`crate::Product::open`] then makes the session's spec
 //! from the settings with [`apply`], rather than reading them itself.

@@ -481,8 +481,11 @@ pub enum Change {
     /// The user chooses the chat's model, effort, and context budget
     /// ([`crate::actions::choose`]): its settings' `model`, `effort`, and `context_budget`
     /// become the choice's, each removed when the choice names none, for the host to run from
-    /// the next turn. Refused unless the settings' `ai` is the choice's, as a chat keeps its AI,
-    /// for an effort on Devin, and for a budget the AI doesn't take
+    /// the next turn. Settings with no `ai`, as a chat made before choices has, whose AI the
+    /// product recorded elsewhere, take the choice's `ai` too, so the product's choice names
+    /// the AI the chat runs; an `ai` the settings hold is never changed. Refused unless the
+    /// settings' `ai` is the choice's or absent, as a chat keeps its AI, for settings that
+    /// aren't an object, for an effort on Devin, and for a budget the AI doesn't take
     /// ([`crate::choice::check_budget`]).
     Choose(Choice),
     /// The product sets its own setting `key` in the chat's settings
@@ -673,15 +676,22 @@ impl Change {
                 Ok(Vec::new())
             }
             Change::Choose(choice) => {
-                let ai = head.settings.get("ai").and_then(|ai| ai.as_str());
-                if ai != Some(choice.ai.name()) {
-                    return Err(Error::refused(match ai {
-                        Some(ai) => format!(
-                            "this chat runs {ai}; start a new chat to run {}",
-                            choice.ai.name()
-                        ),
-                        None => "this chat's settings choose no AI to choose a model of".into(),
-                    }));
+                let settings = (head.settings.as_object_mut()).ok_or_else(|| {
+                    Error::refused("nothing chosen: this chat's settings aren't an object".into())
+                })?;
+                // Settings with no `ai`, a chat's from before choices, take the choice's;
+                // one they name is the chat's for good.
+                if let Some(ai) = settings.get("ai") {
+                    let ai = ai.as_str();
+                    if ai != Some(choice.ai.name()) {
+                        return Err(Error::refused(match ai {
+                            Some(ai) => format!(
+                                "this chat runs {ai}; start a new chat to run {}",
+                                choice.ai.name()
+                            ),
+                            None => "this chat's settings hold an ai that names no AI".into(),
+                        }));
+                    }
                 }
                 if choice.ai == Ai::Devin && choice.effort.is_some() {
                     return Err(Error::refused(DEVIN_EFFORT.into()));
@@ -691,8 +701,10 @@ impl Change {
                 {
                     return Err(Error::refused(why));
                 }
-                let settings = head.settings.as_object_mut().expect("settings with an ai");
                 let budget = choice.context_budget.map(serde_json::Value::from);
+                settings
+                    .entry("ai")
+                    .or_insert_with(|| choice.ai.name().into());
                 for (key, value) in [
                     ("model", choice.model.map(serde_json::Value::from)),
                     ("effort", choice.effort.map(serde_json::Value::from)),

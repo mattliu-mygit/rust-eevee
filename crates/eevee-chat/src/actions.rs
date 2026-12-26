@@ -49,7 +49,10 @@ pub fn choices(lists: &Path, ai: Ai, refresh: bool) -> Result<Choices> {
 }
 
 /// Chooses the chat's model, effort, and context budget ([`Change::Choose`]), which its next
-/// message runs with. Refused when the chat runs another AI, for an effort on Devin, for a
+/// message runs with. A chat whose settings name no `ai`, as one made before choices, whose
+/// AI the product recorded elsewhere, records the choice's `ai` with them, so the product
+/// chooses for the AI the chat runs; an `ai` the settings name is never changed. Refused when
+/// the chat runs another AI, for settings that aren't an object, for an effort on Devin, for a
 /// budget the AI doesn't take ([`crate::choice::check_budget`]), and, when `lists` keeps the
 /// AI's list ([`choices::cached`]), for a model or effort it doesn't offer
 /// ([`Choice::unoffered`]).

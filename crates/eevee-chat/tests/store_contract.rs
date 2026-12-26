@@ -3,6 +3,8 @@
 #[path = "../../eevee/tests/support/mod.rs"]
 mod support;
 
+use eevee_chat::choice::Choice;
+use eevee_chat::choices::Ai;
 use eevee_chat::format::Item;
 use eevee_chat::store::contract::suite;
 use eevee_chat::store::{Change, FileStore, Fingerprint, Store, Window};
@@ -200,4 +202,43 @@ fn a_chat_id_is_32_hex_digits() {
             "{bad}"
         );
     }
+}
+
+#[test]
+fn a_choice_records_a_missing_ai_and_keeps_one_there() {
+    let folder = Folder::new("chat-store-choose");
+    let store = FileStore::new(folder.path()).unwrap();
+    let choice = |ai, model: &str| Choice {
+        ai,
+        model: Some(model.into()),
+        effort: None,
+        context_budget: None,
+    };
+    let chat = store.create(json!({"level": "auto"}), None).unwrap();
+    store
+        .update(&chat, Change::Choose(choice(Ai::Devin, "m-1-high-fast")))
+        .unwrap();
+    assert_eq!(
+        store.head(&chat).unwrap().settings,
+        json!({"ai": "devin", "model": "m-1-high-fast", "level": "auto"})
+    );
+    let error = store
+        .update(&chat, Change::Choose(choice(Ai::Claude, "opus")))
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Refused);
+    assert_eq!(
+        store.head(&chat).unwrap().settings,
+        json!({"ai": "devin", "model": "m-1-high-fast", "level": "auto"})
+    );
+    // Setting the AI is still refused: it is chosen.
+    let error = store
+        .update(
+            &chat,
+            Change::Set {
+                key: "ai".into(),
+                value: json!("claude"),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Refused);
 }

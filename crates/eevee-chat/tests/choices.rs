@@ -324,8 +324,7 @@ fn a_choice_changes_the_chats_model_and_effort_as_the_list_offers_and_keeps_its_
         json!({"ai": "codex", "model": "m-1", "mine": true})
     );
 
-    // With no list kept, a Devin model is taken as named, but never an effort; a chat whose
-    // settings choose no AI takes no choice.
+    // With no list kept, a Devin model is taken as named, but never an effort.
     let devin = actions::new_chat(&store, json!({"ai": "devin"}), None).unwrap();
     let model = "m-1-high-fast";
     actions::choose(&store, &devin, choice(Ai::Devin, Some(model), None), &dir).unwrap();
@@ -341,7 +340,78 @@ fn a_choice_changes_the_chats_model_and_effort_as_the_list_offers_and_keeps_its_
     )
     .unwrap_err();
     assert!(error.message.contains("devin takes no effort"), "{error}");
-    let product = actions::new_chat(&store, json!({"model": "x"}), None).unwrap();
-    let error = actions::choose(&store, &product, choice(Ai::Codex, None, None), &dir).unwrap_err();
-    assert_eq!(error.kind, Kind::Refused);
+}
+
+#[test]
+fn a_choice_records_the_ai_of_a_chat_whose_settings_name_none_and_never_changes_one() {
+    let folder = Folder::new("chat-choose-no-ai");
+    let store = FileStore::new(folder.path()).unwrap();
+    let dir: PathBuf = folder.path().join("choices");
+    let settings = |store: &FileStore, chat| store.read(chat).unwrap().head.settings;
+    keep(&dir, "codex", &["m-1", "m-2"], &[Some("low"), Some("high")]);
+    // A chat made before choices, whose AI the product recorded elsewhere.
+    let made = json!({"model": "x", "mine": true});
+
+    // Every refusal still holds, and records nothing.
+    let chat = actions::new_chat(&store, made.clone(), None).unwrap();
+    for (refused, why) in [
+        (
+            choice(Ai::Codex, Some("m-3"), None),
+            "nothing chosen: codex has no model m-3",
+        ),
+        (
+            choice(Ai::Codex, Some("m-1"), Some("max")),
+            "nothing chosen: codex's m-1 takes no effort max",
+        ),
+        (
+            Choice {
+                context_budget: Some(250_000),
+                ..choice(Ai::Codex, Some("m-1"), None)
+            },
+            "codex's context_budget is 200000, 300000, 400000, or 500000 tokens, not 250000",
+        ),
+    ] {
+        let error = actions::choose(&store, &chat, refused, &dir).unwrap_err();
+        assert_eq!((error.kind, error.message.as_str()), (Kind::Refused, why));
+    }
+    let error = actions::choose(
+        &store,
+        &chat,
+        choice(Ai::Devin, Some("m-1-high-fast"), Some("high")),
+        &dir,
+    )
+    .unwrap_err();
+    assert!(error.message.contains("devin takes no effort"), "{error}");
+    assert_eq!(settings(&store, &chat), made);
+
+    // A choice the chat takes records its AI with the rest.
+    let budget = Choice {
+        context_budget: Some(300_000),
+        ..choice(Ai::Codex, Some("m-2"), Some("high"))
+    };
+    actions::choose(&store, &chat, budget, &dir).unwrap();
+    assert_eq!(
+        settings(&store, &chat),
+        json!({"ai": "codex", "model": "m-2", "effort": "high", "context_budget": 300_000,
+               "mine": true})
+    );
+    // From then on the chat keeps that AI.
+    let error =
+        actions::choose(&store, &chat, choice(Ai::Claude, Some("opus"), None), &dir).unwrap_err();
+    assert_eq!(
+        (error.kind, error.message.as_str()),
+        (
+            Kind::Refused,
+            "this chat runs codex; start a new chat to run claude"
+        )
+    );
+
+    // An `ai` that isn't an AI's name is never replaced, nor are settings that aren't an object.
+    for made in [json!({"ai": 5}), json!(null), json!(["codex"])] {
+        let chat = actions::new_chat(&store, made.clone(), None).unwrap();
+        let error =
+            actions::choose(&store, &chat, choice(Ai::Codex, Some("m-1"), None), &dir).unwrap_err();
+        assert_eq!(error.kind, Kind::Refused, "{made}");
+        assert_eq!(store.read(&chat).unwrap().head.settings, made);
+    }
 }
